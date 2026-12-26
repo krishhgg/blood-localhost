@@ -400,14 +400,18 @@ def validate_service_snapshot(snap: Any, label: str = "$") -> list[str]:
     url = snap.get("url")
     if not isinstance(url, str) or not HTTP_URL_RE.match(url):
         errors.append(f"{label}.url: invalid preview http url {url!r}")
-    elif isinstance(snap.get("host"), str) and not url.startswith(f"http://{snap['host']}"):
-        errors.append(f"{label}.url: url host must match host field")
+    elif isinstance(snap.get("host"), str) and not (
+        url == f"http://{snap['host']}" or url.startswith(f"http://{snap['host']}:")
+    ):
+        errors.append(f"{label}.url: url authority must match host field")
     https_url = snap.get("https_url")
     if https_url is not None:
         if not isinstance(https_url, str) or not HTTPS_URL_RE.match(https_url):
             errors.append(f"{label}.https_url: invalid preview https url {https_url!r}")
-        elif isinstance(snap.get("host"), str) and not https_url.startswith(f"https://{snap['host']}"):
-            errors.append(f"{label}.https_url: https_url host must match host field")
+        elif isinstance(snap.get("host"), str) and not (
+            https_url == f"https://{snap['host']}" or https_url.startswith(f"https://{snap['host']}:")
+        ):
+            errors.append(f"{label}.https_url: https_url authority must match host field")
 
     state = snap.get("state")
     if state not in LIFECYCLE_STATES:
