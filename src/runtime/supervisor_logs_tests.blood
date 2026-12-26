@@ -37,6 +37,24 @@ priv fn prepare_test_log_writer(tmp_root: str) -> LogWriterExecutable needs { st
     }
 }
 
+priv fn wait_until_cleanups_cleared(
+    mut sup: ServiceSupervisor,
+    max_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, OsProcSys } {
+    let start = std.sys.Clock.now()
+    let limit = max_ms * 1_000_000u64
+    loop {
+        let _ = sup.reconcile_pending_cleanups()
+        if sup.pending_cleanup_count() == 0u64 {
+            return true
+        }
+        if std.sys.Clock.now() - start >= limit {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+}
+
 priv fn wait_until_tree_condition(
     mut handle: SupervisedLaunch,
     want_root_dead: bool,
@@ -2425,7 +2443,8 @@ test "supervisor execution-tree enumeration fails closed on incomplete scans and
             assert procs.len() == 1u64
             assert procs[0u64].pid == 4101u32
         },
-        EnumReconcileOutcome.Unavailable => std.test.fail_msg("expected restored live descendant in Complete"),
+        EnumReconcileOutcome.RootIdentityMismatch { .. }
+        | EnumReconcileOutcome.Unavailable => std.test.fail_msg("expected restored live descendant in Complete"),
     }
 
     // 4. Missing tracked descendant confirmed `Exited` + unrelated inaccessible system PID `9999`
@@ -2441,7 +2460,8 @@ test "supervisor execution-tree enumeration fails closed on incomplete scans and
         EnumReconcileOutcome.Complete { procs } => {
             assert procs.is_empty()
         },
-        EnumReconcileOutcome.Unavailable => std.test.fail_msg("expected Complete when tracked descendant confirmed exited"),
+        EnumReconcileOutcome.RootIdentityMismatch { .. }
+        | EnumReconcileOutcome.Unavailable => std.test.fail_msg("expected Complete when tracked descendant confirmed exited"),
     }
 }
 
@@ -2749,16 +2769,25 @@ test "kernel-to-supervisor collision retry reserves new port, preserves authorit
             },
         }
 
-        // Verify persisted handle + adoption preserves launch_attempt=2, spawn_effect_id, launch_nonce=nonce2, and published_endpoint!
+        // Verify persisted handle + adoption preserves launch_attempt=2, spawn_effect_id, launch_nonce=nonce2,
+        // restores unpublished (`ready_published == false`, `published_endpoint == .None`), and
+        // republishes ONLY after fresh ownership + readiness verification (`verify_adopted_launch_ready`)!
         let handle_file2 = std.path.join(root_dir, "handles/retry-2.json")
         let persist_roundtrip_ok = try {
             save_persisted_launch_handle(handle_file2, h2.to_persisted())?
             let loaded2 = load_persisted_launch_handle(handle_file2)?
             match adopt_persisted_launch(loaded2) {
-                AdoptOutcome.Adopted { handle: ad2, .. } => {
+                AdoptOutcome.Adopted { handle: ad2_val, .. } => {
+                    let ad2 = ad2_val.clone()
+                    let unpublished_on_adopt = !ad2.ready_published && (ad2.published_endpoint is .None)
+                    let fresh_ready = verify_adopted_launch_ready(mut ad2, spec2.readiness)
+                        is ReadinessProbeOutcome.Passed { status: 200u16 }
                     ad2.launch_attempt == 2u32
                         && ad2.spawn_effect_id == .Some(sp_eff_id2)
                         && ad2.root_process.launch_nonce == nonce2
+                        && unpublished_on_adopt
+                        && fresh_ready
+                        && ad2.ready_published
                         && ad2.published_endpoint == .Some(ep2)
                 },
                 _ => false,
@@ -2866,5 +2895,772 @@ test "kernel-to-supervisor collision retry reserves new port, preserves authorit
         assert live_fwd_res == ReadinessProbeOutcome.Passed { status: 200u16 }
         assert foreign_still_alive == .Some(true)
         assert shut2 is ShutdownOutcome.GracefulExit { .. } || shut2 is ShutdownOutcome.KilledAfterGrace { .. }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. Phase 3 Astra Round 2 P1-A + PR #9 prep: Post-spawn capture failure preserves
+//     descendant cleanup + port quarantine, and optional caller-prepared writer_nonce
+// ---------------------------------------------------------------------------
+
+test "supervisor post-spawn identity-capture failure preserves surviving descendant cleanup and quarantines port, and supports pre-generated writer_nonce" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bdev-sup-p1a-")? } catch {
+            err => { std.test.fail_msg("TempDir failed: ${err}"); return }
+        }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root_dir = tmp.path()
+        let writer_exe = try { prepare_test_log_writer(root_dir)? } catch {
+            err => { std.test.fail_msg("prepare_test_log_writer failed: ${err}"); return }
+        }
+        let sup_cfg = SupervisorConfig {
+            log_writer: writer_exe,
+            max_capture_retries: 4u64,
+            graceful_shutdown_ms: 400u64,
+            kill_reap_timeout_ms: 1_200u64,
+            poll_interval_ms: 15u64,
+        }
+
+        // Part A: Real wrapper spawns a surviving nonce-carrying descendant, then os.execve's
+        // root with a wrong BDEV_LAUNCH_NONCE -> post-spawn capture MUST fail with
+        // `unresolved_cleanup: .Some(rec)` retaining the surviving descendant & quarantined port!
+        let alloc = PortAllocator.new(PortAllocatorConfig {})
+        let sid_a = bdev.kernel.ServiceId { value: 401u64 }
+        let inc1 = bdev.kernel.Incarnation { value: 1u64 }
+        let port_a = try { alloc.reserve_port(sid_a, inc1, 1u64)? } catch {
+            err => { std.test.fail_msg("reserve port_a failed: ${err}"); return }
+        }
+        let app_nonce_a = try { generate_launch_nonce()? } catch {
+            err => { let _ = alloc.release(sid_a, inc1, port_a); std.test.fail_msg("nonce_a failed: ${err}"); return }
+        }
+        let writer_nonce_a = try { generate_auxiliary_nonce(app_nonce_a)? } catch {
+            err => { let _ = alloc.release(sid_a, inc1, port_a); std.test.fail_msg("wnonce_a failed: ${err}"); return }
+        }
+        let desc_marker = std.path.join(root_dir, "p1a-desc.pid")
+        let exec_marker = std.path.join(root_dir, "p1a-exec.done")
+        let child_after_exec_py = "import os, sys, time\ntmp = sys.argv[1] + '.tmp'\nwith open(tmp, 'w') as f: f.write('EXEC_DONE')\nos.replace(tmp, sys.argv[1])\ntime.sleep(30)\n"
+        let wrapper_py = "import os, subprocess, sys, time\ndesc_f, exec_f, post_src = sys.argv[1:4]\nd = subprocess.Popen([sys.executable, '-u', '-c', 'import time; time.sleep(30)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\ntmp = desc_f + '.tmp'\nwith open(tmp, 'w') as f: f.write(str(d.pid))\nos.replace(tmp, desc_f)\nenv2 = dict(os.environ)\nenv2['BDEV_LAUNCH_NONCE'] = '0000000000000001'\nos.execve(sys.executable, [sys.executable, '-u', '-c', post_src, exec_f], env2)\n"
+        let wrap_spec = try {
+            bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                command: ["python3", "-u", "-c", wrapper_py, desc_marker.clone(), exec_marker.clone(), child_after_exec_py],
+                cwd: root_dir.clone(),
+                expected_port: port_a,
+                readiness: bdev.adapters.HttpReadinessContract { path: "/" },
+            })?
+        } catch {
+            err => { let _ = alloc.release(sid_a, inc1, port_a); std.test.fail_msg("wrap_spec failed: ${err}"); return }
+        }
+        let wrap_env = try { bdev.adapters.build_launch_env(wrap_spec, collect_host_environ(), app_nonce_a)? } catch {
+            err => { let _ = alloc.release(sid_a, inc1, port_a); std.test.fail_msg("wrap_env failed: ${err}"); return }
+        }
+        let (pr_a, pw_a) = try { create_cloexec_pipe_above_fd(3i32)? } catch {
+            err => { let _ = alloc.release(sid_a, inc1, port_a); std.test.fail_msg("pipe failed: ${err}"); return }
+        }
+        let root_pid_res: Result<u32, SupervisorError> = try {
+            Result.Ok(spawn_posix_app_child(wrap_spec.program, wrap_spec.args, wrap_spec.cwd, wrap_env, pw_a)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        close_raw_fd_quiet(pw_a)
+        close_raw_fd_quiet(pr_a)
+        let root_pid_a = match root_pid_res {
+            .Ok(p) => p,
+            .Err(err) => { let _ = alloc.release(sid_a, inc1, port_a); std.test.fail_msg("spawn wrapper failed: ${err}"); return },
+        }
+
+        // Wait deterministically until surviving descendant exists AND root has execve'd wrong nonce!
+        let desc_ok = wait_until_file_exists(desc_marker, 3_000u64)
+        let exec_ok = wait_until_file_exists(exec_marker, 3_000u64)
+        let desc_pid_a: u32 = try {
+            let txt = std.sys.Fs.read_text(desc_marker)?
+            (parse_ascii_u64_strict(txt.trim()) ?? 0u64).to_u32()
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => 0u32,
+        }
+
+        let provisional = SupervisedLaunch {
+            service_id: sid_a,
+            incarnation: inc1,
+            launch_attempt: 1u32,
+            spawn_effect_id: .None,
+            adapter: bdev.adapters.AdapterKind.Raw,
+            program: wrap_spec.program.clone(),
+            args: wrap_spec.args.clone(),
+            redacted_command: wrap_spec.redacted_command(),
+            port: port_a,
+            published_endpoint: .None,
+            root_process: bdev.kernel.ProcessEvidence {
+                pid: root_pid_a,
+                pgid: root_pid_a,
+                start_unix: 0i64,
+                start_usec: 0u32,
+                launch_nonce: app_nonce_a,
+                control_capable: false,
+            },
+            root_is_direct_child: true,
+            root_reaped: false,
+            root_exit_code: .None,
+            root_signal: .None,
+            known_descendants: [],
+            log_dir: std.path.join(root_dir, "p1a-prov-logs"),
+            log_writer_process: bdev.kernel.ProcessEvidence {
+                pid: 0u32,
+                pgid: 0u32,
+                start_unix: 0i64,
+                start_usec: 0u32,
+                launch_nonce: writer_nonce_a,
+                control_capable: false,
+            },
+            log_writer_is_direct_child: false,
+            log_writer_reaped: true,
+            log_writer_exit_code: .Some(0i32),
+            log_writer_signal: .None,
+            confirmed_exited: false,
+            ready_published: false,
+            last_rss_bytes: .None,
+            last_cpu_ns: .None,
+        }
+        let (cap_a, reaped_a, ec_a, sig_a) = capture_with_retry(root_pid_a, app_nonce_a, 3u64, 10u64)
+        let fin_res: Result<SupervisedLaunch, SupervisorError> = try {
+            Result.Ok(finalize_post_spawn_capture(
+                provisional,
+                PostSpawnCapture {
+                    app_cap: cap_a,
+                    app_reaped: reaped_a,
+                    app_exit_code: ec_a,
+                    app_signal: sig_a,
+                    writer_cap: bdev.kernel.InspectionOutcome.ConfirmedExited { exit_code: .Some(0i32), signal: .None },
+                    writer_reaped: true,
+                    writer_exit_code: .Some(0i32),
+                    writer_signal: .None,
+                    supervisor_pid: std.sys.Process.pid(),
+                },
+                sup_cfg,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+
+        let desc_alive_before_cleanup: Option<bool> = if desc_pid_a > 0u32 { probe_signal_control(desc_pid_a) } else { .None }
+        let (part_a_has_rec, part_a_desc_tracked, part_a_port_quarantined) = match fin_res {
+            Result.Err(SupervisorError.IdentityCaptureFailed { unresolved_cleanup: .Some(rec), .. }) => {
+                quarantine_cleanup_port(mut alloc, rec)
+                let found_desc = for i in 0u64..rec.handle.known_descendants.len() {
+                    let d = rec.handle.known_descendants[i]
+                    if d.pid == desc_pid_a && d.nonce_verified {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                let q_ok = rec.quarantined_port == .Some(port_a)
+                    && alloc.quarantined_count() == 1u64
+                    && alloc.is_reserved_or_quarantined(port_a)
+                (true, found_desc, q_ok)
+            },
+            _ => (false, false, false),
+        }
+
+        // Cleanly kill & reap BOTH the surviving descendant and the execve'd root BEFORE asserting!
+        if desc_pid_a > 0u32 {
+            let _ = std.sys.ProcSys.kill(desc_pid_a.to_i32(), SIGKILL_NUM)
+        }
+        let _ = std.sys.ProcSys.kill(root_pid_a.to_i32(), SIGKILL_NUM)
+        reap_pid_bounded(root_pid_a, 1_500u64)
+
+        assert desc_ok && exec_ok
+        assert desc_pid_a > 0u32
+        assert desc_alive_before_cleanup == .Some(true)
+        assert part_a_has_rec
+        assert part_a_desc_tracked
+        assert part_a_port_quarantined
+
+        // Part B: End-to-end `launch_prepared_and_wait_ready` with `/usr/bin/env -u BDEV_LAUNCH_NONCE`
+        // triggers real post-spawn capture failure -> returns `unresolved_cleanup: .Some(rec)` +
+        // quarantines port + never leaks `launch_nonce` in `StartupFailure.message`!
+        let sid_b = bdev.kernel.ServiceId { value: 402u64 }
+        let port_b = try { alloc.reserve_port(sid_b, inc1, 2u64)? } catch {
+            err => { std.test.fail_msg("reserve port_b failed: ${err}"); return }
+        }
+        let nonce_b = try { generate_launch_nonce()? } catch {
+            err => { let _ = alloc.release(sid_b, inc1, port_b); std.test.fail_msg("nonce_b failed: ${err}"); return }
+        }
+        let prep_b = try {
+            PreparedLaunch.from_spawn_effect(
+                alloc,
+                bdev.kernel.Effect.SpawnProcess {
+                    service_id: sid_b,
+                    incarnation: inc1,
+                    effect_id: bdev.kernel.EffectId { value: 10u64 },
+                    port: port_b,
+                    launch_nonce: nonce_b,
+                },
+                1u32,
+            )?
+        } catch {
+            err => { let _ = alloc.release(sid_b, inc1, port_b); std.test.fail_msg("prep_b failed: ${err}"); return }
+        }
+        let env_strip_spec = try {
+            bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                command: ["/usr/bin/env", "-u", "BDEV_LAUNCH_NONCE", "python3", "-u", "-c", "import time; time.sleep(30)"],
+                cwd: root_dir.clone(),
+                expected_port: port_b,
+                readiness: bdev.adapters.HttpReadinessContract { path: "/", startup_timeout_ms: 2_000u64 },
+            })?
+        } catch {
+            err => { let _ = alloc.release(sid_b, inc1, port_b); std.test.fail_msg("env_strip_spec failed: ${err}"); return }
+        }
+        let out_b = launch_prepared_and_wait_ready(
+            prep_b,
+            env_strip_spec,
+            std.path.join(root_dir, "p1a-envstrip-logs"),
+            sup_cfg,
+        )
+        let nonce_b_hex = format_launch_nonce_value(nonce_b)
+        let (part_b_ok, part_b_no_leak, part_b_retained_live, part_b_cleared_after_exit) = match out_b {
+            LaunchReadyOutcome.Failed { failure, unresolved_cleanup: .Some(rec) } => {
+                quarantine_cleanup_port(mut alloc, rec)
+                let rpid = rec.handle.root_process.pid
+                let wpid = rec.handle.log_writer_process.pid
+                let rec_qport = rec.quarantined_port
+                let sup_b = ServiceSupervisor.new(sup_cfg)
+                sup_b.retain_unresolved_cleanup(rec)
+                // While unverified root is still live, reconcile MUST NOT report ConfirmedExited or kill it!
+                let _ = sup_b.reconcile_pending_cleanups()
+                let retained_live = sup_b.pending_cleanup_count() == 1u64
+                    && probe_signal_control(rpid) == .Some(true)
+                // Now terminate the test process externally; once dead, reconcile reaps and clears!
+                let _ = std.sys.ProcSys.kill(rpid.to_i32(), SIGKILL_NUM)
+                let cleared_after = wait_until_cleanups_cleared(mut sup_b, 1_500u64)
+                reap_pid_bounded(rpid, 500u64)
+                reap_pid_bounded(wpid, 1_500u64)
+                let ok = failure.code == "IDENTITY_CAPTURE_FAILED"
+                    && rec_qport == .Some(port_b)
+                    && alloc.quarantined_count() == 2u64
+                let clean_msg = !failure.message.contains(nonce_b_hex)
+                (ok, clean_msg, retained_live, cleared_after)
+            },
+            LaunchReadyOutcome.Failed { .. } => (false, false, false, false),
+            LaunchReadyOutcome.Ready { handle, .. } => {
+                let _ = terminate_execution_tree(mut handle, 300u64, 1_000u64, 15u64)
+                (false, false, false, false)
+            },
+        }
+        assert part_b_ok
+        assert part_b_no_leak
+        assert part_b_retained_live
+        assert part_b_cleared_after_exit
+
+        // Part C (PR #9 prep): Optional caller-prepared `writer_nonce` via `LaunchOptions`!
+        let sid_c = bdev.kernel.ServiceId { value: 403u64 }
+        let port_c = try { alloc.reserve_port(sid_c, inc1, 3u64)? } catch {
+            err => { std.test.fail_msg("reserve port_c failed: ${err}"); return }
+        }
+        let nonce_c = try { generate_launch_nonce()? } catch {
+            err => { let _ = alloc.release(sid_c, inc1, port_c); std.test.fail_msg("nonce_c failed: ${err}"); return }
+        }
+        let pre_writer_nonce = try { generate_auxiliary_nonce(nonce_c)? } catch {
+            err => { let _ = alloc.release(sid_c, inc1, port_c); std.test.fail_msg("pre_writer_nonce failed: ${err}"); return }
+        }
+        let prep_c = try {
+            PreparedLaunch.from_spawn_effect(
+                alloc,
+                bdev.kernel.Effect.SpawnProcess {
+                    service_id: sid_c,
+                    incarnation: inc1,
+                    effect_id: bdev.kernel.EffectId { value: 11u64 },
+                    port: port_c,
+                    launch_nonce: nonce_c,
+                },
+                1u32,
+            )?
+        } catch {
+            err => { let _ = alloc.release(sid_c, inc1, port_c); std.test.fail_msg("prep_c failed: ${err}"); return }
+        }
+        let spec_c = try {
+            bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                command: ["python3", "-u", "-c", "import time; print('OPT_NONCE_OK', flush=True); time.sleep(30)"],
+                cwd: root_dir.clone(),
+                expected_port: port_c,
+                readiness: bdev.adapters.HttpReadinessContract { path: "/" },
+            })?
+        } catch {
+            err => { let _ = alloc.release(sid_c, inc1, port_c); std.test.fail_msg("spec_c failed: ${err}"); return }
+        }
+        let zero_wn_res: Result<SupervisedLaunch, SupervisorError> = try {
+            Result.Ok(spawn_prepared_launch_with_options(prep_c, spec_c, std.path.join(root_dir, "wn-zero"), sup_cfg, LaunchOptions { writer_nonce: .Some(0u64) })?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let dup_wn_res: Result<SupervisedLaunch, SupervisorError> = try {
+            Result.Ok(spawn_prepared_launch_with_options(prep_c, spec_c, std.path.join(root_dir, "wn-dup"), sup_cfg, LaunchOptions { writer_nonce: .Some(nonce_c) })?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let h_c = try {
+            spawn_prepared_launch_with_options(
+                prep_c,
+                spec_c,
+                std.path.join(root_dir, "wn-valid"),
+                sup_cfg,
+                LaunchOptions { writer_nonce: .Some(pre_writer_nonce) },
+            )?
+        } catch {
+            err => { let _ = alloc.release(sid_c, inc1, port_c); std.test.fail_msg("spawn with pre_writer_nonce failed: ${err}"); return }
+        }
+        let got_app_nonce = h_c.root_process.launch_nonce
+        let got_writer_nonce = h_c.log_writer_process.launch_nonce
+        let _ = terminate_execution_tree(mut h_c, 400u64, 1_200u64, 15u64)
+        let _ = alloc.release(sid_c, inc1, port_c)
+
+        assert zero_wn_res is Result.Err(SupervisorError.RuntimeFailed { error: Error.InvalidLaunchIdentity })
+        assert dup_wn_res is Result.Err(SupervisorError.RuntimeFailed { error: Error.InvalidLaunchIdentity })
+        assert got_app_nonce == nonce_c
+        assert got_writer_nonce == pre_writer_nonce
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 15. Phase 3 Astra Round 2 P1-B: Known descendant changes PGID + root exits
+//     WITHOUT intermediate inspection -> Unavailable + retained cleanup, NEVER ConfirmedExited!
+// ---------------------------------------------------------------------------
+
+test "supervisor returns Unavailable and retains cleanup when env-sanitized descendant changes PGID and root exits before next inspection" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bdev-sup-p1b-")? } catch {
+            err => { std.test.fail_msg("TempDir failed: ${err}"); return }
+        }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root_dir = tmp.path()
+        let writer_exe = try { prepare_test_log_writer(root_dir)? } catch {
+            err => { std.test.fail_msg("prepare_test_log_writer failed: ${err}"); return }
+        }
+        let sup_cfg = SupervisorConfig {
+            log_writer: writer_exe,
+            graceful_shutdown_ms: 150u64,
+            kill_reap_timeout_ms: 150u64,
+            poll_interval_ms: 15u64,
+        }
+
+        let p1_marker = std.path.join(root_dir, "p1b-phase1.txt")
+        let go_trig = std.path.join(root_dir, "p1b-go.trig")
+        let moved_marker = std.path.join(root_dir, "p1b-moved.txt")
+
+        // Env-sanitized child starts in root.pgid, writes p1_marker, waits for go_trig, calls
+        // os.setpgid(0, 0), writes moved_marker, and sleeps; root waits for moved_marker and
+        // immediately exits — with ZERO intermediate supervisor inspection!
+        let child_py = "import os, sys, time\np1_f, go_f, moved_f = sys.argv[1:4]\ndef wa(p, t):\n    with open(p + '.tmp', 'w') as f: f.write(t)\n    os.replace(p + '.tmp', p)\nwa(p1_f, f'{os.getpid()} {os.getpgrp()}')\nfor _ in range(300):\n    if os.path.exists(go_f): break\n    time.sleep(0.01)\nos.setpgid(0, 0)\nwa(moved_f, f'{os.getpid()} {os.getpgrp()}')\ntime.sleep(30)\n"
+        let root_py = "import os, subprocess, sys, time\np1_f, go_f, moved_f, c_src = sys.argv[1:5]\nenv = dict(os.environ)\nenv.pop('BDEV_LAUNCH_NONCE', None)\nsubprocess.Popen([sys.executable, '-u', '-c', c_src, p1_f, go_f, moved_f], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)\nfor _ in range(400):\n    if os.path.exists(moved_f): break\n    time.sleep(0.01)\n"
+
+        let sid = bdev.kernel.ServiceId { value: 410u64 }
+        let inc1 = bdev.kernel.Incarnation { value: 1u64 }
+        let spec = try {
+            bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                command: ["python3", "-u", "-c", root_py, p1_marker.clone(), go_trig.clone(), moved_marker.clone(), child_py],
+                cwd: root_dir.clone(),
+                expected_port: 49710u16,
+                readiness: bdev.adapters.HttpReadinessContract { path: "/" },
+            })?
+        } catch {
+            err => { std.test.fail_msg("spec failed: ${err}"); return }
+        }
+        let handle = try {
+            spawn_supervised_launch(sid, inc1, spec, std.path.join(root_dir, "p1b-logs"), sup_cfg)?
+        } catch {
+            err => { std.test.fail_msg("spawn failed: ${err}"); return }
+        }
+
+        // Phase 1: Observe env-sanitized descendant once in its original `root.pgid`.
+        let p1_ok = wait_until_file_exists(p1_marker, 3_000u64)
+        let _ = wait_until_tree_condition(mut handle, false, 1u64, 3_000u64)
+        let p1_txt = try { std.sys.Fs.read_text(p1_marker)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "0 0" }
+        let p1_parts = split_ascii_ws(p1_txt)
+        let desc_pid = if p1_parts.len() == 2u64 { (parse_ascii_u64_strict(p1_parts[0u64]) ?? 0u64).to_u32() } else { 0u32 }
+
+        // Phase 2: Trigger child PGID change AND immediate root exit with NO intermediate inspection!
+        let _ = try { std.sys.write_text(go_trig, "GO\n")?; true } catch { std.sys.IoError { .. } => false }
+        let moved_ok = wait_until_file_exists(moved_marker, 3_000u64)
+        // Reap root directly so root is 100% exited before our next `inspect_execution_tree`!
+        let root_reaped_pair = reap_pid_bounded_status(handle.root_process.pid, 3_000u64)
+        if root_reaped_pair is .Some((code, sig)) {
+            handle.root_reaped = true
+            handle.root_exit_code = code
+            handle.root_signal = sig
+        }
+
+        // Next inspection MUST fail closed as `Unavailable` (NEVER `ConfirmedExited`)!
+        let status_after_interleave = inspect_execution_tree(mut handle)
+        let confirmed_flag = handle.confirmed_exited
+
+        // Attempting to stop through ServiceSupervisor MUST return `Orphaned`, retain cleanup &
+        // quarantine port 49710, and MUST NOT signal `desc_pid` solely from `(pid, start)`!
+        let sup = ServiceSupervisor.new(sup_cfg)
+        let reg_ok = try { sup.register_launch(move handle.clone())?; true } catch {
+            SupervisorError.StaleIncarnation { .. }
+            | SupervisorError.SpawnFailed { .. }
+            | SupervisorError.LogWriterSpawnFailed { .. }
+            | SupervisorError.IdentityCaptureFailed { .. }
+            | SupervisorError.UnknownService { .. }
+            | SupervisorError.PersistenceFailed { .. }
+            | SupervisorError.AdapterInvalid { .. }
+            | SupervisorError.RuntimeFailed { .. } => false,
+        }
+        let stop_res: Result<ShutdownOutcome, SupervisorError> = try {
+            Result.Ok(sup.stop_incarnation(sid, inc1)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let pending_cnt = sup.pending_cleanup_count()
+        let port_quarantined = sup.is_port_quarantined(49710u16)
+        let desc_still_alive: Option<bool> = if desc_pid > 0u32 { probe_signal_control(desc_pid) } else { .None }
+
+        // Cleanly kill & reap test child + log writer BEFORE asserting!
+        if desc_pid > 0u32 {
+            let _ = std.sys.ProcSys.kill(desc_pid.to_i32(), SIGKILL_NUM)
+        }
+        wait_for_log_writer_eof(mut handle, 1_000u64)
+
+        assert p1_ok && moved_ok
+        assert root_reaped_pair.is_some()
+        assert desc_pid > 0u32
+        assert status_after_interleave == TreeExitStatus.Unavailable
+        assert !confirmed_flag
+        assert reg_ok
+        assert stop_res is Result.Ok(ShutdownOutcome.Orphaned { .. })
+        assert pending_cnt == 1u64
+        assert port_quarantined
+        assert desc_still_alive == .Some(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. Phase 3 Astra Round 2 P1-C: Exact endpoint equality across probe/recheck
+//     (IPv4 -> IPv6 replacement on same port) & adopted root with vanished listener
+// ---------------------------------------------------------------------------
+
+test "supervisor requires exact LoopbackEndpoint equality across readiness probe and recheck, and restores adopted launches unpublished" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bdev-sup-p1c-")? } catch {
+            err => { std.test.fail_msg("TempDir failed: ${err}"); return }
+        }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root_dir = tmp.path()
+        let writer_exe = try { prepare_test_log_writer(root_dir)? } catch {
+            err => { std.test.fail_msg("prepare_test_log_writer failed: ${err}"); return }
+        }
+        let sup_cfg = SupervisorConfig {
+            log_writer: writer_exe,
+            graceful_shutdown_ms: 500u64,
+            kill_reap_timeout_ms: 1_500u64,
+            poll_interval_ms: 15u64,
+        }
+
+        // Part A1: Pure gate check — IPv4 probed vs IPv6 rechecked on same port MUST return .None!
+        let sample_root = bdev.kernel.ProcessEvidence {
+            pid: 5100u32,
+            pgid: 5100u32,
+            start_unix: 1_700_000_000i64,
+            start_usec: 10u32,
+            launch_nonce: 0xabcd_1234_5678_9ef0u64,
+            control_capable: true,
+        }
+        let inc1 = bdev.kernel.Incarnation { value: 1u64 }
+        let ep_v4 = bdev.kernel.LoopbackEndpoint.ipv4_loopback(49720u16)
+        let ep_v6 = bdev.kernel.LoopbackEndpoint.ipv6_loopback(49720u16)
+        let own_v6 = bdev.kernel.ListenerOwnership.verified_root(sample_root, inc1, ep_v6)
+        assert readiness_publish_endpoint_matches(ep_v4, own_v6, sample_root, inc1, 49720u16) is .None
+        assert readiness_publish_endpoint_matches(ep_v6, own_v6, sample_root, inc1, 49720u16) == .Some(ep_v6)
+
+        // Part A2: Real IPv4-to-IPv6 listener replacement on the SAME port!
+        // Server binds 127.0.0.1:<p>, accepts the IPv4 probe, closes IPv4 and binds [::1]:<p>
+        // BEFORE sending `200 OK` on the IPv4 connection (guaranteeing post-probe recheck observes
+        // [::1]:<p> != 127.0.0.1:<p>!). Then [::1]:<p> returns 503 on probe #1 and 200 OK on probe #2!
+        let alloc = PortAllocator.new(PortAllocatorConfig {})
+        let sid_swap = bdev.kernel.ServiceId { value: 420u64 }
+        let port_swap = try { alloc.reserve_port(sid_swap, inc1, 1u64)? } catch {
+            err => { std.test.fail_msg("reserve port_swap failed: ${err}"); return }
+        }
+        let v6_count_file = std.path.join(root_dir, "p1c-v6-count.txt")
+        let swap_py = "import os, socket, sys, time\np = int(sys.argv[1])\ncount_f = sys.argv[2]\ns4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\ns4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns4.bind(('127.0.0.1', p))\ns4.listen(4)\nc4, _ = s4.accept()\ntry: c4.recv(1024)\nexcept Exception: pass\ns4.close()\ns6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)\ns6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ntry: s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)\nexcept Exception: pass\ns6.bind(('::1', p))\ns6.listen(8)\ntry: c4.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nV4')\nfinally: c4.close()\nv6_hits = 0\nfor _ in range(6):\n    c6, _ = s6.accept()\n    try:\n        c6.recv(1024)\n        v6_hits += 1\n        with open(count_f + '.tmp', 'w') as f: f.write(str(v6_hits))\n        os.replace(count_f + '.tmp', count_f)\n        if v6_hits == 1:\n            c6.sendall(b'HTTP/1.1 503 Service Unavailable\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nNO')\n        else:\n            c6.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nV6')\n    finally:\n        c6.close()\ntime.sleep(10)\n"
+        let swap_spec = try {
+            bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                command: ["python3", "-u", "-c", swap_py, "${port_swap}", v6_count_file.clone()],
+                cwd: root_dir.clone(),
+                expected_port: port_swap,
+                readiness: bdev.adapters.HttpReadinessContract {
+                    path: "/",
+                    min_status: 200u16,
+                    max_status: 200u16,
+                    startup_timeout_ms: 5_000u64,
+                    probe_interval_ms: 20u64,
+                },
+            })?
+        } catch {
+            err => { let _ = alloc.release(sid_swap, inc1, port_swap); std.test.fail_msg("swap_spec failed: ${err}"); return }
+        }
+        let swap_out = launch_and_wait_ready(
+            sid_swap,
+            inc1,
+            swap_spec,
+            std.path.join(root_dir, "p1c-swap-logs"),
+            sup_cfg,
+        )
+        let (swap_ok, swap_v6_hits) = match swap_out {
+            LaunchReadyOutcome.Ready { handle: ready_h, endpoint, http_status, .. } => {
+                let h = ready_h.clone()
+                let _ = terminate_execution_tree(mut h, 400u64, 1_200u64, 15u64)
+                let hits_txt = try { std.sys.Fs.read_text(v6_count_file)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "0" }
+                let hits = parse_ascii_u64_strict(hits_txt.trim()) ?? 0u64
+                let ok = endpoint == bdev.kernel.LoopbackEndpoint.ipv6_loopback(port_swap)
+                    && ready_h.published_endpoint == .Some(endpoint)
+                    && http_status == 200u16
+                (ok, hits)
+            },
+            LaunchReadyOutcome.Failed { .. } => (false, 0u64),
+        }
+        let _ = alloc.release(sid_swap, inc1, port_swap)
+
+        assert swap_ok
+        // MUST have probed IPv6 at least twice (503 rejected, 200 accepted) — proving IPv4 200 did NOT publish IPv6!
+        assert swap_v6_hits >= 2u64
+
+        // Part B: Adopted root whose former listener disappeared MUST restore unpublished and stay unpublished!
+        let sid_vanish = bdev.kernel.ServiceId { value: 421u64 }
+        let port_vanish = try { alloc.reserve_port(sid_vanish, inc1, 2u64)? } catch {
+            err => { std.test.fail_msg("reserve port_vanish failed: ${err}"); return }
+        }
+        let close_trig = std.path.join(root_dir, "p1c-close-listener.trig")
+        let closed_marker = std.path.join(root_dir, "p1c-listener-closed.ok")
+        let vanish_py = "import os, socket, sys, time\np = int(sys.argv[1])\ntrig_f, done_f = sys.argv[2:4]\ns = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', p))\ns.listen(8)\ns.settimeout(0.05)\nwhile not os.path.exists(trig_f):\n    try:\n        c, _ = s.accept()\n        try:\n            c.recv(1024)\n            c.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nOK')\n        finally:\n            c.close()\n    except socket.timeout:\n        pass\ns.close()\nwith open(done_f + '.tmp', 'w') as f: f.write('CLOSED')\nos.replace(done_f + '.tmp', done_f)\ntime.sleep(30)\n"
+        let vanish_spec = try {
+            bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                command: ["python3", "-u", "-c", vanish_py, "${port_vanish}", close_trig.clone(), closed_marker.clone()],
+                cwd: root_dir.clone(),
+                expected_port: port_vanish,
+                readiness: bdev.adapters.HttpReadinessContract {
+                    path: "/",
+                    min_status: 200u16,
+                    max_status: 200u16,
+                    startup_timeout_ms: 5_000u64,
+                    probe_interval_ms: 20u64,
+                },
+            })?
+        } catch {
+            err => { let _ = alloc.release(sid_vanish, inc1, port_vanish); std.test.fail_msg("vanish_spec failed: ${err}"); return }
+        }
+        let vanish_out = launch_and_wait_ready(
+            sid_vanish,
+            inc1,
+            vanish_spec,
+            std.path.join(root_dir, "p1c-vanish-logs"),
+            sup_cfg,
+        )
+        let vanish_handle = match vanish_out {
+            LaunchReadyOutcome.Ready { handle, .. } => handle,
+            LaunchReadyOutcome.Failed { failure, .. } => {
+                let _ = alloc.release(sid_vanish, inc1, port_vanish)
+                std.test.fail_msg("expected vanish server Ready, got Failed: ${failure}")
+                return
+            },
+        }
+        let vanish_handle_file = std.path.join(root_dir, "handles/p1c-vanish.json")
+        let _ = try { save_persisted_launch_handle(vanish_handle_file, vanish_handle.to_persisted())?; true } catch {
+            SupervisorError.PersistenceFailed { .. }
+            | SupervisorError.SpawnFailed { .. }
+            | SupervisorError.LogWriterSpawnFailed { .. }
+            | SupervisorError.IdentityCaptureFailed { .. }
+            | SupervisorError.StaleIncarnation { .. }
+            | SupervisorError.UnknownService { .. }
+            | SupervisorError.AdapterInvalid { .. }
+            | SupervisorError.RuntimeFailed { .. } => false,
+        }
+
+        // Now close the listener while keeping the root process ALIVE!
+        let _ = try { std.sys.write_text(close_trig, "CLOSE\n")?; true } catch { std.sys.IoError { .. } => false }
+        let listener_closed_ok = wait_until_file_exists(closed_marker, 3_000u64)
+
+        let loaded_vanish = try { load_persisted_launch_handle(vanish_handle_file)? } catch {
+            err => {
+                let _ = terminate_execution_tree(mut vanish_handle, 400u64, 1_200u64, 15u64)
+                let _ = alloc.release(sid_vanish, inc1, port_vanish)
+                std.test.fail_msg("load vanish handle failed: ${err}")
+                return
+            }
+        }
+        let adopt_vanish = adopt_persisted_launch(loaded_vanish)
+        let (ad_unpublished, ad_reverify_failed, ad_still_unpublished) = match adopt_vanish {
+            AdoptOutcome.Adopted { handle: ad_val, .. } => {
+                let ad = ad_val.clone()
+                let unpub_init = !ad.ready_published && (ad.published_endpoint is .None)
+                let reverify = verify_adopted_launch_ready(mut ad, vanish_spec.readiness)
+                let unpub_after = !ad.ready_published && (ad.published_endpoint is .None)
+                (unpub_init, reverify is ReadinessProbeOutcome.NotReady { .. }, unpub_after)
+            },
+            _ => (false, false, false),
+        }
+
+        // Terminate BEFORE asserting!
+        let _ = terminate_execution_tree(mut vanish_handle, 400u64, 1_200u64, 15u64)
+        let _ = alloc.release(sid_vanish, inc1, port_vanish)
+
+        assert listener_closed_ok
+        assert ad_unpublished
+        assert ad_reverify_failed
+        assert ad_still_unpublished
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 17. Phase 3 Astra Round 2 P1-D (supervisor half): Bulk root basic identity validation
+//     (same-PID / different-start & different-PGID) + abort descendant signaling on root mismatch
+// ---------------------------------------------------------------------------
+
+test "supervisor validates bulk root identity before ancestry expansion and aborts descendant signaling on root mismatch" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        let root_ev = bdev.kernel.ProcessEvidence {
+            pid: 6100u32,
+            pgid: 6100u32,
+            start_unix: 1_700_000_000i64,
+            start_usec: 100u32,
+            launch_nonce: 0x2222_3333_4444_5555u64,
+            control_capable: true,
+        }
+
+        // Part A1: Same PID, DIFFERENT start_unix in bulk snapshot -> MUST return RootIdentityMismatch!
+        let diff_start_info = BasicProcInfo {
+            pid: 6100u32,
+            ppid: 1u32,
+            pgid: 6100u32,
+            start_unix: 1_700_000_005i64,
+            start_usec: 100u32,
+            is_zombie: false,
+        }
+        assert reconcile_supervisor_enum_snapshot(
+            ProcEnumSnapshot { procs: [diff_start_info], unreadable_pids: [], scan_incomplete: false },
+            true,
+            root_ev,
+            [],
+            [],
+        ) == (EnumReconcileOutcome.RootIdentityMismatch { observed: diff_start_info })
+
+        // Part A2: Same PID, DIFFERENT start_usec in bulk snapshot -> MUST return RootIdentityMismatch!
+        let diff_usec_info = BasicProcInfo {
+            pid: 6100u32,
+            ppid: 1u32,
+            pgid: 6100u32,
+            start_unix: 1_700_000_000i64,
+            start_usec: 101u32,
+            is_zombie: false,
+        }
+        assert reconcile_supervisor_enum_snapshot(
+            ProcEnumSnapshot { procs: [diff_usec_info], unreadable_pids: [], scan_incomplete: false },
+            true,
+            root_ev,
+            [],
+            [],
+        ) == (EnumReconcileOutcome.RootIdentityMismatch { observed: diff_usec_info })
+
+        // Part A3: Same PID, DIFFERENT pgid in bulk snapshot -> MUST return RootIdentityMismatch!
+        let diff_pgid_info = BasicProcInfo {
+            pid: 6100u32,
+            ppid: 1u32,
+            pgid: 6101u32,
+            start_unix: 1_700_000_000i64,
+            start_usec: 100u32,
+            is_zombie: false,
+        }
+        assert reconcile_supervisor_enum_snapshot(
+            ProcEnumSnapshot { procs: [diff_pgid_info], unreadable_pids: [], scan_incomplete: false },
+            true,
+            root_ev,
+            [],
+            [],
+        ) == (EnumReconcileOutcome.RootIdentityMismatch { observed: diff_pgid_info })
+
+        // Part A4: Exact matching root basic identity -> Complete!
+        let good_root_info = BasicProcInfo {
+            pid: 6100u32,
+            ppid: 1u32,
+            pgid: 6100u32,
+            start_unix: 1_700_000_000i64,
+            start_usec: 100u32,
+            is_zombie: false,
+        }
+        assert reconcile_supervisor_enum_snapshot(
+            ProcEnumSnapshot { procs: [good_root_info], unreadable_pids: [], scan_incomplete: false },
+            true,
+            root_ev,
+            [],
+            [],
+        ) is EnumReconcileOutcome.Complete { .. }
+
+        // Part B: Abort descendant signaling immediately when root authorization fails!
+        let tmp = try { std.r#test.TempDir.with_prefix("bdev-sup-p1d-")? } catch {
+            err => { std.test.fail_msg("TempDir failed: ${err}"); return }
+        }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root_dir = tmp.path()
+        let writer_exe = try { prepare_test_log_writer(root_dir)? } catch {
+            err => { std.test.fail_msg("prepare_test_log_writer failed: ${err}"); return }
+        }
+        let desc_file = std.path.join(root_dir, "p1d-desc.pid")
+        let tree_py = "import os, subprocess, sys, time\nc = subprocess.Popen([sys.executable, '-u', '-c', 'import time; time.sleep(30)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\nwith open(sys.argv[1] + '.tmp', 'w') as f: f.write(str(c.pid))\nos.replace(sys.argv[1] + '.tmp', sys.argv[1])\ntime.sleep(30)\n"
+        let tree_spec = try {
+            bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                command: ["python3", "-u", "-c", tree_py, desc_file.clone()],
+                cwd: root_dir.clone(),
+                expected_port: 49730u16,
+                readiness: bdev.adapters.HttpReadinessContract { path: "/" },
+            })?
+        } catch {
+            err => { std.test.fail_msg("tree_spec failed: ${err}"); return }
+        }
+        let real_h = try {
+            spawn_supervised_launch(
+                bdev.kernel.ServiceId { value: 430u64 },
+                bdev.kernel.Incarnation { value: 1u64 },
+                tree_spec,
+                std.path.join(root_dir, "p1d-logs"),
+                SupervisorConfig { log_writer: writer_exe },
+            )?
+        } catch {
+            err => { std.test.fail_msg("spawn real_h failed: ${err}"); return }
+        }
+        let desc_ready = wait_until_file_exists(desc_file, 3_000u64)
+        let tree_obs = wait_until_tree_condition(mut real_h, false, 1u64, 3_000u64)
+        let desc_list: Vec<TrackedDescendant> = match tree_obs {
+            TreeExitStatus.Running { surviving_descendants, .. } => surviving_descendants,
+            _ => [],
+        }
+        let desc_pid = if !desc_list.is_empty() { desc_list[0u64].pid } else { 0u32 }
+
+        // Tamper ONLY root's launch_nonce -> root signal authorization MUST fail AND abort BEFORE
+        // signaling any descendant (so `desc_pid` stays 100% untouched and `signaled` stays empty!).
+        let tampered_root = bdev.kernel.ProcessEvidence { launch_nonce: 1u64, ..real_h.root_process }
+        let tampered_h = SupervisedLaunch { root_process: tampered_root, ..real_h.clone() }
+        // Even if desc were marked non-nonce-verified (so 4-tuple WOULD have succeeded!), root mismatch MUST abort!
+        let desc_4tuple_list: Vec<TrackedDescendant> = if !desc_list.is_empty() {
+            [TrackedDescendant { nonce_verified: false, ..desc_list[0u64] }]
+        } else {
+            []
+        }
+        let signaled: Vec<u32> = []
+        let sig_ok = signal_tree_members(
+            tampered_h,
+            true,
+            desc_4tuple_list,
+            bdev.kernel.SignalKind.Kill,
+            mut signaled,
+        )
+        let desc_untouched: Option<bool> = if desc_pid > 0u32 { probe_signal_control(desc_pid) } else { .None }
+
+        // Cleanly terminate real_h (root + descendant) BEFORE asserting!
+        let _ = terminate_execution_tree(mut real_h, 400u64, 1_200u64, 15u64)
+
+        assert desc_ready
+        assert desc_pid > 0u32
+        assert !sig_ok
+        assert signaled.is_empty()
+        assert desc_untouched == .Some(true)
     }
 }
