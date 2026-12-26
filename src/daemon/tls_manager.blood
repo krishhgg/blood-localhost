@@ -1,0 +1,1321 @@
+/// Persistent local P-256 CA + multi-SAN (`bdev.localhost`, `*.bdev.localhost`) leaf
+/// lifecycle manager and explicit opt-in trust backends (`bdev tls init|status|trust|untrust`).
+///
+/// Architectural security invariants:
+/// - `bdev daemon start` NEVER installs, removes, or modifies any OS/browser trust store.
+/// - All private keys (`ca.key.pem`, `leaf.key.pem`) and `tls-state.json` are created atomically
+///   with mode `0600` inside an owner-verified `0700` `<state_home>/tls/` directory (symlinks
+///   refused fail-closed) and wiped from memory immediately after disk persistence or TLS load.
+/// - Leaf renewal (`--renew`) re-signs using the existing CA without rotating the CA unless
+///   `--rotate-ca` is explicitly requested.
+/// - Trust & untrust support both real user-level OS backends (macOS login keychain / Linux
+///   user NSS) AND a deterministic isolated trust-store directory (`--trust-store-dir` or
+///   `BDEV_TLS_TRUST_STORE_DIR`) so tests and CI never mutate the developer/runner keychain.
+/// - `untrust` targets ONLY our exact tracked CA SHA-256 fingerprint and never removes
+///   unrelated CA certificates.
+namespace bdev.daemon
+
+pub const TLS_DIR_NAME: str = "tls"
+pub const TLS_STATE_SCHEMA: str = "blood-localhost/tls-state/v1"
+pub const TLS_STATE_FILE_NAME: str = "tls-state.json"
+pub const TLS_CA_CERT_FILE: str = "ca.pem"
+pub const TLS_CA_KEY_FILE: str = "ca.key.pem"
+pub const TLS_LEAF_CERT_FILE: str = "leaf.pem"
+pub const TLS_LEAF_KEY_FILE: str = "leaf.key.pem"
+pub const TLS_TRUST_STORE_ENV_VAR: str = "BDEV_TLS_TRUST_STORE_DIR"
+pub const TLS_TRUST_BUNDLE_FILE: str = "ca-bundle.pem"
+pub const TLS_LEAF_RENEWAL_WINDOW_SECS: i64 = 30i64 * 86400i64
+
+priv const TLS_MODE_DIR_0700: u32 = 448u32
+priv const TLS_MODE_FILE_0600: u32 = 384u32
+priv const TLS_MODE_FILE_0644: u32 = 420u32
+priv const TLS_STAT_TYPE_MASK: u16 = 61440u16
+priv const TLS_STAT_REG_TYPE: u16 = 32768u16
+priv const TLS_STAT_DIR_TYPE: u16 = 16384u16
+priv const TLS_STAT_LNK_TYPE: u16 = 40960u16
+priv const TLS_STAT_PERM_MASK: u16 = 511u16
+priv const TLS_MAX_PEM_READ_BYTES: u64 = 1_048_576u64
+priv const TLS_NS_PER_SEC: i64 = 1_000_000_000i64
+
+/// Persisted metadata stored in `<state_home>/tls/tls-state.json` (`0600`).
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct TlsStateRecord {
+    pub schema: str,
+    pub ca_fingerprint_sha256: str,
+    pub ca_serial_hex: str,
+    pub ca_not_before: str,
+    pub ca_not_after: str,
+    pub ca_not_after_unix: i64,
+    pub leaf_fingerprint_sha256: str,
+    pub leaf_serial_hex: str,
+    pub leaf_not_before: str,
+    pub leaf_not_after: str,
+    pub leaf_not_after_unix: i64,
+    pub leaf_dns_names: Vec<str>,
+    pub trust_backend: Option<str> = .None,
+    pub trust_target: Option<str> = .None,
+    pub trusted_ca_fingerprint: Option<str> = .None,
+    pub trusted: bool = false,
+    pub updated_at: str,
+}
+
+/// Public JSON response returned by `bdev tls init | status | trust | untrust --json`.
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct TlsStatusResponse {
+    pub schema: str,
+    pub state_dir: str,
+    pub tls_dir: str,
+    pub initialized: bool,
+    pub ca_exists: bool,
+    pub leaf_exists: bool,
+    pub key_modes_safe: bool,
+    pub ca_cert_path: str,
+    pub leaf_cert_path: str,
+    pub ca_fingerprint_sha256: Option<str>,
+    pub ca_serial_hex: Option<str>,
+    pub ca_not_before: Option<str>,
+    pub ca_not_after: Option<str>,
+    pub leaf_fingerprint_sha256: Option<str>,
+    pub leaf_serial_hex: Option<str>,
+    pub leaf_not_before: Option<str>,
+    pub leaf_not_after: Option<str>,
+    pub leaf_dns_names: Vec<str>,
+    pub leaf_needs_renewal: bool,
+    pub trust_backend: Option<str>,
+    pub trust_target: Option<str>,
+    pub trust_bundle_path: Option<str>,
+    pub trusted: bool,
+    pub action: str,
+}
+
+pub fn default_tls_dns_names() -> Vec<str> {
+    ["bdev.localhost", "*.bdev.localhost"]
+}
+
+/// Resolves the managed CA certificate filename inside an isolated trust-store directory.
+pub fn managed_ca_cert_filename(ca_fingerprint_sha256: str) -> str {
+    let prefix = if ca_fingerprint_sha256.len() >= 16u64 {
+        ca_fingerprint_sha256[0u64..16u64].clone()
+    } else {
+        ca_fingerprint_sha256.clone()
+    }
+    "bdev-ca-${prefix}.pem"
+}
+
+/// Options controlling `tls_init`.
+@derive(Copy, std.Eq)
+pub struct TlsInitOptions {
+    pub renew: bool = false,
+    pub rotate_ca: bool = false,
+}
+
+/// Initializes local P-256 CA + multi-SAN (`bdev.localhost`, `*.bdev.localhost`) leaf
+/// under `<state_home>/tls/`.
+///
+/// - Never mutates any OS/browser trust store.
+/// - When already initialized:
+///   - `--rotate-ca`: mints a brand-new CA + leaf (clearing prior trust if fingerprint changed).
+///   - `--renew` or leaf within 30 days of expiry: renews ONLY the leaf signed by the existing CA.
+///   - Otherwise: verifies key permissions (`0600`) and returns idempotent `"unchanged"`.
+pub fn tls_init(
+    state_dir: str,
+    options: TlsInitOptions,
+) -> TlsStatusResponse needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+} fails { Error } {
+    let renew = options.renew
+    let rotate_ca = options.rotate_ca
+    let verified_home = ensure_verified_state_dir(state_dir)?
+    let tls_dir_path = std.path.join(verified_home.path, TLS_DIR_NAME)
+    let verified_tls = ensure_verified_fallback_dir(tls_dir_path)?
+    let euid = verified_tls.euid
+
+    let ca_cert_path = std.path.join(verified_tls.path, TLS_CA_CERT_FILE)
+    let ca_key_path = std.path.join(verified_tls.path, TLS_CA_KEY_FILE)
+    let leaf_cert_path = std.path.join(verified_tls.path, TLS_LEAF_CERT_FILE)
+    let leaf_key_path = std.path.join(verified_tls.path, TLS_LEAF_KEY_FILE)
+    let state_path = std.path.join(verified_tls.path, TLS_STATE_FILE_NAME)
+
+    let now = std.sys.Clock.wall()
+    let now_unix = ts_to_unix_secs(now)
+    let now_rfc = std.time.format_rfc3339(now)
+    let dns_names = default_tls_dns_names()
+
+    let existing_state = read_tls_state_optional(state_path, euid)?
+    let ca_ready = is_regular_owned_file(ca_cert_path, euid, false)
+        && is_regular_owned_file(ca_key_path, euid, true)
+    let leaf_ready = is_regular_owned_file(leaf_cert_path, euid, false)
+        && is_regular_owned_file(leaf_key_path, euid, true)
+
+    let must_rotate = rotate_ca || !ca_ready || existing_state.is_none()
+    if must_rotate {
+        let mat = try {
+            bdev.transport.mint_ca_and_leaf_material(
+                now,
+                bdev.transport.DEFAULT_CA_COMMON_NAME,
+                bdev.transport.DEFAULT_LEAF_COMMON_NAME,
+                dns_names.view_of(),
+            )?
+        } catch {
+            err => fail Error.SupervisorFailed {
+                code: "TLS_INIT_FAILED",
+                message: "failed generating local P-256 TLS CA and leaf: ${err}",
+            },
+        }
+        defer mat.wipe_keys()
+
+        save_atomic_bytes_with_mode(verified_tls.path, TLS_CA_CERT_FILE, mat.ca_pem.view_of(), TLS_MODE_FILE_0644)?
+        save_atomic_bytes_with_mode(verified_tls.path, TLS_CA_KEY_FILE, mat.ca_key_pem.view_of(), TLS_MODE_FILE_0600)?
+        save_atomic_bytes_with_mode(verified_tls.path, TLS_LEAF_CERT_FILE, mat.leaf_pem.view_of(), TLS_MODE_FILE_0644)?
+        save_atomic_bytes_with_mode(verified_tls.path, TLS_LEAF_KEY_FILE, mat.leaf_key_pem.view_of(), TLS_MODE_FILE_0600)?
+
+        let ca_fp = bdev.transport.sha256_hex_lower(mat.ca_der.view_of())
+        let leaf_fp = bdev.transport.sha256_hex_lower(mat.leaf_der.view_of())
+        let prev_backend: Option<str> = match existing_state {
+            .Some(st) => st.trust_backend.clone(),
+            .None => .None,
+        }
+        let prev_target: Option<str> = match existing_state {
+            .Some(st) => st.trust_target.clone(),
+            .None => .None,
+        }
+        let prev_trusted_fp: Option<str> = match existing_state {
+            .Some(st) => st.trusted_ca_fingerprint.clone(),
+            .None => .None,
+        }
+        let rec = TlsStateRecord {
+            schema: TLS_STATE_SCHEMA,
+            ca_fingerprint_sha256: ca_fp,
+            ca_serial_hex: bdev.transport.bytes_hex_lower(mat.ca_serial),
+            ca_not_before: std.time.format_rfc3339(mat.ca_not_before),
+            ca_not_after: std.time.format_rfc3339(mat.ca_not_after),
+            ca_not_after_unix: ts_to_unix_secs(mat.ca_not_after),
+            leaf_fingerprint_sha256: leaf_fp,
+            leaf_serial_hex: bdev.transport.bytes_hex_lower(mat.leaf_serial),
+            leaf_not_before: std.time.format_rfc3339(mat.leaf_not_before),
+            leaf_not_after: std.time.format_rfc3339(mat.leaf_not_after),
+            leaf_not_after_unix: ts_to_unix_secs(mat.leaf_not_after),
+            leaf_dns_names: mat.dns_names.clone(),
+            trust_backend: prev_backend,
+            trust_target: prev_target,
+            trusted_ca_fingerprint: prev_trusted_fp,
+            trusted: false,
+            updated_at: now_rfc,
+        }
+        save_tls_state(verified_tls.path, rec)?
+        let action = if rotate_ca && existing_state.is_some() { "rotated_ca" } else { "initialized" }
+        return build_tls_status_response(verified_home.path, verified_tls.path, euid, .None, action)?
+    }
+
+    let prev = match existing_state {
+        .Some(st) => st,
+        .None => fail Error.SupervisorFailed {
+            code: "TLS_STATE_MISSING",
+            message: "local TLS metadata missing",
+        },
+    }
+    let near_expiry = !leaf_ready || prev.leaf_not_after_unix <= now_unix + TLS_LEAF_RENEWAL_WINDOW_SECS
+    if renew || near_expiry {
+        let ca_pem = read_regular_file_bytes_strict(ca_cert_path, euid, false)?
+        let ca_key_pem = read_regular_file_bytes_strict(ca_key_path, euid, true)?
+        defer std.crypto.Wipe.wipe_in_place(mut ca_key_pem)
+
+        let renewed = try {
+            bdev.transport.renew_leaf_from_ca_pem(
+                ca_pem.view_of(),
+                ca_key_pem.view_of(),
+                now,
+                bdev.transport.DEFAULT_LEAF_COMMON_NAME,
+                dns_names.view_of(),
+            )?
+        } catch {
+            err => fail Error.SupervisorFailed {
+                code: "TLS_RENEW_FAILED",
+                message: "failed renewing local TLS leaf certificate from existing CA: ${err}",
+            },
+        }
+        defer renewed.wipe_keys()
+
+        save_atomic_bytes_with_mode(verified_tls.path, TLS_LEAF_CERT_FILE, renewed.leaf_pem.view_of(), TLS_MODE_FILE_0644)?
+        save_atomic_bytes_with_mode(verified_tls.path, TLS_LEAF_KEY_FILE, renewed.leaf_key_pem.view_of(), TLS_MODE_FILE_0600)?
+
+        let updated = TlsStateRecord {
+            leaf_fingerprint_sha256: bdev.transport.sha256_hex_lower(renewed.leaf_der.view_of()),
+            leaf_serial_hex: bdev.transport.bytes_hex_lower(renewed.leaf_serial),
+            leaf_not_before: std.time.format_rfc3339(renewed.leaf_not_before),
+            leaf_not_after: std.time.format_rfc3339(renewed.leaf_not_after),
+            leaf_not_after_unix: ts_to_unix_secs(renewed.leaf_not_after),
+            leaf_dns_names: renewed.dns_names.clone(),
+            updated_at: now_rfc,
+            ..prev
+        }
+        save_tls_state(verified_tls.path, updated)?
+        return build_tls_status_response(verified_home.path, verified_tls.path, euid, .None, "renewed_leaf")?
+    }
+
+    build_tls_status_response(verified_home.path, verified_tls.path, euid, .None, "unchanged")?
+}
+
+/// Read-only inspection of `<state_home>/tls/` certificate status, key mode safety, and
+/// managed trust state. Never mutates files or trust stores.
+pub fn tls_status(
+    state_dir: str,
+    trust_store_dir_override: Option<str>,
+) -> TlsStatusResponse needs {
+    std.sys.Env,
+    std.os.Libc,
+    std.sys.Clock,
+} fails { Error } {
+    let trimmed = state_dir.trim()
+    if trimmed.is_empty() {
+        fail Error.InvalidStateDir {
+            path: state_dir.clone(),
+            reason: "state_dir must not be empty",
+        }
+    }
+    let .Some(euid) = std.os.current_euid() else {
+        fail Error.InsecureLayout {
+            path: trimmed.clone(),
+            reason: "unable to determine effective user ID",
+        }
+    }
+    let tls_dir = std.path.join(trimmed, TLS_DIR_NAME)
+    let resolved_trust_override = resolve_isolated_trust_dir(trust_store_dir_override)
+    build_tls_status_response(trimmed, tls_dir, euid, resolved_trust_override, "status")?
+}
+
+/// Loads `<state_home>/tls/leaf.pem` + `leaf.key.pem` into a `tls.TlsServer` for the
+/// resident daemon HTTPS listener (`bdev daemon start --tls` / `--https-port`).
+///
+/// Strictly enforces:
+/// - `<state_home>/tls/` is a real `0700` directory owned by `geteuid()`.
+/// - `leaf.key.pem` is a real `0600` file owned by `geteuid()`.
+/// - Wipes `leaf.key.pem` bytes from memory immediately after constructing `tls.TlsServer`.
+/// - NEVER touches any OS/browser trust store!
+pub fn load_tls_server_for_daemon(
+    state_dir: str,
+) -> (tls.TlsServer, TlsStateRecord) needs {
+    std.os.Libc,
+} fails { Error } {
+    let .Some(euid) = std.os.current_euid() else {
+        fail Error.InsecureLayout {
+            path: state_dir.clone(),
+            reason: "unable to determine effective user ID",
+        }
+    }
+    let tls_dir = std.path.join(state_dir, TLS_DIR_NAME)
+    verify_existing_private_tls_dir(tls_dir, euid)?
+
+    let state_path = std.path.join(tls_dir, TLS_STATE_FILE_NAME)
+    let state_opt = read_tls_state_optional(state_path, euid)?
+    let .Some(rec) = state_opt else {
+        fail Error.BadRequest {
+            code: "TLS_NOT_INITIALIZED",
+            message: "Local TLS material is not initialized in '${tls_dir}'. Run 'bdev tls init' first.",
+        }
+    }
+
+    let leaf_cert_path = std.path.join(tls_dir, TLS_LEAF_CERT_FILE)
+    let leaf_key_path = std.path.join(tls_dir, TLS_LEAF_KEY_FILE)
+    let leaf_pem = read_regular_file_bytes_strict(leaf_cert_path, euid, false)?
+    let leaf_key_pem = read_regular_file_bytes_strict(leaf_key_path, euid, true)?
+    defer std.crypto.Wipe.wipe_in_place(mut leaf_key_pem)
+
+    let dns_names = if rec.leaf_dns_names.is_empty() {
+        default_tls_dns_names()
+    } else {
+        rec.leaf_dns_names.clone()
+    }
+    let srv = try {
+        bdev.transport.build_tls_server_from_pem(
+            leaf_pem.view_of(),
+            leaf_key_pem.view_of(),
+            dns_names.view_of(),
+        )?
+    } catch {
+        err => fail Error.SupervisorFailed {
+            code: "TLS_LOAD_FAILED",
+            message: "failed loading local TLS leaf certificate/key: ${err}",
+        },
+    }
+    (move srv, rec)
+}
+
+/// Explicitly installs trust for ONLY our initialized local CA (`<state_home>/tls/ca.pem`).
+///
+/// - When `--trust-store-dir` or `BDEV_TLS_TRUST_STORE_DIR` is set, installs into that
+///   isolated trust-store directory (`bdev-ca-<fp16>.pem` + rebuilt `ca-bundle.pem`) without
+///   touching any host OS keychain or system directory.
+/// - Otherwise uses the current user's OS trust store (macOS login keychain via `security`,
+///   or Linux user NSS/CA dir).
+/// - Idempotent when called repeatedly.
+pub fn tls_trust(
+    state_dir: str,
+    trust_store_dir_override: Option<str>,
+) -> TlsStatusResponse needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+} fails { Error } {
+    let verified_home = ensure_verified_state_dir(state_dir)?
+    let tls_dir = std.path.join(verified_home.path, TLS_DIR_NAME)
+    let euid = verified_home.euid
+    verify_existing_private_tls_dir(tls_dir, euid)?
+
+    let state_path = std.path.join(tls_dir, TLS_STATE_FILE_NAME)
+    let .Some(rec) = read_tls_state_optional(state_path, euid)? else {
+        fail Error.BadRequest {
+            code: "TLS_NOT_INITIALIZED",
+            message: "Local TLS CA is not initialized. Run 'bdev tls init' before 'bdev tls trust'.",
+        }
+    }
+    let ca_cert_path = std.path.join(tls_dir, TLS_CA_CERT_FILE)
+    let ca_pem = read_regular_file_bytes_strict(ca_cert_path, euid, false)?
+    let ca_der = try {
+        bdev.transport.decode_pem_block(ca_pem.view_of(), "CERTIFICATE")?
+    } catch {
+        _ => fail Error.StoreCorrupt {
+            path: ca_cert_path,
+            line: .None,
+            reason: "ca.pem is malformed",
+        },
+    }
+    let ca_fp = bdev.transport.sha256_hex_lower(ca_der.view_of())
+    if ca_fp != rec.ca_fingerprint_sha256 {
+        fail Error.StoreCorrupt {
+            path: ca_cert_path,
+            line: .None,
+            reason: "ca.pem fingerprint does not match tls-state.json",
+        }
+    }
+
+    let now_rfc = std.time.format_rfc3339(std.sys.Clock.wall())
+    let isolated_opt = resolve_isolated_trust_dir(trust_store_dir_override)
+
+    if isolated_opt is .Some(raw_store_dir) {
+        let verified_store = ensure_verified_isolated_trust_dir(raw_store_dir)?
+        let managed_name = managed_ca_cert_filename(ca_fp)
+        let managed_path = std.path.join(verified_store.path, managed_name)
+        let bundle_path = std.path.join(verified_store.path, TLS_TRUST_BUNDLE_FILE)
+
+        // If a previous CA fingerprint was trusted in this isolated store, clean only the old managed file.
+        if rec.trusted_ca_fingerprint is .Some(old_fp) && old_fp != ca_fp {
+            let old_path = std.path.join(verified_store.path, managed_ca_cert_filename(old_fp))
+            unlink_if_regular_owned_quiet(old_path, euid)
+        }
+
+        let already_same = if is_regular_owned_file(managed_path, euid, false) {
+            let cur_res: Result<Vec<u8>, Error> = try {
+                Result.Ok(read_regular_file_bytes_strict(managed_path, euid, false)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match cur_res {
+                .Ok(cur_bytes) => cur_bytes.len() == ca_pem.len()
+                    && std.crypto.ct_eq(cur_bytes.view_of(), ca_pem.view_of())
+                    && is_regular_owned_file(bundle_path, euid, false),
+                .Err(_) => false,
+            }
+        } else {
+            false
+        }
+
+        save_atomic_bytes_with_mode(verified_store.path, managed_name, ca_pem.view_of(), TLS_MODE_FILE_0644)?
+        rebuild_isolated_trust_bundle(verified_store.path, euid)?
+
+        let updated = TlsStateRecord {
+            trust_backend: .Some("isolated-dir"),
+            trust_target: .Some(verified_store.canonical_path.clone()),
+            trusted_ca_fingerprint: .Some(ca_fp),
+            trusted: true,
+            updated_at: now_rfc,
+            ..rec
+        }
+        save_tls_state(tls_dir, updated)?
+        let action = if already_same && rec.trusted { "already_trusted" } else { "trusted" }
+        return build_tls_status_response(verified_home.path, tls_dir, euid, .Some(verified_store.path), action)?
+    }
+
+    if std.os.target() is .MacOs {
+        let keychain = resolve_macos_login_keychain()?
+        let already = macos_keychain_has_sha256(keychain, ca_fp)?
+        if !already {
+            let cmd = std.sys.argv_command([
+                "security",
+                "add-trusted-cert",
+                "-r",
+                "trustRoot",
+                "-k",
+                keychain.clone(),
+                ca_cert_path.clone(),
+            ])
+            let run_res: Result<std.sys.Output, str> = try {
+                Result.Ok(std.sys.Process.run(cmd)?)
+            } catch {
+                std.sys.IoError { .. } => Result.Err("failed executing macOS 'security' CLI"),
+                std.sys.Nonzero { output } => Result.Err("security add-trusted-cert failed: ${output.stderr.trim()}"),
+            }
+            if run_res is .Err(msg) {
+                fail Error.SupervisorFailed { code: "TLS_TRUST_FAILED", message: msg }
+            }
+        }
+        let updated = TlsStateRecord {
+            trust_backend: .Some("macos-login-keychain"),
+            trust_target: .Some(keychain),
+            trusted_ca_fingerprint: .Some(ca_fp),
+            trusted: true,
+            updated_at: now_rfc,
+            ..rec
+        }
+        save_tls_state(tls_dir, updated)?
+        let action = if already { "already_trusted" } else { "trusted" }
+        return build_tls_status_response(verified_home.path, tls_dir, euid, .None, action)?
+    }
+
+    if std.os.target() is .Linux {
+        let (backend, target, already) = linux_user_trust_ca(ca_cert_path, ca_pem.view_of(), ca_fp, euid)?
+        let updated = TlsStateRecord {
+            trust_backend: .Some(backend),
+            trust_target: .Some(target),
+            trusted_ca_fingerprint: .Some(ca_fp),
+            trusted: true,
+            updated_at: now_rfc,
+            ..rec
+        }
+        save_tls_state(tls_dir, updated)?
+        let action = if already { "already_trusted" } else { "trusted" }
+        return build_tls_status_response(verified_home.path, tls_dir, euid, .None, action)?
+    }
+
+    fail Error.SupervisorFailed {
+        code: "TLS_TRUST_UNSUPPORTED",
+        message: "OS trust store integration is not supported on this platform; pass --trust-store-dir <dir>.",
+    }
+}
+
+/// Explicitly removes ONLY our tracked local CA certificate from the configured trust store
+/// (isolated dir or OS user trust store). Leaves every unrelated CA certificate untouched and
+/// is idempotent when called repeatedly.
+pub fn tls_untrust(
+    state_dir: str,
+    trust_store_dir_override: Option<str>,
+) -> TlsStatusResponse needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+} fails { Error } {
+    let verified_home = ensure_verified_state_dir(state_dir)?
+    let tls_dir = std.path.join(verified_home.path, TLS_DIR_NAME)
+    let euid = verified_home.euid
+    verify_existing_private_tls_dir(tls_dir, euid)?
+
+    let state_path = std.path.join(tls_dir, TLS_STATE_FILE_NAME)
+    let .Some(rec) = read_tls_state_optional(state_path, euid)? else {
+        fail Error.BadRequest {
+            code: "TLS_NOT_INITIALIZED",
+            message: "Local TLS CA is not initialized in '${tls_dir}'.",
+        }
+    }
+
+    let target_fp = rec.trusted_ca_fingerprint ?? rec.ca_fingerprint_sha256.clone()
+    let now_rfc = std.time.format_rfc3339(std.sys.Clock.wall())
+    let isolated_opt: Option<str> = match resolve_isolated_trust_dir(trust_store_dir_override) {
+        .Some(d) => .Some(d),
+        .None => match (rec.trust_backend, rec.trust_target) {
+            (.Some("isolated-dir"), .Some(saved)) => .Some(saved.clone()),
+            _ => .None,
+        },
+    }
+
+    if isolated_opt is .Some(raw_store_dir) {
+        let verified_store = ensure_verified_isolated_trust_dir(raw_store_dir)?
+        let managed_a = std.path.join(verified_store.path, managed_ca_cert_filename(target_fp))
+        let managed_b = std.path.join(verified_store.path, managed_ca_cert_filename(rec.ca_fingerprint_sha256))
+        let removed_a = unlink_if_regular_owned_quiet(managed_a, euid)
+        let removed_b = if managed_b != managed_a {
+            unlink_if_regular_owned_quiet(managed_b, euid)
+        } else {
+            false
+        }
+        rebuild_isolated_trust_bundle(verified_store.path, euid)?
+
+        let updated = TlsStateRecord {
+            trust_backend: .Some("isolated-dir"),
+            trust_target: .Some(verified_store.canonical_path.clone()),
+            trusted_ca_fingerprint: .None,
+            trusted: false,
+            updated_at: now_rfc,
+            ..rec
+        }
+        save_tls_state(tls_dir, updated)?
+        let action = if removed_a || removed_b { "untrusted" } else { "already_untrusted" }
+        return build_tls_status_response(verified_home.path, tls_dir, euid, .Some(verified_store.path), action)?
+    }
+
+    if std.os.target() is .MacOs {
+        let keychain = match rec.trust_target {
+            .Some(k) if !k.is_empty() => k,
+            _ => resolve_macos_login_keychain()?,
+        }
+        let removed = macos_keychain_delete_by_sha256(keychain, target_fp)?
+        let updated = TlsStateRecord {
+            trust_backend: .Some("macos-login-keychain"),
+            trust_target: .Some(keychain),
+            trusted_ca_fingerprint: .None,
+            trusted: false,
+            updated_at: now_rfc,
+            ..rec
+        }
+        save_tls_state(tls_dir, updated)?
+        let action = if removed { "untrusted" } else { "already_untrusted" }
+        return build_tls_status_response(verified_home.path, tls_dir, euid, .None, action)?
+    }
+
+    if std.os.target() is .Linux {
+        let removed = linux_user_untrust_ca(target_fp, euid)
+        let updated = TlsStateRecord {
+            trusted_ca_fingerprint: .None,
+            trusted: false,
+            updated_at: now_rfc,
+            ..rec
+        }
+        save_tls_state(tls_dir, updated)?
+        let action = if removed { "untrusted" } else { "already_untrusted" }
+        return build_tls_status_response(verified_home.path, tls_dir, euid, .None, action)?
+    }
+
+    fail Error.SupervisorFailed {
+        code: "TLS_TRUST_UNSUPPORTED",
+        message: "OS trust store removal is not supported on this platform; pass --trust-store-dir <dir>.",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers: status building, isolated trust bundle, OS backends, 0600 IO
+// ---------------------------------------------------------------------------
+
+priv fn build_tls_status_response(
+    state_dir: str,
+    tls_dir: str,
+    euid: u32,
+    isolated_override: Option<str>,
+    action: str,
+) -> TlsStatusResponse needs {
+    std.os.Libc,
+    std.sys.Clock,
+} fails { Error } {
+    let ca_cert_path = std.path.join(tls_dir, TLS_CA_CERT_FILE)
+    let ca_key_path = std.path.join(tls_dir, TLS_CA_KEY_FILE)
+    let leaf_cert_path = std.path.join(tls_dir, TLS_LEAF_CERT_FILE)
+    let leaf_key_path = std.path.join(tls_dir, TLS_LEAF_KEY_FILE)
+    let state_path = std.path.join(tls_dir, TLS_STATE_FILE_NAME)
+
+    let ca_exists = is_regular_owned_file(ca_cert_path, euid, false)
+    let leaf_exists = is_regular_owned_file(leaf_cert_path, euid, false)
+    let ca_key_safe = is_regular_owned_file(ca_key_path, euid, true)
+    let leaf_key_safe = is_regular_owned_file(leaf_key_path, euid, true)
+    let key_modes_safe = ca_key_safe && leaf_key_safe
+
+    let state_opt = read_tls_state_optional(state_path, euid)?
+    let now_unix = ts_to_unix_secs(std.sys.Clock.wall())
+
+    match state_opt {
+        .Some(rec) => {
+            let initialized = ca_exists && leaf_exists && key_modes_safe
+            let leaf_needs_renewal = !leaf_exists || rec.leaf_not_after_unix <= now_unix + TLS_LEAF_RENEWAL_WINDOW_SECS
+            let effective_isolated: Option<str> = match isolated_override {
+                .Some(d) => .Some(d.clone()),
+                .None => match (rec.trust_backend, rec.trust_target) {
+                    (.Some("isolated-dir"), .Some(saved)) => .Some(saved.clone()),
+                    _ => .None,
+                },
+            }
+            let (live_trusted, backend_out, target_out, bundle_out): (bool, Option<str>, Option<str>, Option<str>) = match effective_isolated {
+                .Some(dir) => {
+                    let managed = std.path.join(dir, managed_ca_cert_filename(rec.ca_fingerprint_sha256))
+                    let bundle = std.path.join(dir, TLS_TRUST_BUNDLE_FILE)
+                    let present = is_regular_owned_file(managed, euid, false)
+                        && is_regular_owned_file(bundle, euid, false)
+                    let b_opt: Option<str> = if is_regular_owned_file(bundle, euid, false) {
+                        .Some(bundle)
+                    } else {
+                        .None
+                    }
+                    (present, .Some("isolated-dir"), .Some(dir), b_opt)
+                },
+                .None => (rec.trusted, rec.trust_backend, rec.trust_target, .None),
+            }
+            TlsStatusResponse {
+                schema: bdev.contract.SCHEMA_VERSION,
+                state_dir: state_dir.clone(),
+                tls_dir: tls_dir.clone(),
+                initialized,
+                ca_exists,
+                leaf_exists,
+                key_modes_safe,
+                ca_cert_path,
+                leaf_cert_path,
+                ca_fingerprint_sha256: .Some(rec.ca_fingerprint_sha256),
+                ca_serial_hex: .Some(rec.ca_serial_hex),
+                ca_not_before: .Some(rec.ca_not_before),
+                ca_not_after: .Some(rec.ca_not_after),
+                leaf_fingerprint_sha256: .Some(rec.leaf_fingerprint_sha256),
+                leaf_serial_hex: .Some(rec.leaf_serial_hex),
+                leaf_not_before: .Some(rec.leaf_not_before),
+                leaf_not_after: .Some(rec.leaf_not_after),
+                leaf_dns_names: rec.leaf_dns_names,
+                leaf_needs_renewal,
+                trust_backend: backend_out,
+                trust_target: target_out,
+                trust_bundle_path: bundle_out,
+                trusted: live_trusted,
+                action: action.clone(),
+            }
+        },
+        .None => TlsStatusResponse {
+            schema: bdev.contract.SCHEMA_VERSION,
+            state_dir: state_dir.clone(),
+            tls_dir: tls_dir.clone(),
+            initialized: false,
+            ca_exists,
+            leaf_exists,
+            key_modes_safe,
+            ca_cert_path,
+            leaf_cert_path,
+            ca_fingerprint_sha256: .None,
+            ca_serial_hex: .None,
+            ca_not_before: .None,
+            ca_not_after: .None,
+            leaf_fingerprint_sha256: .None,
+            leaf_serial_hex: .None,
+            leaf_not_before: .None,
+            leaf_not_after: .None,
+            leaf_dns_names: [],
+            leaf_needs_renewal: true,
+            trust_backend: match isolated_override {
+                .Some(_) => .Some("isolated-dir"),
+                .None => .None,
+            },
+            trust_target: isolated_override.clone(),
+            trust_bundle_path: .None,
+            trusted: false,
+            action: action.clone(),
+        },
+    }
+}
+
+priv fn resolve_isolated_trust_dir(override_dir: Option<str>) -> Option<str> needs { std.sys.Env } {
+    match override_dir {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        },
+        .None => match std.sys.Env.var(TLS_TRUST_STORE_ENV_VAR) {
+            .Some(v) => {
+                let trimmed = v.trim()
+                if trimmed.is_empty() { .None } else { .Some(trimmed) }
+            },
+            .None => .None,
+        },
+    }
+}
+
+priv fn ensure_verified_isolated_trust_dir(
+    dir: str,
+) -> VerifiedStateDir needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    ensure_verified_state_dir(dir)?
+}
+
+/// Rebuilds `<trust_store_dir>/ca-bundle.pem` deterministically from all regular `*.pem` and
+/// `*.crt` files currently present in `trust_store_dir` (excluding `ca-bundle.pem` itself).
+/// Preserves every unrelated CA certificate untouched!
+priv fn rebuild_isolated_trust_bundle(
+    trust_store_dir: str,
+    euid: u32,
+) needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Process } fails { Error } {
+    let entries = try {
+        std.sys.Fs.list(trust_store_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.StoreIo {
+            path: trust_store_dir.clone(),
+            detail: "failed listing isolated trust store directory",
+        },
+    }
+    let names: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if name == TLS_TRUST_BUNDLE_FILE || name.starts_with(".") {
+            continue
+        }
+        if name.ends_with(".pem") || name.ends_with(".crt") {
+            names.push(name.clone())
+        }
+    }
+    sort_strings_ascii(mut names)
+
+    let bundle = std.bytes.Bytes.new()
+    for i in 0u64..names.len() {
+        let full = std.path.join(trust_store_dir, names[i])
+        if !is_regular_owned_file(full, euid, false) {
+            continue
+        }
+        let cert_bytes = read_regular_file_bytes_strict(full, euid, false)?
+        if cert_bytes.is_empty() {
+            continue
+        }
+        bundle.push_bytes(cert_bytes.view_of())
+        if cert_bytes[cert_bytes.len() - 1u64] != '\n' {
+            bundle.push_byte('\n')
+        }
+    }
+
+    if bundle.is_empty() {
+        let bundle_path = std.path.join(trust_store_dir, TLS_TRUST_BUNDLE_FILE)
+        let _ = unlink_if_regular_owned_quiet(bundle_path, euid)
+        let _ = try { std.os.sync_dir(trust_store_dir)?; true } catch { std.os.Errno { .. } => false }
+    } else {
+        save_atomic_bytes_with_mode(trust_store_dir, TLS_TRUST_BUNDLE_FILE, bundle.view_of(), TLS_MODE_FILE_0644)?
+    }
+}
+
+priv fn sort_strings_ascii(mut xs: Vec<str>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = xs[i].clone()
+        let j = i
+        while j > 0u64 && str_gt_ascii(xs[j - 1u64], key) {
+            xs[j] = xs[j - 1u64].clone()
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn str_gt_ascii(a: str, b: str) -> bool {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return ba > bb
+        }
+    }
+    a.len() > b.len()
+}
+
+priv fn resolve_macos_login_keychain() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let .Some(home) = std.sys.home_dir() else {
+        fail Error.SupervisorFailed {
+            code: "TLS_KEYCHAIN_UNAVAILABLE",
+            message: "cannot resolve user home directory for macOS login keychain",
+        }
+    }
+    let db_path = std.path.join(std.path.join(std.path.join(home, "Library"), "Keychains"), "login.keychain-db")
+    let db_exists = try { std.sys.Fs.exists(db_path)? } catch { std.sys.IoError { .. } => false }
+    if db_exists {
+        return db_path
+    }
+    std.path.join(std.path.join(std.path.join(home, "Library"), "Keychains"), "login.keychain")
+}
+
+priv fn macos_keychain_find_sha1_for_sha256(
+    keychain: str,
+    target_sha256_lower: str,
+) -> Option<str> needs { std.sys.Process } fails { Error } {
+    let target_upper = ascii_to_upper(target_sha256_lower)
+    let cmd = std.sys.argv_command([
+        "security",
+        "find-certificate",
+        "-a",
+        "-Z",
+        keychain.clone(),
+    ])
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.SupervisorFailed {
+            code: "TLS_KEYCHAIN_UNAVAILABLE",
+            message: "failed executing macOS 'security' CLI",
+        },
+        std.sys.Nonzero { .. } => return .None,
+    }
+    let lines = out.stdout.lines()
+    let cur_sha256 = ""
+    let cur_sha1 = ""
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("SHA-256 hash:") {
+            cur_sha256 = ascii_to_upper(line[13u64..line.len()].trim())
+            cur_sha1 = ""
+        } else if line.starts_with("SHA-1 hash:") {
+            cur_sha1 = ascii_to_upper(line[11u64..line.len()].trim())
+            if cur_sha256 == target_upper && !cur_sha1.is_empty() {
+                return .Some(cur_sha1)
+            }
+        }
+    }
+    if cur_sha256 == target_upper {
+        .Some(target_upper)
+    } else {
+        .None
+    }
+}
+
+priv fn macos_keychain_has_sha256(
+    keychain: str,
+    target_sha256_lower: str,
+) -> bool needs { std.sys.Process } fails { Error } {
+    macos_keychain_find_sha1_for_sha256(keychain, target_sha256_lower)?.is_some()
+}
+
+priv fn macos_keychain_delete_by_sha256(
+    keychain: str,
+    target_sha256_lower: str,
+) -> bool needs { std.sys.Process } fails { Error } {
+    let .Some(exact_hash) = macos_keychain_find_sha1_for_sha256(keychain, target_sha256_lower)? else {
+        return false
+    }
+    let cmd = std.sys.argv_command([
+        "security",
+        "delete-certificate",
+        "-Z",
+        exact_hash,
+        keychain.clone(),
+    ])
+    let run_res: Result<std.sys.Output, str> = try {
+        Result.Ok(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => Result.Err("failed executing macOS 'security' CLI"),
+        std.sys.Nonzero { output } => Result.Err("security delete-certificate failed: ${output.stderr.trim()}"),
+    }
+    match run_res {
+        .Ok(_) => true,
+        .Err(msg) => fail Error.SupervisorFailed { code: "TLS_UNTRUST_FAILED", message: msg },
+    }
+}
+
+priv fn linux_user_trust_ca(
+    ca_cert_path: str,
+    ca_pem: [u8],
+    ca_fp: str,
+    euid: u32,
+) -> (str, str, bool) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Random, std.sys.Process } fails { Error } {
+    let .Some(home) = std.sys.home_dir() else {
+        fail Error.SupervisorFailed {
+            code: "TLS_TRUST_FAILED",
+            message: "cannot determine user home directory for Linux user trust store",
+        }
+    }
+    let fp16 = if ca_fp.len() >= 16u64 { ca_fp[0u64..16u64].clone() } else { ca_fp.clone() }
+    let nick = "Blood Localhost Dev CA (${fp16})"
+    let nss_dir = std.path.join(std.path.join(home, ".pki"), "nssdb")
+    let nss_exists = try { std.sys.Fs.exists(nss_dir)? } catch { std.sys.IoError { .. } => false }
+    if nss_exists {
+        let db_arg = "sql:${nss_dir}"
+        let check_ok = try {
+            let _ = std.sys.Process.run(std.sys.argv_command(["certutil", "-L", "-d", db_arg.clone(), "-n", nick.clone()]))?
+            true
+        } catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } => false,
+        }
+        if check_ok {
+            return ("linux-user-nss", nss_dir, true)
+        }
+        let add_ok = try {
+            let _ = std.sys.Process.run(std.sys.argv_command([
+                "certutil",
+                "-A",
+                "-d",
+                db_arg,
+                "-t",
+                "C,,",
+                "-n",
+                nick,
+                "-i",
+                ca_cert_path.clone(),
+            ]))?
+            true
+        } catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } => false,
+        }
+        if add_ok {
+            return ("linux-user-nss", nss_dir, false)
+        }
+    }
+
+    // Fallback user-local CA store under ~/.local/share/ca-certificates (zero sudo).
+    let user_ca_dir = std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "ca-certificates")
+    let verified_dir = ensure_verified_state_dir(user_ca_dir)?
+    let fname = "bdev-ca-${fp16}.crt"
+    let full = std.path.join(verified_dir.path, fname)
+    let already = is_regular_owned_file(full, euid, false)
+    save_atomic_bytes_with_mode(verified_dir.path, fname, ca_pem, TLS_MODE_FILE_0644)?
+    ("linux-user-ca-dir", verified_dir.canonical_path, already)
+}
+
+priv fn linux_user_untrust_ca(
+    ca_fp: str,
+    euid: u32,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process } {
+    let .Some(home) = std.sys.home_dir() else { return false }
+    let fp16 = if ca_fp.len() >= 16u64 { ca_fp[0u64..16u64].clone() } else { ca_fp.clone() }
+    let nick = "Blood Localhost Dev CA (${fp16})"
+    let removed = false
+
+    let nss_dir = std.path.join(std.path.join(home, ".pki"), "nssdb")
+    let nss_exists = try { std.sys.Fs.exists(nss_dir)? } catch { std.sys.IoError { .. } => false }
+    if nss_exists {
+        let db_arg = "sql:${nss_dir}"
+        let del_ok = try {
+            let _ = std.sys.Process.run(std.sys.argv_command(["certutil", "-D", "-d", db_arg, "-n", nick]))?
+            true
+        } catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } => false,
+        }
+        if del_ok {
+            removed = true
+        }
+    }
+
+    let user_ca_file = std.path.join(
+        std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "ca-certificates"),
+        "bdev-ca-${fp16}.crt",
+    )
+    if unlink_if_regular_owned_quiet(user_ca_file, euid) {
+        removed = true
+    }
+    removed
+}
+
+priv fn verify_existing_private_tls_dir(dir: str, expected_uid: u32) needs { std.os.Libc } fails { Error } {
+    let lstat_res: Result<std.sys.CStat, i32> = try {
+        Result.Ok(std.os.lstat(dir)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    match lstat_res {
+        Result.Err(code) if code == std.os.ENOENT => fail Error.BadRequest {
+            code: "TLS_NOT_INITIALIZED",
+            message: "Local TLS directory '${dir}' does not exist. Run 'bdev tls init' first.",
+        },
+        Result.Err(code) => fail Error.StoreIo {
+            path: dir.clone(),
+            detail: "lstat failed on TLS directory (errno ${code})",
+        },
+        Result.Ok(st) => {
+            let mode = std.sys.stat_mode(st)
+            if (mode & TLS_STAT_TYPE_MASK) != TLS_STAT_DIR_TYPE {
+                fail Error.InsecureLayout {
+                    path: dir.clone(),
+                    reason: "TLS path is not a real directory (refusing symlinks)",
+                }
+            }
+            if std.sys.stat_uid(st) != expected_uid {
+                fail Error.InsecureLayout {
+                    path: dir.clone(),
+                    reason: "TLS directory is not owned by the current effective UID",
+                }
+            }
+            if (mode & TLS_STAT_PERM_MASK) != TLS_MODE_DIR_0700.to_u16() {
+                fail Error.InsecureLayout {
+                    path: dir.clone(),
+                    reason: "TLS directory permissions must be 0700",
+                }
+            }
+        },
+    }
+}
+
+priv fn is_regular_owned_file(path: str, expected_uid: u32, require_0600: bool) -> bool needs { std.os.Libc } {
+    let lstat_res: Result<std.sys.CStat, i32> = try {
+        Result.Ok(std.os.lstat(path)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    let Result.Ok(st) = lstat_res else { return false }
+    let mode = std.sys.stat_mode(st)
+    if (mode & TLS_STAT_TYPE_MASK) != TLS_STAT_REG_TYPE {
+        return false
+    }
+    if std.sys.stat_uid(st) != expected_uid {
+        return false
+    }
+    if require_0600 && (mode & TLS_STAT_PERM_MASK) != TLS_MODE_FILE_0600.to_u16() {
+        return false
+    }
+    true
+}
+
+priv fn read_regular_file_bytes_strict(
+    path: str,
+    expected_uid: u32,
+    require_0600: bool,
+) -> Vec<u8> needs { std.os.Libc } fails { Error } {
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd = try {
+        std.os.open(path, flags, 0u32)?
+    } catch {
+        std.os.Errno { code } if code == std.os.ELOOP => fail Error.InsecureLayout {
+            path: path.clone(),
+            reason: "refusing symlink at TLS file path",
+        },
+        std.os.Errno { code } => fail Error.StoreIo {
+            path: path.clone(),
+            detail: "failed opening TLS file (errno ${code})",
+        },
+    }
+    defer std.os.close_quiet(move fd)
+
+    let raw_fd = fd.borrow().raw_fd()
+    let st = std.sys.zero_stat()
+    try {
+        let _ = std.os.Libc.fstat(raw_fd, mut st)?
+    } catch {
+        std.os.Errno { code } => fail Error.StoreIo {
+            path: path.clone(),
+            detail: "fstat failed on TLS file (errno ${code})",
+        },
+    }
+    let mode = std.sys.stat_mode(st)
+    if (mode & TLS_STAT_TYPE_MASK) != TLS_STAT_REG_TYPE {
+        fail Error.InsecureLayout {
+            path: path.clone(),
+            reason: "TLS path is not a regular file",
+        }
+    }
+    if std.sys.stat_uid(st) != expected_uid {
+        fail Error.InsecureLayout {
+            path: path.clone(),
+            reason: "TLS file is not owned by the current effective UID",
+        }
+    }
+    if require_0600 && (mode & TLS_STAT_PERM_MASK) != TLS_MODE_FILE_0600.to_u16() {
+        fail Error.InsecureLayout {
+            path: path.clone(),
+            reason: "TLS private key file must have strict 0600 permissions",
+        }
+    }
+
+    let acc = std.bytes.Bytes.new()
+    let scratch: Vec<u8> = Vec.filled<u8>(8_192u64, 0u8)
+    loop {
+        let n_res: Result<i64, i32> = try {
+            Result.Ok(std.os.Libc.read(raw_fd, mut scratch.items.slice_mut(0u64, 8_192u64))?)
+        } catch {
+            std.os.Errno { code } => Result.Err(code),
+        }
+        match n_res {
+            Result.Ok(0i64) => break,
+            Result.Ok(n) if n > 0i64 => {
+                acc.push_bytes(scratch.view_of()[0u64..n.to_u64()])
+                if acc.len() > TLS_MAX_PEM_READ_BYTES {
+                    std.crypto.Wipe.wipe_in_place(mut scratch)
+                    acc.zeroize()
+                    fail Error.StoreCorrupt {
+                        path: path.clone(),
+                        line: .None,
+                        reason: "TLS file exceeds maximum size limit",
+                    }
+                }
+            },
+            Result.Ok(_) => break,
+            Result.Err(code) if code == std.os.EINTR => continue,
+            Result.Err(code) => {
+                std.crypto.Wipe.wipe_in_place(mut scratch)
+                acc.zeroize()
+                fail Error.StoreIo {
+                    path: path.clone(),
+                    detail: "read failed on TLS file (errno ${code})",
+                }
+            },
+        }
+    }
+    std.crypto.Wipe.wipe_in_place(mut scratch)
+    acc.into_vec()
+}
+
+/// Atomically writes `data` to `<dir>/<filename>` with exact POSIX `mode` from initial creation
+/// (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`), `fchmod`, `fsync`, `rename`, and `sync_dir`.
+/// Refuses symlinks at destination.
+pub fn save_atomic_bytes_with_mode(
+    dir: str,
+    filename: str,
+    data: [u8],
+    mode: u32,
+) needs { std.os.Libc, std.sys.Random, std.sys.Process } fails { Error } {
+    let dst = std.path.join(dir, filename)
+    let dst_lstat: Result<std.sys.CStat, i32> = try {
+        Result.Ok(std.os.lstat(dst)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    if dst_lstat is Result.Ok(st) {
+        if (std.sys.stat_mode(st) & TLS_STAT_TYPE_MASK) == TLS_STAT_LNK_TYPE {
+            fail Error.InsecureLayout {
+                path: dst,
+                reason: "refusing symlink at atomic write destination",
+            }
+        }
+    }
+
+    let rand_raw = try {
+        std.sys.Random.bytes(8u64)?
+    } catch {
+        std.os.Errno { code } => fail Error.SupervisorFailed {
+            code: "ENTROPY_UNAVAILABLE",
+            message: "CSPRNG unavailable for atomic file staging (errno ${code})",
+        },
+    }
+    let rand_hex = bdev.transport.bytes_hex_lower(rand_raw.view_of())
+    let pid = std.sys.Process.pid()
+    let tmp_path = std.path.join(dir, ".${filename}.tmp-${pid}-${rand_hex}")
+
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd = try {
+        std.os.open(tmp_path, flags, mode)?
+    } catch {
+        std.os.Errno { code } => fail Error.StoreIo {
+            path: tmp_path,
+            detail: "failed creating atomic temp file (errno ${code})",
+        },
+    }
+
+    let write_res: Result<(), i32> = try {
+        let raw_fd = fd.borrow().raw_fd()
+        std.os.fchmod(raw_fd, mode)?
+        let off: u64 = 0u64
+        while off < data.len {
+            let n = std.os.Libc.write(raw_fd, data[off..data.len])?
+            if n <= 0i64 {
+                fail std.os.Errno { code: std.os.EIO }
+            }
+            off += n.to_u64()
+        }
+        std.os.sync(fd)?
+        Result.Ok(())
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    std.os.close_quiet(move fd)
+
+    if write_res is Result.Err(code) {
+        let _ = try { let _ = std.os.Libc.unlink(tmp_path)?; true } catch { std.os.Errno { .. } => false }
+        fail Error.StoreIo {
+            path: dst,
+            detail: "failed writing/syncing atomic file (errno ${code})",
+        }
+    }
+
+    let ren_res: Result<(), i32> = try {
+        let _ = std.os.Libc.rename(tmp_path, dst)?
+        std.os.sync_dir(dir)?
+        Result.Ok(())
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    if ren_res is Result.Err(code) {
+        let _ = try { let _ = std.os.Libc.unlink(tmp_path)?; true } catch { std.os.Errno { .. } => false }
+        fail Error.StoreIo {
+            path: dst,
+            detail: "failed renaming atomic file into place (errno ${code})",
+        }
+    }
+}
+
+priv fn save_tls_state(
+    tls_dir: str,
+    rec: TlsStateRecord,
+) needs { std.os.Libc, std.sys.Random, std.sys.Process } fails { Error } {
+    let encoded = "${std.json.encode_pretty(rec)}\n"
+    let raw = std.bytes.of_str(encoded)
+    save_atomic_bytes_with_mode(tls_dir, TLS_STATE_FILE_NAME, raw.view_of(), TLS_MODE_FILE_0600)?
+}
+
+priv fn read_tls_state_optional(
+    path: str,
+    expected_uid: u32,
+) -> Option<TlsStateRecord> needs { std.os.Libc } fails { Error } {
+    let lstat_res: Result<std.sys.CStat, i32> = try {
+        Result.Ok(std.os.lstat(path)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    match lstat_res {
+        Result.Err(code) if code == std.os.ENOENT => return .None,
+        Result.Err(code) => fail Error.StoreIo {
+            path: path.clone(),
+            detail: "lstat failed on tls-state.json (errno ${code})",
+        },
+        Result.Ok(_) => (),
+    }
+    let raw = read_regular_file_bytes_strict(path, expected_uid, true)?
+    let text = try {
+        std.text.from_utf8_slice(raw.view_of())?
+    } catch {
+        std.Malformed { .. } => fail Error.StoreCorrupt {
+            path: path.clone(),
+            line: .None,
+            reason: "tls-state.json contains invalid UTF-8",
+        },
+    }
+    let parsed = try {
+        std.json.decode<TlsStateRecord>(text)?
+    } catch {
+        std.json.Bad { expected, .. } => fail Error.StoreCorrupt {
+            path: path.clone(),
+            line: .None,
+            reason: "tls-state.json is invalid JSON (expected ${expected})",
+        },
+    }
+    if parsed.schema != TLS_STATE_SCHEMA {
+        fail Error.StoreCorrupt {
+            path: path.clone(),
+            line: .None,
+            reason: "unsupported tls-state.json schema '${parsed.schema}'",
+        }
+    }
+    .Some(parsed)
+}
+
+priv fn unlink_if_regular_owned_quiet(path: str, expected_uid: u32) -> bool needs { std.os.Libc } {
+    if !is_regular_owned_file(path, expected_uid, false) {
+        return false
+    }
+    try {
+        let _ = std.os.Libc.unlink(path)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+priv fn ts_to_unix_secs(t: std.time.Timestamp) -> i64 {
+    t.ns / TLS_NS_PER_SEC
+}
+
+priv fn ascii_to_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}

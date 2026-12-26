@@ -1294,6 +1294,7 @@ priv fn run_cli_captured(args: Vec<str>) -> (u8, str, str) needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
+    std.tasks.Tasks,
     bdev.runtime.OsProcSys,
     PeerAuth,
 } fails { std.Malformed } {
@@ -5681,5 +5682,877 @@ test "adoption rejects truncated and malformed status lines and resumes a split 
         assert up
         assert rejected == 7u64
         assert partial && ready
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PR #10 Tests — Gates C.1, C.2, C.3, C.4, and D
+// ---------------------------------------------------------------------------
+
+priv layer FailingDaemonRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
+priv fn read_text_tf(path: str) -> str needs { std.sys.Fs } fails { TestFail } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail TestFail { msg: "io error reading ${path}" },
+        std.Malformed {} => fail TestFail { msg: "malformed utf8 reading ${path}" },
+    }
+}
+
+priv fn run_cmd_tf(argv: Vec<str>) -> str needs { std.sys.Process } fails { TestFail } {
+    try {
+        test_run_cmd(argv)?
+    } catch {
+        std.sys.IoError { .. } => fail TestFail { msg: "io error running test cmd" },
+        std.sys.Nonzero { output } => fail TestFail { msg: "cmd nonzero: ${output.stderr}" },
+    }
+}
+
+priv fn send_tcp_http_raw(
+    port: u16,
+    raw_req: str,
+) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move sock)
+    let req_bytes = std.bytes.of_str(raw_req)
+    std.sys.Net.send(sock, req_bytes.view_of())?
+    let acc = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(sock, mut acc, 8_192u64)?
+        if n == 0u64 {
+            break
+        }
+    }
+    acc.to_str() ?? ""
+}
+
+priv fn prepare_segmenting_test_log_writer(
+    root_dir: str,
+) -> bdev.runtime.LogWriterExecutable needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script = std.path.join(root_dir, "seg_log_writer.py")
+    let py = "import json, os, sys\nargs = sys.argv[1:]\nready_fd = None\ndir_path = None\ni = 0\nwhile i < len(args):\n    if args[i] == '--ready-fd' and i + 1 < len(args):\n        ready_fd = int(args[i + 1]); i += 2\n    elif args[i] == '--dir' and i + 1 < len(args):\n        dir_path = args[i + 1]; i += 2\n    else:\n        i += 1\nos.makedirs(dir_path, mode=0o700, exist_ok=True)\nsecrets = []\nfor k in ('BDEV_LOG_REDACT_NONCE', 'BDEV_LAUNCH_NONCE'):\n    v = os.environ.get(k, '')\n    if v:\n        secrets.append(v)\n        try:\n            secrets.append(str(int(v, 16)))\n        except ValueError:\n            pass\nseg_path = os.path.join(dir_path, 'seg-000001.log')\nmeta_path = os.path.join(dir_path, 'log.meta')\nopen(seg_path, 'wb').close()\nwritten = 0\ndef write_meta(exited):\n    meta = {\n        'schema': 'blood-localhost/logs-meta/v1',\n        'max_segment_bytes': 1048576,\n        'max_segments': 8,\n        'max_total_bytes': 8388608,\n        'next_segment_id': 2,\n        'earliest_cursor': 0,\n        'active_segment_id': 1,\n        'next_cursor': written,\n        'total_bytes_written': written,\n        'dropped_bytes': 0,\n        'write_error_count': 0,\n        'last_error': None,\n        'writer_pid': os.getpid(),\n        'writer_exited': exited,\n        'writer_exit_reason': 'eof' if exited else None,\n        'segments': [{'id': 1, 'file_name': 'seg-000001.log', 'start_offset': 0, 'byte_len': written}],\n    }\n    tmp = meta_path + '.tmp'\n    with open(tmp, 'w', encoding='utf-8') as f:\n        json.dump(meta, f)\n    os.replace(tmp, meta_path)\nwrite_meta(False)\nif ready_fd is not None:\n    os.write(ready_fd, b'READY\\n')\n    os.close(ready_fd)\nwith open(seg_path, 'ab') as sf:\n    while True:\n        chunk = os.read(0, 4096)\n        if not chunk:\n            break\n        txt = chunk.decode('utf-8', errors='replace')\n        for s in secrets:\n            if s:\n                txt = txt.replace(s, '[REDACTED]')\n        data = txt.encode('utf-8')\n        sf.write(data)\n        sf.flush()\n        written += len(data)\n        write_meta(False)\nwrite_meta(True)\n"
+    std.sys.write_text(script, py)?
+    bdev.runtime.LogWriterExecutable {
+        program: "python3",
+        prefix_args: ["-u", script],
+    }
+}
+
+priv fn make_echo_upstream_script(root_dir: str, file_name: str, ipv6: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root_dir, file_name)
+    let bind_block = if ipv6 {
+        "class V6Server(socketserver.TCPServer):\n    address_family = socket.AF_INET6\n    allow_reuse_address = True\n    def server_bind(self):\n        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)\n        super().server_bind()\nwith V6Server(('::1', port), H) as srv:\n    srv.serve_forever()\n"
+    } else {
+        "class V4Server(socketserver.TCPServer):\n    address_family = socket.AF_INET\n    allow_reuse_address = True\nwith V4Server(('127.0.0.1', port), H) as srv:\n    srv.serve_forever()\n"
+    }
+    let family_tag = if ipv6 { "ipv6" } else { "ipv4" }
+    let py = "import http.server, json, os, socket, socketserver, sys\nport = int(os.environ['PORT'])\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        if self.path.startswith('/auth'):\n            self.send_response(302)\n            self.send_header('Location', f'http://127.0.0.1:{port}/callback?secret=CANARY_REDIRECT_SECRET_555')\n            self.send_header('Set-Cookie', 'leak=bad; Domain=bdev.localhost; Path=/')\n            self.send_header('Set-Cookie', 'good=ok; Path=/')\n            self.send_header('Content-Length', '0')\n            self.end_headers()\n            return\n        hdrs = {k.lower(): v for k, v in self.headers.items()}\n        body = json.dumps({'family': '${family_tag}', 'path': self.path, 'headers': hdrs}).encode('utf-8')\n        self.send_response(200)\n        self.send_header('Content-Type', 'application/json')\n        self.send_header('Content-Length', str(len(body)))\n        self.end_headers()\n        self.wfile.write(body)\n    def log_message(self, *a):\n        pass\nprint('UPSTREAM_BOOT_${family_tag}', flush=True)\n${bind_block}"
+    std.sys.write_text(path, py)?
+    path
+}
+
+test "PR10 Gate C.1+C.4: live dual-stack proxy routes verified IPv4 and IPv6 upstreams, strips spoofs, enforces 404/410/503, and restarts cleanly" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let host_env = bdev.runtime.snapshot_host_environ()
+        let tmp = std.r#test.TempDir.with_prefix("bdev-pr10-proxy-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo_v4 = std.path.join(root, "repo-v4")
+        let repo_v6 = std.path.join(root, "repo-v6")
+        init_test_git_repo(repo_v4, "feat/ipv4")?
+        init_test_git_repo(repo_v6, "feat/ipv6")?
+        let writer_exe = prepare_segmenting_test_log_writer(root)?
+        let srv_v4_py = make_echo_upstream_script(root, "srv_v4.py", false)?
+        let srv_v6_py = make_echo_upstream_script(root, "srv_v6.py", true)?
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+
+        let run_res_outer: Result<bool, TestFail> = Result.Err(TestFail { msg: "daemon did not start" })
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    inherited_env: host_env.clone(),
+                    log_writer: writer_exe.clone(),
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let http_port = ctrl.http_port()
+                    let tok_from_ctrl = ctrl.control_token()
+                    assert http_port > 0u16
+                    assert tok_from_ctrl.len() == 64u64
+                    assert_file_mode(std.path.join(state_dir, CONTROL_TOKEN_FILE_NAME), 384u16)
+
+                    run_res_outer = try {
+                        // discovery.json must publish live ui_url + "proxy" (not "tls") and NEVER control.token!
+                        let raw_disc = read_text_tf(std.path.join(state_dir, DISCOVERY_FILE_NAME))?
+                        assert !raw_disc.contains(tok_from_ctrl)
+                        let disc = try { std.json.decode<bdev.contract.DiscoveryDocument>(raw_disc)? } catch { e => fail TestFail { msg: "decode discovery: ${e}" } }
+                        assert disc.ui_url == "http://bdev.localhost:${http_port}"
+                        assert vec_str_contains(disc.capabilities, "proxy")
+                        assert !vec_str_contains(disc.capabilities, "tls")
+
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: "discover_live: ${e.message()}" } }
+                        let tok_resp = try { client.control_token()? } catch { e => fail TestFail { msg: "control_token: ${e.message()}" } }
+                        assert tok_resp.token == tok_from_ctrl
+
+                        // Launch IPv4 service and IPv6 service through live daemon!
+                        let snap_v4 = try {
+                            client.run_service(RunServiceRequest {
+                                cwd: repo_v4.clone(),
+                                service: .Some("default"),
+                                adapter: .Some("custom"),
+                                command: ["python3", "-u", srv_v4_py.clone()],
+                                ready_path: .Some("/"),
+                                ready_timeout_ms: .Some(8_000u64),
+                            })?
+                        } catch { e => fail TestFail { msg: "run_service v4: ${e.message()}" } }
+                        assert snap_v4.ready && snap_v4.state == bdev.contract.LifecycleState.Ready
+                        assert snap_v4.url == "http://${snap_v4.host}:${http_port}"
+                        assert snap_v4.https_url.is_none()
+
+                        let snap_v6 = try {
+                            client.run_service(RunServiceRequest {
+                                cwd: repo_v6.clone(),
+                                service: .Some("default"),
+                                adapter: .Some("custom"),
+                                command: ["python3", "-u", srv_v6_py.clone()],
+                                ready_path: .Some("/"),
+                                ready_timeout_ms: .Some(8_000u64),
+                            })?
+                        } catch { e => fail TestFail { msg: "run_service v6: ${e.message()}" } }
+                        assert snap_v6.ready && snap_v6.state == bdev.contract.LifecycleState.Ready
+                        assert snap_v6.url == "http://${snap_v6.host}:${http_port}"
+
+                        let insp_v4 = try { client.inspect_service(InspectServiceRequest { target: snap_v4.preview_id.clone() })? } catch { e => fail TestFail { msg: "inspect v4: ${e.message()}" } }
+                        let insp_v6 = try { client.inspect_service(InspectServiceRequest { target: snap_v6.preview_id.clone() })? } catch { e => fail TestFail { msg: "inspect v6: ${e.message()}" } }
+                        assert insp_v4.endpoint is .Some(VerifiedEndpointInfo { family: "ipv4", address: "127.0.0.1", .. })
+                        assert insp_v6.endpoint is .Some(VerifiedEndpointInfo { family: "ipv6", address: "::1", .. })
+
+                        // Proxy -> IPv4 upstream: strip inbound x-bdev-* spoofs & inject authoritative linkage + traceparent!
+                        let req_v4 = "GET /hello HTTP/1.1\r\nHost: ${snap_v4.host}:${http_port}\r\nx-bdev-preview-id: evil-spoof\r\nX-Bdev-Request-Id: forged\r\nx-bdev-contract: fake/0\r\nConnection: close\r\n\r\n"
+                        let resp_v4 = try { send_tcp_http_raw(http_port, req_v4)? } catch { e => fail TestFail { msg: "proxy v4: ${e}" } }
+                        assert resp_v4.starts_with("HTTP/1.1 200 OK\r\n")
+                        assert resp_v4.contains("\"family\": \"ipv4\"")
+                        assert resp_v4.contains("\"x-bdev-contract\": \"blood-localhost/v1\"")
+                        assert resp_v4.contains("\"x-bdev-project-id\": \"${snap_v4.project_id}\"")
+                        assert resp_v4.contains("\"x-bdev-worktree-id\": \"${snap_v4.worktree_id}\"")
+                        assert resp_v4.contains("\"x-bdev-preview-id\": \"${snap_v4.preview_id}\"")
+                        assert resp_v4.contains("\"x-bdev-service-id\": \"${snap_v4.service_id}\"")
+                        assert resp_v4.contains("\"x-bdev-request-id\": \"req_")
+                        assert resp_v4.contains("\"traceparent\": \"00-")
+                        assert !resp_v4.contains("evil-spoof")
+                        assert !resp_v4.contains("forged")
+                        assert !resp_v4.contains("fake/0")
+                        assert !resp_v4.contains("launch-nonce")
+                        assert !resp_v4.contains("launch_nonce")
+                        assert !resp_v4.contains("writer_nonce")
+
+                        // Proxy -> IPv6 upstream (`[::1]:<port>`)!
+                        let req_v6 = "GET /v6check HTTP/1.1\r\nHost: ${snap_v6.host}:${http_port}\r\nConnection: close\r\n\r\n"
+                        let resp_v6 = try { send_tcp_http_raw(http_port, req_v6)? } catch { e => fail TestFail { msg: "proxy v6: ${e}" } }
+                        assert resp_v6.starts_with("HTTP/1.1 200 OK\r\n")
+                        assert resp_v6.contains("\"family\": \"ipv6\"")
+                        assert resp_v6.contains("\"x-bdev-preview-id\": \"${snap_v6.preview_id}\"")
+
+                        // Unknown host -> 404 ROUTE_NOT_FOUND
+                        let resp_404 = try { send_tcp_http_raw(http_port, "GET / HTTP/1.1\r\nHost: p-nonexistent.bdev.localhost:${http_port}\r\nConnection: close\r\n\r\n")? } catch { e => fail TestFail { msg: "404: ${e}" } }
+                        assert resp_404.starts_with("HTTP/1.1 404 Not Found\r\n")
+                        assert resp_404.contains("ROUTE_NOT_FOUND")
+
+                        // Stop with mismatched generation -> 409 CONFLICT, service stays live
+                        let bad_stop_res: Result<bdev.contract.ServiceSnapshot, Error> = try {
+                            Result.Ok(client.stop_service(StopServiceRequest {
+                                target: snap_v4.preview_id.clone(),
+                                expected_generation: .Some(999_999u64),
+                            })?)
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        assert bad_stop_res is Result.Err(Error.Conflict { code: "GENERATION_CONFLICT", .. })
+
+                        // Stop with matching generation -> stopped, route unpublished -> 503 SERVICE_NOT_READY
+                        let stopped_v4 = try {
+                            client.stop_service(StopServiceRequest {
+                                target: snap_v4.preview_id.clone(),
+                                expected_generation: .Some(snap_v4.generation),
+                            })?
+                        } catch { e => fail TestFail { msg: "stop v4: ${e.message()}" } }
+                        assert !stopped_v4.ready && stopped_v4.state == bdev.contract.LifecycleState.Stopped
+                        let resp_503 = try { send_tcp_http_raw(http_port, "GET / HTTP/1.1\r\nHost: ${snap_v4.host}:${http_port}\r\nConnection: close\r\n\r\n")? } catch { e => fail TestFail { msg: "503: ${e}" } }
+                        assert resp_503.starts_with("HTTP/1.1 503 Service Unavailable\r\n")
+                        assert resp_503.contains("SERVICE_NOT_READY")
+
+                        // Restart via POST /v1/services/start -> ready again on new incarnation!
+                        let restarted_v4 = try { client.start_service(StartServiceRequest { target: snap_v4.preview_id.clone() })? } catch { e => fail TestFail { msg: "start v4: ${e.message()}" } }
+                        assert restarted_v4.ready && restarted_v4.state == bdev.contract.LifecycleState.Ready
+                        let resp_v4_again = try { send_tcp_http_raw(http_port, "GET /restarted HTTP/1.1\r\nHost: ${snap_v4.host}:${http_port}\r\nConnection: close\r\n\r\n")? } catch { e => fail TestFail { msg: "proxy v4 again: ${e}" } }
+                        assert resp_v4_again.starts_with("HTTP/1.1 200 OK\r\n")
+                        assert resp_v4_again.contains("\"path\": \"/restarted\"")
+
+                        // Remove worktree v6 -> 410 WORKTREE_REMOVED (never falls back to v4!)
+                        let removed_v6 = try {
+                            client.remove_worktree(RemoveWorktreeRequest {
+                                target: snap_v6.preview_id.clone(),
+                            })?
+                        } catch { e => fail TestFail { msg: "remove v6: ${e.message()}" } }
+                        assert removed_v6.state == bdev.contract.LifecycleState.Removed
+                        let resp_410 = try { send_tcp_http_raw(http_port, "GET / HTTP/1.1\r\nHost: ${snap_v6.host}:${http_port}\r\nConnection: close\r\n\r\n")? } catch { e => fail TestFail { msg: "410: ${e}" } }
+                        assert resp_410.starts_with("HTTP/1.1 410 Gone\r\n")
+                        assert resp_410.contains("WORKTREE_REMOVED")
+                        assert !resp_410.contains(snap_v4.preview_id)
+                        Result.Ok(true)
+                    } catch {
+                        tf => Result.Err(tf),
+                    }
+                },
+            }
+
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        if run_res_outer is Result.Err(tf) {
+            std.test.fail_msg(tf.msg)
+        }
+        assert run_res_outer is Result.Ok(true)
+        // Graceful shutdown MUST remove control.token, discovery.json, and ctl.sock!
+        assert !(std.sys.Fs.exists(std.path.join(state_dir, CONTROL_TOKEN_FILE_NAME))?)
+        assert !(std.sys.Fs.exists(std.path.join(state_dir, DISCOVERY_FILE_NAME))?)
+    }
+}
+
+test "PR10 Gate C.2: authenticated HTTP control plane enforces Host, Origin, constant-time token, no CORS, and fails closed on CSPRNG error" {
+    // 1. Control token minting MUST fail closed on CSPRNG error!
+    provide { std.sys.Host } {
+        provide { FailingDaemonRandom } {
+            let tok_res: Result<str, Error> = try {
+                Result.Ok(mint_control_token()?)
+            } catch {
+                err => Result.Err(err),
+            }
+            assert tok_res is Result.Err(Error.SupervisorFailed { code: "ENTROPY_UNAVAILABLE", .. })
+        }
+    }
+
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let host_env = bdev.runtime.snapshot_host_environ()
+        let tmp = std.r#test.TempDir.with_prefix("bdev-pr10-csrf-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "app")
+        init_test_git_repo(repo, "main")?
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        let csrf_res: Result<bool, TestFail> = Result.Err(TestFail { msg: "daemon did not start" })
+
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    inherited_env: host_env.clone(),
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let port = ctrl.http_port()
+                    let tok = ctrl.control_token()
+                    let reg_body = "{\"path\":\"${repo}\"}"
+                    let blen = reg_body.len()
+
+                    csrf_res = try {
+                        // Positive GET /v1/health on exact bdev.localhost:<port> — zero permissive CORS!
+                        let r_health = send_tcp_http_raw(port, "GET /v1/health HTTP/1.1\r\nHost: bdev.localhost:${port}\r\nConnection: close\r\n\r\n")?
+                        assert r_health.starts_with("HTTP/1.1 200 OK\r\n")
+                        assert r_health.contains("X-Frame-Options: DENY\r\n")
+                        assert !r_health.contains("Access-Control-Allow-Origin")
+                        assert !r_health.contains(tok)
+
+                        // GET /v1/control/token MUST be rejected over HTTP!
+                        let r_tok_http = send_tcp_http_raw(port, "GET /v1/control/token HTTP/1.1\r\nHost: bdev.localhost:${port}\r\nConnection: close\r\n\r\n")?
+                        assert r_tok_http.starts_with("HTTP/1.1 403 Forbidden\r\n")
+                        assert r_tok_http.contains("FORBIDDEN_OVER_HTTP")
+                        assert !r_tok_http.contains(tok)
+
+                        // DNS-rebinding Host headers MUST NOT reach control API!
+                        let r_evil_host = send_tcp_http_raw(port, "GET /v1/health HTTP/1.1\r\nHost: evil.com\r\nConnection: close\r\n\r\n")?
+                        assert !r_evil_host.starts_with("HTTP/1.1 200")
+                        let r_ip4_host = send_tcp_http_raw(port, "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")?
+                        assert !r_ip4_host.starts_with("HTTP/1.1 200")
+                        let r_ip6_host = send_tcp_http_raw(port, "GET /v1/health HTTP/1.1\r\nHost: [::1]:${port}\r\nConnection: close\r\n\r\n")?
+                        assert !r_ip6_host.starts_with("HTTP/1.1 200")
+                        let r_bad_port = send_tcp_http_raw(port, "GET /v1/health HTTP/1.1\r\nHost: bdev.localhost:65432\r\nConnection: close\r\n\r\n")?
+                        assert r_bad_port.starts_with("HTTP/1.1 403 Forbidden\r\n")
+                        assert r_bad_port.contains("INVALID_CONTROL_HOST")
+
+                        // Mutating POST negative matrix:
+                        let r_no_orig = send_tcp_http_raw(port, "POST /v1/worktrees/register HTTP/1.1\r\nHost: bdev.localhost:${port}\r\nX-Bdev-Control-Token: ${tok}\r\nContent-Length: ${blen}\r\nConnection: close\r\n\r\n${reg_body}")?
+                        assert r_no_orig.starts_with("HTTP/1.1 403 Forbidden\r\n")
+                        assert r_no_orig.contains("INVALID_ORIGIN")
+
+                        let r_null_orig = send_tcp_http_raw(port, "POST /v1/worktrees/register HTTP/1.1\r\nHost: bdev.localhost:${port}\r\nOrigin: null\r\nX-Bdev-Control-Token: ${tok}\r\nContent-Length: ${blen}\r\nConnection: close\r\n\r\n${reg_body}")?
+                        assert r_null_orig.starts_with("HTTP/1.1 403 Forbidden\r\n")
+                        assert r_null_orig.contains("INVALID_ORIGIN")
+
+                        let r_cross_orig = send_tcp_http_raw(port, "POST /v1/worktrees/register HTTP/1.1\r\nHost: bdev.localhost:${port}\r\nOrigin: http://evil.com\r\nX-Bdev-Control-Token: ${tok}\r\nContent-Length: ${blen}\r\nConnection: close\r\n\r\n${reg_body}")?
+                        assert r_cross_orig.starts_with("HTTP/1.1 403 Forbidden\r\n")
+                        assert r_cross_orig.contains("INVALID_ORIGIN")
+
+                        let r_prev_orig = send_tcp_http_raw(port, "POST /v1/worktrees/register HTTP/1.1\r\nHost: bdev.localhost:${port}\r\nOrigin: http://p-abcd1234.bdev.localhost:${port}\r\nSec-Fetch-Site: same-site\r\nX-Bdev-Control-Token: ${tok}\r\nContent-Length: ${blen}\r\nConnection: close\r\n\r\n${reg_body}")?
+                        assert r_prev_orig.starts_with("HTTP/1.1 403 Forbidden\r\n")
+                        assert r_prev_orig.contains("INVALID_ORIGIN")
+
+                        let r_no_tok = send_tcp_http_raw(port, "POST /v1/worktrees/register HTTP/1.1\r\nHost: bdev.localhost:${port}\r\nOrigin: http://bdev.localhost:${port}\r\nSec-Fetch-Site: same-site\r\nContent-Length: ${blen}\r\nConnection: close\r\n\r\n${reg_body}")?
+                        assert r_no_tok.starts_with("HTTP/1.1 403 Forbidden\r\n")
+                        assert r_no_tok.contains("INVALID_CONTROL_TOKEN")
+
+                        let r_bad_tok = send_tcp_http_raw(port, "POST /v1/worktrees/register HTTP/1.1\r\nHost: bdev.localhost:${port}\r\nOrigin: http://bdev.localhost:${port}\r\nX-Bdev-Control-Token: 0000000000000000000000000000000000000000000000000000000000000000\r\nContent-Length: ${blen}\r\nConnection: close\r\n\r\n${reg_body}")?
+                        assert r_bad_tok.starts_with("HTTP/1.1 403 Forbidden\r\n")
+                        assert r_bad_tok.contains("INVALID_CONTROL_TOKEN")
+
+                        let r_cookie_only = send_tcp_http_raw(port, "POST /v1/worktrees/register HTTP/1.1\r\nHost: bdev.localhost:${port}\r\nOrigin: http://bdev.localhost:${port}\r\nCookie: bdev_control_token=${tok}\r\nContent-Length: ${blen}\r\nConnection: close\r\n\r\n${reg_body}")?
+                        assert r_cookie_only.starts_with("HTTP/1.1 403 Forbidden\r\n")
+                        assert r_cookie_only.contains("INVALID_CONTROL_TOKEN")
+
+                        // Positive mutating POST with exact Host + exact Origin + valid X-Bdev-Control-Token!
+                        let r_ok = send_tcp_http_raw(port, "POST /v1/worktrees/register HTTP/1.1\r\nHost: bdev.localhost:${port}\r\nOrigin: http://bdev.localhost:${port}\r\nX-Bdev-Control-Token: ${tok}\r\nContent-Type: application/json\r\nContent-Length: ${blen}\r\nConnection: close\r\n\r\n${reg_body}")?
+                        assert r_ok.starts_with("HTTP/1.1 200 OK\r\n")
+                        assert !r_ok.contains("Access-Control-Allow-Origin")
+                        assert r_ok.contains("\"preview_id\":")
+                        Result.Ok(true)
+                    } catch {
+                        err => Result.Err(TestFail { msg: "csrf tcp io: ${err}" }),
+                    }
+                },
+            }
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        if csrf_res is Result.Err(tf) {
+            std.test.fail_msg(tf.msg)
+        }
+        assert csrf_res is Result.Ok(true)
+    }
+}
+
+test "PR10 Gate C.3: secret-free diagnostics detect hardcoded endpoints, callbacks, redirects, and parent cookies while redacting .env and nonces" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let host_env = bdev.runtime.snapshot_host_environ()
+        let tmp = std.r#test.TempDir.with_prefix("bdev-pr10-diag-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "diag-app")
+        init_test_git_repo(repo, "feat/diag")?
+
+        // Allowlisted files with hardcoded localhost + OAuth callback URLs
+        std.sys.write_text(
+            std.path.join(repo, "vite.config.ts"),
+            "export default { server: { proxy: { '/api': 'http://localhost:3000' } } }\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo, ".env.example"),
+            "NEXTAUTH_URL=http://127.0.0.1:4000/api/auth/callback\nVITE_API_URL=http://localhost:8080\n",
+        )?
+        // Strictly forbidden secret files that MUST NEVER be opened or echoed!
+        std.sys.write_text(
+            std.path.join(repo, ".env"),
+            "NEXTAUTH_URL=http://localhost:9999\nDATABASE_SECRET=CANARY_DOTENV_SECRET_ALPHA_999\nAPI_KEY=sk_live_CANARY_KEY_777\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo, ".env.local"),
+            "LOCAL_SECRET=CANARY_DOTENV_LOCAL_BETA_888\nAUTH_URL=http://localhost:7777/callback\n",
+        )?
+
+        let writer_exe = prepare_segmenting_test_log_writer(root)?
+        let srv_py = make_echo_upstream_script(root, "diag_srv.py", false)?
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        let diag_res: Result<bool, TestFail> = Result.Err(TestFail { msg: "daemon did not start" })
+
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    inherited_env: host_env.clone(),
+                    log_writer: writer_exe.clone(),
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let port = ctrl.http_port()
+                    let tok = ctrl.control_token()
+                    diag_res = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: "discover: ${e.message()}" } }
+
+                        let snap = try {
+                            client.run_service(RunServiceRequest {
+                                cwd: repo.clone(),
+                                service: .Some("default"),
+                                adapter: .Some("custom"),
+                                command: ["python3", "-u", srv_py.clone()],
+                                ready_path: .Some("/"),
+                                ready_timeout_ms: .Some(8_000u64),
+                            })?
+                        } catch { e => fail TestFail { msg: "run_service: ${e.message()}" } }
+                        assert snap.ready
+
+                        // Trigger runtime telemetry: escaped Location redirect + parent-domain Set-Cookie!
+                        let r_auth = try { send_tcp_http_raw(port, "GET /auth HTTP/1.1\r\nHost: ${snap.host}:${port}\r\nConnection: close\r\n\r\n")? } catch { e => fail TestFail { msg: "auth req: ${e}" } }
+                        assert r_auth.starts_with("HTTP/1.1 302 Found\r\n")
+                        assert !r_auth.contains("leak=bad")
+                        assert r_auth.contains("good=ok")
+
+                        // Query both GET /v1/diagnostics (via HTTP control plane) and POST /v1/services/inspect!
+                        let http_diag_raw = try { send_tcp_http_raw(port, "GET /v1/diagnostics HTTP/1.1\r\nHost: bdev.localhost:${port}\r\nConnection: close\r\n\r\n")? } catch { e => fail TestFail { msg: "http diag: ${e}" } }
+                        assert http_diag_raw.starts_with("HTTP/1.1 200 OK\r\n")
+
+                        let diag_resp = try { client.diagnostics(.None)? } catch { e => fail TestFail { msg: "client diag: ${e.message()}" } }
+                        let insp_resp = try { client.inspect_service(InspectServiceRequest { target: snap.preview_id.clone() })? } catch { e => fail TestFail { msg: "inspect: ${e.message()}" } }
+                        let diag_json = std.json.encode_pretty(diag_resp)
+                        let insp_json = std.json.encode_pretty(insp_resp)
+
+                        // All 4 diagnostic codes MUST be present across static + runtime inspection!
+                        assert diag_json.contains("HARDCODED_LOCALHOST_ENDPOINT")
+                        assert diag_json.contains("HARDCODED_CALLBACK_URL")
+                        assert diag_json.contains("UPSTREAM_REDIRECT_ESCAPE")
+                        assert diag_json.contains("PARENT_DOMAIN_COOKIE_STRIPPED")
+                        assert insp_json.contains("HARDCODED_LOCALHOST_ENDPOINT")
+                        assert insp_json.contains("UPSTREAM_REDIRECT_ESCAPE")
+                        assert insp_json.contains("PARENT_DOMAIN_COOKIE_STRIPPED")
+
+                        // Replay state.json + journal.jsonl read-only to extract exact persisted nonces!
+                        let (ro_store, _) = try { StateStore.open(state_dir)? } catch { e => fail TestFail { msg: "open store: ${e.message()}" } }
+                        let state_doc = ro_store.snapshot()
+                        let nonce_canaries: Vec<str> = []
+                        for rec in state_doc.launch_records {
+                            if !rec.app_nonce_hex.is_empty() {
+                                nonce_canaries.push(rec.app_nonce_hex.clone())
+                                if bdev.runtime.parse_launch_nonce_value(rec.app_nonce_hex) is .Some(v) {
+                                    nonce_canaries.push("${v}")
+                                }
+                            }
+                            if !rec.writer_nonce_hex.is_empty() {
+                                nonce_canaries.push(rec.writer_nonce_hex.clone())
+                                if bdev.runtime.parse_launch_nonce_value(rec.writer_nonce_hex) is .Some(v) {
+                                    nonce_canaries.push("${v}")
+                                }
+                            }
+                        }
+                        assert !nonce_canaries.is_empty()
+
+                        let combined = "${http_diag_raw}\n${diag_json}\n${insp_json}"
+                        assert !combined.contains("CANARY_DOTENV_SECRET_ALPHA_999")
+                        assert !combined.contains("sk_live_CANARY_KEY_777")
+                        assert !combined.contains("CANARY_DOTENV_LOCAL_BETA_888")
+                        assert !combined.contains("CANARY_REDIRECT_SECRET_555")
+                        assert !combined.contains("localhost:9999")
+                        assert !combined.contains("localhost:7777")
+                        assert !combined.contains(tok)
+                        assert !combined.contains("launch_nonce")
+                        assert !combined.contains("writer_nonce")
+                        for nc in nonce_canaries {
+                            assert !combined.contains(nc)
+                        }
+                        Result.Ok(true)
+                    } catch {
+                        tf => Result.Err(tf),
+                    }
+                },
+            }
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        if diag_res is Result.Err(tf) {
+            std.test.fail_msg(tf.msg)
+        }
+        assert diag_res is Result.Ok(true)
+    }
+}
+
+test "PR10 Gate C.4: startup early-exit and readiness-timeout transition to failed with zero nonce leakage and CURSOR_EXPIRED log pagination" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let host_env = bdev.runtime.snapshot_host_environ()
+        let tmp = std.r#test.TempDir.with_prefix("bdev-pr10-fail-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo_exit = std.path.join(root, "repo-exit")
+        let repo_timeout = std.path.join(root, "repo-timeout")
+        init_test_git_repo(repo_exit, "feat/early-exit")?
+        init_test_git_repo(repo_timeout, "feat/timeout")?
+        let writer_exe = prepare_segmenting_test_log_writer(root)?
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        let fail_res: Result<bool, TestFail> = Result.Err(TestFail { msg: "daemon did not start" })
+
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    inherited_env: host_env.clone(),
+                    log_writer: writer_exe.clone(),
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let port = ctrl.http_port()
+                    fail_res = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: "discover: ${e.message()}" } }
+
+                        // 1. Early non-zero exit that prints its own BDEV_LAUNCH_NONCE!
+                        let exit_snap = try {
+                            client.run_service(RunServiceRequest {
+                                cwd: repo_exit.clone(),
+                                service: .Some("default"),
+                                adapter: .Some("raw"),
+                                command: [
+                                    "python3",
+                                    "-u",
+                                    "-c",
+                                    "import os, sys; print('EARLY_BOOM_LINE', flush=True); print('NONCE=' + os.environ.get('BDEV_LAUNCH_NONCE', ''), flush=True); sys.exit(7)",
+                                ],
+                                ready_path: .Some("/"),
+                                ready_timeout_ms: .Some(5_000u64),
+                            })?
+                        } catch { e => fail TestFail { msg: "run early-exit: ${e.message()}" } }
+                        assert !exit_snap.ready
+                        assert exit_snap.state == bdev.contract.LifecycleState.Failed
+                        assert exit_snap.failure is .Some(bdev.contract.FailureDetail {
+                            code: "PROCESS_EXITED_BEFORE_READY",
+                            exit_code: .Some(7i32),
+                            ..
+                        })
+
+                        // Proxy MUST return 503 SERVICE_FAILED with allowlisted summary and ZERO nonce leakage!
+                        let resp_failed = try { send_tcp_http_raw(port, "GET / HTTP/1.1\r\nHost: ${exit_snap.host}:${port}\r\nConnection: close\r\n\r\n")? } catch { e => fail TestFail { msg: "proxy failed: ${e}" } }
+                        assert resp_failed.starts_with("HTTP/1.1 503 Service Unavailable\r\n")
+                        assert resp_failed.contains("SERVICE_FAILED")
+                        assert !resp_failed.contains("BDEV_LAUNCH_NONCE")
+
+                        // Service logs MUST return redacted EARLY_BOOM_LINE and monotonic next_cursor!
+                        let logs_1 = try {
+                            client.service_logs(ServiceLogsRequest {
+                                target: exit_snap.preview_id.clone(),
+                                cursor: .Some("0"),
+                                limit: .Some(50u64),
+                            })?
+                        } catch { e => fail TestFail { msg: "logs: ${e.message()}" } }
+                        let joined_logs = std.text.join(logs_1.lines, "\n")
+                        assert joined_logs.contains("EARLY_BOOM_LINE")
+                        assert joined_logs.contains("[REDACTED]")
+                        assert logs_1.next_cursor != "0"
+
+                        // Simulate rotated log retention (earliest_cursor = 10) and confirm CURSOR_EXPIRED!
+                        let log_meta_path = std.path.join(
+                            std.path.join(std.path.join(std.path.join(state_dir, "logs"), exit_snap.service_id), "inc-1"),
+                            "log.meta",
+                        )
+                        let meta_exists = try { std.sys.Fs.exists(log_meta_path)? } catch { e => fail TestFail { msg: "exists meta: ${e}" } }
+                        if meta_exists {
+                            let raw_meta = read_text_tf(log_meta_path)?
+                            let bumped = raw_meta.replace("\"earliest_cursor\": 0", "\"earliest_cursor\": 10")
+                            try { std.sys.write_text(log_meta_path, bumped)? } catch { e => fail TestFail { msg: "write meta: ${e}" } }
+                            let exp_res: Result<ServiceLogsResponse, Error> = try {
+                                Result.Ok(client.service_logs(ServiceLogsRequest {
+                                    target: exit_snap.preview_id.clone(),
+                                    cursor: .Some("0"),
+                                    limit: .Some(10u64),
+                                })?)
+                            } catch {
+                                err => Result.Err(err),
+                            }
+                            assert exp_res is Result.Err(Error.HttpRejected { status: 410u16, code: "CURSOR_EXPIRED", .. })
+                        }
+
+                        // 2. Readiness timeout -> state Failed, READINESS_TIMEOUT, child cleanly reaped!
+                        let timeout_snap = try {
+                            client.run_service(RunServiceRequest {
+                                cwd: repo_timeout.clone(),
+                                service: .Some("default"),
+                                adapter: .Some("raw"),
+                                command: ["python3", "-u", "-c", "import time; time.sleep(30)"],
+                                ready_path: .Some("/"),
+                                ready_timeout_ms: .Some(350u64),
+                            })?
+                        } catch { e => fail TestFail { msg: "run timeout: ${e.message()}" } }
+                        assert !timeout_snap.ready
+                        assert timeout_snap.state == bdev.contract.LifecycleState.Failed
+                        assert timeout_snap.failure is .Some(bdev.contract.FailureDetail {
+                            code: "READINESS_TIMEOUT",
+                            ..
+                        })
+                        Result.Ok(true)
+                    } catch {
+                        tf => Result.Err(tf),
+                    }
+                },
+            }
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        if fail_res is Result.Err(tf) {
+            std.test.fail_msg(tf.msg)
+        }
+        assert fail_res is Result.Ok(true)
+    }
+}
+
+test "PR10 Gate D: explicit opt-in TLS init/renew/rotate, isolated trust-store dummy CA preservation, and strict TLS 1.3 HTTPS daemon proxy" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let host_env = bdev.runtime.snapshot_host_environ()
+        let tmp = std.r#test.TempDir.with_prefix("bdev-pr10-tls-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let trust_dir = std.path.join(root, "trust-store")
+        let repo = std.path.join(root, "tls-app")
+        init_test_git_repo(repo, "feat/tls")?
+        let writer_exe = prepare_segmenting_test_log_writer(root)?
+        let srv_py = make_echo_upstream_script(root, "tls_srv.py", false)?
+
+        // 1. Server.bind with enable_tls=true before tls_init MUST fail closed (TLS_NOT_INITIALIZED)!
+        let bind_before_res: Result<(), Error> = try {
+            let (s, c) = Server.bind(ServerConfig {
+                state_dir: state_dir.clone(),
+                enable_tls: true,
+                install_signals: false,
+            })?
+            c.stop()
+            c.release()
+            s.run(.None)
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        let bind_before_init_failed = bind_before_res is Result.Err(Error.BadRequest { code: "TLS_NOT_INITIALIZED", .. })
+        assert bind_before_init_failed
+        assert !(std.sys.Fs.exists(std.path.join(state_dir, TLS_DIR_NAME))?)
+
+        // 2. Explicit `tls_init`, idempotent re-run, and `--renew` keeping CA fingerprint unchanged!
+        let st_init = tls_init(state_dir, TlsInitOptions {})?
+        assert st_init.initialized && st_init.key_modes_safe && !st_init.trusted && st_init.action == "initialized"
+        let orig_ca_fp = st_init.ca_fingerprint_sha256 ?? ""
+        let orig_leaf_fp = st_init.leaf_fingerprint_sha256 ?? ""
+        assert orig_ca_fp.len() == 64u64 && orig_leaf_fp.len() == 64u64
+        assert_file_mode(std.path.join(state_dir, TLS_DIR_NAME), 448u16)
+        assert_file_mode(std.path.join(std.path.join(state_dir, TLS_DIR_NAME), TLS_CA_KEY_FILE), 384u16)
+        assert_file_mode(std.path.join(std.path.join(state_dir, TLS_DIR_NAME), TLS_LEAF_KEY_FILE), 384u16)
+        assert_file_mode(std.path.join(std.path.join(state_dir, TLS_DIR_NAME), TLS_STATE_FILE_NAME), 384u16)
+
+        let st_idem = tls_init(state_dir, TlsInitOptions {})?
+        assert st_idem.action == "unchanged"
+        assert st_idem.ca_fingerprint_sha256 == .Some(orig_ca_fp.clone())
+        assert st_idem.leaf_fingerprint_sha256 == .Some(orig_leaf_fp.clone())
+
+        let st_renew = tls_init(state_dir, TlsInitOptions { renew: true })?
+        assert st_renew.action == "renewed_leaf"
+        assert st_renew.ca_fingerprint_sha256 == .Some(orig_ca_fp.clone())
+        assert st_renew.leaf_fingerprint_sha256 != .Some(orig_leaf_fp.clone())
+
+        // 3. Pre-seed unrelated dummy CA in isolated trust store, trust twice (idempotent), verify strict TLS 1.3!
+        std.sys.Fs.make_dir_all(trust_dir)?
+        let dummy_bundle = bdev.transport.mint_default_tls_bundle()?
+        let dummy_pem_text = std.bytes.to_str(dummy_bundle.ca_pem.view_of())?
+        let dummy_path = std.path.join(trust_dir, "dummy-unrelated-ca.pem")
+        std.sys.write_text(dummy_path, dummy_pem_text)?
+        dummy_bundle.wipe_key()
+
+        let tr1 = tls_trust(state_dir, .Some(trust_dir.clone()))?
+        assert tr1.trusted && tr1.trust_backend == .Some("isolated-dir") && tr1.action == "trusted"
+        let tr2 = tls_trust(state_dir, .Some(trust_dir.clone()))?
+        assert tr2.trusted && tr2.action == "already_trusted"
+        let bundle_path = tr1.trust_bundle_path ?? ""
+        assert !bundle_path.is_empty()
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        let tls_res: Result<bool, TestFail> = Result.Err(TestFail { msg: "daemon did not start" })
+
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    enable_tls: true,
+                    install_signals: false,
+                    inherited_env: host_env.clone(),
+                    log_writer: writer_exe.clone(),
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let https_port = ctrl.https_port() ?? 0u16
+                    assert https_port > 0u16
+
+                    tls_res = try {
+                        let raw_disc = read_text_tf(std.path.join(state_dir, DISCOVERY_FILE_NAME))?
+                        let disc = try { std.json.decode<bdev.contract.DiscoveryDocument>(raw_disc)? } catch { e => fail TestFail { msg: "decode disc: ${e}" } }
+                        assert disc.ui_url == "https://bdev.localhost:${https_port}"
+                        assert vec_str_contains(disc.capabilities, "proxy")
+                        assert vec_str_contains(disc.capabilities, "tls")
+
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: "discover: ${e.message()}" } }
+                        let snap = try {
+                            client.run_service(RunServiceRequest {
+                                cwd: repo.clone(),
+                                service: .Some("default"),
+                                adapter: .Some("custom"),
+                                command: ["python3", "-u", srv_py.clone()],
+                                ready_path: .Some("/"),
+                                ready_timeout_ms: .Some(8_000u64),
+                            })?
+                        } catch { e => fail TestFail { msg: "run_service: ${e.message()}" } }
+                        assert snap.ready
+                        assert snap.https_url == .Some("https://${snap.host}:${https_port}")
+
+                        // External strict TLS 1.3 verification via Node tls.connect (rejectUnauthorized: true, minVersion: TLSv1.3)!
+                        let node_tls_js = "const fs=require('fs'),tls=require('tls');const [host,port,cafile]=process.argv.slice(1);const s=tls.connect({host:'127.0.0.1',port:Number(port),servername:host,ca:fs.readFileSync(cafile),minVersion:'TLSv1.3',rejectUnauthorized:true},()=>{if(s.getProtocol()!=='TLSv1.3'){process.stderr.write('bad proto '+s.getProtocol());process.exit(2);}s.write('GET /tls-ok HTTP/1.1\\r\\nHost: '+host+':'+port+'\\r\\nConnection: close\\r\\n\\r\\n');});let chunks=[];s.on('data',c=>chunks.push(c));s.on('end',()=>{const out=Buffer.concat(chunks).toString('utf8');if(!out.startsWith('HTTP/1.1 200 OK\\r\\n')||!out.includes('\"/tls-ok\"')){process.stderr.write(out);process.exit(3);}process.stdout.write('TLS13_STRICT_OK');});s.on('error',e=>{process.stderr.write(String(e));process.exit(1);});"
+                        let ok_out = run_cmd_tf([
+                            "node",
+                            "-e",
+                            node_tls_js.clone(),
+                            snap.host.clone(),
+                            "${https_port}",
+                            bundle_path.clone(),
+                        ])?
+                        assert ok_out == "TLS13_STRICT_OK"
+
+                        // Untrust twice (idempotent!): MUST delete ONLY our managed CA, keep dummy CA untouched,
+                        // and cause the SAME strict TLS 1.3 client to FAIL verification!
+                        let ut1 = try { tls_untrust(state_dir, .Some(trust_dir.clone()))? } catch { e => fail TestFail { msg: "untrust1: ${e.message()}" } }
+                        assert !ut1.trusted && ut1.action == "untrusted"
+                        let ut2 = try { tls_untrust(state_dir, .Some(trust_dir.clone()))? } catch { e => fail TestFail { msg: "untrust2: ${e.message()}" } }
+                        assert !ut2.trusted && ut2.action == "already_untrusted"
+                        let dummy_after = read_text_tf(dummy_path)?
+                        assert dummy_after == dummy_pem_text
+
+                        let fail_after_untrust: bool = try {
+                            let _ = test_run_cmd([
+                                "node",
+                                "-e",
+                                node_tls_js,
+                                snap.host.clone(),
+                                "${https_port}",
+                                bundle_path.clone(),
+                            ])?
+                            false
+                        } catch {
+                            std.sys.Nonzero { .. } => true,
+                            std.sys.IoError { .. } => false,
+                        }
+                        assert fail_after_untrust
+                        Result.Ok(true)
+                    } catch {
+                        tf => Result.Err(tf),
+                    }
+                },
+            }
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        if tls_res is Result.Err(tf) {
+            std.test.fail_msg(tf.msg)
+        }
+        assert tls_res is Result.Ok(true)
+
+        // 4. `--rotate-ca` mints a brand-new CA fingerprint!
+        let st_rot = tls_init(state_dir, TlsInitOptions { rotate_ca: true })?
+        assert st_rot.action == "rotated_ca"
+        assert st_rot.ca_fingerprint_sha256 != .Some(orig_ca_fp)
     }
 }
