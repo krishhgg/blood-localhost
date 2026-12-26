@@ -371,6 +371,32 @@ priv fn transition_to_orphaned(
     })
 }
 
+priv fn revoke_or_orphan_on_inspection(
+    mut state: State,
+    idx: u64,
+    eff_id: EffectId,
+    reason: OrphanReason,
+    mut effects: Vec<Effect>,
+) fails { StepError } {
+    let service_id = state.services[idx].service_id
+    let incarnation = state.services[idx].current_incarnation
+    if state.services[idx].state is InternalState.Removed {
+        state.services[idx].pending_op = .None
+        state.services[idx].signal_authorized = false
+        emit_quarantine_port_if_held(mut state, idx, reason, mut effects)
+        effects.push(Effect.RecordOrphaned {
+            service_id,
+            incarnation,
+            reason,
+        })
+    } else if state.services[idx].state is InternalState.Orphaned {
+        state.services[idx].signal_authorized = false
+        emit_stale(mut effects, service_id, incarnation, eff_id, StaleReason.UnexpectedState)
+    } else {
+        transition_to_orphaned(mut state, idx, reason, mut effects)?
+    }
+}
+
 priv fn enter_stopping_from_live(
     mut state: State,
     idx: u64,
@@ -794,15 +820,18 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
             }
             let svc = next.services[idx].clone()
             let seq_eff = EffectId { value: sample_seq }
+            let eligible_state = (svc.state is InternalState.Starting)
+                || (svc.state is InternalState.Ready)
+                || (svc.state is InternalState.Draining)
+                || (svc.state is InternalState.Stopping)
             if svc.state is InternalState.Removed {
                 emit_stale(mut effects, service_id, incarnation, seq_eff, StaleReason.ServiceRemoved)
-            } else if svc.state is InternalState.Stopped
-                || svc.state is InternalState.Sleeping
-                || svc.state is InternalState.Failed
-            {
+            } else if !eligible_state {
                 emit_stale(mut effects, service_id, incarnation, seq_eff, StaleReason.UnexpectedState)
             } else if svc.current_incarnation != incarnation {
                 emit_stale(mut effects, service_id, incarnation, seq_eff, StaleReason.IncarnationMismatch)
+            } else if svc.process is .None {
+                emit_stale(mut effects, service_id, incarnation, seq_eff, StaleReason.ProcessNotSpawned)
             } else if sample_seq == 0u64
                 || (svc.metrics_incarnation == .Some(incarnation) && sample_seq <= svc.last_metrics_seq)
             {
@@ -1119,6 +1148,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                 let probe_eff = alloc_effect_id(mut next)?
                 next.services[idx].process = .Some(process)
                 next.services[idx].signal_authorized = process.control_capable
+                reset_process_metrics(mut next, idx)
                 next.services[idx].pending_op = .Some(PendingOp {
                     kind: PendingOpKind.ProbeReadiness,
                     effect_id: probe_eff,
@@ -1218,6 +1248,9 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                         if !ProcessEvidence.matches_identity(expected_proc, observed_proc) {
                             transition_to_orphaned(mut next, idx, OrphanReason.ProcessIdentityMismatch, mut effects)?
                         } else if !svc.signal_authorized || !expected_proc.control_capable || !observed_proc.control_capable {
+                            if !observed_proc.control_capable {
+                                next.services[idx].process = .Some(observed_proc)
+                            }
                             transition_to_orphaned(mut next, idx, OrphanReason.ProcessControlUnavailable, mut effects)?
                         } else if listener is ListenerOwnership.ForeignOwner { .. } {
                             // Port bound by a foreign process: never publish route; clean up our
@@ -1801,6 +1834,19 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                                     incarnation: done.incarnation,
                                     reason: OrphanReason.ProcessIdentityMismatch,
                                 })
+                            } else if !obs.control_capable {
+                                let done = remove_superseded_at(mut next, idx, sup_idx)
+                                effects.push(Effect.QuarantinePort {
+                                    service_id,
+                                    incarnation: done.incarnation,
+                                    port: done.port,
+                                    reason: OrphanReason.ProcessControlUnavailable,
+                                })
+                                effects.push(Effect.RecordOrphaned {
+                                    service_id,
+                                    incarnation: done.incarnation,
+                                    reason: OrphanReason.ProcessControlUnavailable,
+                                })
                             }
                         }
                     },
@@ -1837,67 +1883,45 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                         finalize_confirmed_exit(mut next, idx, mut effects)?
                     },
                     InspectionOutcome.IdentityMismatch { .. } => {
-                        if svc.state is InternalState.Removed {
-                            next.services[idx].pending_op = .None
-                            next.services[idx].signal_authorized = false
-                            emit_quarantine_port_if_held(
-                                mut next,
-                                idx,
-                                OrphanReason.ProcessIdentityMismatch,
-                                mut effects,
-                            )
-                            effects.push(Effect.RecordOrphaned {
-                                service_id,
-                                incarnation,
-                                reason: OrphanReason.ProcessIdentityMismatch,
-                            })
-                        } else {
-                            transition_to_orphaned(
-                                mut next,
-                                idx,
-                                OrphanReason.ProcessIdentityMismatch,
-                                mut effects,
-                            )?
-                        }
+                        revoke_or_orphan_on_inspection(
+                            mut next,
+                            idx,
+                            eff_id,
+                            OrphanReason.ProcessIdentityMismatch,
+                            mut effects,
+                        )?
                     },
                     InspectionOutcome.Unavailable => {
-                        // Never mark `Sleeping` and never signal when process inspection is
-                        // unavailable.
-                        if svc.state is InternalState.Stopping {
-                            transition_to_orphaned(
-                                mut next,
-                                idx,
-                                OrphanReason.InspectionUnavailableDuringStop,
-                                mut effects,
-                            )?
+                        // Fresh unavailable inspection revokes signal authorization, unpublishes
+                        // any route, quarantines the port, and orphans live processes without
+                        // ever marking `Sleeping` or emitting `SendSignal`.
+                        let reason = if svc.state is InternalState.Stopping {
+                            OrphanReason.InspectionUnavailableDuringStop
+                        } else {
+                            OrphanReason.InspectionUnavailable
                         }
+                        revoke_or_orphan_on_inspection(mut next, idx, eff_id, reason, mut effects)?
                     },
                     InspectionOutcome.Observed { process: observed_proc } => {
                         match svc.process {
                             .Some(expected_proc) => {
                                 if !ProcessEvidence.matches_identity(expected_proc, observed_proc) {
-                                    if svc.state is InternalState.Removed {
-                                        next.services[idx].pending_op = .None
-                                        next.services[idx].signal_authorized = false
-                                        emit_quarantine_port_if_held(
-                                            mut next,
-                                            idx,
-                                            OrphanReason.ProcessIdentityMismatch,
-                                            mut effects,
-                                        )
-                                        effects.push(Effect.RecordOrphaned {
-                                            service_id,
-                                            incarnation,
-                                            reason: OrphanReason.ProcessIdentityMismatch,
-                                        })
-                                    } else {
-                                        transition_to_orphaned(
-                                            mut next,
-                                            idx,
-                                            OrphanReason.ProcessIdentityMismatch,
-                                            mut effects,
-                                        )?
-                                    }
+                                    revoke_or_orphan_on_inspection(
+                                        mut next,
+                                        idx,
+                                        eff_id,
+                                        OrphanReason.ProcessIdentityMismatch,
+                                        mut effects,
+                                    )?
+                                } else if !observed_proc.control_capable {
+                                    next.services[idx].process = .Some(observed_proc)
+                                    revoke_or_orphan_on_inspection(
+                                        mut next,
+                                        idx,
+                                        eff_id,
+                                        OrphanReason.ProcessControlUnavailable,
+                                        mut effects,
+                                    )?
                                 }
                             },
                             .None => {

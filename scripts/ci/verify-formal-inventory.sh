@@ -190,7 +190,11 @@ required_tests = [
     "bdev.kernel.formal_mutant_18: mutant_stale_worker_zero_survives_replacement",
     "bdev.kernel.formal_mutant_19: mutant_wrong_kind_completion_accepted",
     "bdev.kernel.formal_mutant_20: mutant_reprobe_invalidates_startup_deadline",
-    "bdev.kernel.formal_mutants_all_20: verify.assert_all_break catches all 20 pinned mutants",
+    "bdev.kernel.formal_mutant_21: mutant_prespawn_worker_metric_accepted",
+    "bdev.kernel.formal_mutant_22: mutant_reprobe_emits_stale_effect_token",
+    "bdev.kernel.formal_mutant_23: mutant_wrong_signal_expected_process",
+    "bdev.kernel.formal_mutant_24: mutant_extra_intervening_effect_on_orphan",
+    "bdev.kernel.formal_mutants_all_24: verify.assert_all_break catches all 24 pinned mutants",
 ]
 
 for key in ("executed", "passed", "cached", "failed", "skipped", "refused", "omitted"):
