@@ -1699,3 +1699,287 @@ test "go-nogo 7c: upstream mid-body truncation aborts downstream connection clea
         assert truncated_detected
     }
 }
+
+test "regression: small leg_buffer_bytes reschedules buffered response past micro-step limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (up_listener, up_port) = bind_test_upstream()?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let obs_store = new_event_store()
+        defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+        let client_done = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move client_done)
+
+        // 1024-byte leg buffer forces >48 micro-steps for a 48 KiB response burst.
+        let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false, leg_buffer_bytes: 1024u64 }
+        let target = RouteTarget {
+            addr: std.sys.SocketAddr.localhost(up_port),
+            linkage: TraceLinkage { preview_id: "small-buf-app", generation: 1u64 },
+        }
+        let body_len: u64 = 49152u64
+        let received_len: u64 = 0u64
+
+        scope {
+            let proxy_task = fork {
+                run_plain_proxy_worker(cfg, target, ctrl_ch, obs_store)?
+            }
+            let up_task = fork {
+                let conn = std.sys.Net.accept(up_listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                let _ = read_head_from_fd(conn, mut rx)?
+                let resp = std.bytes.Bytes.with_capacity(body_len + 128u64)
+                resp.push_str("HTTP/1.1 200 OK\r\nContent-Length: $body_len\r\n\r\n")
+                for i in 0u64..body_len {
+                    resp.push_byte(((i % 26u64) + 97u64).to_u8())
+                }
+                send_all(conn, resp.view_of())?
+                // Hold the upstream socket open until the client finishes reading all 48 KiB!
+                let woke = client_done.wait_timeout(5000000000u64)
+                assert woke
+            }
+
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            let ok = match move ctrl_opt {
+                .None => {
+                    client_done.notify_all()
+                    false
+                },
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let proxy_port = control.port()
+                    let res: bool = try {
+                        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+                        defer std.sys.Net.close_quiet(move cli)
+                        send_all(cli, "GET /burst HTTP/1.1\r\nHost: web.bdev.localhost\r\n\r\n")?
+                        let rx = std.bytes.Bytes.new()
+                        let head_end = read_head_from_fd(cli, mut rx)?
+                        read_exact_from_fd(cli, mut rx, head_end + body_len)?
+                        received_len = rx.len() - head_end
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    client_done.notify_all()
+                    res
+                },
+            }
+            let up_res = std.tasks.Task.join(move up_task)
+            let proxy_res = std.tasks.Task.join(move proxy_task)
+            assert ok
+            assert up_res.is_ok()
+            assert proxy_res.is_ok()
+        }
+        assert received_len == body_len
+    }
+}
+
+test "regression: early 413 rejection during active upload completes response cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (up_listener, up_port) = bind_test_upstream()?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let obs_store = new_event_store()
+        defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+
+        let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false }
+        let target = RouteTarget {
+            addr: std.sys.SocketAddr.localhost(up_port),
+            linkage: TraceLinkage { preview_id: "reject-413-app", generation: 1u64 },
+        }
+        let raw_resp = std.bytes.Bytes.new()
+
+        scope {
+            let proxy_task = fork {
+                run_plain_proxy_worker(cfg, target, ctrl_ch, obs_store)?
+            }
+            let up_task = fork {
+                let conn = std.sys.Net.accept(up_listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                let _ = read_head_from_fd(conn, mut rx)?
+                // Reject immediately without reading the 2 MiB body and close socket!
+                let body = r#"{"error":"too-large-ok"}"#
+                let head = "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+                send_all(conn, head)?
+                send_all(conn, body)?
+            }
+
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            let ok = match move ctrl_opt {
+                .None => false,
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let proxy_port = control.port()
+                    try {
+                        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+                        defer std.sys.Net.close_quiet(move cli)
+                        send_all(cli, "POST /upload-big HTTP/1.1\r\nHost: web.bdev.localhost\r\nContent-Length: 2097152\r\n\r\n")?
+                        let chunk = std.bytes.Bytes.with_capacity(32768u64)
+                        for _ in 0u64..32768u64 { chunk.push_byte('x') }
+                        // Send one partial chunk (may ignore EPIPE if 413 already closed downstream).
+                        std.sys.Net.send(cli, chunk.view_of()) ?? ()
+                        raw_resp = read_until_eof(cli)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                },
+            }
+            let up_res = std.tasks.Task.join(move up_task)
+            let proxy_res = std.tasks.Task.join(move proxy_task)
+            assert ok
+            assert up_res.is_ok()
+            assert proxy_res.is_ok()
+        }
+
+        let rep = http.parse_reply(raw_resp.view_of(), false)?
+        assert rep.status == 413u16
+        assert (http.body_text(rep) ?? "") == r#"{"error":"too-large-ok"}"#
+    }
+}
+
+test "regression: tunnel drains final client bytes after upstream half-close before closing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (up_listener, up_port) = bind_test_upstream()?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let obs_store = new_event_store()
+        defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+
+        let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false }
+        let target = RouteTarget {
+            addr: std.sys.SocketAddr.localhost(up_port),
+            linkage: TraceLinkage { preview_id: "ws-halfclose-app", generation: 1u64 },
+        }
+        let ws_key = "dGhlIHNhbXBsZSBub25jZQ=="
+        let expected_accept = http.websocket_accept_key(ws_key)
+
+        scope {
+            let proxy_task = fork {
+                run_plain_proxy_worker(cfg, target, ctrl_ch, obs_store)?
+            }
+            let up_task = fork {
+                let conn = std.sys.Net.accept(up_listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                let _ = read_head_from_fd(conn, mut rx)?
+                let out = std.bytes.Bytes.new()
+                out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $expected_accept\r\n\r\n")
+                out.push_str("UPSTREAM-HALF-CLOSE")
+                send_all(conn, out.view_of())?
+                // Upstream half-closes its write side first, then waits for client's final bytes + EOF.
+                std.sys.Net.shutdown_write(conn)?
+                let final_rx = read_until_eof(conn)?
+                assert (final_rx.to_str() ?? "") == "FINAL-CLIENT-CLOSE-FRAME"
+            }
+
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            let ok = match move ctrl_opt {
+                .None => false,
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let proxy_port = control.port()
+                    try {
+                        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+                        defer std.sys.Net.close_quiet(move cli)
+                        let req = "GET /ws HTTP/1.1\r\nHost: web.bdev.localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $ws_key\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                        send_all(cli, req)?
+                        let got = read_until_eof(cli)?
+                        let got_str = got.to_str() ?? ""
+                        assert got_str.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+                        assert got_str.ends_with("UPSTREAM-HALF-CLOSE")
+                        // Send final client bytes and immediately half-close client write side!
+                        send_all(cli, "FINAL-CLIENT-CLOSE-FRAME")?
+                        std.sys.Net.shutdown_write(cli)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                },
+            }
+            let up_res = std.tasks.Task.join(move up_task)
+            let proxy_res = std.tasks.Task.join(move proxy_task)
+            assert ok
+            assert up_res.is_ok()
+            assert proxy_res.is_ok()
+        }
+    }
+}
+
+test "regression: multiple 103 Early Hints respect downstream leg buffer backpressure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (up_listener, up_port) = bind_test_upstream()?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let obs_store = new_event_store()
+        defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+
+        let leg_cap: u64 = 2048u64
+        let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false, leg_buffer_bytes: leg_cap }
+        let target = RouteTarget {
+            addr: std.sys.SocketAddr.localhost(up_port),
+            linkage: TraceLinkage { preview_id: "hints-103-app", generation: 1u64 },
+        }
+        let raw_resp = std.bytes.Bytes.new()
+
+        scope {
+            let proxy_task = fork {
+                run_plain_proxy_worker(cfg, target, ctrl_ch, obs_store)?
+            }
+            let up_task = fork {
+                let conn = std.sys.Net.accept(up_listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                let _ = read_head_from_fd(conn, mut rx)?
+                let pad = std.bytes.Bytes.with_capacity(420u64)
+                for _ in 0u64..420u64 { pad.push_byte('h') }
+                let pad_str = pad.to_str() ?? ""
+                let out = std.bytes.Bytes.new()
+                // 10 x ~490B = ~4.9 KiB of 103 Early Hints (> 2048B leg cap) in one burst.
+                for i in 0u64..10u64 {
+                    out.push_str("HTTP/1.1 103 Early Hints\r\nLink: </asset-$i.css>; rel=preload\r\nX-Pad: $pad_str\r\n\r\n")
+                }
+                out.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                send_all(conn, out.view_of())?
+            }
+
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            let ok = match move ctrl_opt {
+                .None => false,
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let proxy_port = control.port()
+                    try {
+                        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+                        defer std.sys.Net.close_quiet(move cli)
+                        send_all(cli, "GET /hints HTTP/1.1\r\nHost: web.bdev.localhost\r\nConnection: close\r\n\r\n")?
+                        raw_resp = read_until_eof(cli)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                },
+            }
+            let up_res = std.tasks.Task.join(move up_task)
+            let proxy_res = std.tasks.Task.join(move proxy_task)
+            assert ok
+            assert up_res.is_ok()
+            assert proxy_res.is_ok()
+        }
+
+        let resp_str = raw_resp.to_str() ?? ""
+        assert resp_str.contains("HTTP/1.1 103 Early Hints\r\nLink: </asset-0.css>; rel=preload")
+        assert resp_str.contains("HTTP/1.1 103 Early Hints\r\nLink: </asset-9.css>; rel=preload")
+        assert resp_str.contains("HTTP/1.1 200 OK\r\n")
+        assert resp_str.ends_with("\r\n\r\nok")
+        let peak_u2c = std.sync.Shared.with_mutex<RecordedEvents, u64>(obs_store, |mut st: RecordedEvents| -> u64 {
+            st.peak_u2c
+        })
+        assert peak_u2c <= leg_cap
+    }
+}
