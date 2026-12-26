@@ -63,6 +63,7 @@ pub fn LogWriterExecutable.for_current_binary() -> LogWriterExecutable needs { s
 pub struct SupervisorConfig {
     pub log_writer: LogWriterExecutable,
     pub log_config: LogConfig = LogConfig {},
+    pub writer_ready_timeout_ms: u64 = 3_000u64,
     pub graceful_shutdown_ms: u64 = 3_000u64,
     pub kill_reap_timeout_ms: u64 = 2_000u64,
     pub poll_interval_ms: u64 = 15u64,
@@ -146,6 +147,10 @@ pub enum LogWriterHealth {
         dropped_bytes: u64,
         last_error: Option<str>,
     },
+    MetadataUnavailable {
+        process: Option<bdev.kernel.ProcessEvidence>,
+        detail: str,
+    },
     Unavailable {
         detail: str,
     },
@@ -173,11 +178,48 @@ pub enum ShutdownOutcome {
     },
 }
 
+/// Thread-safe cooperative cancellation token enforced across startup polling and HTTP
+/// readiness probe stages (connect, send, and receive).
+pub linear struct LaunchCancelToken {
+    priv flag: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+pub fn LaunchCancelToken.new() -> LaunchCancelToken {
+    LaunchCancelToken {
+        flag: std.sync.Shared.new_atomic<bool>(false),
+    }
+}
+
+pub fn LaunchCancelToken.share(tok: LaunchCancelToken) -> LaunchCancelToken {
+    LaunchCancelToken {
+        flag: tok.flag.share(),
+    }
+}
+
+pub fn LaunchCancelToken.cancel(tok: LaunchCancelToken) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(tok.flag, |f: std.sync.Atomic<bool>| {
+        f.store(true, std.sync.Ordering.Release)
+    })
+}
+
+pub fn LaunchCancelToken.is_cancelled(tok: LaunchCancelToken) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(tok.flag, |f: std.sync.Atomic<bool>| {
+        f.load(std.sync.Ordering.Acquire)
+    })
+}
+
+pub fn LaunchCancelToken.release(move tok: LaunchCancelToken) {
+    let LaunchCancelToken { flag } = move tok
+    std.sync.Shared.release_atomic<bool>(move flag)
+}
+
 /// Result of one direct loopback HTTP readiness probe.
 @derive(Eq, Show)
 pub enum ReadinessProbeOutcome {
     Passed { status: u16 },
     NotReady { status: Option<u16>, detail: str },
+    TimedOut { stage: str },
+    Cancelled,
 }
 
 /// Structured startup failure diagnostic capturing exact launch command, exit/signal, and
@@ -210,6 +252,17 @@ pub fn StartupFailure.to_contract_failure(failure: StartupFailure) -> bdev.contr
     }
 }
 
+/// Explicit cleanup ownership record retained whenever a launch is superseded while live or
+/// fails to reach confirmed exit (`Orphaned`), preserving its handle and quarantined port until
+/// verified full-tree exit.
+@derive(Eq)
+pub struct CleanupRecord {
+    pub handle: SupervisedLaunch,
+    pub quarantined_port: Option<u16>,
+    pub reason: str,
+    pub last_outcome: ShutdownOutcome,
+}
+
 /// Result of launching a service and waiting for verified process, Option A listener ownership,
 /// and passing HTTP readiness probe.
 @derive(Eq)
@@ -222,6 +275,7 @@ pub enum LaunchReadyOutcome {
     },
     Failed {
         failure: StartupFailure,
+        unresolved_cleanup: Option<CleanupRecord>,
     },
 }
 
@@ -247,6 +301,7 @@ pub struct SupervisedLaunch {
     pub log_writer_reaped: bool,
     pub log_writer_exit_code: Option<i32>,
     pub log_writer_signal: Option<i32>,
+    pub confirmed_exited: bool,
     pub ready_published: bool,
     pub last_rss_bytes: Option<u64>,
     pub last_cpu_ns: Option<u64>,
@@ -316,9 +371,11 @@ pub enum AdoptOutcome {
 // Core own-group + detached log-writer spawning
 // ---------------------------------------------------------------------------
 
-/// Spawns the detached per-launch log writer (`POSIX_SPAWN_SETSID`) and the supervised
-/// application process in its own process group (`POSIX_SPAWN_SETPGROUP`, `pgroup = 0`)
-/// connected via an OS pipe so a daemon crash never breaks the child's stdout/stderr pipe.
+/// Spawns the detached per-launch log writer (`POSIX_SPAWN_SETSID`), waits for explicit
+/// initialization readiness evidence (`READY\n` over `--ready-fd 3`) BEFORE releasing the
+/// application process, and then spawns the supervised application process in its own process
+/// group (`POSIX_SPAWN_SETPGROUP`, `pgroup = 0`) connected via an OS pipe so a daemon crash
+/// never breaks the child's stdout/stderr pipe.
 pub fn spawn_supervised_launch(
     service_id: bdev.kernel.ServiceId,
     incarnation: bdev.kernel.Incarnation,
@@ -331,6 +388,7 @@ pub fn spawn_supervised_launch(
     std.sys.Process,
     std.sys.Random,
     std.sys.Clock,
+    std.sys.Poll,
     std.os.Libc,
     std.sys.ProcSys,
     OsProcSys,
@@ -365,12 +423,26 @@ pub fn spawn_supervised_launch(
     } catch {
         err => fail SupervisorError.AdapterInvalid { detail: "failed building launch env: ${err}" },
     }
-    let writer_env = build_env_with_exact_nonce(inherited, writer_nonce)
+    let writer_env = build_log_writer_env(inherited, writer_nonce, app_nonce)
 
-    // Create OS pipe with FD_CLOEXEC on both ends, guaranteed >= 3 so dup2 targets 0/1/2 never collide.
-    let (pipe_read, pipe_write) = create_cloexec_pipe_above_stdio()?
+    // Create OS pipes with FD_CLOEXEC on all ends, guaranteed >= 4 so dup2 targets 0/1/2/3 never collide.
+    let (pipe_read, pipe_write) = create_cloexec_pipe_above_fd(3i32)?
+    let ready_pipe_res: Result<(i32, i32), SupervisorError> = try {
+        Result.Ok(create_cloexec_pipe_above_fd(3i32)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let (ready_read, ready_write) = match ready_pipe_res {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            close_raw_fd_quiet(pipe_read)
+            close_raw_fd_quiet(pipe_write)
+            fail err
+        },
+    }
 
-    // 1. Spawn detached log writer (`POSIX_SPAWN_SETSID`) with stdin = pipe_read, stdout/stderr = /dev/null.
+    // 1. Spawn detached log writer (`POSIX_SPAWN_SETSID`) with stdin = pipe_read,
+    //    stdout/stderr = /dev/null, and fd 3 = ready_write (`--ready-fd 3`).
     let writer_args: Vec<str> = []
     for i in 0u64..config.log_writer.prefix_args.len() {
         writer_args.push(config.log_writer.prefix_args[i].clone())
@@ -385,39 +457,55 @@ pub fn spawn_supervised_launch(
     writer_args.push("${config.log_config.max_total_bytes}")
     writer_args.push("--chunk-bytes")
     writer_args.push("${config.log_config.read_chunk_bytes}")
+    writer_args.push("--ready-fd")
+    writer_args.push("3")
 
     let writer_spawn_res: Result<u32, SupervisorError> = try {
-        Result.Ok(spawn_posix_with_pipe(
+        Result.Ok(spawn_posix_log_writer(
             config.log_writer.program,
             writer_args,
-            "",
             writer_env,
             pipe_read,
-            true,
+            ready_write,
         )?)
     } catch {
         err => Result.Err(err),
     }
-    // Close parent's read end immediately regardless of success or failure!
+    // Close parent's pipe_read and ready_write immediately regardless of success or failure!
     close_raw_fd_quiet(pipe_read)
+    close_raw_fd_quiet(ready_write)
     let writer_pid = match writer_spawn_res {
         .Ok(pid) => pid,
         .Err(err) => {
             close_raw_fd_quiet(pipe_write)
+            close_raw_fd_quiet(ready_read)
             fail err
         },
+    }
+
+    // 1b. Require explicit writer initialization readiness (`READY\n`) BEFORE spawning the app child!
+    let ready_res = wait_for_log_writer_ready(ready_read, config.writer_ready_timeout_ms)
+    close_raw_fd_quiet(ready_read)
+    if ready_res is .Err(ready_err) {
+        close_raw_fd_quiet(pipe_write)
+        if reap_pid_bounded_status(writer_pid, 250u64) is .None {
+            let _ = std.sys.ProcSys.kill(writer_pid.to_i32(), SIGKILL_NUM)
+            reap_pid_bounded(writer_pid, 1_000u64)
+        }
+        fail SupervisorError.LogWriterSpawnFailed {
+            detail: "detached log writer failed readiness handshake before app launch: ${ready_err}",
+        }
     }
 
     // 2. Spawn supervised app child in its OWN process group (`POSIX_SPAWN_SETPGROUP`, `pgroup = 0`)
     //    with stdin = /dev/null and stdout = stderr = pipe_write!
     let app_spawn_res: Result<u32, SupervisorError> = try {
-        Result.Ok(spawn_posix_with_pipe(
+        Result.Ok(spawn_posix_app_child(
             spec.program,
             spec.args,
             spec.cwd,
             app_env,
             pipe_write,
-            false,
         )?)
     } catch {
         err => Result.Err(err),
@@ -526,6 +614,7 @@ pub fn spawn_supervised_launch(
         log_writer_reaped: writer_reaped,
         log_writer_exit_code: writer_exit_code,
         log_writer_signal: writer_signal,
+        confirmed_exited: false,
         ready_published: false,
         last_rss_bytes: .None,
         last_cpu_ns: .None,
@@ -635,7 +724,8 @@ pub fn inspect_execution_tree(
                 continue
             }
             let matched_known = matches_known_descendant(handle.known_descendants, cand)
-            let matched_nonce = if cand.pgid == handle.root_process.pgid {
+            let matched_known_pid_start = matches_known_descendant_pid_start(handle.known_descendants, cand)
+            let matched_nonce = if cand.pgid == handle.root_process.pgid || matched_known_pid_start {
                 match os_read_candidate_launch_nonce(cand.pid) {
                     NonceReadOutcome.Found { nonce } => nonce == handle.root_process.launch_nonce,
                     NonceReadOutcome.NotPresent | NonceReadOutcome.AmbiguousOrMalformed => false,
@@ -658,6 +748,8 @@ pub fn inspect_execution_tree(
     }
 
     // Build surviving_descendants (all owned members excluding root) and refresh known_descendants.
+    // Refresh `pgid`/`ppid` ONLY on renewed ownership verification (matching `BDEV_LAUNCH_NONCE`
+    // or live parent link inside the verified owned tree).
     let surviving: Vec<TrackedDescendant> = []
     for i in 0u64..owned_nodes.len() {
         let node = owned_nodes[i]
@@ -669,6 +761,8 @@ pub fn inspect_execution_tree(
                 NonceReadOutcome.Found { nonce } => nonce == handle.root_process.launch_nonce,
                 NonceReadOutcome.NotPresent | NonceReadOutcome.AmbiguousOrMalformed => false,
             }
+        let has_live_parent = node.ppid > 0u32 && tree_contains_pid(owned_nodes, node.ppid)
+        let renewed_ownership = has_nonce || has_live_parent
         let td = TrackedDescendant {
             pid: node.pid,
             ppid: node.ppid,
@@ -678,15 +772,17 @@ pub fn inspect_execution_tree(
             nonce_verified: has_nonce,
         }
         surviving.push(td)
-        remember_descendant(mut handle.known_descendants, td)
+        remember_descendant(mut handle.known_descendants, td, renewed_ownership)
     }
 
     if !root_alive && surviving.is_empty() {
+        handle.confirmed_exited = true
         TreeExitStatus.ConfirmedExited {
             root_exit_code: handle.root_exit_code,
             root_signal: handle.root_signal,
         }
     } else {
+        handle.confirmed_exited = false
         TreeExitStatus.Running {
             root_alive,
             root_exit_code: handle.root_exit_code,
@@ -866,8 +962,10 @@ pub fn terminate_execution_tree(
 ///
 /// Explicitly surfaces:
 /// - `DeadWhileChildRunning` when the log writer died while the supervised tree is still live.
-/// - `StorageDegraded` when the writer is alive but recorded `dropped_bytes > 0` or `write_error_count > 0`.
-/// - `ExitedCleanly` when the writer finished after EOF and the app tree exited.
+/// - `MetadataUnavailable` when `log.meta` is missing, corrupt, or unreadable (NEVER falsely
+///   reporting `Healthy` with synthetic zero drop/error counts!).
+/// - `StorageDegraded` when the writer is alive and recorded `dropped_bytes > 0` or `write_error_count > 0`.
+/// - `ExitedCleanly` when the writer finished after EOF and the app tree exited with readable metadata.
 pub fn check_log_writer_health(
     mut handle: SupervisedLaunch,
 ) -> LogWriterHealth needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.ProcSys, OsProcSys } {
@@ -879,22 +977,11 @@ pub fn check_log_writer_health(
         }
     }
 
-    let meta_opt: Option<LogMeta> = try {
-        .Some(inspect_log_state(handle.log_dir)?)
+    let meta_res: Result<LogMeta, LogError> = try {
+        Result.Ok(inspect_log_state(handle.log_dir)?)
     } catch {
-        LogError.Io { .. }
-        | LogError.CorruptMeta { .. }
-        | LogError.InvalidConfig { .. }
-        | LogError.CursorExpired { .. }
-        | LogError.CursorOverflow
-        | LogError.StorageWriteError { .. }
-        | LogError.SimulatedCrash { .. } => .None,
+        err => Result.Err(err),
     }
-    let dropped_bytes = match meta_opt { .Some(m) => m.dropped_bytes, .None => 0u64 }
-    let write_errors = match meta_opt { .Some(m) => m.write_error_count, .None => 0u64 }
-    let last_error: Option<str> = match meta_opt { .Some(m) => m.last_error.clone(), .None => .None }
-    let exit_reason: Option<str> = match meta_opt { .Some(m) => m.writer_exit_reason.clone(), .None => .None }
-    let next_cursor = match meta_opt { .Some(m) => m.next_cursor, .None => 0u64 }
 
     let writer_alive_obs = if handle.log_writer_reaped {
         bdev.kernel.InspectionOutcome.ConfirmedExited {
@@ -912,18 +999,26 @@ pub fn check_log_writer_health(
 
     match writer_alive_obs {
         bdev.kernel.InspectionOutcome.Observed { process } => {
-            if dropped_bytes > 0u64 || write_errors > 0u64 {
-                LogWriterHealth.StorageDegraded {
-                    process,
-                    dropped_bytes,
-                    write_error_count: write_errors,
-                    last_error,
-                }
-            } else {
-                LogWriterHealth.Healthy {
-                    process,
-                    next_cursor,
-                }
+            match meta_res {
+                .Ok(meta) => {
+                    if meta.dropped_bytes > 0u64 || meta.write_error_count > 0u64 {
+                        LogWriterHealth.StorageDegraded {
+                            process,
+                            dropped_bytes: meta.dropped_bytes,
+                            write_error_count: meta.write_error_count,
+                            last_error: meta.last_error,
+                        }
+                    } else {
+                        LogWriterHealth.Healthy {
+                            process,
+                            next_cursor: meta.next_cursor,
+                        }
+                    }
+                },
+                .Err(err) => LogWriterHealth.MetadataUnavailable {
+                    process: .Some(process),
+                    detail: "log metadata unreadable while writer is alive: ${err}",
+                },
             }
         },
         bdev.kernel.InspectionOutcome.ConfirmedExited { .. } => {
@@ -936,6 +1031,10 @@ pub fn check_log_writer_health(
             }
             let tree_status = inspect_execution_tree(mut handle)
             if tree_status is TreeExitStatus.Running { .. } {
+                let (dropped_bytes, last_error): (u64, Option<str>) = match meta_res {
+                    .Ok(m) => (m.dropped_bytes, m.last_error),
+                    .Err(err) => (0u64, .Some("log metadata unreadable after writer death: ${err}")),
+                }
                 LogWriterHealth.DeadWhileChildRunning {
                     writer_pid: handle.log_writer_process.pid,
                     exit_code: handle.log_writer_exit_code,
@@ -944,11 +1043,17 @@ pub fn check_log_writer_health(
                     last_error,
                 }
             } else {
-                LogWriterHealth.ExitedCleanly {
-                    reason: exit_reason,
-                    dropped_bytes,
-                    write_error_count: write_errors,
-                    last_error,
+                match meta_res {
+                    .Ok(m) => LogWriterHealth.ExitedCleanly {
+                        reason: m.writer_exit_reason,
+                        dropped_bytes: m.dropped_bytes,
+                        write_error_count: m.write_error_count,
+                        last_error: m.last_error,
+                    },
+                    .Err(err) => LogWriterHealth.MetadataUnavailable {
+                        process: .None,
+                        detail: "log metadata unreadable after writer exit: ${err}",
+                    },
                 }
             }
         },
@@ -956,6 +1061,10 @@ pub fn check_log_writer_health(
             // PID recycled after writer died! Check whether app tree is still running.
             let tree_status = inspect_execution_tree(mut handle)
             if tree_status is TreeExitStatus.Running { .. } {
+                let (dropped_bytes, last_error): (u64, Option<str>) = match meta_res {
+                    .Ok(m) => (m.dropped_bytes, m.last_error),
+                    .Err(err) => (0u64, .Some("log metadata unreadable after writer death: ${err}")),
+                }
                 LogWriterHealth.DeadWhileChildRunning {
                     writer_pid: handle.log_writer_process.pid,
                     exit_code: handle.log_writer_exit_code,
@@ -964,11 +1073,17 @@ pub fn check_log_writer_health(
                     last_error,
                 }
             } else {
-                LogWriterHealth.ExitedCleanly {
-                    reason: exit_reason,
-                    dropped_bytes,
-                    write_error_count: write_errors,
-                    last_error,
+                match meta_res {
+                    .Ok(m) => LogWriterHealth.ExitedCleanly {
+                        reason: m.writer_exit_reason,
+                        dropped_bytes: m.dropped_bytes,
+                        write_error_count: m.write_error_count,
+                        last_error: m.last_error,
+                    },
+                    .Err(err) => LogWriterHealth.MetadataUnavailable {
+                        process: .None,
+                        detail: "log metadata unreadable after writer exit: ${err}",
+                    },
                 }
             }
         },
@@ -1142,6 +1257,7 @@ pub fn adopt_persisted_launch(
                 log_writer_reaped: false,
                 log_writer_exit_code: .None,
                 log_writer_signal: .None,
+                confirmed_exited: false,
                 ready_published: false,
                 last_rss_bytes: .None,
                 last_cpu_ns: .None,
@@ -1181,6 +1297,7 @@ pub fn adopt_persisted_launch(
                 log_writer_reaped: false,
                 log_writer_exit_code: .None,
                 log_writer_signal: .None,
+                confirmed_exited: false,
                 ready_published: false,
                 last_rss_bytes: .None,
                 last_cpu_ns: .None,
@@ -1208,33 +1325,78 @@ pub fn adopt_persisted_launch(
 // Direct loopback HTTP readiness prober & full startup orchestration
 // ---------------------------------------------------------------------------
 
-/// Performs one direct loopback HTTP/1.1 `GET` readiness probe against `endpoint` and checks
-/// that the returned status lies within `contract.min_status..=contract.max_status`.
+/// Performs one direct loopback HTTP/1.1 `GET` readiness probe against `endpoint` bounded by
+/// a single monotonic deadline covering connect, send, and receive.
 pub fn probe_http_readiness(
     endpoint: bdev.kernel.LoopbackEndpoint,
     contract: bdev.adapters.HttpReadinessContract,
-) -> ReadinessProbeOutcome needs { std.sys.Net } {
+) -> ReadinessProbeOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let timeout_ns = if contract.probe_timeout_ms == 0u64 {
+        1u64
+    } else {
+        contract.probe_timeout_ms * 1_000_000u64
+    }
+    probe_http_readiness_until(endpoint, contract, now + timeout_ns)
+}
+
+/// Performs one direct loopback HTTP/1.1 `GET` readiness probe against `endpoint` enforcing
+/// ONE shared monotonic `deadline_ns` across non-blocking connect, send, and receive.
+pub fn probe_http_readiness_until(
+    endpoint: bdev.kernel.LoopbackEndpoint,
+    contract: bdev.adapters.HttpReadinessContract,
+    deadline_ns: u64,
+) -> ReadinessProbeOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let no_cancel: Option<LaunchCancelToken> = .None
+    let out = probe_http_readiness_impl(endpoint, contract, deadline_ns, no_cancel)
+    drop_optional_cancel(move no_cancel)
+    out
+}
+
+/// Same as `probe_http_readiness_until`, with cooperative cancellation via `cancel_token`.
+pub fn probe_http_readiness_cancellable(
+    endpoint: bdev.kernel.LoopbackEndpoint,
+    contract: bdev.adapters.HttpReadinessContract,
+    deadline_ns: u64,
+    cancel_token: LaunchCancelToken,
+) -> ReadinessProbeOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let wrapped: Option<LaunchCancelToken> = .Some(cancel_token.share())
+    let out = probe_http_readiness_impl(endpoint, contract, deadline_ns, wrapped)
+    drop_optional_cancel(move wrapped)
+    out
+}
+
+priv fn probe_http_readiness_impl(
+    endpoint: bdev.kernel.LoopbackEndpoint,
+    contract: bdev.adapters.HttpReadinessContract,
+    deadline_ns: u64,
+    cancel_flag: Option<LaunchCancelToken>,
+) -> ReadinessProbeOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if is_cancel_requested(cancel_flag) {
+        return ReadinessProbeOutcome.Cancelled
+    }
     if !endpoint.is_exact_loopback() || endpoint.port == 0u16 {
         return ReadinessProbeOutcome.NotReady {
             status: .None,
             detail: "endpoint is not an exact loopback address",
         }
     }
+    if std.sys.Clock.now() >= deadline_ns {
+        return ReadinessProbeOutcome.TimedOut { stage: "connect" }
+    }
     let addr = match endpoint.family {
         bdev.kernel.LoopbackFamily.Ipv4 => std.sys.SocketAddr.localhost(endpoint.port),
         bdev.kernel.LoopbackFamily.Ipv6 => std.sys.SocketAddr.localhost_v6(endpoint.port),
     }
-    let timeout_sec = (contract.probe_timeout_ms / 1_000u64).to_i64()
-    let timeout_nsec = ((contract.probe_timeout_ms % 1_000u64) * 1_000_000u64).to_i64()
-    let timeout = std.os.Timespec { sec: timeout_sec, nsec: timeout_nsec }
 
-    let conn_res: Result<std.os.Fd, std.sys.IoError> = try {
-        Result.Ok(std.sys.Net.connect(addr, .Some(timeout))?)
+    let dial_res: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.connect_start(addr)?)
     } catch {
         err => Result.Err(err),
     }
-    let fd = match move conn_res {
-        .Ok(f) => move f,
+    let (fd, connect_in_progress) = match move dial_res {
+        .Ok(std.os.TcpConnectStart.Connected { fd }) => (move fd, false),
+        .Ok(std.os.TcpConnectStart.InProgress { fd }) => (move fd, true),
         .Err(err) => return ReadinessProbeOutcome.NotReady {
             status: .None,
             detail: "connect failed (errno ${io_error_code(err)})",
@@ -1242,6 +1404,108 @@ pub fn probe_http_readiness(
     }
     defer std.sys.Net.close_quiet(move fd)
 
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !nb_ok {
+        return ReadinessProbeOutcome.NotReady {
+            status: .None,
+            detail: "failed setting readiness probe socket non-blocking",
+        }
+    }
+
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        Result.Ok(std.sys.Poll.open()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let poller = match move poller_res {
+        .Ok(p) => move p,
+        .Err(err) => return ReadinessProbeOutcome.NotReady {
+            status: .None,
+            detail: "poller open failed (errno ${io_error_code(err)})",
+        },
+    }
+    let raw_fd = fd.borrow().raw_fd()
+    let registered = false
+    defer {
+        if registered {
+            std.sys.Poll.deregister(mut poller, raw_fd) ?? ()
+        }
+        std.sys.Poll.close(mut poller) ?? ()
+    }
+
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let has_cancel = cancel_flag.is_some()
+    let tok = std.sys.Token { raw: 1u64 }
+
+    // Stage 1: Finish non-blocking TCP connect under shared monotonic `deadline_ns`.
+    if connect_in_progress {
+        let reg_ok = try {
+            std.sys.Poll.register(
+                mut poller,
+                raw_fd,
+                tok,
+                std.sys.Interest.of(std.sys.InterestFlag.Writable),
+            )?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !reg_ok {
+            return ReadinessProbeOutcome.NotReady {
+                status: .None,
+                detail: "poller register failed during connect",
+            }
+        }
+        registered = true
+
+        loop {
+            if is_cancel_requested(cancel_flag) {
+                return ReadinessProbeOutcome.Cancelled
+            }
+            let wait_ns = remaining_deadline_slice_ns(deadline_ns, has_cancel)
+            if wait_ns == 0u64 {
+                return ReadinessProbeOutcome.TimedOut { stage: "connect" }
+            }
+            ready.clear()
+            let wait_res: Result<u64, std.sys.IoError> = try {
+                Result.Ok(std.sys.Poll.wait(mut poller, mut ready, .Some(wait_ns))?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match wait_res {
+                .Ok(0u64) => continue,
+                .Ok(_) => {
+                    let fin_res: Result<(), std.sys.IoError> = try {
+                        std.sys.Net.connect_finish(fd)?
+                        Result.Ok(())
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    match fin_res {
+                        .Ok(()) => break,
+                        .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => continue,
+                        .Err(std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. }) if code == std.os.EINTR => continue,
+                        .Err(err) => return ReadinessProbeOutcome.NotReady {
+                            status: .None,
+                            detail: "connect finish failed (errno ${io_error_code(err)})",
+                        },
+                    }
+                },
+                .Err(std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. }) if code == std.os.EINTR => continue,
+                .Err(err) => return ReadinessProbeOutcome.NotReady {
+                    status: .None,
+                    detail: "connect poll failed (errno ${io_error_code(err)})",
+                },
+            }
+        }
+    }
+
+    // Stage 2: Send HTTP/1.1 GET request under the SAME monotonic `deadline_ns`.
     let host_val = match contract.host_header {
         .Some(h) => h.clone(),
         .None => match endpoint.family {
@@ -1250,21 +1514,103 @@ pub fn probe_http_readiness(
         },
     }
     let req = "GET ${contract.path} HTTP/1.1\r\nHost: ${host_val}\r\nConnection: close\r\n\r\n"
-    let send_ok = try {
-        std.sys.Net.send(fd, req)?
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(req)
+    let sent: u64 = 0u64
+    let interest_is_writable = registered
+
+    while sent < tx.len() {
+        if is_cancel_requested(cancel_flag) {
+            return ReadinessProbeOutcome.Cancelled
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return ReadinessProbeOutcome.TimedOut { stage: "send" }
+        }
+        let s_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.send_from(fd, tx, sent)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match s_res {
+            .Ok(0u64) => return ReadinessProbeOutcome.NotReady {
+                status: .None,
+                detail: "peer closed connection while sending HTTP readiness request",
+            },
+            .Ok(n) => {
+                sent += n
+            },
+            .Err(std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. }) if code == std.os.EINTR => continue,
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
+                if !registered {
+                    let ok = try {
+                        std.sys.Poll.register(mut poller, raw_fd, tok, std.sys.Interest.of(std.sys.InterestFlag.Writable))?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !ok {
+                        return ReadinessProbeOutcome.NotReady { status: .None, detail: "poller register failed during send" }
+                    }
+                    registered = true
+                    interest_is_writable = true
+                } else if !interest_is_writable {
+                    let ok = try {
+                        std.sys.Poll.modify(mut poller, raw_fd, tok, std.sys.Interest.of(std.sys.InterestFlag.Writable))?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !ok {
+                        return ReadinessProbeOutcome.NotReady { status: .None, detail: "poller modify failed during send" }
+                    }
+                    interest_is_writable = true
+                }
+                let wait_ns = remaining_deadline_slice_ns(deadline_ns, has_cancel)
+                if wait_ns == 0u64 {
+                    return ReadinessProbeOutcome.TimedOut { stage: "send" }
+                }
+                ready.clear()
+                let _ = try {
+                    std.sys.Poll.wait(mut poller, mut ready, .Some(wait_ns))?
+                } catch {
+                    std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. } if code == std.os.EINTR => 0u64,
+                    err => return ReadinessProbeOutcome.NotReady {
+                        status: .None,
+                        detail: "send poll failed (errno ${io_error_code(err)})",
+                    },
+                }
+            },
+            .Err(_) => return ReadinessProbeOutcome.NotReady {
+                status: .None,
+                detail: "failed sending HTTP readiness request",
+            },
+        }
+    }
+
+    // Stage 3: Receive status line under the SAME monotonic `deadline_ns`.
+    let read_reg_ok = try {
+        if registered {
+            std.sys.Poll.modify(mut poller, raw_fd, tok, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+        } else {
+            std.sys.Poll.register(mut poller, raw_fd, tok, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+            registered = true
+        }
         true
     } catch {
         std.sys.IoError { .. } => false,
     }
-    if !send_ok {
+    if !read_reg_ok {
         return ReadinessProbeOutcome.NotReady {
             status: .None,
-            detail: "failed sending HTTP readiness request",
+            detail: "poller setup failed before receiving HTTP status line",
         }
     }
 
     let rx = std.bytes.Bytes.new()
-    for _ in 0u64..16u64 {
+    loop {
+        if is_cancel_requested(cancel_flag) {
+            return ReadinessProbeOutcome.Cancelled
+        }
         let rd_res: Result<u64, std.sys.IoError> = try {
             Result.Ok(std.sys.Net.recv_upto(fd, mut rx, 1_024u64)?)
         } catch {
@@ -1274,21 +1620,39 @@ pub fn probe_http_readiness(
             .Ok(0u64) => break,
             .Ok(_) => {
                 let text = bytes_to_lossy_utf8(rx.view_of())
-                if text.contains("\r\n") || text.contains("\n") {
-                    break
-                }
-                if rx.len() >= 4_096u64 {
+                if text.contains("\n") || rx.len() >= 4_096u64 {
                     break
                 }
             },
-            .Err(_) => break,
+            .Err(std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. }) if code == std.os.EINTR => continue,
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
+                let wait_ns = remaining_deadline_slice_ns(deadline_ns, has_cancel)
+                if wait_ns == 0u64 {
+                    return ReadinessProbeOutcome.TimedOut { stage: "recv" }
+                }
+                ready.clear()
+                let _ = try {
+                    std.sys.Poll.wait(mut poller, mut ready, .Some(wait_ns))?
+                } catch {
+                    std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. } if code == std.os.EINTR => 0u64,
+                    err => return ReadinessProbeOutcome.NotReady {
+                        status: .None,
+                        detail: "recv poll failed (errno ${io_error_code(err)})",
+                    },
+                }
+            },
+            .Err(err) => return ReadinessProbeOutcome.NotReady {
+                status: .None,
+                detail: "recv failed (errno ${io_error_code(err)})",
+            },
         }
     }
+
     let text = bytes_to_lossy_utf8(rx.view_of())
     let .Some(status) = parse_http_status_code(text) else {
         return ReadinessProbeOutcome.NotReady {
             status: .None,
-            detail: "invalid or empty HTTP response status line",
+            detail: "invalid, truncated, or empty HTTP response status line",
         }
     }
     if status >= contract.min_status && status <= contract.max_status {
@@ -1303,8 +1667,8 @@ pub fn probe_http_readiness(
 
 /// Runs a full supervised startup cycle requiring verified 5-tuple process identity,
 /// Option A loopback listener ownership, and passing HTTP readiness probe — returning a
-/// structured `StartupFailure` (with exact command, exit/signal, and redacted log tail) on
-/// non-zero exit, signal death, foreign listener exhaustion, or startup timeout.
+/// structured `StartupFailure` (with exact command, exit/signal, and redacted log tail) plus
+/// explicit `unresolved_cleanup` ownership if teardown fails closed (`Orphaned`).
 pub fn launch_and_wait_ready(
     service_id: bdev.kernel.ServiceId,
     incarnation: bdev.kernel.Incarnation,
@@ -1318,10 +1682,82 @@ pub fn launch_and_wait_ready(
     std.sys.Random,
     std.sys.Clock,
     std.sys.Net,
+    std.sys.Poll,
     std.os.Libc,
     std.sys.ProcSys,
     OsProcSys,
 } {
+    let no_cancel: Option<LaunchCancelToken> = .None
+    let out = launch_and_wait_ready_impl(service_id, incarnation, spec, log_dir, config, no_cancel)
+    drop_optional_cancel(move no_cancel)
+    out
+}
+
+/// Same as `launch_and_wait_ready`, with cooperative cancellation (`cancel_token`) enforced across
+/// startup polling and every readiness probe, ensuring full execution-tree cleanup on cancel
+/// and preserving explicit `CleanupRecord` ownership whenever cleanup returns `Orphaned`.
+pub fn launch_and_wait_ready_cancellable(
+    service_id: bdev.kernel.ServiceId,
+    incarnation: bdev.kernel.Incarnation,
+    spec: bdev.adapters.LaunchSpec,
+    log_dir: str,
+    config: SupervisorConfig,
+    cancel_token: LaunchCancelToken,
+) -> LaunchReadyOutcome needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.os.Libc,
+    std.sys.ProcSys,
+    OsProcSys,
+} {
+    let wrapped: Option<LaunchCancelToken> = .Some(cancel_token.share())
+    let out = launch_and_wait_ready_impl(service_id, incarnation, spec, log_dir, config, wrapped)
+    drop_optional_cancel(move wrapped)
+    out
+}
+
+priv fn launch_and_wait_ready_impl(
+    service_id: bdev.kernel.ServiceId,
+    incarnation: bdev.kernel.Incarnation,
+    spec: bdev.adapters.LaunchSpec,
+    log_dir: str,
+    config: SupervisorConfig,
+    cancel_flag: Option<LaunchCancelToken>,
+) -> LaunchReadyOutcome needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.os.Libc,
+    std.sys.ProcSys,
+    OsProcSys,
+} {
+    if is_cancel_requested(cancel_flag) {
+        return LaunchReadyOutcome.Failed {
+            failure: StartupFailure {
+                code: "LAUNCH_CANCELLED",
+                stage: "spawn",
+                message: "service launch cancelled before spawn",
+                program: spec.program.clone(),
+                args: spec.args.clone(),
+                redacted_command: spec.redacted_command(),
+                exit_code: .None,
+                signal: .None,
+                log_cursor: "0",
+                log_tail: [],
+            },
+            unresolved_cleanup: .None,
+        }
+    }
+
     let spawn_res: Result<SupervisedLaunch, SupervisorError> = try {
         Result.Ok(spawn_supervised_launch(service_id, incarnation, spec, log_dir, config)?)
     } catch {
@@ -1343,19 +1779,53 @@ pub fn launch_and_wait_ready(
                     log_cursor: "0",
                     log_tail: [],
                 },
+                unresolved_cleanup: .None,
             }
         },
     }
 
     let start_ns = std.sys.Clock.now()
     let timeout_ns = spec.readiness.startup_timeout_ms * 1_000_000u64
+    let startup_deadline_ns = start_ns + timeout_ns
     let poll_ms = if spec.readiness.probe_interval_ms == 0u64 { 25u64 } else { spec.readiness.probe_interval_ms }
     let foreign_hits: u32 = 0u32
 
     loop {
+        if is_cancel_requested(cancel_flag) {
+            let shut = terminate_execution_tree(
+                mut handle,
+                config.graceful_shutdown_ms,
+                config.kill_reap_timeout_ms,
+                config.poll_interval_ms,
+            )
+            let (cursor, tail) = read_redacted_log_tail(
+                handle.log_dir,
+                config.failure_tail_bytes,
+                config.failure_tail_lines,
+                handle.redaction_secrets(),
+            )
+            let unresolved = cleanup_record_if_unresolved(handle, shut, "startup cancelled")
+            return LaunchReadyOutcome.Failed {
+                failure: StartupFailure {
+                    code: "LAUNCH_CANCELLED",
+                    stage: "readiness_probe",
+                    message: "service startup cancelled before passing readiness",
+                    program: handle.program.clone(),
+                    args: handle.args.clone(),
+                    redacted_command: handle.redacted_command.clone(),
+                    exit_code: handle.root_exit_code,
+                    signal: handle.root_signal,
+                    log_cursor: cursor,
+                    log_tail: tail,
+                },
+                unresolved_cleanup: unresolved,
+            }
+        }
+
         let tree_status = inspect_execution_tree(mut handle)
         match tree_status {
             TreeExitStatus.ConfirmedExited { root_exit_code, root_signal } => {
+                handle.confirmed_exited = true
                 wait_for_log_writer_eof(mut handle, 1_000u64)
                 let (cursor, tail) = read_redacted_log_tail(
                     handle.log_dir,
@@ -1386,10 +1856,11 @@ pub fn launch_and_wait_ready(
                         log_cursor: cursor,
                         log_tail: tail,
                     },
+                    unresolved_cleanup: .None,
                 }
             },
             TreeExitStatus.IdentityMismatch { .. } | TreeExitStatus.Unavailable => {
-                let _ = terminate_execution_tree(
+                let shut = terminate_execution_tree(
                     mut handle,
                     config.graceful_shutdown_ms,
                     config.kill_reap_timeout_ms,
@@ -1400,6 +1871,11 @@ pub fn launch_and_wait_ready(
                     config.failure_tail_bytes,
                     config.failure_tail_lines,
                     handle.redaction_secrets(),
+                )
+                let unresolved = cleanup_record_if_unresolved(
+                    handle,
+                    shut,
+                    "process identity became unverifiable during startup",
                 )
                 return LaunchReadyOutcome.Failed {
                     failure: StartupFailure {
@@ -1414,6 +1890,7 @@ pub fn launch_and_wait_ready(
                         log_cursor: cursor,
                         log_tail: tail,
                     },
+                    unresolved_cleanup: unresolved,
                 }
             },
             TreeExitStatus.Running { root_alive, .. } => {
@@ -1422,17 +1899,63 @@ pub fn launch_and_wait_ready(
                     match ownership {
                         bdev.kernel.ListenerOwnership.VerifiedOwned { endpoint, .. } => {
                             if ownership.authorizes_route_publish(handle.root_process, incarnation, spec.port) {
-                                if probe_http_readiness(endpoint, spec.readiness) is ReadinessProbeOutcome.Passed { status } {
-                                    // Revalidate ownership after probe passes before declaring Ready.
-                                    let recheck = inspect_listener_ownership(handle.root_process, incarnation, spec.port)
-                                    if recheck.authorizes_route_publish(handle.root_process, incarnation, spec.port) {
-                                        handle.ready_published = true
-                                        return LaunchReadyOutcome.Ready {
-                                            handle,
-                                            listener: recheck,
-                                            http_status: status,
-                                            attempts: 1u32,
-                                        }
+                                let now = std.sys.Clock.now()
+                                if now < startup_deadline_ns {
+                                    let probe_cap = now + spec.readiness.probe_timeout_ms * 1_000_000u64
+                                    let probe_deadline = if probe_cap < startup_deadline_ns {
+                                        probe_cap
+                                    } else {
+                                        startup_deadline_ns
+                                    }
+                                    match probe_http_readiness_impl(endpoint, spec.readiness, probe_deadline, cancel_flag) {
+                                        ReadinessProbeOutcome.Passed { status } => {
+                                            // Revalidate ownership after probe passes before declaring Ready.
+                                            let recheck = inspect_listener_ownership(handle.root_process, incarnation, spec.port)
+                                            if recheck.authorizes_route_publish(handle.root_process, incarnation, spec.port) {
+                                                handle.ready_published = true
+                                                return LaunchReadyOutcome.Ready {
+                                                    handle,
+                                                    listener: recheck,
+                                                    http_status: status,
+                                                    attempts: 1u32,
+                                                }
+                                            }
+                                        },
+                                        ReadinessProbeOutcome.Cancelled => {
+                                            let shut = terminate_execution_tree(
+                                                mut handle,
+                                                config.graceful_shutdown_ms,
+                                                config.kill_reap_timeout_ms,
+                                                config.poll_interval_ms,
+                                            )
+                                            let (cursor, tail) = read_redacted_log_tail(
+                                                handle.log_dir,
+                                                config.failure_tail_bytes,
+                                                config.failure_tail_lines,
+                                                handle.redaction_secrets(),
+                                            )
+                                            let unresolved = cleanup_record_if_unresolved(
+                                                handle,
+                                                shut,
+                                                "startup cancelled during readiness probe",
+                                            )
+                                            return LaunchReadyOutcome.Failed {
+                                                failure: StartupFailure {
+                                                    code: "LAUNCH_CANCELLED",
+                                                    stage: "readiness_probe",
+                                                    message: "service startup cancelled during HTTP readiness probe",
+                                                    program: handle.program.clone(),
+                                                    args: handle.args.clone(),
+                                                    redacted_command: handle.redacted_command.clone(),
+                                                    exit_code: handle.root_exit_code,
+                                                    signal: handle.root_signal,
+                                                    log_cursor: cursor,
+                                                    log_tail: tail,
+                                                },
+                                                unresolved_cleanup: unresolved,
+                                            }
+                                        },
+                                        ReadinessProbeOutcome.NotReady { .. } | ReadinessProbeOutcome.TimedOut { .. } => (),
                                     }
                                 }
                             }
@@ -1440,7 +1963,7 @@ pub fn launch_and_wait_ready(
                         bdev.kernel.ListenerOwnership.ForeignOwner { port: fport, foreign_pid } => {
                             foreign_hits += 1u32
                             if foreign_hits >= config.max_foreign_collision_retries {
-                                let _ = terminate_execution_tree(
+                                let shut = terminate_execution_tree(
                                     mut handle,
                                     config.graceful_shutdown_ms,
                                     config.kill_reap_timeout_ms,
@@ -1451,6 +1974,11 @@ pub fn launch_and_wait_ready(
                                     config.failure_tail_bytes,
                                     config.failure_tail_lines,
                                     handle.redaction_secrets(),
+                                )
+                                let unresolved = cleanup_record_if_unresolved(
+                                    handle,
+                                    shut,
+                                    "foreign listener exhaustion cleanup",
                                 )
                                 return LaunchReadyOutcome.Failed {
                                     failure: StartupFailure {
@@ -1465,6 +1993,7 @@ pub fn launch_and_wait_ready(
                                         log_cursor: cursor,
                                         log_tail: tail,
                                     },
+                                    unresolved_cleanup: unresolved,
                                 }
                             }
                         },
@@ -1474,9 +2003,9 @@ pub fn launch_and_wait_ready(
             },
         }
 
-        let elapsed = std.sys.Clock.now() - start_ns
-        if elapsed >= timeout_ns {
-            let _ = terminate_execution_tree(
+        let now_after = std.sys.Clock.now()
+        if now_after >= startup_deadline_ns {
+            let shut = terminate_execution_tree(
                 mut handle,
                 config.graceful_shutdown_ms,
                 config.kill_reap_timeout_ms,
@@ -1487,6 +2016,11 @@ pub fn launch_and_wait_ready(
                 config.failure_tail_bytes,
                 config.failure_tail_lines,
                 handle.redaction_secrets(),
+            )
+            let unresolved = cleanup_record_if_unresolved(
+                handle,
+                shut,
+                "startup timeout cleanup",
             )
             return LaunchReadyOutcome.Failed {
                 failure: StartupFailure {
@@ -1501,9 +2035,18 @@ pub fn launch_and_wait_ready(
                     log_cursor: cursor,
                     log_tail: tail,
                 },
+                unresolved_cleanup: unresolved,
             }
         }
-        std.sys.Clock.sleep(std.time.millis(poll_ms.to_i64()))
+        let rem_ms = (startup_deadline_ns - now_after) / 1_000_000u64
+        let sleep_ms = if rem_ms == 0u64 {
+            1u64
+        } else if rem_ms < poll_ms {
+            rem_ms
+        } else {
+            poll_ms
+        }
+        std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
     }
 }
 
@@ -1511,22 +2054,30 @@ pub fn launch_and_wait_ready(
 // Single-incarnation authority registry (`ServiceSupervisor`)
 // ---------------------------------------------------------------------------
 
-/// Multi-service supervisor enforcing strict single-incarnation authority: ONLY the current
-/// incarnation for a `ServiceId` can publish readiness, update metrics, or receive lifecycle commands.
+/// Multi-service supervisor enforcing strict single-incarnation authority while NEVER discarding
+/// cleanup responsibility for superseded live trees or `Orphaned` shutdown outcomes.
 pub struct ServiceSupervisor {
     priv config: SupervisorConfig,
     priv launches: Vec<SupervisedLaunch>,
+    priv pending_cleanups: Vec<CleanupRecord>,
+    priv quarantined_ports: Vec<u16>,
 }
 
 pub fn ServiceSupervisor.new(config: SupervisorConfig) -> ServiceSupervisor {
     ServiceSupervisor {
         config: config.clone(),
         launches: [],
+        pending_cleanups: [],
+        quarantined_ports: [],
     }
 }
 
 /// Registers or replaces the active incarnation for `handle.service_id`, rejecting any attempt
 /// to register an older or duplicate incarnation (`<= current_incarnation`).
+///
+/// If an existing active launch for `handle.service_id` has NOT reached confirmed terminal exit
+/// (`!prev.confirmed_exited`), its handle and port are moved into `pending_cleanups` and
+/// quarantined until verified exit — NEVER overwritten or dropped!
 pub fn ServiceSupervisor.register_launch(
     mut sup: ServiceSupervisor,
     move handle: SupervisedLaunch,
@@ -1541,11 +2092,58 @@ pub fn ServiceSupervisor.register_launch(
                     actual: handle.incarnation,
                 }
             }
+            let prev = sup.launches[i].clone()
+            if !prev.confirmed_exited {
+                let qport: Option<u16> = if prev.port > 0u16 { .Some(prev.port) } else { .None }
+                retain_cleanup_record_internal(
+                    mut sup,
+                    CleanupRecord {
+                        handle: prev,
+                        quarantined_port: qport,
+                        reason: "superseded by newer incarnation before confirmed exit",
+                        last_outcome: ShutdownOutcome.Orphaned {
+                            reason: "superseded while live; awaiting verified tree cleanup",
+                        },
+                    },
+                )
+            }
             sup.launches[i] = move handle
             return
         }
     }
     sup.launches.push(move handle)
+}
+
+/// Records an unresolved `CleanupRecord` (for example from `LaunchReadyOutcome.Failed`) inside
+/// the supervisor so its execution tree and quarantined port remain tracked until verified exit.
+pub fn ServiceSupervisor.retain_unresolved_cleanup(
+    mut sup: ServiceSupervisor,
+    move record: CleanupRecord,
+) {
+    retain_cleanup_record_internal(mut sup, move record)
+}
+
+/// Returns the number of live or orphaned execution trees awaiting confirmed terminal cleanup.
+pub fn ServiceSupervisor.pending_cleanup_count(sup: ServiceSupervisor) -> u64 {
+    sup.pending_cleanups.len()
+}
+
+/// Returns a cloned snapshot of all pending cleanup records.
+pub fn ServiceSupervisor.pending_cleanups_snapshot(sup: ServiceSupervisor) -> Vec<CleanupRecord> {
+    sup.pending_cleanups.clone()
+}
+
+/// Returns `true` while `port` is quarantined by any unresolved or orphaned execution tree.
+pub fn ServiceSupervisor.is_port_quarantined(sup: ServiceSupervisor, port: u16) -> bool {
+    if port == 0u16 {
+        return false
+    }
+    for i in 0u64..sup.quarantined_ports.len() {
+        if sup.quarantined_ports[i] == port {
+            return true
+        }
+    }
+    false
 }
 
 /// Publishes readiness strictly for the active incarnation of `service_id`.
@@ -1572,7 +2170,8 @@ pub fn ServiceSupervisor.update_metrics(
 }
 
 /// Stops the active incarnation for `service_id`, rejecting stale incarnation stop commands
-/// without signaling or disturbing the active incarnation.
+/// without signaling or disturbing the active incarnation. Preserves cleanup ownership and
+/// port quarantine whenever `terminate_execution_tree` returns `Orphaned`.
 pub fn ServiceSupervisor.stop_incarnation(
     mut sup: ServiceSupervisor,
     service_id: bdev.kernel.ServiceId,
@@ -1593,8 +2192,132 @@ pub fn ServiceSupervisor.stop_incarnation(
         sup.config.kill_reap_timeout_ms,
         sup.config.poll_interval_ms,
     )
+    match outcome {
+        ShutdownOutcome.AlreadyExited { .. }
+        | ShutdownOutcome.GracefulExit { .. }
+        | ShutdownOutcome.KilledAfterGrace { .. } => {
+            handle.confirmed_exited = true
+        },
+        ShutdownOutcome.Orphaned { reason } => {
+            handle.confirmed_exited = false
+            let qport: Option<u16> = if handle.port > 0u16 { .Some(handle.port) } else { .None }
+            retain_cleanup_record_internal(
+                mut sup,
+                CleanupRecord {
+                    handle: handle.clone(),
+                    quarantined_port: qport,
+                    reason: "stop_incarnation failed closed: ${reason}",
+                    last_outcome: outcome.clone(),
+                },
+            )
+        },
+    }
     sup.launches[idx] = handle
     outcome
+}
+
+/// Attempts verified full-tree termination on every pending cleanup record, removing a record
+/// and releasing its quarantined port ONLY after confirmed exit. Records that remain `Orphaned`
+/// stay retained with their ports quarantined!
+pub fn ServiceSupervisor.reconcile_pending_cleanups(
+    mut sup: ServiceSupervisor,
+) -> Vec<(bdev.kernel.ServiceId, bdev.kernel.Incarnation, ShutdownOutcome)> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.os.Libc,
+    std.sys.ProcSys,
+    OsProcSys,
+} {
+    let results: Vec<(bdev.kernel.ServiceId, bdev.kernel.Incarnation, ShutdownOutcome)> = []
+    let remaining: Vec<CleanupRecord> = []
+    let current = std.mem.take(mut sup.pending_cleanups)
+    for i in 0u64..current.len() {
+        let rec = current[i].clone()
+        let handle = rec.handle.clone()
+        let out = terminate_execution_tree(
+            mut handle,
+            sup.config.graceful_shutdown_ms,
+            sup.config.kill_reap_timeout_ms,
+            sup.config.poll_interval_ms,
+        )
+        results.push((handle.service_id, handle.incarnation, out.clone()))
+        match out {
+            ShutdownOutcome.AlreadyExited { .. }
+            | ShutdownOutcome.GracefulExit { .. }
+            | ShutdownOutcome.KilledAfterGrace { .. } => {
+                handle.confirmed_exited = true
+            },
+            ShutdownOutcome.Orphaned { .. } => {
+                handle.confirmed_exited = false
+                remaining.push(CleanupRecord {
+                    handle,
+                    quarantined_port: rec.quarantined_port,
+                    reason: rec.reason,
+                    last_outcome: out,
+                })
+            },
+        }
+    }
+    sup.pending_cleanups = remaining
+    rebuild_quarantined_ports(mut sup)
+    results
+}
+
+priv fn cleanup_record_if_unresolved(
+    handle: SupervisedLaunch,
+    shut: ShutdownOutcome,
+    reason: str,
+) -> Option<CleanupRecord> {
+    match shut {
+        ShutdownOutcome.AlreadyExited { .. }
+        | ShutdownOutcome.GracefulExit { .. }
+        | ShutdownOutcome.KilledAfterGrace { .. } => .None,
+        ShutdownOutcome.Orphaned { reason: shut_reason } => .Some(CleanupRecord {
+            handle: handle.clone(),
+            quarantined_port: if handle.port > 0u16 { .Some(handle.port) } else { .None },
+            reason: "${reason}: ${shut_reason}",
+            last_outcome: shut.clone(),
+        }),
+    }
+}
+
+priv fn retain_cleanup_record_internal(
+    mut sup: ServiceSupervisor,
+    move record: CleanupRecord,
+) {
+    for i in 0u64..sup.pending_cleanups.len() {
+        if sup.pending_cleanups[i].handle.service_id == record.handle.service_id
+            && sup.pending_cleanups[i].handle.incarnation == record.handle.incarnation
+        {
+            sup.pending_cleanups[i] = move record
+            rebuild_quarantined_ports(mut sup)
+            return
+        }
+    }
+    sup.pending_cleanups.push(move record)
+    rebuild_quarantined_ports(mut sup)
+}
+
+priv fn rebuild_quarantined_ports(mut sup: ServiceSupervisor) {
+    let ports: Vec<u16> = []
+    for i in 0u64..sup.pending_cleanups.len() {
+        if sup.pending_cleanups[i].quarantined_port is .Some(p) {
+            if p > 0u16 && !u16_list_contains(ports, p) {
+                ports.push(p)
+            }
+        }
+    }
+    sup.quarantined_ports = ports
+}
+
+priv fn u16_list_contains(xs: Vec<u16>, val: u16) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == val {
+            return true
+        }
+    }
+    false
 }
 
 /// Returns the current active incarnation recorded for `service_id`, if any.
@@ -1646,6 +2369,10 @@ priv fn find_active_launch_index(
 // ---------------------------------------------------------------------------
 
 priv fn create_cloexec_pipe_above_stdio() -> (i32, i32) needs { std.os.Libc, std.sys.ProcSys } fails { SupervisorError } {
+    create_cloexec_pipe_above_fd(2i32)?
+}
+
+priv fn create_cloexec_pipe_above_fd(min_reserved: i32) -> (i32, i32) needs { std.os.Libc, std.sys.ProcSys } fails { SupervisorError } {
     let pair = std.sys.PipePair { read: -1i32, write: -1i32 }
     try {
         let _ = std.sys.ProcSys.pipe(mut pair)?
@@ -1654,7 +2381,7 @@ priv fn create_cloexec_pipe_above_stdio() -> (i32, i32) needs { std.os.Libc, std
             detail: "pipe() failed (errno ${code})",
         },
     }
-    let r_res: Result<i32, i32> = ensure_fd_above_stdio_cloexec(pair.read)
+    let r_res: Result<i32, i32> = ensure_fd_above_cloexec(pair.read, min_reserved)
     let read_fd = match r_res {
         .Ok(fd) => fd,
         .Err(code) => {
@@ -1663,7 +2390,7 @@ priv fn create_cloexec_pipe_above_stdio() -> (i32, i32) needs { std.os.Libc, std
             fail SupervisorError.SpawnFailed { detail: "fcntl on pipe read end failed (errno ${code})" }
         },
     }
-    let w_res: Result<i32, i32> = ensure_fd_above_stdio_cloexec(pair.write)
+    let w_res: Result<i32, i32> = ensure_fd_above_cloexec(pair.write, min_reserved)
     let write_fd = match w_res {
         .Ok(fd) => fd,
         .Err(code) => {
@@ -1675,11 +2402,11 @@ priv fn create_cloexec_pipe_above_stdio() -> (i32, i32) needs { std.os.Libc, std
     (read_fd, write_fd)
 }
 
-priv fn ensure_fd_above_stdio_cloexec(raw_fd: i32) -> Result<i32, i32> needs { std.os.Libc } {
+priv fn ensure_fd_above_cloexec(raw_fd: i32, min_reserved: i32) -> Result<i32, i32> needs { std.os.Libc } {
     let cur = raw_fd
-    if cur <= 2i32 {
+    if cur <= min_reserved {
         let dup_res: Result<i32, i32> = try {
-            Result.Ok(std.os.Libc.fcntl(cur, FCNTL_F_DUPFD, 3i32)?)
+            Result.Ok(std.os.Libc.fcntl(cur, FCNTL_F_DUPFD, min_reserved + 1i32)?)
         } catch {
             std.os.Errno { code } => Result.Err(code),
         }
@@ -1699,16 +2426,195 @@ priv fn ensure_fd_above_stdio_cloexec(raw_fd: i32) -> Result<i32, i32> needs { s
     }
 }
 
-/// Spawns one POSIX process via `posix_spawnp` with either:
-/// - `as_detached_log_writer == true`: `POSIX_SPAWN_SETSID`, stdin = `pipe_fd`, stdout/stderr = `/dev/null`
-/// - `as_detached_log_writer == false`: `POSIX_SPAWN_SETPGROUP(0)` + `SIGPIPE=SIG_DFL`, stdin = `/dev/null`, stdout/stderr = `pipe_fd`
-priv fn spawn_posix_with_pipe(
+/// Polls `ready_read_fd` bounded strictly by a single monotonic deadline (`timeout_ms`) until
+/// the detached log writer writes `"READY\n"` (or `"ERR:...\n"` / EOF on init failure).
+priv fn wait_for_log_writer_ready(
+    ready_read_fd: i32,
+    timeout_ms: u64,
+) -> Result<(), str> needs { std.os.Libc, std.sys.Poll, std.sys.Clock } {
+    let flags_res: Result<i32, i32> = try {
+        Result.Ok(std.os.Libc.fcntl(ready_read_fd, std.os.F_GETFL, 0i32)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    match flags_res {
+        .Ok(flags) => {
+            let set_ok = try {
+                let _ = std.os.Libc.fcntl(ready_read_fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK)?
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            }
+            if !set_ok {
+                return Result.Err("failed setting writer ready pipe non-blocking")
+            }
+        },
+        .Err(code) => return Result.Err("fcntl(F_GETFL) on writer ready pipe failed (errno ${code})"),
+    }
+
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        Result.Ok(std.sys.Poll.open()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let poller = match move poller_res {
+        .Ok(p) => move p,
+        .Err(err) => return Result.Err("poller open failed for writer readiness (errno ${io_error_code(err)})"),
+    }
+    let tok = std.sys.Token { raw: 1u64 }
+    let reg_ok = try {
+        std.sys.Poll.register(mut poller, ready_read_fd, tok, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok {
+        std.sys.Poll.close(mut poller) ?? ()
+        return Result.Err("poller register failed for writer readiness")
+    }
+    defer {
+        std.sys.Poll.deregister(mut poller, ready_read_fd) ?? ()
+        std.sys.Poll.close(mut poller) ?? ()
+    }
+
+    let start_ns = std.sys.Clock.now()
+    let wait_budget = if timeout_ms == 0u64 { 1_000u64 } else { timeout_ms }
+    let deadline_ns = start_ns + wait_budget * 1_000_000u64
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let buf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    let acc: Vec<u8> = []
+
+    loop {
+        let rd_res: Result<i64, i32> = try {
+            Result.Ok(std.os.Libc.read(ready_read_fd, mut buf.items.slice_mut(0u64, 512u64))?)
+        } catch {
+            std.os.Errno { code } => Result.Err(code),
+        }
+        match rd_res {
+            .Ok(0i64) => break,
+            .Ok(n) if n > 0i64 => {
+                let nu = n.to_u64()
+                for i in 0u64..nu {
+                    if acc.len() < 512u64 {
+                        acc.push(buf[i])
+                    }
+                }
+                let text = bytes_to_lossy_utf8(acc.view_of())
+                if text.contains("\n") || acc.len() >= 512u64 {
+                    break
+                }
+            },
+            .Ok(_) => break,
+            .Err(code) if code == std.os.EINTR => continue,
+            .Err(code) if code == std.os.EAGAIN => {
+                let now = std.sys.Clock.now()
+                if now >= deadline_ns {
+                    return Result.Err("timed out after ${wait_budget}ms waiting for log writer READY handshake")
+                }
+                let rem = deadline_ns - now
+                ready.clear()
+                let _ = try {
+                    std.sys.Poll.wait(mut poller, mut ready, .Some(rem))?
+                } catch {
+                    std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. } if code == std.os.EINTR => 0u64,
+                    err => return Result.Err("poll wait failed during writer readiness (errno ${io_error_code(err)})"),
+                }
+            },
+            .Err(code) => return Result.Err("read failed on writer ready pipe (errno ${code})"),
+        }
+    }
+
+    let text = bytes_to_lossy_utf8(acc.view_of()).trim()
+    if text == "READY" {
+        Result.Ok(())
+    } else if text.is_empty() {
+        Result.Err("log writer closed readiness pipe without signaling READY")
+    } else {
+        Result.Err("log writer reported initialization failure: ${text}")
+    }
+}
+
+/// Spawns the detached per-launch log writer (`POSIX_SPAWN_SETSID`) with:
+/// - stdin (`0`) = `pipe_read_fd`
+/// - stdout (`1`) & stderr (`2`) = `/dev/null`
+/// - fd `3` = `ready_write_fd` (`--ready-fd 3`)
+priv fn spawn_posix_log_writer(
+    program: str,
+    args: Vec<str>,
+    envp: Vec<str>,
+    pipe_read_fd: i32,
+    ready_write_fd: i32,
+) -> u32 needs { std.sys.ProcSys } fails { SupervisorError } {
+    let actions = std.sys.SpawnActions { words: [0u64; 12] }
+    let init_a = std.sys.ProcSys.actions_init(mut actions)
+    if init_a != 0i32 {
+        fail SupervisorError.LogWriterSpawnFailed { detail: "posix_spawn_file_actions_init failed (${init_a})" }
+    }
+    defer {
+        let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    }
+
+    let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    let init_at = std.sys.ProcSys.attrs_init(mut attrs)
+    if init_at != 0i32 {
+        fail SupervisorError.LogWriterSpawnFailed { detail: "posix_spawnattr_init failed (${init_at})" }
+    }
+    defer {
+        let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    }
+
+    if std.sys.ProcSys.actions_dup(mut actions, pipe_read_fd, 0i32) != 0i32
+        || std.sys.ProcSys.actions_open(mut actions, 1i32, "/dev/null", std.os.O_WRONLY, 0u16) != 0i32
+        || std.sys.ProcSys.actions_open(mut actions, 2i32, "/dev/null", std.os.O_WRONLY, 0u16) != 0i32
+        || std.sys.ProcSys.actions_dup(mut actions, ready_write_fd, 3i32) != 0i32
+    {
+        fail SupervisorError.LogWriterSpawnFailed {
+            detail: "failed setting file actions for detached log writer",
+        }
+    }
+    let flags_rc = std.sys.ProcSys.attrs_flags(mut attrs, SPAWN_FLAG_SETSID)
+    if flags_rc != 0i32 {
+        fail SupervisorError.LogWriterSpawnFailed {
+            detail: "posix_spawnattr_setflags(POSIX_SPAWN_SETSID) failed (${flags_rc})",
+        }
+    }
+
+    let argv: Vec<str> = [program.clone()]
+    for i in 0u64..args.len() {
+        argv.push(args[i].clone())
+    }
+    let out_pid = std.sys.SpawnPid { value: 0i32 }
+    let spawn_rc = try {
+        std.sys.ProcSys.spawn_attrs(
+            mut out_pid,
+            program,
+            .Some(actions),
+            .Some(attrs),
+            argv,
+            envp,
+        )?
+    } catch {
+        std.os.Errno { code } => fail SupervisorError.LogWriterSpawnFailed {
+            detail: "posix_spawnp('${program}') failed (errno ${code})",
+        },
+    }
+    if spawn_rc != 0i32 || out_pid.value <= 0i32 {
+        fail SupervisorError.LogWriterSpawnFailed {
+            detail: "posix_spawnp('${program}') returned rc=${spawn_rc} pid=${out_pid.value}",
+        }
+    }
+    out_pid.value.to_u32()
+}
+
+/// Spawns one supervised application child via `posix_spawnp` in its own process group
+/// (`POSIX_SPAWN_SETPGROUP`, `pgroup = 0`) + `SIGPIPE=SIG_DFL`, stdin = `/dev/null`,
+/// stdout/stderr = `pipe_write_fd`.
+priv fn spawn_posix_app_child(
     program: str,
     args: Vec<str>,
     cwd: str,
     envp: Vec<str>,
-    pipe_fd: i32,
-    as_detached_log_writer: bool,
+    pipe_write_fd: i32,
 ) -> u32 needs { std.sys.ProcSys } fails { SupervisorError } {
     let actions = std.sys.SpawnActions { words: [0u64; 12] }
     let init_a = std.sys.ProcSys.actions_init(mut actions)
@@ -1728,59 +2634,40 @@ priv fn spawn_posix_with_pipe(
         let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
     }
 
-    if as_detached_log_writer {
-        // Log writer: stdin = pipe_read, stdout & stderr = /dev/null, brand new POSIX session (setsid)!
-        if std.sys.ProcSys.actions_dup(mut actions, pipe_fd, 0i32) != 0i32
-            || std.sys.ProcSys.actions_open(mut actions, 1i32, "/dev/null", std.os.O_WRONLY, 0u16) != 0i32
-            || std.sys.ProcSys.actions_open(mut actions, 2i32, "/dev/null", std.os.O_WRONLY, 0u16) != 0i32
-        {
-            fail SupervisorError.LogWriterSpawnFailed {
-                detail: "failed setting file actions for detached log writer",
-            }
+    if std.sys.ProcSys.actions_open(mut actions, 0i32, "/dev/null", std.os.O_RDONLY, 0u16) != 0i32
+        || std.sys.ProcSys.actions_dup(mut actions, pipe_write_fd, 1i32) != 0i32
+        || std.sys.ProcSys.actions_dup(mut actions, pipe_write_fd, 2i32) != 0i32
+    {
+        fail SupervisorError.SpawnFailed {
+            detail: "failed setting file actions for supervised child",
         }
-        let flags_rc = std.sys.ProcSys.attrs_flags(mut attrs, SPAWN_FLAG_SETSID)
-        if flags_rc != 0i32 {
-            fail SupervisorError.LogWriterSpawnFailed {
-                detail: "posix_spawnattr_setflags(POSIX_SPAWN_SETSID) failed (${flags_rc})",
-            }
-        }
-    } else {
-        // Supervised child: stdin = /dev/null, stdout & stderr = pipe_write, own process group before exec!
-        if std.sys.ProcSys.actions_open(mut actions, 0i32, "/dev/null", std.os.O_RDONLY, 0u16) != 0i32
-            || std.sys.ProcSys.actions_dup(mut actions, pipe_fd, 1i32) != 0i32
-            || std.sys.ProcSys.actions_dup(mut actions, pipe_fd, 2i32) != 0i32
-        {
+    }
+    if !cwd.is_empty() {
+        let cd_rc = std.sys.actions_dir(mut actions, cwd)
+        if cd_rc != 0i32 {
             fail SupervisorError.SpawnFailed {
-                detail: "failed setting file actions for supervised child",
+                detail: "failed setting child cwd '${cwd}' (rc ${cd_rc})",
             }
         }
-        if !cwd.is_empty() {
-            let cd_rc = std.sys.actions_dir(mut actions, cwd)
-            if cd_rc != 0i32 {
-                fail SupervisorError.SpawnFailed {
-                    detail: "failed setting child cwd '${cwd}' (rc ${cd_rc})",
-                }
-            }
+    }
+    let pg_rc = std.sys.ProcSys.attrs_pgroup(mut attrs, 0i32)
+    if pg_rc != 0i32 {
+        fail SupervisorError.SpawnFailed {
+            detail: "posix_spawnattr_setpgroup(0) failed (${pg_rc})",
         }
-        let pg_rc = std.sys.ProcSys.attrs_pgroup(mut attrs, 0i32)
-        if pg_rc != 0i32 {
-            fail SupervisorError.SpawnFailed {
-                detail: "posix_spawnattr_setpgroup(0) failed (${pg_rc})",
-            }
+    }
+    let sigdef = std.sys.SigSet { words: [0u64; 16] }
+    sigdef.words[0u64] = 1u64 << (std.os.SIGPIPE.to_u64() - 1u64)
+    let sd_rc = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut sigdef)
+    if sd_rc != 0i32 {
+        fail SupervisorError.SpawnFailed {
+            detail: "posix_spawnattr_setsigdefault(SIGPIPE) failed (${sd_rc})",
         }
-        let sigdef = std.sys.SigSet { words: [0u64; 16] }
-        sigdef.words[0u64] = 1u64 << (std.os.SIGPIPE.to_u64() - 1u64)
-        let sd_rc = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut sigdef)
-        if sd_rc != 0i32 {
-            fail SupervisorError.SpawnFailed {
-                detail: "posix_spawnattr_setsigdefault(SIGPIPE) failed (${sd_rc})",
-            }
-        }
-        let flags_rc = std.sys.ProcSys.attrs_flags(mut attrs, SPAWN_FLAG_SETPGROUP | SPAWN_FLAG_SETSIGDEF)
-        if flags_rc != 0i32 {
-            fail SupervisorError.SpawnFailed {
-                detail: "posix_spawnattr_setflags(SETPGROUP|SETSIGDEF) failed (${flags_rc})",
-            }
+    }
+    let flags_rc = std.sys.ProcSys.attrs_flags(mut attrs, SPAWN_FLAG_SETPGROUP | SPAWN_FLAG_SETSIGDEF)
+    if flags_rc != 0i32 {
+        fail SupervisorError.SpawnFailed {
+            detail: "posix_spawnattr_setflags(SETPGROUP|SETSIGDEF) failed (${flags_rc})",
         }
     }
 
@@ -1799,27 +2686,13 @@ priv fn spawn_posix_with_pipe(
             envp,
         )?
     } catch {
-        std.os.Errno { code } => {
-            if as_detached_log_writer {
-                fail SupervisorError.LogWriterSpawnFailed {
-                    detail: "posix_spawnp('${program}') failed (errno ${code})",
-                }
-            } else {
-                fail SupervisorError.SpawnFailed {
-                    detail: "posix_spawnp('${program}') failed (errno ${code})",
-                }
-            }
+        std.os.Errno { code } => fail SupervisorError.SpawnFailed {
+            detail: "posix_spawnp('${program}') failed (errno ${code})",
         },
     }
     if spawn_rc != 0i32 || out_pid.value <= 0i32 {
-        if as_detached_log_writer {
-            fail SupervisorError.LogWriterSpawnFailed {
-                detail: "posix_spawnp('${program}') returned rc=${spawn_rc} pid=${out_pid.value}",
-            }
-        } else {
-            fail SupervisorError.SpawnFailed {
-                detail: "posix_spawnp('${program}') returned rc=${spawn_rc} pid=${out_pid.value}",
-            }
+        fail SupervisorError.SpawnFailed {
+            detail: "posix_spawnp('${program}') returned rc=${spawn_rc} pid=${out_pid.value}",
         }
     }
     out_pid.value.to_u32()
@@ -2194,17 +3067,46 @@ priv fn collect_host_environ() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-priv fn build_env_with_exact_nonce(inherited: Vec<str>, nonce: u64) -> Vec<str> {
-    let prefix = "${LAUNCH_NONCE_ENV_KEY}="
+priv fn build_log_writer_env(inherited: Vec<str>, writer_nonce: u64, app_nonce: u64) -> Vec<str> {
+    let launch_prefix = "${LAUNCH_NONCE_ENV_KEY}="
+    let redact_prefix = "${LOG_REDACT_NONCE_ENV_KEY}="
     let out: Vec<str> = []
     for i in 0u64..inherited.len() {
         let entry = inherited[i]
-        if !entry.starts_with(prefix) {
+        if !entry.starts_with(launch_prefix) && !entry.starts_with(redact_prefix) {
             out.push(entry.clone())
         }
     }
-    out.push(format_launch_nonce_env_entry(nonce))
+    out.push(format_launch_nonce_env_entry(writer_nonce))
+    out.push("${LOG_REDACT_NONCE_ENV_KEY}=${format_launch_nonce_value(app_nonce)}")
     out
+}
+
+priv fn drop_optional_cancel(move opt: Option<LaunchCancelToken>) {
+    match move opt {
+        .Some(tok) => tok.release(),
+        .None => (),
+    }
+}
+
+priv fn is_cancel_requested(cancel_flag: Option<LaunchCancelToken>) -> bool {
+    match cancel_flag {
+        .Some(tok) => tok.is_cancelled(),
+        .None => false,
+    }
+}
+
+priv fn remaining_deadline_slice_ns(deadline_ns: u64, has_cancel: bool) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        return 0u64
+    }
+    let rem = deadline_ns - now
+    if has_cancel && rem > 25_000_000u64 {
+        25_000_000u64
+    } else {
+        rem
+    }
 }
 
 priv fn matches_known_descendant(known: Vec<TrackedDescendant>, cand: BasicProcInfo) -> bool {
@@ -2221,12 +3123,36 @@ priv fn matches_known_descendant(known: Vec<TrackedDescendant>, cand: BasicProcI
     false
 }
 
-priv fn remember_descendant(mut known: Vec<TrackedDescendant>, td: TrackedDescendant) {
+priv fn matches_known_descendant_pid_start(known: Vec<TrackedDescendant>, cand: BasicProcInfo) -> bool {
+    for i in 0u64..known.len() {
+        let k = known[i]
+        if k.pid == cand.pid
+            && k.start_unix == cand.start_unix
+            && k.start_usec == cand.start_usec
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Records or updates a verified descendant entry. Refreshes `pgid` and `ppid` ONLY when
+/// `renewed_ownership == true` (verified on this inspection tick via `BDEV_LAUNCH_NONCE`
+/// match or live parent link inside the owned execution tree).
+priv fn remember_descendant(
+    mut known: Vec<TrackedDescendant>,
+    td: TrackedDescendant,
+    renewed_ownership: bool,
+) {
     for i in 0u64..known.len() {
         let k = known[i]
         if k.pid == td.pid && k.start_unix == td.start_unix && k.start_usec == td.start_usec {
             if td.nonce_verified {
                 known[i].nonce_verified = true
+            }
+            if renewed_ownership {
+                known[i].pgid = td.pgid
+                known[i].ppid = td.ppid
             }
             return
         }
@@ -2255,13 +3181,19 @@ priv fn parse_adapter_kind_wire(wire: str) -> bdev.adapters.AdapterKind {
     }
 }
 
+/// Parses an HTTP/1.x status code ONLY from a complete status line terminated by `\r\n` or `\n`
+/// containing an exact 3-digit status code in `100..=599` (rejecting truncated partial lines
+/// such as `"HTTP/1.1 20"` or `"HTTP/1.1 200"` without a line terminator).
 priv fn parse_http_status_code(resp: str) -> Option<u16> {
-    let lines = resp.lines()
-    if lines.is_empty() {
+    let nl_opt: Option<u64> = try { .Some(resp.find("\n")?) } catch { std.NotFound {} => .None }
+    let .Some(nl) = nl_opt else { return .None }
+    let end = if nl > 0u64 && resp.byte(nl - 1u64) == '\r' { nl - 1u64 } else { nl }
+    let status_line = resp[0u64..end]
+    let parts = split_ascii_ws(status_line)
+    if parts.len() < 2u64 || !parts[0u64].starts_with("HTTP/") {
         return .None
     }
-    let parts = split_ascii_ws(lines[0u64])
-    if parts.len() < 2u64 || !parts[0u64].starts_with("HTTP/") {
+    if parts[1u64].len() != 3u64 {
         return .None
     }
     let code_u64 = parse_ascii_u64_strict(parts[1u64])?
