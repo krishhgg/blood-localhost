@@ -915,7 +915,7 @@ test "runtime real foreign listener collision skips port, triggers kernel retry,
             service_id: sid, incarnation: inc1, effect_id: sig_eff, outcome: sig_out,
         })? } catch { err => { foreign_child.abort(); std.test.fail_msg("k6 err: ${err}"); return } }
         let k7 = try { bdev.kernel.step(k6.state, bdev.kernel.Event.ProcessInspectionObserved {
-            service_id: sid, incarnation: inc1,
+            service_id: sid, incarnation: inc1, launch_nonce: nonce1,
             source: bdev.kernel.ObservationSource.Unsolicited { watch_seq: 1u64 },
             inspection: inspect_process(ev1),
         })? } catch { err => { foreign_child.abort(); std.test.fail_msg("k7 err: ${err}"); return } }
@@ -1220,6 +1220,153 @@ test "runtime identity mismatch refuses signal and shared-pgid sibling listener 
         let pid1_sig = send_authorized_signal(pid1_probe, bdev.kernel.SignalKind.Terminate)
         assert pid1_sig == bdev.kernel.SignalOutcome.IdentityMismatchRefused
             || pid1_sig == bdev.kernel.SignalOutcome.UnverifiableOrphaned
+        // On macOS, a denied `proc_pidinfo(PROC_PIDLISTFDS)` scan (such as PID 1) MUST return
+        // `.None` (failure), NEVER `.Some([])` (empty FD list)!
+        if std.os.target() is .MacOs {
+            assert macos_scan_pid_listening_sockets(1u32, 80u16) is .None
+        }
+    }
+}
+
+test "runtime reparented nonce-verified child expands env-sanitized grandchild listener" {
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        let alloc = PortAllocator.new(PortAllocatorConfig {})
+        let sid = bdev.kernel.ServiceId { value: 5u64 }
+        let inc1 = bdev.kernel.Incarnation { value: 1u64 }
+        let port = try { alloc.reserve_port(sid, inc1, 10u64)? } catch {
+            err => { std.test.fail_msg("reserve_port failed: ${err}"); return }
+        }
+        let nonce = try { generate_launch_nonce()? } catch {
+            err => { std.test.fail_msg("nonce failed: ${err}"); return }
+        }
+
+        // Launch chain: root -> mid (exits and is reaped by root!) -> sub (waits until reparented
+        // away from `mid`, keeping pgid + BDEV_LAUNCH_NONCE) -> leaf (BDEV_LAUNCH_NONCE stripped
+        // from env, binds 127.0.0.1:<port>). Rule B MUST recover `sub`, and pass 2 of Rule A MUST
+        // expand `leaf`!
+        let leaf_py = "import os, socket, sys, time; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.bind(('127.0.0.1', ${port})); s.listen(8); print('LEAF', os.getppid(), os.getpid(), flush=True); time.sleep(30)"
+        let sub_py = "import os, subprocess, sys, time\nmid = int(sys.argv[2])\nfor _ in range(200):\n    if os.getppid() != mid:\n        break\n    time.sleep(0.01)\nenv = dict(os.environ)\nenv.pop('BDEV_LAUNCH_NONCE', None)\np = subprocess.Popen([sys.executable, '-u', '-c', sys.argv[1]], env=env)\np.wait()\n"
+        let mid_py = "import os, subprocess, sys; subprocess.Popen([sys.executable, '-u', '-c', sys.argv[1], sys.argv[2], str(os.getpid())]); sys.exit(0)"
+        let root_py = "import subprocess, sys, time; p=subprocess.Popen([sys.executable, '-u', '-c', sys.argv[1], sys.argv[2], sys.argv[3]]); p.wait(); time.sleep(30)"
+
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, root_py)
+        std.sys.arg(mut cmd, mid_py)
+        std.sys.arg(mut cmd, sub_py)
+        std.sys.arg(mut cmd, leaf_py)
+        cmd.env = .Some(build_env_with_nonce(.Some(nonce)))
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let wrapper = try { std.sys.spawn_io(cmd, opts)? } catch {
+            err => { std.test.fail_msg("reparented wrapper spawn failed: ${err}"); return }
+        }
+        let line = match read_line_with_timeout(mut wrapper) {
+            .Ok(l) => l,
+            .Err(msg) => { wrapper.abort(); std.test.fail_msg(msg); return },
+        }
+        let parts = split_ascii_ws(line)
+        let root_pid = wrapper.pid()
+        let sub_pid = if parts.len() == 3u64 && parts[0u64] == "LEAF" {
+            (parse_ascii_u64_strict(parts[1u64]) ?? 0u64).to_u32()
+        } else {
+            0u32
+        }
+        let leaf_pid = if parts.len() == 3u64 && parts[0u64] == "LEAF" {
+            (parse_ascii_u64_strict(parts[2u64]) ?? 0u64).to_u32()
+        } else {
+            0u32
+        }
+        if sub_pid == 0u32 || leaf_pid == 0u32 || sub_pid == root_pid || leaf_pid == root_pid || leaf_pid == sub_pid {
+            wrapper.abort()
+            std.test.fail_msg("unexpected reparented ready line='${line}' root=${root_pid}")
+            return
+        }
+
+        // Wait briefly so `mid` finishes exiting and `root` reaps it (proving `sub` is reparented).
+        let root_cap = capture_spawned_process(root_pid, nonce)
+        let tree_obs: Option<TreeInspectionOutcome> = match root_cap {
+            bdev.kernel.InspectionOutcome.Observed { process } => .Some(inspect_process_tree(process)),
+            _ => .None,
+        }
+        let own_obs: Option<bdev.kernel.ListenerOwnership> = match root_cap {
+            bdev.kernel.InspectionOutcome.Observed { process } => {
+                .Some(inspect_listener_ownership(process, inc1, port))
+            },
+            _ => .None,
+        }
+
+        // Terminate the entire process group (`root`, `sub`, AND `leaf`) BEFORE any assertions!
+        wrapper.abort()
+
+        let root_ev = match root_cap {
+            bdev.kernel.InspectionOutcome.Observed { process } => process,
+            other => {
+                std.test.fail_msg("reparented root capture failed: ${other}")
+                return
+            },
+        }
+        match tree_obs {
+            .Some(TreeInspectionOutcome.Observed { tree }) => {
+                let sub_ppid: u32 = 0u32
+                let leaf_ppid: u32 = 0u32
+                for i in 0u64..tree.members.len() {
+                    if tree.members[i].pid == sub_pid {
+                        sub_ppid = tree.members[i].ppid
+                    }
+                    if tree.members[i].pid == leaf_pid {
+                        leaf_ppid = tree.members[i].ppid
+                    }
+                }
+                assert sub_ppid > 0u32
+                assert sub_ppid != root_pid
+                assert leaf_ppid == sub_pid
+                let sub_parent_in_tree = for i in 0u64..tree.members.len() {
+                    if tree.members[i].pid == sub_ppid { break true }
+                } else {
+                    false
+                }
+                // Confirm `sub` truly was reparented outside our tree (recovered ONLY via Rule B!)
+                assert !sub_parent_in_tree
+                match tree.total_rss_bytes {
+                    .Some(rss) => assert rss > 0u64,
+                    .None => std.test.fail_msg("expected Some(rss > 0) for reparented tree"),
+                }
+            },
+            _ => {
+                std.test.fail_msg("expected Observed tree for reparented wrapper")
+                return
+            },
+        }
+        let own = match own_obs {
+            .Some(o) => o,
+            .None => {
+                std.test.fail_msg("missing listener ownership observation")
+                return
+            },
+        }
+        match own {
+            bdev.kernel.ListenerOwnership.VerifiedOwned { root_process, listener_pid, endpoint, relationship, .. } => {
+                assert root_process == root_ev
+                assert listener_pid == leaf_pid
+                assert endpoint == bdev.kernel.LoopbackEndpoint.ipv4_loopback(port)
+                assert relationship == bdev.kernel.ListenerRelationship.VerifiedDescendant
+            },
+            other => {
+                std.test.fail_msg("expected VerifiedDescendant for env-sanitized grandchild, got ${other}")
+                return
+            },
+        }
+        assert own.authorizes_route_publish(root_ev, inc1, port)
+        assert alloc.release(sid, inc1, port)
+        assert alloc.active_reservation_count() == 0u64
     }
 }
 
