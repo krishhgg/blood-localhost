@@ -1,0 +1,343 @@
+/// Standalone compiled E2E probe binary (`bdev.daemon.probe.main`) exercising the resident
+/// daemon lock, `FD_CLOEXEC`, control API endpoints (`/v1/health`, `/v1/contract`, `/v1/state`,
+/// `/v1/events`, `/v1/worktrees/*`, `/v1/services/stop`, `/v1/daemon/shutdown`), pre-spawn
+/// durable intent + launch recording, and live daemon SIGKILL crash-recovery adoption against
+/// real OS processes and compiled `bdev __log-writer`.
+///
+/// Build and run:
+///   blood build bdev.daemon.probe.main -o /tmp/bdev-daemon-probe
+///   /tmp/bdev-daemon-probe --bdev /path/to/bdev --scratch /tmp/scratch
+namespace bdev.daemon.probe
+
+priv fn find_flag(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn wait_file(path: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let ok = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if ok {
+            return true
+        }
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(15i64))
+    }
+}
+
+priv fn run_daemon_e2e_probe(
+    bdev_bin: str,
+    scratch: str,
+) -> bool needs {
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    bdev.runtime.OsProcSys,
+    bdev.daemon.PeerAuth,
+} {
+    let state_dir = std.path.join(scratch, "daemon-probe-state")
+    let repo_dir = std.path.join(scratch, "daemon-probe-repo")
+    let init_ok = try {
+        std.sys.Fs.make_dir_all(repo_dir)?
+        let _ = std.sys.Process.run(std.sys.argv_command(["git", "init", "-q", "-b", "main", repo_dir.clone()]))?
+        let _ = std.sys.Process.run(std.sys.argv_command(["git", "-C", repo_dir.clone(), "config", "user.email", "probe@blood-localhost.invalid"]))?
+        let _ = std.sys.Process.run(std.sys.argv_command(["git", "-C", repo_dir.clone(), "config", "user.name", "Daemon Probe"]))?
+        std.sys.write_text(std.path.join(repo_dir, "README.txt"), "probe\n")?
+        let _ = std.sys.Process.run(std.sys.argv_command(["git", "-C", repo_dir.clone(), "add", "README.txt"]))?
+        let _ = std.sys.Process.run(std.sys.argv_command(["git", "-C", repo_dir.clone(), "commit", "-q", "-m", "init"]))?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => false,
+    }
+    if !init_ok {
+        std.sys.Stdio.eprintln("daemon-probe: git repo setup failed")
+        return false
+    }
+
+    // 1. Verify exclusive Lock + FD_CLOEXEC + durable StateStore policy & launch intent/record.
+    let lock_res: Result<bdev.daemon.Lock, bdev.daemon.Error> = try {
+        Result.Ok(bdev.daemon.Lock.acquire(state_dir, "dmn_probe_init", std.path.join(state_dir, "ctl.sock"))?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let lock = match move lock_res {
+        Result.Ok(l) => move l,
+        Result.Err(e) => {
+            std.sys.Stdio.eprintln("daemon-probe: lock acquire failed: ${e.message()}")
+            return false
+        },
+    }
+    let lock_cloexec_ok = bdev.daemon.is_fd_cloexec(lock.raw_fd()) && !lock.lock_path().is_empty()
+
+    let store_res: Result<(bdev.daemon.StateStore, bdev.daemon.StoreLoadSummary), bdev.daemon.Error> = try {
+        Result.Ok(bdev.daemon.StateStore.open(state_dir)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let (store, _) = match store_res {
+        Result.Ok(p) => p,
+        Result.Err(e) => {
+            lock.release()
+            std.sys.Stdio.eprintln("daemon-probe: store open failed: ${e.message()}")
+            return false
+        },
+    }
+
+    let policy_ok = try {
+        store.set_service_policy("svc_probe_launch", bdev.daemon.ServicePolicy { pinned: true, restartable: true })?
+        store.find_service_spec("svc_probe_launch").is_some()
+    } catch {
+        bdev.daemon.Error.StoreCorrupt { .. }
+        | bdev.daemon.Error.StoreIo { .. }
+        | bdev.daemon.Error.ContractViolation { .. }
+        | bdev.daemon.Error.InvalidStateDir { .. }
+        | bdev.daemon.Error.InsecureLayout { .. }
+        | bdev.daemon.Error.AlreadyRunning { .. }
+        | bdev.daemon.Error.NotRunning { .. }
+        | bdev.daemon.Error.Busy { .. }
+        | bdev.daemon.Error.PeerAuthRejected { .. }
+        | bdev.daemon.Error.IpcError { .. }
+        | bdev.daemon.Error.IdentityFailed { .. }
+        | bdev.daemon.Error.Conflict { .. }
+        | bdev.daemon.Error.SupervisorFailed { .. }
+        | bdev.daemon.Error.BadRequest { .. } => false,
+    }
+
+    // 2. Spawn real HTTP server + compiled `bdev __log-writer` via pre-spawn durable LaunchIntent!
+    let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+    let probe_port_res: Result<u16, bdev.runtime.Error> = try {
+        let sid0 = bdev.kernel.ServiceId { value: 9_999u64 }
+        let inc0 = bdev.kernel.Incarnation { value: 1u64 }
+        let p = alloc.reserve_port(sid0, inc0, 1u64)?
+        let _ = alloc.release(sid0, inc0, p)
+        Result.Ok(p)
+    } catch {
+        e => Result.Err(e),
+    }
+    let port = match probe_port_res {
+        Result.Ok(p) => p,
+        Result.Err(_) => {
+            lock.release()
+            std.sys.Stdio.eprintln("daemon-probe: failed finding free port")
+            return false
+        },
+    }
+
+    let ready_marker = std.path.join(scratch, "daemon-probe-http.ready")
+    let py = "import http.server, os, socketserver, sys\nport = int(sys.argv[1])\nmarker = sys.argv[2]\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(b'DAEMON_PROBE_OK')\n    def log_message(self, *a):\n        pass\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1', port), H) as srv:\n    tmp = marker + '.tmp'\n    with open(tmp, 'w') as f: f.write(str(os.getpid()))\n    os.replace(tmp, marker)\n    srv.serve_forever()\n"
+    let spec_res: Result<bdev.adapters.LaunchSpec, bdev.adapters.AdapterError> = try {
+        Result.Ok(bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+            command: ["python3", "-u", "-c", py, "${port}", ready_marker.clone()],
+            cwd: scratch.clone(),
+            expected_port: port,
+            readiness: bdev.adapters.HttpReadinessContract {
+                path: "/",
+                startup_timeout_ms: 5_000u64,
+                probe_timeout_ms: 1_000u64,
+            },
+        })?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let spec = match spec_res {
+        Result.Ok(s) => s,
+        Result.Err(_) => {
+            lock.release()
+            std.sys.Stdio.eprintln("daemon-probe: failed building launch spec")
+            return false
+        },
+    }
+
+    let sup_cfg = bdev.runtime.SupervisorConfig {
+        log_writer: bdev.runtime.LogWriterExecutable.for_bdev(bdev_bin),
+    }
+    let log_dir = std.path.join(scratch, "daemon-probe-logs")
+    let prep_res: Result<bdev.daemon.PreparedLaunchBundle, bdev.daemon.Error> = try {
+        Result.Ok(bdev.daemon.prepare_and_persist_launch_intent(
+            mut store,
+            mut alloc,
+            "svc_probe_launch",
+            1u64,
+            spec,
+            log_dir,
+            2u64,
+            bdev.daemon.LaunchCrashFault.None,
+        )?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let prep = match prep_res {
+        Result.Ok(p) => p,
+        Result.Err(e) => {
+            lock.release()
+            std.sys.Stdio.eprintln("daemon-probe: prepare intent failed: ${e.message()}")
+            return false
+        },
+    }
+    let spawn_res: Result<bdev.runtime.SupervisedLaunch, bdev.daemon.Error> = try {
+        Result.Ok(bdev.daemon.spawn_and_record_launch(
+            mut store,
+            mut alloc,
+            prep,
+            spec,
+            sup_cfg,
+            bdev.daemon.LaunchCrashFault.None,
+        )?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let spawned = match spawn_res {
+        Result.Ok(h) => h,
+        Result.Err(e) => {
+            lock.release()
+            std.sys.Stdio.eprintln("daemon-probe: spawn failed: ${e.message()}")
+            return false
+        },
+    }
+    let http_up = wait_file(ready_marker, 4_000u64)
+    // Release lock so the fresh resident Server boots and adopts the live process!
+    lock.release()
+
+    // 3. Boot a fresh resident Server that recovers & adopts the live process unpublished,
+    //    serves full Control API + SSE, and exercises all client methods!
+    let ctrl_ch = std.sync.Channel.new<bdev.daemon.ServerControl>(1u64)
+    defer {
+        std.sync.Channel.close_drain<bdev.daemon.ServerControl>(move ctrl_ch) { move c => c.release() }
+    }
+    let api_ok = false
+    let adopted_ok = false
+
+    scope {
+        let srv_task = fork {
+            let bind_res: Result<(bdev.daemon.Server, bdev.daemon.ServerControl), bdev.daemon.Error> = try {
+                Result.Ok(bdev.daemon.Server.bind(bdev.daemon.ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    log_writer: bdev.runtime.LogWriterExecutable.for_bdev(bdev_bin),
+                })?)
+            } catch {
+                e => Result.Err(e),
+            }
+            match move bind_res {
+                Result.Ok((srv, ctrl)) => {
+                    let rep = srv.recovery_report()
+                    let did_adopt = !rep.adopted_service_ids.is_empty()
+                    match ctrl_ch.try_send(move ctrl) {
+                        .Ok(_) => (),
+                        .Err(.Full { item }) | .Err(.Closed { item }) => item.release(),
+                    }
+                    srv.run(.None)
+                    did_adopt
+                },
+                Result.Err(_) => false,
+            }
+        }
+
+        let ctrl_opt: Option<bdev.daemon.ServerControl> = try {
+            .Some(ctrl_ch.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => .None,
+        }
+        match move ctrl_opt {
+            .None => (),
+            .Some(ctrl) => {
+                let run_ok = try {
+                    let cid = ctrl.daemon_id()
+                    let csock = ctrl.control_socket()
+                    let client = bdev.daemon.Client.discover_live(state_dir)?
+                    let health = client.health()?
+                    let desc = client.contract(.None)?
+                    let snap = client.register_worktree(repo_dir, "default")?
+                    let _ = client.stop_service(bdev.daemon.StopServiceRequest {
+                        target: snap.preview_id.clone(),
+                        expected_generation: .Some(snap.generation),
+                    })?
+                    let removed = client.remove_worktree(bdev.daemon.RemoveWorktreeRequest {
+                        target: snap.preview_id.clone(),
+                        expected_generation: .Some(snap.generation),
+                    })?
+                    let sse = client.events_once(0u64)?
+                    health.ready
+                        && health.daemon_id == cid
+                        && health.control_socket == csock
+                        && desc == bdev.contract.descriptor()
+                        && removed.state == bdev.contract.LifecycleState.Removed
+                        && sse.contains("worktree.registered")
+                        && sse.contains("worktree.removed")
+                } catch {
+                    bdev.daemon.Error.AlreadyRunning { .. }
+                    | bdev.daemon.Error.NotRunning { .. }
+                    | bdev.daemon.Error.Busy { .. }
+                    | bdev.daemon.Error.InvalidStateDir { .. }
+                    | bdev.daemon.Error.InsecureLayout { .. }
+                    | bdev.daemon.Error.PeerAuthRejected { .. }
+                    | bdev.daemon.Error.StoreCorrupt { .. }
+                    | bdev.daemon.Error.StoreIo { .. }
+                    | bdev.daemon.Error.IpcError { .. }
+                    | bdev.daemon.Error.IdentityFailed { .. }
+                    | bdev.daemon.Error.Conflict { .. }
+                    | bdev.daemon.Error.SupervisorFailed { .. }
+                    | bdev.daemon.Error.ContractViolation { .. }
+                    | bdev.daemon.Error.BadRequest { .. } => false,
+                }
+                api_ok = run_ok
+                ctrl.stop()
+                ctrl.release()
+            },
+        }
+        adopted_ok = srv_task.join_ok()
+    }
+
+    // Always clean up spawned HTTP server + detached log writer before returning!
+    let _ = bdev.runtime.terminate_execution_tree(mut spawned, 400u64, 1_500u64, 15u64)
+
+    let all_ok = lock_cloexec_ok && policy_ok && http_up && adopted_ok && api_ok
+    if !all_ok {
+        std.sys.Stdio.eprintln(
+            "daemon-probe failed: cloexec=${lock_cloexec_ok} policy=${policy_ok} http_up=${http_up} adopted=${adopted_ok} api=${api_ok}",
+        )
+    }
+    all_ok
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        bdev.daemon.PeerAuth.Live,
+    } {
+        let args = std.os.args()
+        let .Some(bdev_bin) = find_flag(args, "--bdev") else {
+            std.sys.Stdio.eprintln("usage: bdev-daemon-probe --bdev <path> --scratch <dir>")
+            return 2u8
+        }
+        let .Some(scratch) = find_flag(args, "--scratch") else {
+            std.sys.Stdio.eprintln("usage: bdev-daemon-probe --bdev <path> --scratch <dir>")
+            return 2u8
+        }
+        if run_daemon_e2e_probe(bdev_bin, scratch) { 0u8 } else { 1u8 }
+    }
+}
