@@ -1,0 +1,799 @@
+#!/usr/bin/env python3
+"""Validate contracts/localhost-v1.schema.json, example payloads, and bdev contract parity.
+
+Uses only the Python 3 standard library so it runs on stock macOS and ubuntu-24.04 without pip.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = "blood-localhost/v1"
+EXPECTED_SCHEMA_DRAFT = "https://json-schema.org/draft/2020-12/schema"
+FORBIDDEN_KEY_NAMES = {"launch_nonce"}
+
+DECIMAL_RE = re.compile(r"^[0-9]+$")
+RFC3339_RE = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+)
+OPAQUE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+PREVIEW_ID_RE = re.compile(r"^[a-z0-9]+$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.bdev\.localhost$")
+HTTP_URL_RE = re.compile(r"^http://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.bdev\.localhost(:[0-9]+)?$")
+HTTPS_URL_RE = re.compile(r"^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.bdev\.localhost(:[0-9]+)?$")
+UI_URL_RE = re.compile(r"^https?://bdev\.localhost(:[0-9]+)?(/.*)?$")
+
+LIFECYCLE_STATES = {
+    "stopped",
+    "starting",
+    "ready",
+    "draining",
+    "sleeping",
+    "failed",
+    "orphaned",
+    "removed",
+}
+WAIT_STATUSES = {"ready", "failed", "timed_out"}
+ISOLATION_MODES = {"standard", "strict"}
+
+REQUIRED_UPSTREAM_HEADERS = {
+    "X-Blood-Contract",
+    "X-Blood-Repo-Id",
+    "X-Blood-Worktree-Id",
+    "X-Blood-Preview-Id",
+    "X-Blood-Group-Id",
+    "X-Blood-Service-Id",
+    "X-Blood-Run-Id",
+    "X-Blood-Launch-Id",
+    "X-Blood-Generation",
+    "X-Blood-Request-Id",
+}
+REQUIRED_COMPANION_HEADERS = {"X-Blood-Fork-Id", "X-Blood-Checkpoint-Id"}
+
+
+def is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def is_number(value: Any) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool))
+
+
+def find_forbidden_keys(value: Any, path: str = "$") -> list[str]:
+    hits: list[str] = []
+    if isinstance(value, dict):
+        for key, child in value.items():
+            child_path = f"{path}.{key}"
+            if key in FORBIDDEN_KEY_NAMES:
+                hits.append(f"forbidden field '{key}' at {child_path}")
+            hits.extend(find_forbidden_keys(child, child_path))
+    elif isinstance(value, list):
+        for idx, child in enumerate(value):
+            hits.extend(find_forbidden_keys(child, f"{path}[{idx}]"))
+    return hits
+
+
+def check_exact_keys(obj: Any, required: set[str], label: str) -> list[str]:
+    if not isinstance(obj, dict):
+        return [f"{label}: expected object, got {type(obj).__name__}"]
+    errors: list[str] = []
+    actual = set(obj.keys())
+    missing = sorted(required - actual)
+    extra = sorted(actual - required)
+    if missing:
+        errors.append(f"{label}: missing required keys: {', '.join(missing)}")
+    if extra:
+        errors.append(f"{label}: unexpected extra keys: {', '.join(extra)}")
+    return errors
+
+
+def check_opaque_id(value: Any, label: str, nullable: bool = False) -> list[str]:
+    if value is None and nullable:
+        return []
+    if not isinstance(value, str) or not (1 <= len(value) <= 128) or not OPAQUE_ID_RE.match(value):
+        return [f"{label}: invalid opaque id {value!r}"]
+    return []
+
+
+def check_preview_host(value: Any, label: str) -> list[str]:
+    if not isinstance(value, str) or len(value) > 253 or not HOST_RE.match(value):
+        return [f"{label}: invalid preview host {value!r}"]
+    first_label = value.split(".", 1)[0]
+    if len(first_label) >= 4 and first_label[2:4] == "--":
+        return [f"{label}: label '{first_label}' must not contain '--' at positions 3-4"]
+    return []
+
+
+def check_string_list(value: Any, label: str, unique: bool = True, allow_empty_str: bool = False) -> list[str]:
+    if not isinstance(value, list):
+        return [f"{label}: expected array"]
+    errors: list[str] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(value):
+        if not isinstance(item, str) or (not allow_empty_str and len(item) == 0):
+            errors.append(f"{label}[{idx}]: expected non-empty string")
+            continue
+        if unique:
+            if item in seen:
+                errors.append(f"{label}[{idx}]: duplicate value {item!r}")
+            seen.add(item)
+    return errors
+
+
+def validate_discovery(doc: Any, label: str = "$") -> list[str]:
+    errors = find_forbidden_keys(doc, label)
+    req = {"schema", "daemon_id", "version", "control_socket", "ui_url", "capabilities"}
+    errors.extend(check_exact_keys(doc, req, label))
+    if not isinstance(doc, dict):
+        return errors
+    if doc.get("schema") != SCHEMA_VERSION:
+        errors.append(f"{label}.schema: expected {SCHEMA_VERSION!r}, got {doc.get('schema')!r}")
+    errors.extend(check_opaque_id(doc.get("daemon_id"), f"{label}.daemon_id"))
+    if not isinstance(doc.get("version"), str) or not doc["version"]:
+        errors.append(f"{label}.version: expected non-empty string")
+    if not isinstance(doc.get("control_socket"), str) or not doc["control_socket"]:
+        errors.append(f"{label}.control_socket: expected non-empty string")
+    if not isinstance(doc.get("ui_url"), str) or not UI_URL_RE.match(doc["ui_url"]):
+        errors.append(f"{label}.ui_url: invalid control UI url {doc.get('ui_url')!r}")
+    errors.extend(check_string_list(doc.get("capabilities"), f"{label}.capabilities", unique=True))
+    return errors
+
+
+def validate_process(proc: Any, label: str) -> list[str]:
+    req = {"pid", "pgid", "start_unix", "start_usec"}
+    errors = check_exact_keys(proc, req, label)
+    if not isinstance(proc, dict):
+        return errors
+    if not is_int(proc.get("pid")) or proc["pid"] < 1:
+        errors.append(f"{label}.pid: expected integer >= 1")
+    if not is_int(proc.get("pgid")) or proc["pgid"] < 1:
+        errors.append(f"{label}.pgid: expected integer >= 1")
+    if not is_int(proc.get("start_unix")) or proc["start_unix"] < 0:
+        errors.append(f"{label}.start_unix: expected integer >= 0")
+    if not is_int(proc.get("start_usec")) or not (0 <= proc["start_usec"] <= 999999):
+        errors.append(f"{label}.start_usec: expected integer in 0..999999")
+    return errors
+
+
+def validate_readiness(rd: Any, label: str) -> list[str]:
+    req = {"process_verified", "listener_verified", "probe_passed", "checked_at", "probe"}
+    errors = check_exact_keys(rd, req, label)
+    if not isinstance(rd, dict):
+        return errors
+    for k in ("process_verified", "listener_verified", "probe_passed"):
+        if not isinstance(rd.get(k), bool):
+            errors.append(f"{label}.{k}: expected boolean")
+    if not isinstance(rd.get("checked_at"), str) or not RFC3339_RE.match(rd["checked_at"]):
+        errors.append(f"{label}.checked_at: expected RFC3339 timestamp")
+    if not isinstance(rd.get("probe"), str) or not rd["probe"]:
+        errors.append(f"{label}.probe: expected non-empty string")
+    return errors
+
+
+def validate_failure(fail: Any, label: str) -> list[str]:
+    req = {
+        "code",
+        "stage",
+        "message",
+        "redacted_command",
+        "exit_code",
+        "signal",
+        "log_cursor",
+        "log_tail",
+    }
+    errors = check_exact_keys(fail, req, label)
+    if not isinstance(fail, dict):
+        return errors
+    for k in ("code", "stage", "message"):
+        if not isinstance(fail.get(k), str) or not fail[k]:
+            errors.append(f"{label}.{k}: expected non-empty string")
+    if fail.get("redacted_command") is not None and not isinstance(fail.get("redacted_command"), str):
+        errors.append(f"{label}.redacted_command: expected string or null")
+    if fail.get("exit_code") is not None and not is_int(fail.get("exit_code")):
+        errors.append(f"{label}.exit_code: expected integer or null")
+    if fail.get("signal") is not None and not is_int(fail.get("signal")):
+        errors.append(f"{label}.signal: expected integer or null")
+    if not isinstance(fail.get("log_cursor"), str) or not DECIMAL_RE.match(fail["log_cursor"]):
+        errors.append(f"{label}.log_cursor: expected decimal cursor string")
+    errors.extend(
+        check_string_list(fail.get("log_tail"), f"{label}.log_tail", unique=False, allow_empty_str=True)
+    )
+    return errors
+
+
+def validate_revision(rev: Any, label: str) -> list[str]:
+    req = {"branch", "head_sha", "detached", "unborn", "dirty", "observed_at"}
+    errors = check_exact_keys(rev, req, label)
+    if not isinstance(rev, dict):
+        return errors
+    branch = rev.get("branch")
+    if branch is not None and (not isinstance(branch, str) or len(branch) == 0):
+        errors.append(f"{label}.branch: expected non-empty string or null")
+    head_sha = rev.get("head_sha")
+    if head_sha is not None and (not isinstance(head_sha, str) or not SHA_RE.match(head_sha)):
+        errors.append(f"{label}.head_sha: expected 40- or 64-char lowercase hex sha or null")
+    for k in ("detached", "unborn", "dirty"):
+        if not isinstance(rev.get(k), bool):
+            errors.append(f"{label}.{k}: expected boolean")
+    if not isinstance(rev.get("observed_at"), str) or not RFC3339_RE.match(rev["observed_at"]):
+        errors.append(f"{label}.observed_at: expected RFC3339 timestamp")
+    if rev.get("detached") is True:
+        if branch is not None:
+            errors.append(f"{label}: detached HEAD must have branch == null")
+        if rev.get("unborn") is True:
+            errors.append(f"{label}: detached and unborn cannot both be true")
+    if rev.get("unborn") is True and head_sha is not None:
+        errors.append(f"{label}: unborn branch must have head_sha == null")
+    return errors
+
+
+def validate_metrics(metrics: Any, label: str) -> list[str]:
+    req = {
+        "rss_bytes",
+        "cpu_ns",
+        "cpu_percent",
+        "active_http",
+        "active_sse",
+        "hmr_ws",
+        "stateful_ws",
+        "running_jobs",
+    }
+    errors = check_exact_keys(metrics, req, label)
+    if not isinstance(metrics, dict):
+        return errors
+    for k in ("rss_bytes", "cpu_ns", "active_http", "active_sse", "hmr_ws", "stateful_ws", "running_jobs"):
+        v = metrics.get(k)
+        if v is not None and (not is_int(v) or v < 0):
+            errors.append(f"{label}.{k}: expected non-negative integer or null")
+    cp = metrics.get("cpu_percent")
+    if cp is not None and (not is_number(cp) or cp < 0):
+        errors.append(f"{label}.cpu_percent: expected non-negative number or null")
+    return errors
+
+
+def validate_eviction(ev: Any, label: str) -> list[str]:
+    req = {"pinned", "restartable", "eligible", "blockers"}
+    errors = check_exact_keys(ev, req, label)
+    if not isinstance(ev, dict):
+        return errors
+    for k in ("pinned", "restartable", "eligible"):
+        if not isinstance(ev.get(k), bool):
+            errors.append(f"{label}.{k}: expected boolean")
+    errors.extend(check_string_list(ev.get("blockers"), f"{label}.blockers", unique=True))
+    if ev.get("pinned") is True and ev.get("eligible") is True:
+        errors.append(f"{label}: pinned service cannot be eligible")
+    if ev.get("restartable") is False and ev.get("eligible") is True:
+        errors.append(f"{label}: non-restartable service cannot be eligible")
+    if ev.get("eligible") is True and isinstance(ev.get("blockers"), list) and len(ev["blockers"]) > 0:
+        errors.append(f"{label}: eligible service must have empty blockers")
+    return errors
+
+
+def validate_isolation(iso: Any, label: str) -> list[str]:
+    req = {
+        "mode",
+        "verified",
+        "browser_context_id",
+        "database_id",
+        "redis_namespace_id",
+        "queue_destination_id",
+        "verified_resources",
+        "shared",
+        "unknown",
+    }
+    errors = check_exact_keys(iso, req, label)
+    if not isinstance(iso, dict):
+        return errors
+    mode = iso.get("mode")
+    if mode not in ISOLATION_MODES:
+        errors.append(f"{label}.mode: expected one of {sorted(ISOLATION_MODES)}")
+    if not isinstance(iso.get("verified"), bool):
+        errors.append(f"{label}.verified: expected boolean")
+    for k in ("browser_context_id", "database_id", "redis_namespace_id", "queue_destination_id"):
+        v = iso.get(k)
+        if v is not None and (not isinstance(v, str) or not v):
+            errors.append(f"{label}.{k}: expected non-empty string or null")
+    for k in ("verified_resources", "shared", "unknown"):
+        errors.extend(check_string_list(iso.get(k), f"{label}.{k}", unique=True))
+    if all(isinstance(iso.get(k), list) for k in ("verified_resources", "shared", "unknown")):
+        vset = set(iso["verified_resources"])
+        sset = set(iso["shared"])
+        uset = set(iso["unknown"])
+        if vset & sset or vset & uset or sset & uset:
+            errors.append(f"{label}: verified_resources, shared, and unknown must be pairwise disjoint")
+        if mode == "strict" and iso.get("verified") is True and (sset or uset):
+            errors.append(f"{label}: strict verified isolation requires empty shared and unknown lists")
+    return errors
+
+
+def validate_service_snapshot(snap: Any, label: str = "$") -> list[str]:
+    errors = find_forbidden_keys(snap, label)
+    req = {
+        "schema",
+        "daemon_id",
+        "event_cursor",
+        "repo_id",
+        "worktree_id",
+        "worktree_path",
+        "preview_id",
+        "group_id",
+        "service_id",
+        "service_name",
+        "run_id",
+        "launch_id",
+        "generation",
+        "fork_id",
+        "checkpoint_id",
+        "scenario_run_id",
+        "revision",
+        "host",
+        "url",
+        "https_url",
+        "state",
+        "ready",
+        "readiness",
+        "process",
+        "metrics",
+        "eviction",
+        "isolation",
+        "last_capture_at",
+        "last_wake_ms",
+        "log_cursor",
+        "failure",
+    }
+    errors.extend(check_exact_keys(snap, req, label))
+    if not isinstance(snap, dict):
+        return errors
+
+    if snap.get("schema") != SCHEMA_VERSION:
+        errors.append(f"{label}.schema: expected {SCHEMA_VERSION!r}")
+    for k in ("daemon_id", "repo_id", "worktree_id", "group_id", "service_id", "run_id"):
+        errors.extend(check_opaque_id(snap.get(k), f"{label}.{k}"))
+    for k in ("launch_id", "fork_id", "checkpoint_id", "scenario_run_id"):
+        errors.extend(check_opaque_id(snap.get(k), f"{label}.{k}", nullable=True))
+    if not isinstance(snap.get("worktree_path"), str) or not snap["worktree_path"]:
+        errors.append(f"{label}.worktree_path: expected non-empty string")
+    pid = snap.get("preview_id")
+    if not isinstance(pid, str) or not (4 <= len(pid) <= 32) or not PREVIEW_ID_RE.match(pid):
+        errors.append(f"{label}.preview_id: invalid preview_id {pid!r}")
+    if not isinstance(snap.get("service_name"), str) or not snap["service_name"]:
+        errors.append(f"{label}.service_name: expected non-empty string")
+    if not isinstance(snap.get("event_cursor"), str) or not DECIMAL_RE.match(snap["event_cursor"]):
+        errors.append(f"{label}.event_cursor: expected decimal cursor string")
+    if not isinstance(snap.get("log_cursor"), str) or not DECIMAL_RE.match(snap["log_cursor"]):
+        errors.append(f"{label}.log_cursor: expected decimal cursor string")
+    if not is_int(snap.get("generation")) or snap["generation"] < 0:
+        errors.append(f"{label}.generation: expected non-negative integer")
+
+    errors.extend(validate_revision(snap.get("revision"), f"{label}.revision"))
+    errors.extend(check_preview_host(snap.get("host"), f"{label}.host"))
+    url = snap.get("url")
+    if not isinstance(url, str) or not HTTP_URL_RE.match(url):
+        errors.append(f"{label}.url: invalid preview http url {url!r}")
+    elif isinstance(snap.get("host"), str) and not url.startswith(f"http://{snap['host']}"):
+        errors.append(f"{label}.url: url host must match host field")
+    https_url = snap.get("https_url")
+    if https_url is not None:
+        if not isinstance(https_url, str) or not HTTPS_URL_RE.match(https_url):
+            errors.append(f"{label}.https_url: invalid preview https url {https_url!r}")
+        elif isinstance(snap.get("host"), str) and not https_url.startswith(f"https://{snap['host']}"):
+            errors.append(f"{label}.https_url: https_url host must match host field")
+
+    state = snap.get("state")
+    if state not in LIFECYCLE_STATES:
+        errors.append(f"{label}.state: invalid state {state!r}")
+    ready = snap.get("ready")
+    if not isinstance(ready, bool):
+        errors.append(f"{label}.ready: expected boolean")
+
+    rd = snap.get("readiness")
+    if rd is not None:
+        errors.extend(validate_readiness(rd, f"{label}.readiness"))
+    proc = snap.get("process")
+    if proc is not None:
+        errors.extend(validate_process(proc, f"{label}.process"))
+    errors.extend(validate_metrics(snap.get("metrics"), f"{label}.metrics"))
+    errors.extend(validate_eviction(snap.get("eviction"), f"{label}.eviction"))
+    errors.extend(validate_isolation(snap.get("isolation"), f"{label}.isolation"))
+
+    lca = snap.get("last_capture_at")
+    if lca is not None and (not isinstance(lca, str) or not RFC3339_RE.match(lca)):
+        errors.append(f"{label}.last_capture_at: expected RFC3339 timestamp or null")
+    lwm = snap.get("last_wake_ms")
+    if lwm is not None and (not is_int(lwm) or lwm < 0):
+        errors.append(f"{label}.last_wake_ms: expected non-negative integer or null")
+    fail = snap.get("failure")
+    if fail is not None:
+        errors.extend(validate_failure(fail, f"{label}.failure"))
+
+    # Cross-field lifecycle invariants
+    if state != "ready" and ready is True:
+        errors.append(f"{label}: state '{state}' must have ready == false")
+    if state in {"stopped", "sleeping", "removed"}:
+        if proc is not None:
+            errors.append(f"{label}: state '{state}' must have process == null")
+        if snap.get("launch_id") is not None:
+            errors.append(f"{label}: state '{state}' must have launch_id == null")
+        if rd is not None:
+            errors.append(f"{label}: state '{state}' must have readiness == null")
+    if state == "ready":
+        if ready is not True:
+            errors.append(f"{label}: state 'ready' must have ready == true")
+        if snap.get("launch_id") is None:
+            errors.append(f"{label}: state 'ready' must have non-null launch_id")
+        if proc is None:
+            errors.append(f"{label}: state 'ready' must have non-null process")
+        if not isinstance(rd, dict) or not (
+            rd.get("process_verified") is True
+            and rd.get("listener_verified") is True
+            and rd.get("probe_passed") is True
+        ):
+            errors.append(f"{label}: state 'ready' requires all readiness checks true")
+    if state == "failed" and fail is None:
+        errors.append(f"{label}: state 'failed' must have non-null failure")
+    return errors
+
+
+def validate_wait_result(doc: Any, label: str = "$") -> list[str]:
+    errors = find_forbidden_keys(doc, label)
+    req = {"schema", "status", "waited_ms", "event_cursor", "service", "failure"}
+    errors.extend(check_exact_keys(doc, req, label))
+    if not isinstance(doc, dict):
+        return errors
+    if doc.get("schema") != SCHEMA_VERSION:
+        errors.append(f"{label}.schema: expected {SCHEMA_VERSION!r}")
+    status = doc.get("status")
+    if status not in WAIT_STATUSES:
+        errors.append(f"{label}.status: invalid wait status {status!r}")
+    if not is_int(doc.get("waited_ms")) or doc["waited_ms"] < 0:
+        errors.append(f"{label}.waited_ms: expected non-negative integer")
+    if not isinstance(doc.get("event_cursor"), str) or not DECIMAL_RE.match(doc["event_cursor"]):
+        errors.append(f"{label}.event_cursor: expected decimal cursor string")
+    errors.extend(validate_service_snapshot(doc.get("service"), f"{label}.service"))
+    fail = doc.get("failure")
+    if fail is not None:
+        errors.extend(validate_failure(fail, f"{label}.failure"))
+    svc_ready = isinstance(doc.get("service"), dict) and doc["service"].get("ready") is True
+    if status == "ready" and (fail is not None or not svc_ready):
+        errors.append(f"{label}: wait status 'ready' requires failure == null and service.ready == true")
+    if status == "failed" and (fail is None or svc_ready):
+        errors.append(f"{label}: wait status 'failed' requires non-null failure and service.ready == false")
+    if status == "timed_out" and svc_ready:
+        errors.append(f"{label}: wait status 'timed_out' requires service.ready == false")
+    return errors
+
+
+def validate_mutation_guard(doc: Any, label: str = "$") -> list[str]:
+    errors = find_forbidden_keys(doc, label)
+    req = {"expected_generation", "expected_process_identity"}
+    errors.extend(check_exact_keys(doc, req, label))
+    if not isinstance(doc, dict):
+        return errors
+    if not is_int(doc.get("expected_generation")) or doc["expected_generation"] < 0:
+        errors.append(f"{label}.expected_generation: expected non-negative integer")
+    epi = doc.get("expected_process_identity")
+    if epi is not None:
+        errors.extend(validate_process(epi, f"{label}.expected_process_identity"))
+    return errors
+
+
+def validate_contract_descriptor(doc: Any, label: str = "$") -> list[str]:
+    errors = find_forbidden_keys(doc, label)
+    req = {
+        "schema",
+        "version",
+        "schema_file",
+        "supported_schema_versions",
+        "discovery_path_default",
+        "home_env_var",
+        "control_host",
+        "preview_host_template",
+        "service_host_template",
+        "states",
+        "wait_statuses",
+        "isolation_modes",
+        "headers",
+        "interop",
+    }
+    errors.extend(check_exact_keys(doc, req, label))
+    if not isinstance(doc, dict):
+        return errors
+    if doc.get("schema") != SCHEMA_VERSION:
+        errors.append(f"{label}.schema: expected {SCHEMA_VERSION!r}")
+    if doc.get("schema_file") != "contracts/localhost-v1.schema.json":
+        errors.append(f"{label}.schema_file: unexpected path {doc.get('schema_file')!r}")
+    if doc.get("discovery_path_default") != "~/.local/state/blood-localhost/discovery.json":
+        errors.append(f"{label}.discovery_path_default: unexpected default path")
+    if doc.get("home_env_var") != "BLOOD_LOCALHOST_HOME":
+        errors.append(f"{label}.home_env_var: expected BLOOD_LOCALHOST_HOME")
+    if doc.get("control_host") != "bdev.localhost":
+        errors.append(f"{label}.control_host: expected bdev.localhost")
+    if doc.get("preview_host_template") != "p-<preview_id>.bdev.localhost":
+        errors.append(f"{label}.preview_host_template: unexpected template")
+    if doc.get("service_host_template") != "<service_slug>-<preview_id>.bdev.localhost":
+        errors.append(f"{label}.service_host_template: unexpected template")
+    if set(doc.get("states", [])) != LIFECYCLE_STATES or len(doc.get("states", [])) != len(LIFECYCLE_STATES):
+        errors.append(f"{label}.states: mismatch against canonical lifecycle states")
+    if set(doc.get("wait_statuses", [])) != WAIT_STATUSES or len(doc.get("wait_statuses", [])) != len(WAIT_STATUSES):
+        errors.append(f"{label}.wait_statuses: mismatch against canonical wait statuses")
+    if set(doc.get("isolation_modes", [])) != ISOLATION_MODES or len(doc.get("isolation_modes", [])) != len(ISOLATION_MODES):
+        errors.append(f"{label}.isolation_modes: mismatch against canonical isolation modes")
+    supported = doc.get("supported_schema_versions")
+    errors.extend(check_string_list(supported, f"{label}.supported_schema_versions", unique=True))
+    if isinstance(supported, list) and SCHEMA_VERSION not in supported:
+        errors.append(f"{label}.supported_schema_versions: must include {SCHEMA_VERSION!r}")
+
+    headers = doc.get("headers")
+    errors.extend(
+        check_exact_keys(
+            headers,
+            {"upstream", "optional_companion", "trace", "strip_inbound_prefix", "forbidden_public_fields"},
+            f"{label}.headers",
+        )
+    )
+    if isinstance(headers, dict):
+        if set(headers.get("upstream", [])) != REQUIRED_UPSTREAM_HEADERS:
+            errors.append(f"{label}.headers.upstream: mismatch against required upstream headers")
+        if set(headers.get("optional_companion", [])) != REQUIRED_COMPANION_HEADERS:
+            errors.append(f"{label}.headers.optional_companion: mismatch against optional companion headers")
+        if headers.get("trace") != "traceparent":
+            errors.append(f"{label}.headers.trace: expected 'traceparent'")
+        if headers.get("strip_inbound_prefix") != "X-Blood-":
+            errors.append(f"{label}.headers.strip_inbound_prefix: expected 'X-Blood-'")
+        if "launch_nonce" not in headers.get("forbidden_public_fields", []):
+            errors.append(f"{label}.headers.forbidden_public_fields: must list 'launch_nonce'")
+
+    interop = doc.get("interop")
+    errors.extend(
+        check_exact_keys(
+            interop,
+            {"blood_localhost_schema", "devtools_contract_version", "state_namespace", "time_machine_join_keys"},
+            f"{label}.interop",
+        )
+    )
+    if isinstance(interop, dict):
+        if interop.get("blood_localhost_schema") != SCHEMA_VERSION:
+            errors.append(f"{label}.interop.blood_localhost_schema: expected {SCHEMA_VERSION!r}")
+        if interop.get("devtools_contract_version") != "1.0.0":
+            errors.append(f"{label}.interop.devtools_contract_version: expected '1.0.0'")
+        if interop.get("state_namespace") != "blood-localhost":
+            errors.append(f"{label}.interop.state_namespace: expected 'blood-localhost'")
+        errors.extend(
+            check_string_list(interop.get("time_machine_join_keys"), f"{label}.interop.time_machine_join_keys")
+        )
+    return errors
+
+
+def validate_service_list(doc: Any, label: str = "$") -> list[str]:
+    errors = find_forbidden_keys(doc, label)
+    req = {"schema", "daemon_id", "event_cursor", "services"}
+    errors.extend(check_exact_keys(doc, req, label))
+    if not isinstance(doc, dict):
+        return errors
+    if doc.get("schema") != SCHEMA_VERSION:
+        errors.append(f"{label}.schema: expected {SCHEMA_VERSION!r}")
+    errors.extend(check_opaque_id(doc.get("daemon_id"), f"{label}.daemon_id"))
+    if not isinstance(doc.get("event_cursor"), str) or not DECIMAL_RE.match(doc["event_cursor"]):
+        errors.append(f"{label}.event_cursor: expected decimal cursor string")
+    services = doc.get("services")
+    if not isinstance(services, list):
+        errors.append(f"{label}.services: expected array")
+    else:
+        for idx, item in enumerate(services):
+            errors.extend(validate_service_snapshot(item, f"{label}.services[{idx}]"))
+    return errors
+
+
+def validate_error_response(doc: Any, label: str = "$") -> list[str]:
+    errors = find_forbidden_keys(doc, label)
+    req = {"schema", "error"}
+    errors.extend(check_exact_keys(doc, req, label))
+    if not isinstance(doc, dict):
+        return errors
+    if doc.get("schema") != SCHEMA_VERSION:
+        errors.append(f"{label}.schema: expected {SCHEMA_VERSION!r}")
+    err = doc.get("error")
+    errors.extend(check_exact_keys(err, {"code", "message", "http_status", "hint", "candidates"}, f"{label}.error"))
+    if isinstance(err, dict):
+        for k in ("code", "message"):
+            if not isinstance(err.get(k), str) or not err[k]:
+                errors.append(f"{label}.error.{k}: expected non-empty string")
+        hs = err.get("http_status")
+        if hs is not None and (not is_int(hs) or not (400 <= hs <= 599)):
+            errors.append(f"{label}.error.http_status: expected 400..599 or null")
+        if err.get("hint") is not None and not isinstance(err.get("hint"), str):
+            errors.append(f"{label}.error.hint: expected string or null")
+        cands = err.get("candidates")
+        if not isinstance(cands, list):
+            errors.append(f"{label}.error.candidates: expected array")
+    return errors
+
+
+def classify_and_validate(doc: Any, filename: str) -> list[str]:
+    if not isinstance(doc, dict):
+        return [f"{filename}: top-level document must be a JSON object"]
+    if "control_socket" in doc:
+        return validate_discovery(doc, filename)
+    if "expected_generation" in doc:
+        return validate_mutation_guard(doc, filename)
+    if "waited_ms" in doc and "service" in doc:
+        return validate_wait_result(doc, filename)
+    if "headers" in doc and "interop" in doc:
+        return validate_contract_descriptor(doc, filename)
+    if "services" in doc and "repo_id" not in doc:
+        return validate_service_list(doc, filename)
+    if "error" in doc and "repo_id" not in doc:
+        return validate_error_response(doc, filename)
+    return validate_service_snapshot(doc, filename)
+
+
+def validate_schema_file(schema_path: Path) -> list[str]:
+    errors: list[str] = []
+    raw = schema_path.read_text(encoding="utf-8")
+    schema = json.loads(raw)
+    if schema.get("$schema") != EXPECTED_SCHEMA_DRAFT:
+        errors.append(f"schema $schema must be {EXPECTED_SCHEMA_DRAFT!r}")
+    defs = schema.get("$defs")
+    if not isinstance(defs, dict):
+        return ["schema missing $defs object"]
+    required_defs = {
+        "ContractDescriptor",
+        "DiscoveryDocument",
+        "ServiceSnapshot",
+        "ServiceList",
+        "WaitResult",
+        "MutationGuard",
+        "ErrorResponse",
+        "RevisionSnapshot",
+        "ReadinessStatus",
+        "ProcessIdentity",
+        "ServiceMetrics",
+        "EvictionStatus",
+        "IsolationStatus",
+        "FailureDetail",
+    }
+    missing = sorted(required_defs - set(defs.keys()))
+    if missing:
+        errors.append(f"schema missing required $defs: {', '.join(missing)}")
+    # Ensure launch_nonce is never defined as a property anywhere in the schema
+    for name, definition in defs.items():
+        props = definition.get("properties", {}) if isinstance(definition, dict) else {}
+        if isinstance(props, dict) and "launch_nonce" in props:
+            errors.append(f"schema $defs.{name} must not define public property 'launch_nonce'")
+    return errors
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Validate blood-localhost/v1 schema, examples, and CLI parity.")
+    parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parent.parent)
+    parser.add_argument("--bdev", type=Path, default=None, help="Optional compiled bdev binary to verify contract parity.")
+    parser.add_argument("--payload", type=Path, action="append", default=[], help="Validate an additional JSON payload file.")
+    parser.add_argument("--payload-only", action="store_true", help="Skip re-validating schema/examples and only validate --payload files.")
+    args = parser.parse_args()
+
+    repo = args.repo_root
+    failures = 0
+    valid_dir = repo / "contracts" / "examples" / "valid"
+
+    if not args.payload_only:
+        schema_path = repo / "contracts" / "localhost-v1.schema.json"
+        if not schema_path.is_file():
+            print(f"error: schema file missing: {schema_path}", file=sys.stderr)
+            return 1
+
+        schema_errors = validate_schema_file(schema_path)
+        if schema_errors:
+            for err in schema_errors:
+                print(f"error: {err}", file=sys.stderr)
+            return 1
+        print(f"ok: validated schema {schema_path.relative_to(repo)}")
+
+        invalid_dir = repo / "contracts" / "examples" / "invalid"
+        valid_files = sorted(valid_dir.glob("*.json"))
+        invalid_files = sorted(invalid_dir.glob("*.json"))
+        if not valid_files:
+            print(f"error: no valid examples found under {valid_dir}", file=sys.stderr)
+            return 1
+        if not invalid_files:
+            print(f"error: no invalid examples found under {invalid_dir}", file=sys.stderr)
+            return 1
+
+        for path in valid_files:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            errs = classify_and_validate(doc, path.name)
+            if errs:
+                failures += 1
+                print(f"error: valid example failed validation: {path.name}", file=sys.stderr)
+                for err in errs:
+                    print(f"  - {err}", file=sys.stderr)
+            else:
+                print(f"ok: valid example passed: {path.name}")
+
+        for path in invalid_files:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            errs = classify_and_validate(doc, path.name)
+            if not errs:
+                failures += 1
+                print(f"error: invalid example unexpectedly passed validation: {path.name}", file=sys.stderr)
+            else:
+                print(f"ok: invalid example rejected ({len(errs)} error(s)): {path.name}")
+
+    for extra_path in args.payload:
+        doc = json.loads(extra_path.read_text(encoding="utf-8"))
+        errs = classify_and_validate(doc, str(extra_path))
+        if errs:
+            failures += 1
+            print(f"error: payload failed validation: {extra_path}", file=sys.stderr)
+            for err in errs:
+                print(f"  - {err}", file=sys.stderr)
+        else:
+            print(f"ok: payload passed: {extra_path}")
+
+    if args.bdev is not None:
+        bdev_bin = args.bdev.resolve()
+        if not bdev_bin.is_file():
+            print(f"error: bdev binary not found: {bdev_bin}", file=sys.stderr)
+            return 1
+        proc = subprocess.run(
+            [str(bdev_bin), "contract", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            print(f"error: '{bdev_bin} contract --json' exited {proc.returncode}: {proc.stderr}", file=sys.stderr)
+            return 1
+        if proc.stderr.strip():
+            print(f"error: '{bdev_bin} contract --json' wrote unexpected stderr: {proc.stderr}", file=sys.stderr)
+            return 1
+        cli_doc = json.loads(proc.stdout)
+        errs = validate_contract_descriptor(cli_doc, "bdev contract --json")
+        if errs:
+            failures += 1
+            print("error: bdev contract --json failed validation:", file=sys.stderr)
+            for err in errs:
+                print(f"  - {err}", file=sys.stderr)
+        else:
+            ref_doc = json.loads((valid_dir / "contract-descriptor-valid.json").read_text(encoding="utf-8"))
+            if cli_doc != ref_doc:
+                failures += 1
+                print("error: bdev contract --json drifted from contracts/examples/valid/contract-descriptor-valid.json", file=sys.stderr)
+            else:
+                print("ok: bdev contract --json matches contract-descriptor-valid.json")
+
+        # Verify unknown schema version is rejected with actionable JSON error on stderr and empty stdout
+        bad_proc = subprocess.run(
+            [str(bdev_bin), "contract", "--schema-version", "blood-localhost/v99", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if bad_proc.returncode == 0:
+            failures += 1
+            print("error: unknown --schema-version unexpectedly exited 0", file=sys.stderr)
+        elif bad_proc.stdout.strip():
+            failures += 1
+            print(f"error: unknown --schema-version polluted stdout: {bad_proc.stdout!r}", file=sys.stderr)
+        else:
+            err_doc = json.loads(bad_proc.stderr)
+            err_errs = validate_error_response(err_doc, "bdev contract --schema-version error")
+            if err_errs or err_doc.get("error", {}).get("code") != "UNSUPPORTED_SCHEMA_VERSION":
+                failures += 1
+                print(f"error: unexpected unknown schema version error payload: {bad_proc.stderr}", file=sys.stderr)
+            else:
+                print("ok: unknown --schema-version rejected with UNSUPPORTED_SCHEMA_VERSION")
+
+    if failures > 0:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

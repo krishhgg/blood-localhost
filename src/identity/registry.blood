@@ -1,0 +1,606 @@
+namespace bdev.identity
+
+pub fn default_state_dir() -> str needs { std.sys.Env } fails { Error } {
+    if std.sys.Env.var(bdev.contract.HOME_ENV_VAR) is .Some(override_home) {
+        let trimmed = override_home.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    match std.sys.home_dir() {
+        .Some(home) => std.path.join(std.path.join(std.path.join(home, ".local"), "state"), bdev.contract.STATE_NAMESPACE),
+        .None => fail Error.InvalidPath {
+            path: "~",
+            reason: "cannot determine home directory; set BLOOD_LOCALHOST_HOME or --state-dir",
+        },
+    }
+}
+
+pub fn resolve_state_dir(override_dir: Option<str>) -> str needs { std.sys.Env } fails { Error } {
+    match override_dir {
+        .Some(dir) => {
+            let trimmed = dir.trim()
+            if trimmed.is_empty() {
+                fail Error.InvalidPath { path: dir.clone(), reason: "--state-dir must not be empty" }
+            }
+            trimmed
+        },
+        .None => default_state_dir()?,
+    }
+}
+
+pub fn register(
+    state_dir: str,
+    input_path: str,
+    raw_service_name: str,
+) -> bdev.contract.ServiceSnapshot needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, Store } fails { Error } {
+    let service_name = normalize_service_name(raw_service_name)?
+
+    Store.ensure_dir(state_dir)?
+    let lock = Store.lock_exclusive(state_dir)?
+    defer Store.unlock(lock)
+
+    let checkout = resolve_checkout(input_path)?
+    let loaded = load_state(state_dir)?
+    let state = loaded.state
+    let pending_ops: Vec<JournalOp> = []
+    let next_cursor = state.event_cursor
+
+    let daemon_id = if state.daemon_id.is_empty() {
+        let minted = generate_opaque_id("dmn")?
+        pending_ops.push(JournalOp.InitDaemon { daemon_id: minted.clone() })
+        minted
+    } else {
+        state.daemon_id.clone()
+    }
+
+    // Check if an active entry already sits at checkout.worktree_root.
+    // If the directory was replaced by a different checkout, tombstone the old entries first.
+    let same_root_active_indices: Vec<u64> = []
+    let replaced_root_indices: Vec<u64> = []
+    for i in 0u64..state.entries.len() {
+        if state.entries[i].state != bdev.contract.LifecycleState.Removed
+            && state.entries[i].worktree_root == checkout.worktree_root
+        {
+            if is_same_checkout_record(state.entries[i], checkout) {
+                same_root_active_indices.push(i)
+            } else {
+                replaced_root_indices.push(i)
+            }
+        }
+    }
+
+    let now_rfc3339 = checkout.revision.observed_at.clone()
+    for idx in replaced_root_indices {
+        next_cursor = next_cursor + 1u64
+        pending_ops.push(JournalOp.TombstoneWorktree {
+            preview_id: state.entries[idx].preview_id.clone(),
+            observed_at: now_rfc3339.clone(),
+            reason: "Registered worktree path was replaced by a different checkout.",
+            event_cursor: next_cursor,
+        })
+    }
+
+    // Case 1: Re-registering the exact same checkout and service (idempotent!).
+    for idx in same_root_active_indices {
+        if state.entries[idx].service_name == service_name {
+            let existing = state.entries[idx].clone()
+            if !existing.anchor_written {
+                let wrote = write_anchor_if_writable(checkout.git_dir, existing.worktree_id)
+                if wrote {
+                    existing.anchor_written = true
+                    existing.last_revision = checkout.revision.clone()
+                    next_cursor = next_cursor + 1u64
+                    pending_ops.push(JournalOp.UpsertWorktree {
+                        entry: existing.clone(),
+                        event_cursor: next_cursor,
+                    })
+                }
+            }
+            if !pending_ops.is_empty() || loaded.dropped_tail {
+                commit_ops(state_dir, mut state, pending_ops, loaded.valid_journal_prefix, loaded.dropped_tail)?
+            }
+            let snap = snapshot_from_record(daemon_id, next_cursor, existing, checkout.revision)
+            validate_contract_snapshot(snap)?
+            return snap
+        }
+    }
+
+    // Case 2: Check whether anchor_worktree_id or linked git_dir matches an existing active entry at another path.
+    // Defeat cp -R: if that other path is STILL LIVE, never alias — mint a fresh identity!
+    // Support git worktree move: if that other path is GONE, relocate the active entries cleanly!
+    let relocated_indices: Vec<u64> = []
+    let alias_conflict = false
+    for i in 0u64..state.entries.len() {
+        let entry = state.entries[i].clone()
+        if entry.state == bdev.contract.LifecycleState.Removed || entry.worktree_root == checkout.worktree_root {
+            continue
+        }
+        let anchor_match = match checkout.anchor_worktree_id {
+            .Some(aid) => aid == entry.worktree_id,
+            .None => false,
+        }
+        let linked_git_dir_match = checkout.git_dir != checkout.common_dir
+            && entry.git_dir == checkout.git_dir
+            && entry.common_dir == checkout.common_dir
+        if anchor_match || linked_git_dir_match {
+            let orig_live = is_checkout_live(registered_target_of(entry))
+            if orig_live {
+                // Original checkout still exists -> copied admin dir (cp -R)! Refuse to alias.
+                alias_conflict = true
+            } else {
+                // Original checkout is gone -> legitimate relocation (git worktree move or moved checkout).
+                let can_relocate = linked_git_dir_match
+                    || (anchor_match && entry.root_id == checkout.root_id)
+                    || (anchor_match && entry.common_dir == checkout.common_dir)
+                if can_relocate {
+                    relocated_indices.push(i)
+                }
+            }
+        }
+    }
+
+    if !alias_conflict && !relocated_indices.is_empty() {
+        let matched_service_record: Option<WorktreeRecord> = .None
+        let shared_repo_id = state.entries[relocated_indices[0]].repo_id.clone()
+        let shared_worktree_id = state.entries[relocated_indices[0]].worktree_id.clone()
+        let shared_group_id = state.entries[relocated_indices[0]].group_id.clone()
+
+        for idx in relocated_indices {
+            next_cursor = next_cursor + 1u64
+            let updated = state.entries[idx].clone()
+            updated.worktree_root = checkout.worktree_root.clone()
+            updated.root_id = checkout.root_id
+            updated.git_dir_id = checkout.git_dir_id
+            updated.last_revision = checkout.revision.clone()
+            updated.generation = updated.generation + 1u64
+            pending_ops.push(JournalOp.RelocateWorktree {
+                preview_id: updated.preview_id.clone(),
+                worktree_root: checkout.worktree_root.clone(),
+                root_id: checkout.root_id,
+                git_dir_id: checkout.git_dir_id,
+                revision: checkout.revision.clone(),
+                event_cursor: next_cursor,
+            })
+            if updated.service_name == service_name {
+                matched_service_record = .Some(updated)
+            }
+        }
+
+        if matched_service_record is .Some(rec) {
+            commit_ops(state_dir, mut state, pending_ops, loaded.valid_journal_prefix, loaded.dropped_tail)?
+            let snap = snapshot_from_record(daemon_id, next_cursor, rec, checkout.revision)
+            validate_contract_snapshot(snap)?
+            return snap
+        }
+
+        // Relocated worktree now registering an additional named service in the same group.
+        let new_rec = mint_service_record(
+            state,
+            ServiceIdentitySeed {
+                repo_id: shared_repo_id,
+                worktree_id: shared_worktree_id.clone(),
+                group_id: shared_group_id,
+                service_name: service_name,
+            },
+            checkout,
+            write_anchor_if_writable(checkout.git_dir, shared_worktree_id),
+        )?
+        next_cursor = next_cursor + 1u64
+        pending_ops.push(JournalOp.UpsertWorktree {
+            entry: new_rec.clone(),
+            event_cursor: next_cursor,
+        })
+        commit_ops(state_dir, mut state, pending_ops, loaded.valid_journal_prefix, loaded.dropped_tail)?
+        let snap = snapshot_from_record(daemon_id, next_cursor, new_rec, checkout.revision)
+        validate_contract_snapshot(snap)?
+        return snap
+    }
+
+    // Case 3: Additional named service on an already-registered worktree at the same root.
+    if !same_root_active_indices.is_empty() {
+        let base = state.entries[same_root_active_indices[0]].clone()
+        let new_rec = mint_service_record(
+            state,
+            ServiceIdentitySeed {
+                repo_id: base.repo_id,
+                worktree_id: base.worktree_id.clone(),
+                group_id: base.group_id,
+                service_name: service_name,
+            },
+            checkout,
+            base.anchor_written || write_anchor_if_writable(checkout.git_dir, base.worktree_id),
+        )?
+        next_cursor = next_cursor + 1u64
+        pending_ops.push(JournalOp.UpsertWorktree {
+            entry: new_rec.clone(),
+            event_cursor: next_cursor,
+        })
+        commit_ops(state_dir, mut state, pending_ops, loaded.valid_journal_prefix, loaded.dropped_tail)?
+        let snap = snapshot_from_record(daemon_id, next_cursor, new_rec, checkout.revision)
+        validate_contract_snapshot(snap)?
+        return snap
+    }
+
+    // Case 4: Brand new worktree registration (or cp -R copy with freshly minted worktree_id).
+    let repo_id = match find_repo_id(state, checkout.common_dir) {
+        .Some(existing_repo) => existing_repo,
+        .None => {
+            let minted_repo = generate_opaque_id("rep")?
+            pending_ops.push(JournalOp.RegisterRepo {
+                repo: RepoRecord {
+                    repo_id: minted_repo.clone(),
+                    common_dir: checkout.common_dir.clone(),
+                },
+            })
+            minted_repo
+        },
+    }
+
+    let worktree_id = generate_opaque_id("wt")?
+    let group_id = generate_opaque_id("grp")?
+    let anchor_written = write_anchor_if_writable(checkout.git_dir, worktree_id)
+    let new_rec = mint_service_record(
+        state,
+        ServiceIdentitySeed {
+            repo_id: repo_id,
+            worktree_id: worktree_id,
+            group_id: group_id,
+            service_name: service_name,
+        },
+        checkout,
+        anchor_written,
+    )?
+    next_cursor = next_cursor + 1u64
+    pending_ops.push(JournalOp.UpsertWorktree {
+        entry: new_rec.clone(),
+        event_cursor: next_cursor,
+    })
+
+    commit_ops(state_dir, mut state, pending_ops, loaded.valid_journal_prefix, loaded.dropped_tail)?
+    let snap = snapshot_from_record(daemon_id, next_cursor, new_rec, checkout.revision)
+    validate_contract_snapshot(snap)?
+    snap
+}
+
+pub fn list(state_dir: str) -> bdev.contract.ServiceList needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Store } fails { Error } {
+    Store.ensure_dir(state_dir)?
+    let lock = Store.lock_exclusive(state_dir)?
+    defer Store.unlock(lock)
+
+    let loaded = load_state(state_dir)?
+    let state = loaded.state
+    let pending_ops: Vec<JournalOp> = []
+    let next_cursor = state.event_cursor
+
+    let daemon_id = if state.daemon_id.is_empty() {
+        let minted = generate_opaque_id("dmn")?
+        pending_ops.push(JournalOp.InitDaemon { daemon_id: minted.clone() })
+        minted
+    } else {
+        state.daemon_id.clone()
+    }
+
+    let now_rfc3339 = std.time.format_rfc3339(std.sys.Clock.wall())
+    let live_revisions: Map<str, bdev.contract.RevisionSnapshot> = Map.new()
+
+    for i in 0u64..state.entries.len() {
+        let entry = state.entries[i].clone()
+        if entry.state == bdev.contract.LifecycleState.Removed {
+            continue
+        }
+        match probe_registered_checkout(registered_target_of(entry)) {
+            ProbeOutcome.Live { checkout } => {
+                live_revisions.insert(entry.preview_id.clone(), checkout.revision)
+            },
+            ProbeOutcome.Relocated { checkout } => {
+                next_cursor = next_cursor + 1u64
+                live_revisions.insert(entry.preview_id.clone(), checkout.revision.clone())
+                pending_ops.push(JournalOp.RelocateWorktree {
+                    preview_id: entry.preview_id.clone(),
+                    worktree_root: checkout.worktree_root,
+                    root_id: checkout.root_id,
+                    git_dir_id: checkout.git_dir_id,
+                    revision: checkout.revision,
+                    event_cursor: next_cursor,
+                })
+            },
+            ProbeOutcome.Removed { reason } => {
+                next_cursor = next_cursor + 1u64
+                pending_ops.push(JournalOp.TombstoneWorktree {
+                    preview_id: entry.preview_id.clone(),
+                    observed_at: now_rfc3339.clone(),
+                    reason: reason,
+                    event_cursor: next_cursor,
+                })
+            },
+        }
+    }
+
+    if !pending_ops.is_empty() || loaded.dropped_tail {
+        commit_ops(state_dir, mut state, pending_ops, loaded.valid_journal_prefix, loaded.dropped_tail)?
+    }
+
+    let snapshots: Vec<bdev.contract.ServiceSnapshot> = []
+    for entry in state.entries {
+        let rev = live_revisions.get_cloned(entry.preview_id) ?? entry.last_revision.clone()
+        let snap = snapshot_from_record(daemon_id, state.event_cursor, entry, rev)
+        validate_contract_snapshot(snap)?
+        snapshots.push(snap)
+    }
+
+    bdev.contract.ServiceList {
+        schema: bdev.contract.SCHEMA_VERSION,
+        daemon_id: daemon_id,
+        event_cursor: "${state.event_cursor}",
+        services: snapshots,
+    }
+}
+
+pub fn resolve(state_dir: str, target: str) -> bdev.contract.ServiceSnapshot needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Store } fails { Error } {
+    let trimmed = target.trim()
+    if trimmed.is_empty() {
+        fail Error.TargetNotFound { target: target.clone() }
+    }
+    let service_list = list(state_dir)?
+
+    // 1. Exact preview_id lookup
+    for snap in service_list.services {
+        if snap.preview_id == trimmed {
+            return check_resolved_not_removed(trimmed, snap)?
+        }
+    }
+
+    // 2. Exact host-table lookup (never parse IDs out of hostnames)
+    let normalized_target_host = normalize_host(trimmed)
+    for snap in service_list.services {
+        if snap.host == normalized_target_host {
+            return check_resolved_not_removed(trimmed, snap)?
+        }
+    }
+
+    // 3. Exact worktree_id lookup
+    let wt_active: Vec<bdev.contract.ServiceSnapshot> = []
+    let wt_removed: Option<bdev.contract.ServiceSnapshot> = .None
+    for snap in service_list.services {
+        if snap.worktree_id == trimmed {
+            if snap.state == bdev.contract.LifecycleState.Removed {
+                if wt_removed.is_none() {
+                    wt_removed = .Some(snap.clone())
+                }
+            } else {
+                wt_active.push(snap.clone())
+            }
+        }
+    }
+    if wt_active.len() == 1u64 {
+        return wt_active[0].clone()
+    }
+    if wt_active.len() > 1u64 {
+        fail Error.AmbiguousTarget {
+            target: trimmed,
+            candidates: to_error_candidates(wt_active),
+        }
+    }
+    if wt_removed is .Some(dead) {
+        return check_resolved_not_removed(trimmed, dead)?
+    }
+
+    // 4. Branch display-name lookup across active (non-removed) previews
+    let branch_matches: Vec<bdev.contract.ServiceSnapshot> = []
+    for snap in service_list.services {
+        if snap.state == bdev.contract.LifecycleState.Removed {
+            continue
+        }
+        if snap.revision.branch is .Some(branch_name) && branch_name == trimmed {
+            branch_matches.push(snap.clone())
+        }
+    }
+    if branch_matches.len() == 1u64 {
+        return branch_matches[0].clone()
+    }
+    if branch_matches.len() > 1u64 {
+        fail Error.AmbiguousTarget {
+            target: trimmed,
+            candidates: to_error_candidates(branch_matches),
+        }
+    }
+
+    fail Error.TargetNotFound { target: trimmed }
+}
+
+priv fn check_resolved_not_removed(target: str, snap: bdev.contract.ServiceSnapshot) -> bdev.contract.ServiceSnapshot fails { Error } {
+    if snap.state == bdev.contract.LifecycleState.Removed {
+        fail Error.WorktreeRemoved {
+            target: target.clone(),
+            preview_id: snap.preview_id.clone(),
+            worktree_id: snap.worktree_id.clone(),
+            worktree_path: snap.worktree_path.clone(),
+        }
+    }
+    snap.clone()
+}
+
+priv fn to_error_candidates(snaps: Vec<bdev.contract.ServiceSnapshot>) -> Vec<bdev.contract.ErrorCandidate> {
+    let out: Vec<bdev.contract.ErrorCandidate> = []
+    for snap in snaps {
+        out.push(bdev.contract.ErrorCandidate {
+            preview_id: snap.preview_id,
+            worktree_id: snap.worktree_id,
+            host: snap.host,
+            worktree_path: snap.worktree_path,
+            branch: snap.revision.branch,
+            service_name: snap.service_name,
+            state: snap.state,
+        })
+    }
+    out
+}
+
+priv fn is_same_checkout_record(entry: WorktreeRecord, checkout: ResolvedCheckout) -> bool {
+    if entry.git_dir != checkout.git_dir || entry.common_dir != checkout.common_dir {
+        return false
+    }
+    if entry.anchor_written {
+        match checkout.anchor_worktree_id {
+            .Some(aid) => aid == entry.worktree_id,
+            .None => false,
+        }
+    } else {
+        entry.root_id == checkout.root_id && entry.git_dir_id == checkout.git_dir_id
+    }
+}
+
+priv fn find_repo_id(state: PersistedState, common_dir: str) -> Option<str> {
+    for repo in state.repos {
+        if repo.common_dir == common_dir {
+            return .Some(repo.repo_id.clone())
+        }
+    }
+    .None
+}
+
+priv fn preview_id_exists(state: PersistedState, preview_id: str) -> bool {
+    for entry in state.entries {
+        if entry.preview_id == preview_id {
+            return true
+        }
+    }
+    false
+}
+
+priv struct ServiceIdentitySeed {
+    repo_id: str,
+    worktree_id: str,
+    group_id: str,
+    service_name: str,
+}
+
+priv fn registered_target_of(entry: WorktreeRecord) -> RegisteredTarget {
+    RegisteredTarget {
+        worktree_root: entry.worktree_root.clone(),
+        git_dir: entry.git_dir.clone(),
+        common_dir: entry.common_dir.clone(),
+        worktree_id: entry.worktree_id.clone(),
+        anchor_written: entry.anchor_written,
+        root_id: entry.root_id,
+        git_dir_id: entry.git_dir_id,
+    }
+}
+
+priv fn mint_service_record(
+    state: PersistedState,
+    seed: ServiceIdentitySeed,
+    checkout: ResolvedCheckout,
+    anchor_written: bool,
+) -> WorktreeRecord needs { std.sys.Random } fails { Error } {
+    let preview_id = loop {
+        let candidate = generate_preview_id()?
+        if !preview_id_exists(state, candidate) {
+            break candidate
+        }
+    }
+    let service_id = generate_opaque_id("svc")?
+    let run_id = generate_opaque_id("run")?
+    let launch_nonce = generate_launch_nonce()?
+    let host = build_preview_host(preview_id, seed.service_name)?
+
+    WorktreeRecord {
+        repo_id: seed.repo_id.clone(),
+        worktree_id: seed.worktree_id.clone(),
+        preview_id: preview_id,
+        group_id: seed.group_id.clone(),
+        service_id: service_id,
+        service_name: seed.service_name.clone(),
+        run_id: run_id,
+        launch_nonce: launch_nonce,
+        generation: 1u64,
+        worktree_root: checkout.worktree_root.clone(),
+        git_dir: checkout.git_dir.clone(),
+        common_dir: checkout.common_dir.clone(),
+        host: host,
+        root_id: checkout.root_id,
+        git_dir_id: checkout.git_dir_id,
+        anchor_written: anchor_written,
+        state: bdev.contract.LifecycleState.Stopped,
+        last_revision: checkout.revision.clone(),
+        failure: .None,
+    }
+}
+
+priv fn snapshot_from_record(
+    daemon_id: str,
+    event_cursor: u64,
+    rec: WorktreeRecord,
+    revision: bdev.contract.RevisionSnapshot,
+) -> bdev.contract.ServiceSnapshot {
+    let is_removed = rec.state == bdev.contract.LifecycleState.Removed
+    let blockers: Vec<str> = if is_removed { ["removed"] } else { ["not_running"] }
+    let eviction = bdev.contract.EvictionStatus {
+        pinned: false,
+        restartable: !is_removed,
+        eligible: false,
+        blockers: blockers,
+    }
+    let isolation = if is_removed {
+        bdev.contract.IsolationStatus {
+            mode: bdev.contract.IsolationMode.Standard,
+            verified: false,
+            browser_context_id: .None,
+            database_id: .None,
+            redis_namespace_id: .None,
+            queue_destination_id: .None,
+            verified_resources: [],
+            shared: [],
+            unknown: [],
+        }
+    } else {
+        bdev.contract.IsolationStatus.standard_unverified()
+    }
+
+    bdev.contract.ServiceSnapshot {
+        schema: bdev.contract.SCHEMA_VERSION,
+        daemon_id: daemon_id.clone(),
+        event_cursor: "${event_cursor}",
+        repo_id: rec.repo_id.clone(),
+        worktree_id: rec.worktree_id.clone(),
+        worktree_path: rec.worktree_root.clone(),
+        preview_id: rec.preview_id.clone(),
+        group_id: rec.group_id.clone(),
+        service_id: rec.service_id.clone(),
+        service_name: rec.service_name.clone(),
+        run_id: rec.run_id.clone(),
+        launch_id: .None,
+        generation: rec.generation,
+        fork_id: .None,
+        checkpoint_id: .None,
+        scenario_run_id: .None,
+        revision: revision.clone(),
+        host: rec.host.clone(),
+        url: preview_http_url(rec.host),
+        https_url: .None,
+        state: rec.state,
+        ready: false,
+        readiness: .None,
+        process: .None,
+        metrics: bdev.contract.ServiceMetrics.unavailable(),
+        eviction: eviction,
+        isolation: isolation,
+        last_capture_at: .None,
+        last_wake_ms: .None,
+        log_cursor: "0",
+        failure: rec.failure.clone(),
+    }
+}
+
+priv fn validate_contract_snapshot(snap: bdev.contract.ServiceSnapshot) fails { Error } {
+    try {
+        bdev.contract.validate_snapshot(snap)?
+    } catch {
+        bdev.contract.Error.InvalidPayload { field, message } => fail Error.ContractViolation { field, message },
+        bdev.contract.Error.UnsupportedSchemaVersion { requested, .. } => fail Error.ContractViolation {
+            field: "schema",
+            message: "unsupported schema '${requested}'",
+        },
+    }
+}

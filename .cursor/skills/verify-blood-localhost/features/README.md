@@ -1,0 +1,39 @@
+# Blood Localhost verification map
+
+This directory is the maintained source for verifying the user-facing behavior of Blood Localhost (`bdev`). Read this index before driving the binary, then follow the matching feature file.
+
+## Baseline preconditions
+
+- Build the compiled `bdev` binary into a disposable run directory (`SCRATCH_DIR/bdev`).
+- Set `BLOOD_LOCALHOST_HOME="${SCRATCH_DIR}/state"` so concurrent runs never share state or touch `~/.local/state/blood-localhost`.
+- Create an isolated evidence directory (`EVIDENCE_DIR`) outside `SCRATCH_DIR` so cleanup preserves every proof artifact.
+- Run the Doctor check from [SKILL.md](../SKILL.md) and confirm `bdev --version` prints `bdev 0.1.0 (blood-localhost/v1)` and `scripts/validate-contract.py --bdev "${BDEV_BIN}"` exits `0`.
+- Require real `git` and `python3` binaries on `PATH`.
+
+## Driving conventions
+
+- Start each scenario from an isolated repository under `SCRATCH_DIR/repos` unless a scenario builds on the prior step.
+- Treat every command and flag as literal.
+- Capture stdout, stderr, and exit code separately for every CLI invocation; never merge stderr into stdout when checking `--json` purity.
+- Validate emitted JSON snapshots and lists with `python3 scripts/validate-contract.py --payload <file>`.
+- Delete only `SCRATCH_DIR` during cleanup; retain `EVIDENCE_DIR` intact.
+
+## Proof and skip reporting
+
+- Capture both the action and the resulting state observed through a second command (`bdev list --json` or `bdev resolve <target> --json`).
+- CLI proof records the exact command, stdout, stderr, and exit code.
+- Side-effect proof checks `state.json`, `journal.jsonl`, `0600` file permissions, and `<git_dir>/blood-localhost-worktree-id`.
+- Report any unreachable path with the attempted command and the unmet precondition. Do not claim an untested entry point passed through a different command.
+
+## Feature entry contract
+
+Each feature file starts with an H1 title and one paragraph describing the user-visible behavior, followed by exactly four H2 sections in this order:
+
+1. `Sub-features` lists short IDs with one line per behavior.
+2. `How to get to it (user POV)` lists every user entry point.
+3. `Driving it with <harness>` starts with `Preconditions:` and pairs each user action with an exact command and observable result.
+4. `Gotchas` lists traps that can invalidate a verification run.
+
+## Features
+
+- [Contract and worktree identity](./contract-and-identity.md) covers strict CLI version/error handling, `blood-localhost/v1` contract output and schema negotiation, Git worktree identity and live revision tracking, relocation, copy protection, nested worktree deletion tombstones, and concurrent registration.
