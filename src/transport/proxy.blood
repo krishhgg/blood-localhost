@@ -61,6 +61,13 @@ pub fn BoundProxy.port(p: BoundProxy) -> u16 { p.port }
 pub fn BoundProxy.has_v6(p: BoundProxy) -> bool { p.v6_listener is .Some(_) }
 pub fn BoundProxy.is_tls(p: BoundProxy) -> bool { p.tls_server is .Some(_) }
 
+/// Creates a thread-safe `std.sys.Waker` targeting this proxy's event poller (`TOKEN_WAKE`)
+/// so asynchronous `LocalHttpHandler` workers can wake the poller when local HTTP responses
+/// complete off-thread.
+pub fn BoundProxy.waker(mut p: BoundProxy) -> std.sys.Waker fails { std.sys.IoError } {
+    p.poller.waker(std.sys.Token { raw: TOKEN_WAKE })?
+}
+
 priv fn close_opt_fd(move opt: Option<std.os.Fd>) needs { std.sys.Net } {
     match move opt {
         .Some(fd) => std.sys.Net.close_quiet(move fd),
@@ -278,6 +285,7 @@ priv enum UpstreamSide {
 priv enum ExchangeStage {
     ReadingRequestHead,
     ReadingLocalBody,
+    AwaitingLocalResponse,
     UpstreamConnecting,
     Proxying,
     Tunneling,
@@ -348,6 +356,7 @@ priv struct ProxyConn {
     upstream_read_eof: bool,
     upstream_write_shutdown: bool,
     client_write_shutdown: bool,
+    local_wait_deadline_ns: u64,
     tls_half_close_deadline_ns: u64,
     closing_deadline_ns: u64,
     bytes_to_upstream: u64,
@@ -495,6 +504,7 @@ pub fn BoundProxy.run_with_local<R: RouteResolver + ?Discard, L: LocalHttpHandle
                 engine_drive_rescheduled<R, L, O>(mut eng, item.conn_idx, item.conn_gen, after_ns, mut resolver, mut local_handler, mut observer)
             }
         }
+        engine_drain_local_completions<L, O>(mut eng, after_ns, mut local_handler, mut observer)
         engine_sweep_deadlines<O>(mut eng, after_ns, mut observer)
     }
 
@@ -659,6 +669,10 @@ priv fn engine_next_timeout_ns(eng: Engine, now_ns: u64) -> Option<u64> {
                     },
                     _ => (),
                 }
+                if conn.local_wait_deadline_ns > 0u64 && conn.local_wait_deadline_ns < min_dl {
+                    min_dl = conn.local_wait_deadline_ns
+                    has_dl = true
+                }
                 if conn.tls_half_close_deadline_ns > 0u64 && conn.tls_half_close_deadline_ns < min_dl {
                     min_dl = conn.tls_half_close_deadline_ns
                     has_dl = true
@@ -699,9 +713,10 @@ priv fn engine_sweep_deadlines<O: RequestObserver + ?Discard>(
                     UpstreamSide.Connecting { fd: _, deadline_ns } => now_ns >= deadline_ns,
                     _ => false,
                 }
+                let loc_exp = conn.local_wait_deadline_ns > 0u64 && now_ns >= conn.local_wait_deadline_ns
                 let hc_exp = conn.tls_half_close_deadline_ns > 0u64 && now_ns >= conn.tls_half_close_deadline_ns
                 let cl_exp = conn.closing_deadline_ns > 0u64 && now_ns >= conn.closing_deadline_ns
-                c_exp || u_exp || hc_exp || cl_exp
+                c_exp || u_exp || loc_exp || hc_exp || cl_exp
             },
         }
         if !expired {
@@ -731,6 +746,21 @@ priv fn engine_sweep_deadlines<O: RequestObserver + ?Discard>(
                 },
                 "upstream-connect-timeout",
                 "timed out connecting to upstream",
+                TerminalOutcome.TimedOut,
+                mut observer,
+            )
+        } else if conn.local_wait_deadline_ns > 0u64 && now_ns >= conn.local_wait_deadline_ns {
+            conn.local_wait_deadline_ns = 0u64
+            let req_id = conn.request_id.clone()
+            queue_local_response_and_drain<O>(
+                mut eng,
+                move conn,
+                now_ns,
+                503u16,
+                "application/json",
+                req_id,
+                [],
+                "{\"schema\":\"blood-localhost/v1\",\"error\":{\"code\":\"BUSY\",\"message\":\"Timed out awaiting daemon control response.\",\"http_status\":503,\"hint\":null,\"candidates\":[]}}\n",
                 TerminalOutcome.TimedOut,
                 mut observer,
             )
@@ -859,6 +889,7 @@ priv fn engine_accept_all<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Di
             upstream_read_eof: false,
             upstream_write_shutdown: false,
             client_write_shutdown: false,
+            local_wait_deadline_ns: 0u64,
             tls_half_close_deadline_ns: 0u64,
             closing_deadline_ns: 0u64,
             bytes_to_upstream: 0u64,
@@ -899,6 +930,14 @@ priv fn engine_on_event<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Disc
                 },
                 ExchangeStage.ReadingLocalBody => {
                     drive_reading_local_body<L, O>(mut eng, move conn, now_ns, mut local_handler, mut observer)
+                },
+                ExchangeStage.AwaitingLocalResponse => {
+                    if ev.error {
+                        teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
+                    } else {
+                        sync_interests(mut eng, conn)
+                        put_conn(mut eng, move conn)
+                    }
                 },
                 ExchangeStage.UpstreamConnecting => {
                     if ev.hangup || ev.error {
@@ -1275,6 +1314,7 @@ priv fn drive_reading_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?D
             queue_local_response_and_drain<O>(
                 mut eng,
                 move conn,
+                now_ns,
                 status,
                 content_type,
                 request_id,
@@ -1290,6 +1330,7 @@ priv fn drive_reading_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?D
                 queue_local_response_and_drain<O>(
                     mut eng,
                     move conn,
+                    now_ns,
                     400u16,
                     "application/json",
                     request_id,
@@ -1304,6 +1345,7 @@ priv fn drive_reading_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?D
                 queue_local_response_and_drain<O>(
                     mut eng,
                     move conn,
+                    now_ns,
                     413u16,
                     "application/json",
                     request_id,
@@ -1598,6 +1640,7 @@ priv fn drive_reading_local_body<L: LocalHttpHandler + ?Discard, O: RequestObser
         queue_local_response_and_drain<O>(
             mut eng,
             move conn,
+            now_ns,
             400u16,
             "application/json",
             req_id,
@@ -1623,24 +1666,69 @@ priv fn drive_reading_local_body<L: LocalHttpHandler + ?Discard, O: RequestObser
         headers: conn.local_req_headers.clone(),
         body: body_str,
     }
-    let resp = local_handler.handle_local(local_req)
-    let outcome = if resp.status < 400u16 { TerminalOutcome.Clean } else { TerminalOutcome.Aborted }
-    queue_local_response_and_drain<O>(
-        mut eng,
-        move conn,
-        resp.status,
-        resp.content_type,
-        req_id,
-        resp.extra_headers,
-        resp.body,
-        outcome,
-        mut observer,
-    )
+    match local_handler.submit_local(conn.conn_idx, conn.conn_id.gen, local_req) {
+        LocalDispatchOutcome.Immediate(resp) => {
+            let outcome = if resp.status < 400u16 { TerminalOutcome.Clean } else { TerminalOutcome.Aborted }
+            queue_local_response_and_drain<O>(
+                mut eng,
+                move conn,
+                now_ns,
+                resp.status,
+                resp.content_type,
+                req_id,
+                resp.extra_headers,
+                resp.body,
+                outcome,
+                mut observer,
+            )
+        },
+        LocalDispatchOutcome.Pending { timeout_ms } => {
+            let budget_ms = if timeout_ms == 0u64 { 60_000u64 } else { timeout_ms }
+            conn.stage = ExchangeStage.AwaitingLocalResponse
+            conn.local_wait_deadline_ns = now_ns + budget_ms * NS_PER_MS
+            sync_interests(mut eng, conn)
+            put_conn(mut eng, move conn)
+        },
+    }
+}
+
+priv fn engine_drain_local_completions<L: LocalHttpHandler + ?Discard, O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    now_ns: u64,
+    mut local_handler: L,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll } {
+    let completions = local_handler.drain_local_completions()
+    for i in 0u64..completions.len() {
+        let comp = completions[i]
+        let .Some(conn) = take_conn(mut eng, comp.conn_idx) else { continue }
+        if conn.conn_id.gen != comp.conn_gen || !(conn.stage is ExchangeStage.AwaitingLocalResponse) {
+            put_conn(mut eng, move conn)
+            continue
+        }
+        conn.local_wait_deadline_ns = 0u64
+        let req_id = conn.request_id.clone()
+        let resp = comp.response
+        let outcome = if resp.status < 400u16 { TerminalOutcome.Clean } else { TerminalOutcome.Aborted }
+        queue_local_response_and_drain<O>(
+            mut eng,
+            move conn,
+            now_ns,
+            resp.status,
+            resp.content_type,
+            req_id,
+            resp.extra_headers,
+            resp.body,
+            outcome,
+            mut observer,
+        )
+    }
 }
 
 priv fn queue_local_response_and_drain<O: RequestObserver + ?Discard>(
     mut eng: Engine,
     move conn: ProxyConn,
+    now_ns: u64,
     status: u16,
     content_type: str,
     request_id: str,
@@ -1655,7 +1743,7 @@ priv fn queue_local_response_and_drain<O: RequestObserver + ?Discard>(
     conn.pending_outcome = outcome
     write_local_http_response(status, content_type, request_id, extra_headers, body, mut conn.local_tx)
     conn.stage = ExchangeStage.DrainingLocalResponse
-    drive_draining_local_response<O>(mut eng, move conn, 0u64, mut observer)
+    drive_draining_local_response<O>(mut eng, move conn, now_ns, mut observer)
 }
 
 priv fn drive_draining_local_response<O: RequestObserver + ?Discard>(
@@ -3123,7 +3211,7 @@ priv fn sync_interests(mut eng: Engine, conn: ProxyConn) needs { std.sys.Poll } 
                 let want_read = match conn.stage {
                     ExchangeStage.ReadingRequestHead => conn.req_rx.len() < eng.config.max_head_bytes + 4u64,
                     ExchangeStage.ReadingLocalBody => conn.req_rx.len() < conn.local_body_expected,
-                    ExchangeStage.UpstreamConnecting => false,
+                    ExchangeStage.AwaitingLocalResponse | ExchangeStage.UpstreamConnecting => false,
                     ExchangeStage.Proxying => {
                         !conn.client_read_eof
                             && !response_head_accepted(conn.resp_phase)
