@@ -2,21 +2,36 @@
 
 Open the branch you mean. Keep the rest of your projects available without running every dev server all day.
 
-Blood Localhost (`bdev`) is a native [Blood](https://github.com/anomalyco/blood) runtime for managing multi-worktree local development environments with stable URLs, automatic port assignment, live previews, process tree supervision, automatic sleep and wake, memory budgets, environment isolation, a local web preview grid, a JSON CLI, and an MCP server.
+Blood Localhost (`bdev`) is a native [Blood](https://github.com/anomalyco/blood) runtime in active development for managing multi-worktree local development environments.
 
-## Capabilities
+## Development status
 
-- **Stable worktree routing.** Separates stable worktree and preview identities from branch display names. Routes HTTP, streaming responses, and hot-reload WebSockets over loopback (`*.localhost`) with optional local HTTPS via explicit certificate trust.
-- **Framework adapters and port safety.** Launches Vite, Next.js, and custom commands with free port allocation, process identity validation, readiness checks, collision protection against unrelated processes, and a passthrough mode to run commands unchanged.
-- **Process ownership and logs.** Tracks the launched process tree, start time, RSS memory, CPU usage, and streaming logs with monotonic cursors. Never signals processes it did not launch.
-- **Automatic sleep, wake, and memory budgets.** Evicts the least recently used eligible idle server under idle timeout or memory pressure while respecting pins, active requests, running jobs, and stateful sockets. Coalesces concurrent wake requests into a single startup without blindly retrying ambiguous writes.
-- **Service groups and isolation.** Runs multi-service groups per worktree with intra-group URL resolution, hardcoded endpoint and origin diagnostics, and strict isolated mode requiring distinct browser contexts, database identities, Redis namespaces, and queue destinations.
-- **Local preview grid UI, CLI, JSON, and MCP.** Shares one control and data model across the browser UI, CLI (`--json`), HTTP API, and stdio MCP server, plus a published machine-readable readiness and identity contract for companion tools.
+Blood Localhost is being built in vertical milestones. Only the features listed under "Implemented today" work in the current `bdev` binary.
+
+### Implemented today
+
+- **Strict CLI dispatch and version reporting.** `bdev --version` / `-V` prints `bdev 0.1.0 (blood-localhost/v1)`. Unknown subcommands, invalid flags, and malformed invocations fail on stderr with a nonzero exit code and never mix diagnostics into `--json` stdout.
+- **Readiness and identity contract (`blood-localhost/v1`).** Publishes [contracts/localhost-v1.schema.json](contracts/localhost-v1.schema.json), [docs/contract.md](docs/contract.md), example payloads under [contracts/examples/](contracts/examples/), the validator [scripts/validate-contract.py](scripts/validate-contract.py), and `bdev contract [--json] [--schema-version VER]`.
+- **Git worktree identity and durable registry.** `bdev register`, `bdev list`, and `bdev resolve` assign opaque persisted IDs (`repo_id`, `worktree_id`, `preview_id`, `group_id`, `service_id`), map worktrees to DNS-safe `*.bdev.localhost` hostnames, track live Git branch/commit/dirty state, detect deleted nested worktrees and `git worktree move` relocations, defeat `cp -R` admin-dir copies, and persist state atomically (`0o600`) with a sequence-, length-, and CRC32C-framed journal.
+- **Verification scripts.** Includes a project-local end-to-end verification skill at [.cursor/skills/verify-blood-localhost/](.cursor/skills/verify-blood-localhost/) and [scripts/verify-e2e.sh](scripts/verify-e2e.sh).
+
+### Planned capabilities
+
+The items below are target architecture and are not implemented yet:
+
+- **Loopback HTTP, HTTPS, and WebSocket routing.** Route HTTP, streaming responses, and hot-reload WebSockets over `*.bdev.localhost` with optional local HTTPS via explicit certificate trust.
+- **Framework adapters and port safety.** Launch Vite, Next.js, and custom commands with free port allocation, process identity validation, readiness probes, collision protection against unrelated processes, and passthrough mode.
+- **Process ownership and logs.** Supervise launched process trees, track start time, RSS memory, CPU usage, and stream logs with monotonic cursors.
+- **Automatic sleep, wake, and memory budgets.** Evict idle eligible servers under idle timeout or memory pressure while respecting pins, active requests, running jobs, and stateful sockets. Coalesce concurrent wake requests without blindly retrying unsafe writes.
+- **Service groups and strict isolation.** Orchestrate multi-service groups per worktree with intra-group URL resolution and verified browser context, database, Redis namespace, and queue destination isolation.
+- **Preview grid UI, HTTP API, and MCP server.** Expose the shared control and snapshot contract through a local `bdev.localhost` browser UI, Unix-socket HTTP API, and stdio MCP server.
 
 ## Requirements
 
 - [Blood](https://github.com/anomalyco/blood) `0.0.23` (`blood --version`)
 - Clang 16+ (Xcode Command Line Tools on macOS arm64, Clang on Linux x86-64 / arm64)
+- Git (for repository and worktree integration tests)
+- Python 3 (stdlib only, for contract validation)
 
 ## Development
 
@@ -26,6 +41,9 @@ blood lint
 blood test
 blood build -o bdev
 ./bdev --version
+./bdev contract --json
+python3 scripts/validate-contract.py --bdev ./bdev
+./scripts/verify-e2e.sh
 ```
 
 ## License
