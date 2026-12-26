@@ -1,0 +1,543 @@
+/// Standalone dual-stack HTTP + HTTPS/TLS 1.3 transport proof server for real external client
+/// verification (`curl --cacert`, Node 22 TLS/`wss://`, OpenSSL, 50 MiB upload, >60s quiet SSE,
+/// post-commit ambiguous failure, dual-stack `127.0.0.1` + `[::1]`, and `x-bdev-*` headers).
+///
+/// Build and run without touching `src/main.blood`:
+///   blood build bdev.transport.proof_server.main -o /tmp/bdev-transport-proof
+///   /tmp/bdev-transport-proof --cert-dir /tmp/certs
+namespace bdev.transport.proof_server
+
+@derive(std.Json)
+priv struct ReadyJson {
+    pub http_port: u16,
+    pub https_port: u16,
+    pub upstream_port: u16,
+    pub has_v6_http: bool,
+    pub has_v6_https: bool,
+    pub ca_pem_path: str,
+    pub leaf_pem_path: str,
+}
+
+priv struct ProofObserver {
+    events: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+impl bdev.transport.RequestObserver for ProofObserver {
+    fn on_event(mut obs: ProofObserver, _event: bdev.transport.RequestEvent) {
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(obs.events, |c: std.sync.Atomic<u64>| {
+            let _ = c.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        })
+    }
+}
+
+priv fn ProofObserver.release(move obs: ProofObserver) {
+    let ProofObserver { events } = move obs
+    std.sync.Shared.release_atomic<u64>(move events)
+}
+
+priv fn parse_cert_dir_arg(args: [str]) -> Option<str> {
+    let i: u64 = 0u64
+    while i < args.len {
+        if args[i] == "--cert-dir" && i + 1u64 < args.len {
+            return .Some(args[i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_u64_query_param(target: str, key: str, fallback: u64) -> u64 {
+    let q_opt: Option<u64> = try { .Some(target.find("?")?) } catch { std.NotFound {} => .None }
+    let .Some(q_pos) = q_opt else { return fallback }
+    let query = target[q_pos + 1u64..target.len()].clone()
+    let parts = query.split("&")
+    for p in parts {
+        let eq_opt: Option<u64> = try { .Some(p.find("=")?) } catch { std.NotFound {} => .None }
+        if eq_opt is .Some(eq) {
+            if p[0u64..eq] == key {
+                let parsed: Option<u64> = try {
+                    .Some(std.num.parse_u64(p[eq + 1u64..p.len()])?)
+                } catch {
+                    std.Malformed { .. } | std.Overflow {} => .None,
+                }
+                if parsed is .Some(v) {
+                    return v
+                }
+            }
+        }
+    }
+    fallback
+}
+
+priv fn read_head_blocking(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let scan: u64 = 0u64
+    loop {
+        let found: Option<u64> = try {
+            .Some(http.scan_head(rx.view_of(), mut scan)?)
+        } catch {
+            std.NotFound {} => .None,
+        }
+        if found is .Some(end) {
+            return end
+        }
+        let n = std.sys.Net.recv_upto(fd, mut rx, 8192u64)?
+        if n == 0u64 {
+            fail std.sys.io(std.sys.IoKind.UnexpectedEof, "eof before request head")
+        }
+    }
+}
+
+priv fn handle_upstream_conn(
+    move conn: std.os.Fd,
+    move ambiguous_hits: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move conn)
+    defer std.sync.Shared.release_atomic<u64>(move ambiguous_hits)
+    let rx = std.bytes.Bytes.new()
+    let head_end: u64 = try {
+        read_head_blocking(conn, mut rx)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    let limits = http.ConnLimits { max_head: 65536u64, max_headers: 128u64, max_body: 0u64 }
+    let head: http.RequestHead = try {
+        http.parse_head(rx.view_of(), head_end, limits)?
+    } catch {
+        http.Rejected { .. } => return,
+    }
+    let target = http.target(rx.view_of(), head)
+
+    if target.starts_with("/ambiguous-count") {
+        let hits = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(ambiguous_hits, |c: std.sync.Atomic<u64>| -> u64 {
+            c.load(std.sync.Ordering.SeqCst)
+        })
+        let body = "{\"hits\":$hits}"
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+        std.sys.Net.send(conn, resp) ?? ()
+        return
+    }
+
+    if target.starts_with("/ambiguous") {
+        // Increment durable counter to prove commit happened, then close TCP without sending any response!
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ambiguous_hits, |c: std.sync.Atomic<u64>| {
+            let _ = c.fetch_add(1u64, std.sync.Ordering.SeqCst)
+        })
+        return
+    }
+
+    if target.starts_with("/upload") {
+        let expect_len = head.content_length
+        let hasher = std.crypto.Sha256.new()
+        let seen: u64 = 0u64
+        if rx.len() > head_end {
+            let avail = rx.len() - head_end
+            let take = if avail < expect_len { avail } else { expect_len }
+            hasher.update(rx.view_range(head_end, head_end + take))
+            seen += take
+        }
+        let scratch = std.bytes.Bytes.with_capacity(32768u64)
+        while seen < expect_len {
+            scratch.clear()
+            let need = expect_len - seen
+            let want = if need < 32768u64 { need } else { 32768u64 }
+            let n: u64 = try {
+                std.sys.Net.recv_upto(conn, mut scratch, want)?
+            } catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+            if n == 0u64 { break }
+            hasher.update(scratch.view_of())
+            seen += n
+        }
+        let digest = hasher.finish()
+        let hex: str = ""
+        std.enc.push_hex(mut hex, digest, 32u64)
+        let body = "{\"bytes\":$seen,\"content_length\":$expect_len,\"sha256\":\"$hex\"}"
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+        std.sys.Net.send(conn, resp) ?? ()
+        return
+    }
+
+    if target.starts_with("/sse") {
+        let gap_ms = parse_u64_query_param(target, "gap_ms", 500u64)
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n"
+        if (try std.sys.Net.send(conn, hdr)).is_err() { return }
+        let ev1 = "data: sse-event-1\n\n"
+        if (try std.sys.Net.send(conn, "13\r\n$ev1\r\n")).is_err() { return }
+        std.sys.Clock.sleep(std.time.millis(gap_ms.to_i64()))
+        let ev2 = "data: sse-event-2\n\n"
+        std.sys.Net.send(conn, "13\r\n$ev2\r\n0\r\n\r\n") ?? ()
+        return
+    }
+
+    if target.starts_with("/ws/reject") {
+        let body = r#"{"error":"origin_denied"}"#
+        let resp = "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nX-Upstream-Reject: forbidden-origin\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+        std.sys.Net.send(conn, resp) ?? ()
+        return
+    }
+
+    if target.starts_with("/ws/hmr") {
+        let key_span: Option<std.bytes.Span> = try {
+            .Some(http.header(rx.view_of(), head, "Sec-WebSocket-Key")?)
+        } catch {
+            std.NotFound {} => .None,
+        }
+        let .Some(ks) = key_span else {
+            std.sys.Net.send(conn, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") ?? ()
+            return
+        }
+        let key_str = http.text(rx.view_of(), ks.off.to_u64(), ks.off.to_u64() + ks.len.to_u64()) ?? ""
+        let accept = http.websocket_accept_key(key_str)
+        let proto_opt: Option<str> = try {
+            let ps = http.header(rx.view_of(), head, "Sec-WebSocket-Protocol")?
+            let pv = http.text(rx.view_of(), ps.off.to_u64(), ps.off.to_u64() + ps.len.to_u64()) ?? ""
+            if pv.contains("vite-hmr") { .Some("Sec-WebSocket-Protocol: vite-hmr\r\n") } else { .None }
+        } catch {
+            std.NotFound {} => .None,
+        }
+        let proto_hdr = proto_opt ?? ""
+        let out = std.bytes.Bytes.new()
+        out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n$proto_hdr\r\n")
+        http.ws_encode_frame_into(mut out, true, 1u8, "server-trailing", .None)
+        if (try std.sys.Net.send(conn, out.view_of())).is_err() { return }
+
+        // Echo text frames until Close frame or EOF.
+        let ws_rx = std.bytes.Bytes.new()
+        if rx.len() > head_end {
+            ws_rx.push_bytes(rx.view_range(head_end, rx.len()))
+        }
+        loop {
+            match http.ws_decode_frame(ws_rx.view_of(), 65536u64) {
+                http.WsDecoded.Frame { frame, consumed } => {
+                    let opcode = frame.opcode
+                    let payload = frame.payload
+                    ws_rx.consume(consumed)
+                    if opcode == 8u8 {
+                        let close_f = http.ws_encode_frame(true, 8u8, payload.view_of(), .None)
+                        std.sys.Net.send(conn, close_f.view_of()) ?? ()
+                        break
+                    } else if opcode == 9u8 {
+                        let pong = http.ws_encode_frame(true, 10u8, payload.view_of(), .None)
+                        if (try std.sys.Net.send(conn, pong.view_of())).is_err() { break }
+                    } else if opcode == 1u8 || opcode == 2u8 {
+                        let echo = http.ws_encode_frame(true, opcode, payload.view_of(), .None)
+                        if (try std.sys.Net.send(conn, echo.view_of())).is_err() { break }
+                    }
+                    continue
+                },
+                http.WsDecoded.Incomplete => {
+                    let n: u64 = try {
+                        std.sys.Net.recv_upto(conn, mut ws_rx, 8192u64)?
+                    } catch {
+                        std.sys.IoError { .. } => 0u64,
+                    }
+                    if n == 0u64 { break }
+                    continue
+                },
+                http.WsDecoded.TooLarge { .. } | http.WsDecoded.Malformed => break,
+            }
+        }
+        return
+    }
+
+    // Default `/echo`: echo raw received head + emit repeated Set-Cookie including a forbidden parent-domain cookie.
+    let raw_head = std.bytes.to_str(rx.view_range(0u64, head_end)) ?? ""
+    let resp = std.bytes.Bytes.new()
+    resp.push_str("HTTP/1.1 200 OK\r\n")
+    resp.push_str("Content-Type: text/plain\r\n")
+    resp.push_str("Set-Cookie: host_ok=1; Path=/; HttpOnly\r\n")
+    resp.push_str("Set-Cookie: parent_leak=evil; Domain=bdev.localhost; Path=/\r\n")
+    resp.push_str("Set-Cookie: sub_ok=2; Domain=web-4c91e0b2.bdev.localhost; Path=/\r\n")
+    resp.push_str("Content-Length: ${raw_head.len()}\r\n")
+    resp.push_str("Connection: close\r\n\r\n")
+    resp.push_str(raw_head)
+    std.sys.Net.send(conn, resp.view_of()) ?? ()
+}
+
+priv fn run_proxy_with_resolver(
+    cfg: bdev.transport.ProxyConfig,
+    up_port: u16,
+    move tls_server: Option<tls.TlsServer>,
+    ctrl_ch: std.sync.Channel<bdev.transport.ProxyControl>,
+    events: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let obs = ProofObserver { events: events.share() }
+    defer obs.release()
+    let (proxy, control) = bdev.transport.BoundProxy.bind(cfg, move tls_server)?
+    match ctrl_ch.try_send(move control) {
+        .Ok(_) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => item.release(),
+    }
+    let resolver = bdev.transport.HostMapResolver.new()
+    let preview_target = bdev.transport.RouteTarget {
+        addr: std.sys.SocketAddr.localhost(up_port),
+        linkage: bdev.transport.TraceLinkage {
+            project_id: "proj-proof",
+            worktree_id: "wt-proof",
+            preview_id: "web-4c91e0b2",
+            group_id: "grp-proof",
+            service_id: "svc-web",
+            run_id: "run-proof",
+            process_run_id: "proc-proof",
+            generation: 1u64,
+        },
+    }
+    resolver.insert("web-4c91e0b2.bdev.localhost", bdev.transport.RouteTarget {
+        addr: preview_target.addr,
+        linkage: preview_target.linkage.clone(),
+    })
+    resolver.insert("bdev.localhost", bdev.transport.RouteTarget {
+        addr: preview_target.addr,
+        linkage: bdev.transport.TraceLinkage {
+            project_id: "proj-proof",
+            worktree_id: "wt-proof",
+            preview_id: "bdev-apex",
+            group_id: "grp-proof",
+            service_id: "svc-apex",
+            run_id: "run-proof",
+            process_run_id: "proc-proof",
+            generation: 1u64,
+        },
+    })
+    resolver.fallback = .Some(move preview_target)
+    proxy.run<bdev.transport.HostMapResolver, ProofObserver>(mut resolver, mut obs)?
+}
+
+priv fn close_ctrl_ch(move ch: std.sync.Channel<bdev.transport.ProxyControl>) {
+    std.sync.Channel.close_drain<bdev.transport.ProxyControl>(move ch) { move c => c.release() }
+}
+
+priv fn close_fd_ch(move ch: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain<std.os.Fd>(move ch) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn upstream_worker(
+    conn_ch: std.sync.Channel<std.os.Fd>,
+    ambiguous_hits: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let next_fd: Option<std.os.Fd> = try {
+            .Some(conn_ch.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => .None,
+        }
+        let .Some(c) = move next_fd else { break }
+        let _ = std.sys.Net.set_nonblocking(c, false) ?? ()
+        handle_upstream_conn(move c, ambiguous_hits.share())
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let cert_dir = parse_cert_dir_arg(args.view_of()) ?? ""
+        if cert_dir.len() == 0u64 {
+            std.sys.Stdio.eprintln("usage: proof_server --cert-dir <DIR>")
+            return 2u8
+        }
+
+        let bundle = try {
+            bdev.transport.mint_default_tls_bundle()?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("tls bundle error: $err")
+                return 1u8
+            },
+        }
+        let ca_path = std.path.join(cert_dir, "ca.pem")
+        let leaf_path = std.path.join(cert_dir, "leaf.pem")
+        // Self-verify the minted CA + wildcard leaf chain before binding listeners.
+        let roots = try {
+            bundle.trust_store()?
+        } catch {
+            err => {
+                bundle.wipe_key()
+                std.sys.Stdio.eprintln("tls trust store failed: $err")
+                return 1u8
+            },
+        }
+        let sni = try {
+            tls.ServerName.parse("web-4c91e0b2.bdev.localhost")?
+        } catch {
+            err => {
+                bundle.wipe_key()
+                std.sys.Stdio.eprintln("tls sni parse failed: $err")
+                return 1u8
+            },
+        }
+        let spans: Vec<std.bytes.Span> = Vec.new<std.bytes.Span>()
+        spans.push(std.bytes.Span { off: 0u32, len: bundle.leaf_der.len().to_u32() })
+        let verified: bool = try {
+            let _ = tls.verify_server_chain(roots, bundle.leaf_der.view_of(), spans, sni, std.sys.Clock.wall())?
+            true
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("tls self-verify rejected: $err")
+                false
+            },
+        }
+        if !verified {
+            bundle.wipe_key()
+            return 1u8
+        }
+        let fs_err: Option<std.sys.IoError> = try {
+            std.sys.Fs.make_dir_all(cert_dir)?
+            std.sys.Fs.write(ca_path, bundle.ca_pem)?
+            std.sys.Fs.write(leaf_path, bundle.leaf_pem)?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if fs_err is .Some(err) {
+            bundle.wipe_key()
+            std.sys.Stdio.eprintln("write certs error: ${err.path}")
+            return 1u8
+        }
+
+        let up_listener = try {
+            std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        } catch {
+            err => {
+                bundle.wipe_key()
+                std.sys.Stdio.eprintln("upstream listen failed: ${err.path}")
+                return 1u8
+            },
+        }
+        defer std.sys.Net.close_quiet(move up_listener)
+        let up_port = try {
+            std.sys.Net.local_port(up_listener)?
+        } catch {
+            err => {
+                bundle.wipe_key()
+                std.sys.Stdio.eprintln("upstream port failed: ${err.path}")
+                return 1u8
+            },
+        }
+
+        let events = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move events)
+        let ambiguous_hits = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move ambiguous_hits)
+        let stop_up = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic<bool>(move stop_up)
+        let http_ch = std.sync.Channel.new<bdev.transport.ProxyControl>(1u64)
+        defer close_ctrl_ch(move http_ch)
+        let https_ch = std.sync.Channel.new<bdev.transport.ProxyControl>(1u64)
+        defer close_ctrl_ch(move https_ch)
+        let conn_ch = std.sync.Channel.new<std.os.Fd>(32u64)
+        defer close_fd_ch(move conn_ch)
+
+        scope {
+            let http_task = fork {
+                let cfg = bdev.transport.ProxyConfig { bind_port: 0u16, bind_ipv6: true }
+                run_proxy_with_resolver(cfg, up_port, .None, http_ch, events)?
+            }
+            let https_task = fork {
+                let srv = try {
+                    bundle.build_server()?
+                } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("tls build failed: $err")
+                        fail std.sys.io(std.sys.IoKind.Invalid, "tls build failed")
+                    },
+                }
+                let cfg = bdev.transport.ProxyConfig { bind_port: 0u16, bind_ipv6: true }
+                run_proxy_with_resolver(cfg, up_port, .Some(move srv), https_ch, events)?
+            }
+            let w1 = fork { upstream_worker(conn_ch, ambiguous_hits) }
+            let w2 = fork { upstream_worker(conn_ch, ambiguous_hits) }
+            let w3 = fork { upstream_worker(conn_ch, ambiguous_hits) }
+            let w4 = fork { upstream_worker(conn_ch, ambiguous_hits) }
+            let up_task = fork {
+                std.sys.Net.set_nonblocking(up_listener, true)?
+                let poller = std.sys.Poll.open()?
+                defer std.sys.Poll.close(mut poller) ?? ()
+                let raw_l = up_listener.borrow().raw_fd()
+                std.sys.Poll.register(mut poller, raw_l, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+                let ready = Vec.with_capacity<std.sys.PollEvent>(8u64)
+                loop {
+                    let done = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop_up, |f: std.sync.Atomic<bool>| -> bool {
+                        f.load(std.sync.Ordering.Acquire)
+                    })
+                    if done { break }
+                    let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(100000000u64)) ?? 0u64
+                    loop {
+                        let accepted: Option<std.os.Fd> = try {
+                            .Some(std.sys.Net.accept_nonblocking(up_listener)?)
+                        } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        let .Some(c) = move accepted else { break }
+                        match conn_ch.try_send(move c) {
+                            .Ok(_) => (),
+                            .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                        }
+                    }
+                }
+            }
+
+            let c_http_opt: Option<bdev.transport.ProxyControl> = try {
+                .Some(http_ch.recv()?)
+            } catch {
+                std.sync.ChannelClosed {} => .None,
+            }
+            let c_https_opt: Option<bdev.transport.ProxyControl> = try {
+                .Some(https_ch.recv()?)
+            } catch {
+                std.sync.ChannelClosed {} => .None,
+            }
+
+            match (move c_http_opt, move c_https_opt) {
+                (.Some(c_http), .Some(c_https)) => {
+                    let info = ReadyJson {
+                        http_port: c_http.port(),
+                        https_port: c_https.port(),
+                        upstream_port: up_port,
+                        has_v6_http: c_http.has_v6(),
+                        has_v6_https: c_https.has_v6(),
+                        ca_pem_path: ca_path.clone(),
+                        leaf_pem_path: leaf_path.clone(),
+                    }
+                    let line = std.json.encode<ReadyJson>(info)
+                    std.sys.Stdio.write_out("$line\n") ?? ()
+
+                    // Serve until stdin closes (the proof script closes stdin to trigger clean exit).
+                    let sink = std.bytes.Bytes.new()
+                    loop {
+                        let n: u64 = try {
+                            std.sys.Stdio.read_in(mut sink)?
+                        } catch {
+                            std.sys.IoError { .. } => 0u64,
+                        }
+                        if n == 0u64 { break }
+                        sink.clear()
+                    }
+                    c_http.stop()
+                    c_https.stop()
+                    c_http.release()
+                    c_https.release()
+                },
+                (a, b) => {
+                    match move a { .Some(c) => { c.stop(); c.release() }, .None => () }
+                    match move b { .Some(c) => { c.stop(); c.release() }, .None => () }
+                },
+            }
+
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop_up, |f: std.sync.Atomic<bool>| {
+                f.store(true, std.sync.Ordering.Release)
+            })
+            conn_ch.close()
+            let _ = std.tasks.Task.join(move up_task)
+            let _ = std.tasks.Task.join(move w1)
+            let _ = std.tasks.Task.join(move w2)
+            let _ = std.tasks.Task.join(move w3)
+            let _ = std.tasks.Task.join(move w4)
+            let _ = std.tasks.Task.join(move http_task)
+            let _ = std.tasks.Task.join(move https_task)
+        }
+
+        bundle.wipe_key()
+        0u8
+    }
+}

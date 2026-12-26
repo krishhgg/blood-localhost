@@ -1,0 +1,565 @@
+/// Local P-256 CA and TLS 1.3 leaf certificate issuance for `bdev.localhost` and
+/// `*.bdev.localhost`, built on Blood `pkg/tls`.
+///
+/// Day-1 empirical finding in Blood `0.0.23`:
+/// - `tls.cert_ca_p256` mints a strict RFC 5280 P-256 CA certificate accepted by `pkg/tls`,
+///   OpenSSL, LibreSSL/macOS SecureTransport, and Node 22 TLS.
+/// - `tls.cert_leaf_p256(host, ...)` calls `tls.ServerName.parse(host)`, which rejects wildcard
+///   patterns such as `*.bdev.localhost` (`tls.CertWriteError.BadHost`) and emits only a single
+///   SAN entry.
+/// - However, `tls.ServerConfig`, `tls.TlsServer`, `tls.dns_name_matches`, `tls.Cert.parse`, and
+///   `tls.verify_server_chain` all natively support wildcard and multi-SAN certificates!
+/// - Therefore, this module uses `tls.cert_ca_p256` for the CA, `tls.p256_pkcs8` /
+///   `tls.p256_pkcs8_pem` for key formatting and public-point derivation, `tls.ecdsa_p256_sign`
+///   for RFC 6979 deterministic ECDSA-P256-SHA256 signing, `tls.cert_pem` for PEM armoring, and
+///   `tls.ServerIdentity.from_pem` + `tls.TlsServer.from_config` for the TLS 1.3 server with
+///   ALPN `["http/1.1"]`.
+namespace bdev.transport
+
+pub const DEFAULT_CA_COMMON_NAME: str = "Blood Localhost Dev CA"
+pub const DEFAULT_LEAF_COMMON_NAME: str = "bdev.localhost"
+/// 1 hour skew allowance before issuance.
+pub const CERT_BACKDATE_SECS: i64 = 3600i64
+/// 90-day leaf validity (strictly under Apple/Chromium 398-day maximum).
+pub const LEAF_VALIDITY_SECS: i64 = 90i64 * 86400i64
+/// 10-year local CA validity.
+pub const CA_VALIDITY_SECS: i64 = 3650i64 * 86400i64
+priv const NS_PER_SEC: i64 = 1000000000i64
+
+// Strict DER tags matching RFC 5280 and Blood pkg/tls x509/write.blood.
+priv const DER_BOOLEAN: u8 = 0x01u8
+priv const DER_INTEGER: u8 = 0x02u8
+priv const DER_BIT_STRING: u8 = 0x03u8
+priv const DER_OCTET_STRING: u8 = 0x04u8
+priv const DER_OID: u8 = 0x06u8
+priv const DER_UTF8_STRING: u8 = 0x0cu8
+priv const DER_SEQUENCE: u8 = 0x30u8
+priv const DER_SET: u8 = 0x31u8
+priv const X509_EXTENSIONS: u8 = 0xa3u8
+priv const X509_NAME_DNS: u8 = 0x82u8
+
+priv const XW_V3: [u8; 5] = [0xa0, 0x03, 0x02, 0x01, 0x02]
+priv const XW_SIG_ALG: [u8; 12] = [0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+priv const XW_KEY_ALG: [u8; 21] = [0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+priv const XW_BC_EE: [u8; 14] = [0x30, 0x0c, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x02, 0x30, 0x00]
+// digitalSignature (bit 0) with 7 unused bits in the last octet.
+priv const XW_KU_EE: [u8; 16] = [0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80]
+// id-kp-serverAuth (1.3.6.1.5.5.7.3.1), non-critical per pkg/tls x509_leaf_policy.
+priv const XW_EKU_SRV: [u8; 21] = [0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
+
+/// Errors from local CA/leaf certificate generation and TLS server setup.
+@derive(Eq, Show)
+pub enum TlsSetupError {
+    RandomFailed,
+    CertWrite { err: tls.CertWriteError },
+    BadSan { name: str },
+    EmptySanList,
+    InvalidCaCert,
+    ServerConfig { err: tls.ServerConfigError },
+    TrustStoreFailed,
+}
+
+/// Generated local P-256 CA + multi-SAN server leaf bundle (`bdev.localhost` + `*.bdev.localhost`).
+pub struct LocalTlsBundle {
+    pub ca_der: Vec<u8>,
+    pub ca_pem: Vec<u8>,
+    pub leaf_der: Vec<u8>,
+    pub leaf_pem: Vec<u8>,
+    pub leaf_key_pem: Vec<u8>,
+    pub dns_names: Vec<str>,
+}
+
+/// Wipes sensitive private key PEM bytes in-place.
+pub fn LocalTlsBundle.wipe_key(mut b: LocalTlsBundle) {
+    std.crypto.Wipe.wipe_in_place(mut b.leaf_key_pem)
+}
+
+/// Builds a `tls.TlsServer` configured with `b.leaf_pem` / `b.leaf_key_pem`, SNI names
+/// `b.dns_names` (`bdev.localhost`, `*.bdev.localhost`), fallback identity `0`, and
+/// ALPN `["http/1.1"]`.
+pub fn LocalTlsBundle.build_server(b: LocalTlsBundle) -> tls.TlsServer fails { TlsSetupError } {
+    let names: Vec<str> = Vec.with_capacity<str>(b.dns_names.len())
+    for n in b.dns_names {
+        names.push(n.clone())
+    }
+    let identity: tls.ServerIdentity = try {
+        tls.ServerIdentity.from_pem(b.leaf_pem.view_of(), b.leaf_key_pem.view_of(), move names)?
+    } catch {
+        err => fail TlsSetupError.ServerConfig { err },
+    }
+    let identities: Vec<tls.ServerIdentity> = Vec.new_linear<tls.ServerIdentity>()
+    identities.push(move identity)
+    let alpn: Vec<str> = Vec.new<str>()
+    alpn.push("http/1.1")
+    let cfg = tls.ServerConfig {
+        identities,
+        fallback: .Some(0u64),
+        alpn,
+    }
+    try {
+        tls.TlsServer.from_config(move cfg)?
+    } catch {
+        err => fail TlsSetupError.ServerConfig { err },
+    }
+}
+
+/// Builds a `tls.TrustStore` trusting only this bundle's local P-256 CA.
+pub fn LocalTlsBundle.trust_store(b: LocalTlsBundle) -> tls.TrustStore fails { TlsSetupError } {
+    try {
+        tls.TrustStore.from_pem(b.ca_pem.view_of())?
+    } catch {
+        _ => fail TlsSetupError.TrustStoreFailed,
+    }
+}
+
+/// Mints a fresh ephemeral local P-256 CA and a multi-SAN leaf covering `bdev.localhost` and
+/// `*.bdev.localhost` using host CSPRNG and wall clock.
+pub fn mint_default_tls_bundle() -> LocalTlsBundle needs { std.sys.Random, std.sys.Clock } fails { TlsSetupError } {
+    let now = std.sys.Clock.wall()
+    let names: Vec<str> = Vec.new<str>()
+    names.push("bdev.localhost")
+    names.push("*.bdev.localhost")
+    mint_tls_bundle_at(now, DEFAULT_CA_COMMON_NAME, DEFAULT_LEAF_COMMON_NAME, names.view_of())?
+}
+
+/// Mints a local P-256 CA and multi-SAN leaf for `dns_names` anchored at `now`.
+pub fn mint_tls_bundle_at(
+    now: std.time.Timestamp,
+    ca_cn: str,
+    leaf_cn: str,
+    dns_names: [str],
+) -> LocalTlsBundle needs { std.sys.Random } fails { TlsSetupError } {
+    let ca_key = generate_p256_scalar()?
+    defer std.mem.volatile_zero(mut ca_key)
+    let leaf_key = generate_p256_scalar()?
+    defer std.mem.volatile_zero(mut leaf_key)
+    let ca_serial = generate_positive_serial()?
+    let leaf_serial = generate_positive_serial()?
+
+    let ca_validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now.ns - CERT_BACKDATE_SECS * NS_PER_SEC },
+        not_after: std.time.Timestamp { ns: now.ns + CA_VALIDITY_SECS * NS_PER_SEC },
+    }
+    let leaf_validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now.ns - CERT_BACKDATE_SECS * NS_PER_SEC },
+        not_after: std.time.Timestamp { ns: now.ns + LEAF_VALIDITY_SECS * NS_PER_SEC },
+    }
+
+    let ca_der = try {
+        tls.cert_ca_p256(tls.CertAuthority {
+            common_name: ca_cn.clone(),
+            key: ca_key,
+            serial: ca_serial,
+            validity: ca_validity,
+        })?
+    } catch {
+        err => fail TlsSetupError.CertWrite { err },
+    }
+    let leaf_der = mint_leaf_p256_multi_san(
+        leaf_cn,
+        dns_names,
+        leaf_validity,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        leaf_serial,
+    )?
+    let ca_pem = tls.cert_pem(ca_der.view_of())
+    let leaf_pem = tls.cert_pem(leaf_der.view_of())
+    let leaf_key_pem = try {
+        tls.p256_pkcs8_pem(leaf_key)?
+    } catch {
+        err => fail TlsSetupError.CertWrite { err },
+    }
+    let owned_names: Vec<str> = Vec.with_capacity<str>(dns_names.len)
+    for n in dns_names {
+        owned_names.push(ascii_lower_owned(n))
+    }
+    LocalTlsBundle {
+        ca_der,
+        ca_pem,
+        leaf_der,
+        leaf_pem,
+        leaf_key_pem,
+        dns_names: owned_names,
+    }
+}
+
+/// Validates a DNS SAN entry (exact DNS name or single leftmost wildcard `*.label.label...`
+/// with at least two labels after `*.`, matching RFC 9525 §6.3 and `tls.dns_name_matches`).
+pub fn is_valid_dns_san(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 253u64 {
+        return false
+    }
+    if name.byte(name.len() - 1u64) == '.' {
+        return false
+    }
+    let start: u64 = if name.starts_with("*.") { 2u64 } else { 0u64 }
+    let labels: u64 = 0u64
+    let label_len: u64 = 0u64
+    for i in start..name.len() {
+        let b = name.byte(i)
+        if b == '.' {
+            if label_len == 0u64 || label_len > 63u64 {
+                return false
+            }
+            labels += 1u64
+            label_len = 0u64
+        } else {
+            let ok = (b >= 'a' && b <= 'z')
+                || (b >= 'A' && b <= 'Z')
+                || (b >= '0' && b <= '9')
+                || b == '-'
+                || b == '_'
+            if !ok {
+                return false
+            }
+            label_len += 1u64
+        }
+    }
+    if label_len == 0u64 || label_len > 63u64 {
+        return false
+    }
+    labels += 1u64
+    if start == 2u64 {
+        // Wildcard requires at least two labels after `*.` (e.g. `*.bdev.localhost`, NOT `*.localhost`).
+        labels >= 2u64
+    } else {
+        labels >= 1u64
+    }
+}
+
+/// Issues a strict X.509 v3 P-256 server leaf certificate signed by `ca_der` / `ca_key` with one
+/// or more DNS SAN entries (supporting wildcards like `*.bdev.localhost`).
+///
+/// Uses `tls.p256_pkcs8` to derive the uncompressed P-256 public point from `leaf_key` and
+/// `ca_key`, `tls.Cert.parse` to read the CA's exact DER subject and public key, and
+/// `tls.ecdsa_p256_sign` for deterministic RFC 6979 signing.
+pub fn mint_leaf_p256_multi_san(
+    subject_cn: str,
+    dns_names: [str],
+    validity: tls.CertValidity,
+    ca_der: [u8],
+    ca_key: [u8; 32],
+    leaf_key: [u8; 32],
+    serial: [u8; 16],
+) -> Vec<u8> fails { TlsSetupError } {
+    if dns_names.len == 0u64 {
+        fail TlsSetupError.EmptySanList
+    }
+    if validity.not_before.ns > validity.not_after.ns {
+        fail TlsSetupError.CertWrite { err: tls.CertWriteError.InvalidValidity }
+    }
+    let normalized_names: Vec<str> = Vec.with_capacity<str>(dns_names.len)
+    for n in dns_names {
+        if !is_valid_dns_san(n) {
+            fail TlsSetupError.BadSan { name: n.clone() }
+        }
+        normalized_names.push(ascii_lower_owned(n))
+    }
+
+    let ca: tls.Cert = try {
+        tls.Cert.parse(ca_der)?
+    } catch {
+        _ => fail TlsSetupError.InvalidCaCert,
+    }
+    if !ca.ca {
+        fail TlsSetupError.InvalidCaCert
+    }
+
+    // Derive uncompressed 65-byte P-256 public points via `tls.p256_pkcs8` (fixed 138-byte DER,
+    // public point occupies bytes [73..138]).
+    let ca_pub = p256_public_point(ca_key)?
+    defer std.mem.volatile_zero(mut ca_pub)
+    let leaf_pub = p256_public_point(leaf_key)?
+    defer std.mem.volatile_zero(mut leaf_pub)
+
+    let ser_at = serial_first_nonzero(serial)?
+    let ca_key_id = key_id_from_point(ca_pub)
+    let leaf_key_id = key_id_from_point(leaf_pub)
+
+    let issuer_bytes = ca_der[ca.subject.off.to_u64()..ca.subject.off.to_u64() + ca.subject.len.to_u64()]
+    let out = std.bytes.Bytes.with_capacity(640u64 + issuer_bytes.len)
+    let cert_body = der_open(mut out, DER_SEQUENCE)
+    let tbs_body = der_open(mut out, DER_SEQUENCE)
+
+    // version [0] EXPLICIT INTEGER v3(2)
+    out.push_bytes(XW_V3)
+    // serialNumber INTEGER
+    der_push_serial(mut out, serial, ser_at)
+    // signature AlgorithmIdentifier (ecdsa-with-SHA256)
+    out.push_bytes(XW_SIG_ALG)
+    // issuer Name (exact bytes of CA subject)
+    out.push_bytes(issuer_bytes)
+    // validity Validity
+    der_push_validity(mut out, validity)
+    // subject Name
+    if subject_cn.len() == 0u64 {
+        out.push_bytes([0x30u8, 0x00u8])
+    } else {
+        der_push_cn_name(mut out, subject_cn)
+    }
+    // subjectPublicKeyInfo
+    der_push_spki(mut out, leaf_pub)
+    // extensions [3] EXPLICIT Extensions
+    let ext_wrap = der_open(mut out, X509_EXTENSIONS)
+    let ext_seq = der_open(mut out, DER_SEQUENCE)
+    der_push_ski(mut out, leaf_key_id)
+    der_push_aki(mut out, ca_key_id)
+    out.push_bytes(XW_BC_EE)
+    out.push_bytes(XW_KU_EE)
+    out.push_bytes(XW_EKU_SRV)
+    der_push_san_list(mut out, normalized_names.view_of(), subject_cn.len() == 0u64)
+    der_close(mut out, ext_seq)
+    der_close(mut out, ext_wrap)
+
+    // Close TBS, hash with SHA-256, sign with CA P-256 key, append signatureValue.
+    der_close(mut out, tbs_body)
+    let digest = std.crypto.sha256(out.view_of()[cert_body..out.len()])
+    let sig_der = tls.ecdsa_p256_sign(ca_key, digest)
+    out.push_bytes(XW_SIG_ALG)
+    let bit_body = der_open(mut out, DER_BIT_STRING)
+    out.push_byte(0u8)
+    out.push_bytes(sig_der.view_of())
+    der_close(mut out, bit_body)
+    der_close(mut out, cert_body)
+
+    let der = out.into_vec()
+    // Self-check that Blood's own strict X.509 parser accepts our minted leaf.
+    let _ = try {
+        tls.Cert.parse(der.view_of())?
+    } catch {
+        _ => fail TlsSetupError.CertWrite { err: tls.CertWriteError.BadHost },
+    }
+    der
+}
+
+priv fn generate_p256_scalar() -> [u8; 32] needs { std.sys.Random } fails { TlsSetupError } {
+    for _ in 0u64..16u64 {
+        let raw = try {
+            std.sys.Random.bytes(32u64)?
+        } catch {
+            _ => fail TlsSetupError.RandomFailed,
+        }
+        if raw.len() != 32u64 {
+            fail TlsSetupError.RandomFailed
+        }
+        let key: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 {
+            key[i] = raw[i]
+        }
+        std.crypto.Wipe.wipe_in_place(mut raw)
+        let valid: bool = try {
+            let pk = tls.p256_pkcs8(key)?
+            std.crypto.Wipe.wipe_in_place(mut pk)
+            true
+        } catch {
+            tls.CertWriteError.BadKey => false,
+            err => fail TlsSetupError.CertWrite { err },
+        }
+        if valid {
+            return key
+        }
+        std.mem.volatile_zero(mut key)
+    }
+    fail TlsSetupError.RandomFailed
+}
+
+priv fn generate_positive_serial() -> [u8; 16] needs { std.sys.Random } fails { TlsSetupError } {
+    let raw = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        _ => fail TlsSetupError.RandomFailed,
+    }
+    if raw.len() != 16u64 {
+        fail TlsSetupError.RandomFailed
+    }
+    let ser: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        ser[i] = raw[i]
+    }
+    // RFC 5280 §4.1.2.2: positive non-zero integer, high bit clear, low bit set to avoid all-zero.
+    ser[0] = (ser[0] & 0x7fu8) | 0x01u8
+    ser
+}
+
+priv fn p256_public_point(key: [u8; 32]) -> [u8; 65] fails { TlsSetupError } {
+    let pkcs8 = try {
+        tls.p256_pkcs8(key)?
+    } catch {
+        err => fail TlsSetupError.CertWrite { err },
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut pkcs8)
+    if pkcs8.len() != 138u64 {
+        fail TlsSetupError.CertWrite { err: tls.CertWriteError.BadKey }
+    }
+    let point: [u8; 65] = [0u8; 65]
+    for i in 0u64..65u64 {
+        point[i] = pkcs8[73u64 + i]
+    }
+    if point[0] != 0x04u8 {
+        fail TlsSetupError.CertWrite { err: tls.CertWriteError.BadKey }
+    }
+    point
+}
+
+/// RFC 7093 §2 Method 1: leftmost 160 bits of SHA-256 over subjectPublicKey bit-string bytes.
+priv fn key_id_from_point(point: [u8; 65]) -> [u8; 20] {
+    let digest = std.crypto.sha256(point)
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        out[i] = digest[i]
+    }
+    out
+}
+
+priv fn serial_first_nonzero(serial: [u8; 16]) -> u64 fails { TlsSetupError } {
+    let at: u64 = 0u64
+    while at < 16u64 && serial[at] == 0u8 {
+        at += 1u64
+    }
+    if at == 16u64 {
+        fail TlsSetupError.CertWrite { err: tls.CertWriteError.InvalidSerial }
+    }
+    at
+}
+
+priv fn der_len(mut out: std.bytes.Bytes, len: u64) {
+    if len < 128u64 {
+        out.push_byte(len.to_u8())
+        return
+    }
+    let bytes: u64 = if len <= 0xffu64 { 1u64 } else if len <= 0xffffu64 { 2u64 } else if len <= 0xffffffu64 { 3u64 } else { 4u64 }
+    out.push_byte(0x80u8 | bytes.to_u8())
+    for i in 0u64..bytes {
+        out.push_byte((len >> ((bytes - i - 1u64) * 8u64)).to_u8())
+    }
+}
+
+priv fn der_push(mut out: std.bytes.Bytes, tag: u8, body: [u8]) {
+    out.push_byte(tag)
+    der_len(mut out, body.len)
+    out.push_bytes(body)
+}
+
+priv fn der_open(mut out: std.bytes.Bytes, tag: u8) -> u64 {
+    out.push_byte(tag)
+    out.push_byte(0u8)
+    out.len()
+}
+
+priv fn der_close(mut out: std.bytes.Bytes, body: u64) {
+    let len: u64 = out.len() - body
+    if len < 128u64 {
+        out.set(body - 1u64, len.to_u8())
+        return
+    }
+    let extra: u64 = if len <= 0xffu64 { 1u64 } else if len <= 0xffffu64 { 2u64 } else if len <= 0xffffffu64 { 3u64 } else { 4u64 }
+    out.resize(out.len() + extra, 0u8)
+    out.copy_within(body + extra, body, len)
+    out.set(body - 1u64, 0x80u8 | extra.to_u8())
+    for j in 0u64..extra {
+        out.set(body + j, ((len >> ((extra - j - 1u64) * 8u64)) & 0xffu64).to_u8())
+    }
+}
+
+priv fn der_push_serial(mut out: std.bytes.Bytes, serial: [u8; 16], at: u64) {
+    let pad: u64 = if (serial[at] & 0x80u8) != 0u8 { 1u64 } else { 0u64 }
+    out.push_byte(DER_INTEGER)
+    out.push_byte((pad + 16u64 - at).to_u8())
+    if pad == 1u64 {
+        out.push_byte(0u8)
+    }
+    out.push_bytes(serial[at..16u64])
+}
+
+priv fn der_push_two(mut buf: [u8; 15], at: u64, n: u64) {
+    buf[at] = (n / 10u64).to_u8() + '0'
+    buf[at + 1u64] = (n % 10u64).to_u8() + '0'
+}
+
+priv fn der_push_time(mut out: std.bytes.Bytes, t: std.time.Timestamp) {
+    let dt = std.time.utc(t)
+    let year: u64 = dt.date.year.to_u64()
+    let utc: bool = year >= 1950u64 && year < 2050u64
+    let buf: [u8; 15] = [0u8; 15]
+    let p: u64 = 0u64
+    if !utc {
+        der_push_two(mut buf, 0u64, year / 100u64)
+        p = 2u64
+    }
+    der_push_two(mut buf, p, year % 100u64)
+    der_push_two(mut buf, p + 2u64, dt.date.month.to_u64())
+    der_push_two(mut buf, p + 4u64, dt.date.day.to_u64())
+    der_push_two(mut buf, p + 6u64, dt.time.hour.to_u64())
+    der_push_two(mut buf, p + 8u64, dt.time.minute.to_u64())
+    der_push_two(mut buf, p + 10u64, dt.time.second.to_u64())
+    buf[p + 12u64] = 'Z'
+    let tag: u8 = if utc { 0x17u8 } else { 0x18u8 }
+    der_push(mut out, tag, buf[0u64..p + 13u64])
+}
+
+priv fn der_push_validity(mut out: std.bytes.Bytes, validity: tls.CertValidity) {
+    let seq = der_open(mut out, DER_SEQUENCE)
+    der_push_time(mut out, validity.not_before)
+    der_push_time(mut out, validity.not_after)
+    der_close(mut out, seq)
+}
+
+priv fn der_push_cn_name(mut out: std.bytes.Bytes, common_name: str) {
+    let name = der_open(mut out, DER_SEQUENCE)
+    let rdn = der_open(mut out, DER_SET)
+    let atv = der_open(mut out, DER_SEQUENCE)
+    out.push_bytes([DER_OID, 3u8, 0x55u8, 0x04u8, 0x03u8])
+    der_push(mut out, DER_UTF8_STRING, common_name)
+    der_close(mut out, atv)
+    der_close(mut out, rdn)
+    der_close(mut out, name)
+}
+
+priv fn der_push_spki(mut out: std.bytes.Bytes, point: [u8; 65]) {
+    let seq = der_open(mut out, DER_SEQUENCE)
+    out.push_bytes(XW_KEY_ALG)
+    out.push_bytes([DER_BIT_STRING, 66u8, 0u8])
+    out.push_bytes(point)
+    der_close(mut out, seq)
+}
+
+priv fn der_push_ext_open(mut out: std.bytes.Bytes, oid: [u8], critical: bool) -> (u64, u64) {
+    let ext = der_open(mut out, DER_SEQUENCE)
+    der_push(mut out, DER_OID, oid)
+    if critical {
+        out.push_bytes([DER_BOOLEAN, 1u8, 0xffu8])
+    }
+    let oct = der_open(mut out, DER_OCTET_STRING)
+    (ext, oct)
+}
+
+priv fn der_push_ext_close(mut out: std.bytes.Bytes, mark: (u64, u64)) {
+    der_close(mut out, mark.1)
+    der_close(mut out, mark.0)
+}
+
+priv fn der_push_ski(mut out: std.bytes.Bytes, key_id: [u8; 20]) {
+    let m = der_push_ext_open(mut out, [0x55u8, 0x1du8, 0x0eu8], false)
+    der_push(mut out, DER_OCTET_STRING, key_id)
+    der_push_ext_close(mut out, m)
+}
+
+priv fn der_push_aki(mut out: std.bytes.Bytes, key_id: [u8; 20]) {
+    let m = der_push_ext_open(mut out, [0x55u8, 0x1du8, 0x23u8], false)
+    let seq = der_open(mut out, DER_SEQUENCE)
+    der_push(mut out, 0x80u8, key_id)
+    der_close(mut out, seq)
+    der_push_ext_close(mut out, m)
+}
+
+priv fn der_push_san_list(mut out: std.bytes.Bytes, dns_names: [str], critical: bool) {
+    let m = der_push_ext_open(mut out, [0x55u8, 0x1du8, 0x11u8], critical)
+    let seq = der_open(mut out, DER_SEQUENCE)
+    for name in dns_names {
+        der_push(mut out, X509_NAME_DNS, name)
+    }
+    der_close(mut out, seq)
+    der_push_ext_close(mut out, m)
+}
