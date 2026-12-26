@@ -1,0 +1,1701 @@
+/// Comprehensive Go/No-Go proof suite and unit tests for `bdev.transport` against real
+/// loopback sockets (`127.0.0.1` and `[::1]`) and real TLS 1.3 handshakes (`pkg/tls`).
+namespace bdev.transport
+
+// ---------------------------------------------------------------------------
+// Shared thread-safe recording observer for verifying lifecycle events
+// ---------------------------------------------------------------------------
+
+priv struct RecordedEvents {
+    phases: Vec<(WritePhase, WritePhase)>,
+    ws_upgraded: Vec<(SocketKind, Option<str>)>,
+    ws_rejected: Vec<u16>,
+    ambiguous_count: u64,
+    stripped_cookies: u64,
+    peak_c2u: u64,
+    peak_u2c: u64,
+}
+
+priv struct SharedObserver {
+    state: std.sync.Shared<std.sync.Mutex<RecordedEvents>>,
+}
+
+priv fn new_event_store() -> std.sync.Shared<std.sync.Mutex<RecordedEvents>> {
+    let init = RecordedEvents {
+        phases: Vec.new<(WritePhase, WritePhase)>(),
+        ws_upgraded: Vec.new<(SocketKind, Option<str>)>(),
+        ws_rejected: Vec.new<u16>(),
+        ambiguous_count: 0u64,
+        stripped_cookies: 0u64,
+        peak_c2u: 0u64,
+        peak_u2c: 0u64,
+    }
+    std.sync.Shared.new_mutex<RecordedEvents>(move init)
+}
+
+impl RequestObserver for SharedObserver {
+    fn on_event(mut obs: SharedObserver, event: RequestEvent) {
+        match event {
+            RequestEvent.WritePhaseChanged { request_id: _, from, to } => {
+                std.sync.Shared.with_mutex<RecordedEvents, ()>(obs.state, |mut st: RecordedEvents| {
+                    st.phases.push((from, to))
+                })
+            },
+            RequestEvent.UpstreamResponseHead { request_id: _, status: _, parent_cookie_stripped } => {
+                std.sync.Shared.with_mutex<RecordedEvents, ()>(obs.state, |mut st: RecordedEvents| {
+                    st.stripped_cookies += parent_cookie_stripped
+                })
+            },
+            RequestEvent.WebSocketUpgraded { request_id: _, kind, protocol } => {
+                let proto_copy = protocol.clone()
+                std.sync.Shared.with_mutex<RecordedEvents, ()>(obs.state, |mut st: RecordedEvents| {
+                    st.ws_upgraded.push((kind, proto_copy.clone()))
+                })
+            },
+            RequestEvent.WebSocketRejected { request_id: _, status } => {
+                std.sync.Shared.with_mutex<RecordedEvents, ()>(obs.state, |mut st: RecordedEvents| {
+                    st.ws_rejected.push(status)
+                })
+            },
+            RequestEvent.AmbiguousFailure { request_id: _, detail: _ } => {
+                std.sync.Shared.with_mutex<RecordedEvents, ()>(obs.state, |mut st: RecordedEvents| {
+                    st.ambiguous_count += 1u64
+                })
+            },
+            RequestEvent.ExchangeClosed { request_id: _, phase: _, bytes_to_upstream: _, bytes_to_client: _, peak_c2u_buf, peak_u2c_buf } => {
+                std.sync.Shared.with_mutex<RecordedEvents, ()>(obs.state, |mut st: RecordedEvents| {
+                    if peak_c2u_buf > st.peak_c2u { st.peak_c2u = peak_c2u_buf }
+                    if peak_u2c_buf > st.peak_u2c { st.peak_u2c = peak_u2c_buf }
+                })
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn SharedObserver.release(move obs: SharedObserver) {
+    let SharedObserver { state } = move obs
+    std.sync.Shared.release_mutex<RecordedEvents>(move state)
+}
+
+// ---------------------------------------------------------------------------
+// Low-level blocking socket, TLS client, and proxy-worker helpers
+// ---------------------------------------------------------------------------
+
+priv fn send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, data)?
+}
+
+priv fn read_until_eof(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut out, 16384u64)?
+        if n == 0u64 { break out }
+    }
+}
+
+priv fn read_head_from_fd(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let scan: u64 = 0u64
+    loop {
+        let found: Option<u64> = try {
+            .Some(http.scan_head(buf.view_of(), mut scan)?)
+        } catch {
+            std.NotFound {} => .None,
+        }
+        if found is .Some(end) {
+            return end
+        }
+        let n = std.sys.Net.recv_upto(fd, mut buf, 8192u64)?
+        if n == 0u64 {
+            fail std.sys.io(std.sys.IoKind.UnexpectedEof, "eof before head")
+        }
+    }
+}
+
+priv fn read_exact_from_fd(fd: std.os.Fd, mut buf: std.bytes.Bytes, want_len: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    while buf.len() < want_len {
+        let need = want_len - buf.len()
+        let chunk = if need < 16384u64 { need } else { 16384u64 }
+        let n = std.sys.Net.recv_upto(fd, mut buf, chunk)?
+        if n == 0u64 {
+            fail std.sys.io(std.sys.IoKind.UnexpectedEof, "eof before exact len")
+        }
+    }
+}
+
+priv fn run_plain_proxy_worker(
+    cfg: ProxyConfig,
+    target: RouteTarget,
+    ctrl_ch: std.sync.Channel<ProxyControl>,
+    obs_store: std.sync.Shared<std.sync.Mutex<RecordedEvents>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let obs = SharedObserver { state: obs_store.share() }
+    defer obs.release()
+    let (proxy, control) = BoundProxy.bind(cfg, .None)?
+    match ctrl_ch.try_send(move control) {
+        .Ok(_) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => item.release(),
+    }
+    let resolver = StaticRouteResolver {
+        target: RouteTarget {
+            addr: target.addr,
+            linkage: target.linkage.clone(),
+        },
+    }
+    proxy.run<StaticRouteResolver, SharedObserver>(mut resolver, mut obs)?
+}
+
+priv fn run_tls_proxy_worker(
+    cfg: ProxyConfig,
+    bundle: LocalTlsBundle,
+    target: RouteTarget,
+    ctrl_ch: std.sync.Channel<ProxyControl>,
+    obs_store: std.sync.Shared<std.sync.Mutex<RecordedEvents>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let obs = SharedObserver { state: obs_store.share() }
+    defer obs.release()
+    let tls_server = try {
+        bundle.build_server()?
+    } catch {
+        _ => fail std.sys.io(std.sys.IoKind.Invalid, "tls server build failed"),
+    }
+    let (proxy, control) = BoundProxy.bind(cfg, .Some(move tls_server))?
+    match ctrl_ch.try_send(move control) {
+        .Ok(_) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => item.release(),
+    }
+    let resolver = StaticRouteResolver {
+        target: RouteTarget {
+            addr: target.addr,
+            linkage: target.linkage.clone(),
+        },
+    }
+    proxy.run<StaticRouteResolver, SharedObserver>(mut resolver, mut obs)?
+}
+
+priv fn connect_tls_client(
+    addr: std.sys.SocketAddr,
+    host: str,
+    bundle: LocalTlsBundle,
+) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, tls.Error, TlsSetupError, tls.BadServerName } {
+    let roots = bundle.trust_store()?
+    let sname = tls.ServerName.parse(host)?
+    let alpn: Vec<str> = Vec.new<str>()
+    alpn.push("http/1.1")
+    let cfg = tls.ClientConfig {
+        server_name: sname,
+        roots,
+        alpn,
+    }
+    let poller = std.sys.Poll.open()?
+    let fd = try {
+        let f = std.sys.Net.connect(addr, .None)?
+        let nb: Option<std.sys.IoError> = try { std.sys.Net.set_nonblocking(f, true)?; .None } catch { e => .Some(e) }
+        if nb is .Some(e) {
+            std.sys.Net.close_quiet(move f)
+            fail e
+        }
+        move f
+    } catch {
+        err => {
+            std.sys.Poll.close(mut poller) ?? ()
+            fail err
+        },
+    }
+    let seed = test_seed_32()
+    let now = std.sys.Clock.wall()
+    let hs = tls.io.Handshake.client_manual(move cfg, move fd, seed, now)
+    let ready = Vec.with_capacity<std.sys.PollEvent>(8u64)
+    let raw = hs.borrow_fd().raw_fd()
+    let reg_err: Option<std.sys.IoError> = try {
+        std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 1u64 }, interest_rw(true, true))?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if reg_err is .Some(e) {
+        hs.close()
+        std.sys.Poll.close(mut poller) ?? ()
+        fail e
+    }
+    let stream = loop (cur: tls.io.Handshake = move hs) {
+        let step_res: Result<tls.io.Drive, tls.Error> = try { Result.Ok(cur.advance()?) } catch { e => Result.Err(e) }
+        match move step_res {
+            .Err(e) => {
+                std.sys.Poll.close(mut poller) ?? ()
+                fail e
+            },
+            .Ok(tls.io.Drive.Open { stream }) => break move stream,
+            .Ok(tls.io.Drive.Waiting { hs: next }) => {
+                let want_w = next.wants_write()
+                let wait_err: Option<std.sys.IoError> = try {
+                    std.sys.Poll.modify(mut poller, raw, std.sys.Token { raw: 1u64 }, interest_rw(!want_w, want_w))?
+                    let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(5000000000u64))?
+                    .None
+                } catch {
+                    e => .Some(e),
+                }
+                if wait_err is .Some(e) {
+                    next.close()
+                    std.sys.Poll.close(mut poller) ?? ()
+                    fail e
+                }
+                continue(move next)
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poller, raw) ?? ()
+    std.sys.Poll.close(mut poller) ?? ()
+    move stream
+}
+
+priv fn tls_write_all(move stream: tls.io.Stream, data: [u8]) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, tls.Error } {
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => {
+            stream.close()
+            fail e
+        },
+    }
+    let ready = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let raw = stream.borrow_fd().raw_fd()
+    let reg_err: Option<std.sys.IoError> = try {
+        std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Writable))?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if reg_err is .Some(e) {
+        stream.close()
+        std.sys.Poll.close(mut poller) ?? ()
+        fail e
+    }
+    let s1 = loop (cur: tls.io.Stream = move stream, off: u64 = 0u64) {
+        if off >= data.len {
+            if cur.wants_write() {
+                match cur.flush() {
+                    tls.io.Flush.Done => break move cur,
+                    tls.io.Flush.Pending => {
+                        let werr: Option<std.sys.IoError> = try {
+                            let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(5000000000u64))?
+                            .None
+                        } catch {
+                            e => .Some(e),
+                        }
+                        if werr is .Some(e) {
+                            cur.close()
+                            std.sys.Poll.close(mut poller) ?? ()
+                            fail e
+                        }
+                        continue(move cur, off)
+                    },
+                    tls.io.Flush.Failed { error } => {
+                        cur.close()
+                        std.sys.Poll.close(mut poller) ?? ()
+                        fail error
+                    },
+                }
+            } else {
+                break move cur
+            }
+        }
+        let (next, flow) = cur.write(data[off..data.len])
+        match flow {
+            tls.io.Flow.Moved { n } => continue(move next, off + n),
+            tls.io.Flow.Blocked => {
+                let werr: Option<std.sys.IoError> = try {
+                    let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(5000000000u64))?
+                    .None
+                } catch {
+                    e => .Some(e),
+                }
+                if werr is .Some(e) {
+                    next.close()
+                    std.sys.Poll.close(mut poller) ?? ()
+                    fail e
+                }
+                continue(move next, off)
+            },
+            tls.io.Flow.Ended => {
+                next.close()
+                std.sys.Poll.close(mut poller) ?? ()
+                fail std.sys.io(std.sys.IoKind.BrokenPipe, "tls write ended")
+            },
+            tls.io.Flow.Failed { error } => {
+                next.close()
+                std.sys.Poll.close(mut poller) ?? ()
+                fail error
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poller, raw) ?? ()
+    std.sys.Poll.close(mut poller) ?? ()
+    move s1
+}
+
+priv fn tls_read_some(move stream: tls.io.Stream, mut out: std.bytes.Bytes) -> (tls.io.Stream, bool) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, tls.Error } {
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => {
+            stream.close()
+            fail e
+        },
+    }
+    let ready = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let raw = stream.borrow_fd().raw_fd()
+    let reg_err: Option<std.sys.IoError> = try {
+        std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if reg_err is .Some(e) {
+        stream.close()
+        std.sys.Poll.close(mut poller) ?? ()
+        fail e
+    }
+    let res = loop (cur: tls.io.Stream = move stream) {
+        let (next, flow) = cur.read(mut out)
+        match flow {
+            tls.io.Flow.Moved { n } => if n > 0u64 { break (move next, true) } else { continue(move next) },
+            tls.io.Flow.Blocked => {
+                let want_w = next.wants_write()
+                let werr: Option<std.sys.IoError> = try {
+                    std.sys.Poll.modify(mut poller, raw, std.sys.Token { raw: 1u64 }, interest_rw(true, want_w))?
+                    let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(5000000000u64))?
+                    .None
+                } catch {
+                    e => .Some(e),
+                }
+                if werr is .Some(e) {
+                    next.close()
+                    std.sys.Poll.close(mut poller) ?? ()
+                    fail e
+                }
+                continue(move next)
+            },
+            tls.io.Flow.Ended => break (move next, false),
+            tls.io.Flow.Failed { error } => {
+                next.close()
+                std.sys.Poll.close(mut poller) ?? ()
+                fail error
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poller, raw) ?? ()
+    std.sys.Poll.close(mut poller) ?? ()
+    move res
+}
+
+priv fn test_seed_32() -> [u8; 32] needs { std.sys.Random } {
+    let seed: [u8; 32] = [0u8; 32]
+    let raw = std.sys.Random.bytes(32u64) ?? Vec.new<u8>()
+    for i in 0u64..32u64 {
+        seed[i] = if i < raw.len() { raw[i] } else { (i + 1u64).to_u8() }
+    }
+    seed
+}
+
+priv fn hex_sha256(digest: [u8; 32]) -> str {
+    let out: str = ""
+    std.enc.push_hex(mut out, digest, 32u64)
+    out
+}
+
+priv fn bind_test_upstream() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    let port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        },
+    }
+    (move listener, port)
+}
+
+priv fn extract_header_value_from_raw(raw_head: [u8], name: str) -> Option<str> {
+    let at: u64 = 0u64
+    let n = raw_head.len
+    while at + 1u64 < n && !(raw_head[at] == 13u8 && raw_head[at + 1u64] == 10u8) {
+        at += 1u64
+    }
+    if at + 2u64 <= n { at += 2u64 } else { return .None }
+    while at + 1u64 < n {
+        if raw_head[at] == 13u8 && raw_head[at + 1u64] == 10u8 { break }
+        let eol = at
+        while eol + 1u64 < n && !(raw_head[eol] == 13u8 && raw_head[eol + 1u64] == 10u8) {
+            eol += 1u64
+        }
+        let colon = at
+        while colon < eol && raw_head[colon] != ':' { colon += 1u64 }
+        if colon < eol && ascii_eq_ci(raw_head[at..colon], name) {
+            let v0 = colon + 1u64
+            let v1 = eol
+            while v0 < v1 && (raw_head[v0] == ' ' || raw_head[v0] == '\t') { v0 += 1u64 }
+            while v1 > v0 && (raw_head[v1 - 1u64] == ' ' || raw_head[v1 - 1u64] == '\t') { v1 -= 1u64 }
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(raw_head[v0..v1])
+            return .Some(b.to_str() ?? "")
+        }
+        if eol + 2u64 <= n { at = eol + 2u64 } else { break }
+    }
+    .None
+}
+
+priv fn close_ctrl_channel(move ch: std.sync.Channel<ProxyControl>) {
+    std.sync.Channel.close_drain<ProxyControl>(move ch) { move c => c.release() }
+}
+
+priv fn recv_control_opt(ch: std.sync.Channel<ProxyControl>) -> Option<ProxyControl> {
+    try {
+        .Some(ch.recv()?)
+    } catch {
+        std.sync.ChannelClosed {} => .None,
+    }
+}
+
+priv fn stop_and_release_control(move c: ProxyControl) {
+    c.stop()
+    c.release()
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests & Day-1 Empirical Checks
+// ---------------------------------------------------------------------------
+
+test "day-1 empirical: tls.cert_leaf_p256 rejects wildcard while multi-SAN bundle verifies apex and wildcard" {
+    provide { std.sys.Host } {
+        let now = std.sys.Clock.wall()
+        let bundle = mint_default_tls_bundle()?
+
+        // Prove Blood 0.0.23's tls.cert_leaf_p256 rejects `*.bdev.localhost` with BadHost.
+        let ca_key: [u8; 32] = [0x11u8; 32]
+        let leaf_key: [u8; 32] = [0x22u8; 32]
+        let serial1: [u8; 16] = [0x01u8; 16]
+        let serial2: [u8; 16] = [0x02u8; 16]
+        let val = tls.CertValidity {
+            not_before: std.time.Timestamp { ns: now.ns - 3600i64 * 1000000000i64 },
+            not_after: std.time.Timestamp { ns: now.ns + 86400i64 * 1000000000i64 },
+        }
+        let test_ca = tls.cert_ca_p256(tls.CertAuthority {
+            common_name: "Empirical Test CA",
+            key: ca_key,
+            serial: serial1,
+            validity: val,
+        })?
+        let wildcard_rejected: bool = try {
+            let _ = tls.cert_leaf_p256("*.bdev.localhost", val, test_ca.view_of(), ca_key, leaf_key, serial2)?
+            false
+        } catch {
+            tls.CertWriteError.BadHost => true,
+            err => fail err,
+        }
+        assert wildcard_rejected
+
+        let roots = bundle.trust_store()?
+        let spans: Vec<std.bytes.Span> = Vec.new<std.bytes.Span>()
+        spans.push(std.bytes.Span { off: 0u32, len: bundle.leaf_der.len().to_u32() })
+
+        let v_sub = tls.verify_server_chain(
+            roots.clone(),
+            bundle.leaf_der.view_of(),
+            spans.clone(),
+            tls.ServerName.parse("web-4c91e0b2.bdev.localhost")?,
+            now,
+        )?
+        assert v_sub.chain_len == 1u8
+
+        let v_apex = tls.verify_server_chain(
+            roots,
+            bundle.leaf_der.view_of(),
+            spans,
+            tls.ServerName.parse("bdev.localhost")?,
+            now,
+        )?
+        assert v_apex.chain_len == 1u8
+
+        let bad_host = tls.ServerName.parse("evil.example.com")?
+        let bad_host_rejected: bool = try {
+            let _ = tls.verify_server_chain(roots, bundle.leaf_der.view_of(), spans, bad_host, now)?
+            false
+        } catch {
+            tls.CertRejected { .. } => true,
+        }
+        assert bad_host_rejected
+
+        let multi_label = tls.ServerName.parse("a.b.bdev.localhost")?
+        let multi_label_rejected: bool = try {
+            let _ = tls.verify_server_chain(roots, bundle.leaf_der.view_of(), spans, multi_label, now)?
+            false
+        } catch {
+            tls.CertRejected { .. } => true,
+        }
+        assert multi_label_rejected
+
+        let srv = bundle.build_server()?
+        srv.close()
+        bundle.wipe_key()
+    }
+}
+
+test "poll table generation counter ignores stale events on reused slots" {
+    provide { std.sys.Poll.Test } {
+        let poller = std.sys.Poll.open()?
+        let table = PollTable.new()
+        let slot1 = table.register(mut poller, 42i32, PollRole.ClientOpen, 1u32, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+        let tok1 = pack_poll_token(slot1, table.slots[slot1.to_u64()].gen)
+        assert table.resolve(tok1) is ResolvedPollEvent.Active { slot_idx: 0u32, role: PollRole.ClientOpen, conn_idx: 1u32 }
+
+        table.deregister(mut poller, slot1, true)
+        assert table.resolve(tok1) is ResolvedPollEvent.Stale
+
+        let slot2 = table.register(mut poller, 42i32, PollRole.UpstreamOpen, 99u32, std.sys.Interest.of(std.sys.InterestFlag.Writable))?
+        assert slot2 == slot1
+        let tok2 = pack_poll_token(slot2, table.slots[slot2.to_u64()].gen)
+        assert tok2.raw != tok1.raw
+        assert table.resolve(tok1) is ResolvedPollEvent.Stale
+        assert table.resolve(tok2) is ResolvedPollEvent.Active { slot_idx: 0u32, role: PollRole.UpstreamOpen, conn_idx: 99u32 }
+
+        table.deregister(mut poller, slot2, true)
+        std.sys.Poll.close(mut poller) ?? ()
+    }
+}
+
+test "request smuggling rejection, parent-domain cookie detection, and WebSocket classification" {
+    let limits = http.ConnLimits { max_head: 65536u64, max_headers: 128u64, max_body: 0u64 }
+
+    let smuggle = "POST /api HTTP/1.1\r\nHost: web.bdev.localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let smuggle_rejected: bool = try {
+        let _ = parse_client_request_head(smuggle, smuggle.len(), limits)?
+        false
+    } catch {
+        RequestHeadError { status, .. } => status == 400u16,
+    }
+    assert smuggle_rejected
+
+    let dup_cl = "POST /api HTTP/1.1\r\nHost: web.bdev.localhost\r\nContent-Length: 5\r\nContent-Length: 9\r\n\r\n"
+    let dup_rejected: bool = try {
+        let _ = parse_client_request_head(dup_cl, dup_cl.len(), limits)?
+        false
+    } catch {
+        RequestHeadError { status, .. } => status == 400u16,
+    }
+    assert dup_rejected
+
+    let no_host = "GET / HTTP/1.1\r\nUser-Agent: test\r\n\r\n"
+    let no_host_rejected: bool = try {
+        let _ = parse_client_request_head(no_host, no_host.len(), limits)?
+        false
+    } catch {
+        RequestHeadError { status, .. } => status == 400u16,
+    }
+    assert no_host_rejected
+
+    assert set_cookie_targets_parent_domain("sid=1; Path=/; Domain=bdev.localhost", "bdev.localhost")
+    assert set_cookie_targets_parent_domain("sid=1; Domain=.BDEV.LOCALHOST; HttpOnly", "bdev.localhost")
+    assert set_cookie_targets_parent_domain("sid=1; Domain=localhost; Path=/", "bdev.localhost")
+    assert !set_cookie_targets_parent_domain("sid=1; Path=/; HttpOnly", "bdev.localhost")
+    assert !set_cookie_targets_parent_domain("sid=1; Domain=web-4c91e0b2.bdev.localhost; Path=/", "bdev.localhost")
+
+    let empty_protos: Vec<str> = Vec.new<str>()
+    assert classify_websocket_kind("/", .Some("vite-hmr"), empty_protos.view_of()) == SocketKind.Hmr
+    assert classify_websocket_kind("/_next/webpack-hmr?page=/", .None, empty_protos.view_of()) == SocketKind.Hmr
+    assert classify_websocket_kind("/ws/chat", .Some("chat.v1"), empty_protos.view_of()) == SocketKind.Stateful
+}
+
+// ---------------------------------------------------------------------------
+// Go/No-Go Proof 1: Streamed 50 MiB upload (Content-Length + SHA-256 + bounded buffer)
+// ---------------------------------------------------------------------------
+
+test "go-nogo 1: streamed 50 MiB upload preserves Content-Length and SHA-256 with bounded buffers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let total_bytes: u64 = 52428800u64 // 50 MiB (> 50 MB)
+        let (up_listener, up_port) = bind_test_upstream()?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let obs_store = new_event_store()
+        defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+
+        let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false, leg_buffer_bytes: 65536u64 }
+        let target = RouteTarget {
+            addr: std.sys.SocketAddr.localhost(up_port),
+            linkage: TraceLinkage { preview_id: "upload-app", generation: 1u64 },
+        }
+
+        let got_resp: str = ""
+        let expected_hex: str = ""
+        scope {
+            let proxy_task = fork {
+                run_plain_proxy_worker(cfg, target, ctrl_ch, obs_store)?
+            }
+            let up_task = fork {
+                let conn = std.sys.Net.accept(up_listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                let head_end = read_head_from_fd(conn, mut rx)?
+                let cl_hdr = extract_header_value_from_raw(rx.view_range(0u64, head_end), "Content-Length") ?? ""
+                let hasher = std.crypto.Sha256.new()
+                let seen: u64 = 0u64
+                if rx.len() > head_end {
+                    let extra = rx.len() - head_end
+                    hasher.update(rx.view_range(head_end, rx.len()))
+                    seen += extra
+                }
+                let scratch = std.bytes.Bytes.with_capacity(32768u64)
+                while seen < total_bytes {
+                    scratch.clear()
+                    let need = total_bytes - seen
+                    let want = if need < 32768u64 { need } else { 32768u64 }
+                    let n = std.sys.Net.recv_upto(conn, mut scratch, want)?
+                    if n == 0u64 { break }
+                    hasher.update(scratch.view_of())
+                    seen += n
+                }
+                let hex = hex_sha256(hasher.finish())
+                let body = "cl=$cl_hdr len=$seen sha256=$hex"
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+                send_all(conn, resp)?
+            }
+
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            let client_ok: bool = match move ctrl_opt {
+                .None => false,
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let proxy_port = control.port()
+                    try {
+                        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+                        defer std.sys.Net.close_quiet(move cli)
+                        let req_head = "POST /upload/large HTTP/1.1\r\nHost: web.bdev.localhost:$proxy_port\r\nContent-Length: $total_bytes\r\nConnection: close\r\n\r\n"
+                        send_all(cli, req_head)?
+                        let chunk = std.bytes.Bytes.with_capacity(32768u64)
+                        for i in 0u64..32768u64 {
+                            chunk.push_byte(((i * 31u64 + 17u64) & 0xffu64).to_u8())
+                        }
+                        let client_hasher = std.crypto.Sha256.new()
+                        let sent: u64 = 0u64
+                        while sent < total_bytes {
+                            let rem = total_bytes - sent
+                            let step = if rem < 32768u64 { rem } else { 32768u64 }
+                            let slice = chunk.view_range(0u64, step)
+                            client_hasher.update(slice)
+                            send_all(cli, slice)?
+                            sent += step
+                        }
+                        expected_hex = hex_sha256(client_hasher.finish())
+                        let resp_bytes = read_until_eof(cli)?
+                        got_resp = resp_bytes.to_str() ?? ""
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                },
+            }
+            let up_res = std.tasks.Task.join(move up_task)
+            let proxy_res = std.tasks.Task.join(move proxy_task)
+            assert client_ok
+            assert up_res.is_ok()
+            assert proxy_res.is_ok()
+        }
+
+        assert got_resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert got_resp.contains("cl=52428800 len=52428800 sha256=$expected_hex")
+        let peak_c2u = std.sync.Shared.with_mutex<RecordedEvents, u64>(obs_store, |mut st: RecordedEvents| -> u64 { st.peak_c2u })
+        assert peak_c2u > 0u64
+        assert peak_c2u <= 65536u64 + 4096u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Go/No-Go Proof 2: Quiet SSE immediate zero-buffer flush + quiet gap survival
+// ---------------------------------------------------------------------------
+
+test "go-nogo 2: quiet SSE flushes first event immediately before upstream unblocks and carries no idle timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (up_listener, up_port) = bind_test_upstream()?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let obs_store = new_event_store()
+        defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+        let ev1_gate = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move ev1_gate)
+
+        let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false }
+        let target = RouteTarget {
+            addr: std.sys.SocketAddr.localhost(up_port),
+            linkage: TraceLinkage { preview_id: "sse-app", generation: 1u64 },
+        }
+        let full: str = ""
+        let released_after_ev1: bool = false
+
+        scope {
+            let proxy_task = fork {
+                run_plain_proxy_worker(cfg, target, ctrl_ch, obs_store)?
+            }
+            let up_task = fork {
+                let conn = std.sys.Net.accept(up_listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                let _ = read_head_from_fd(conn, mut rx)?
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n"
+                send_all(conn, head)?
+                let ev1 = "data: sse-event-1\n\n"
+                send_all(conn, "13\r\n$ev1\r\n")?
+                // Stay completely quiet until the client PROVES it received event 1 without buffering!
+                let woke = ev1_gate.wait_timeout(5000000000u64)
+                assert woke
+                let ev2 = "data: sse-event-2\n\n"
+                send_all(conn, "13\r\n$ev2\r\n0\r\n\r\n")?
+            }
+
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            let ok = match move ctrl_opt {
+                .None => false,
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let proxy_port = control.port()
+                    try {
+                        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+                        defer std.sys.Net.close_quiet(move cli)
+                        send_all(cli, "GET /events HTTP/1.1\r\nHost: web.bdev.localhost\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n")?
+                        let rx = std.bytes.Bytes.new()
+                        loop {
+                            let n = std.sys.Net.recv_upto(cli, mut rx, 4096u64)?
+                            if n == 0u64 { break }
+                            let s = rx.to_str() ?? ""
+                            if !released_after_ev1 && s.contains("data: sse-event-1\n\n") {
+                                // Client received event 1 while upstream is still blocked on ev1_gate!
+                                released_after_ev1 = true
+                                ev1_gate.notify_all()
+                            }
+                            if s.contains("data: sse-event-2\n\n") { break }
+                        }
+                        full = rx.to_str() ?? ""
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                },
+            }
+            ev1_gate.notify_all()
+            let up_res = std.tasks.Task.join(move up_task)
+            let proxy_res = std.tasks.Task.join(move proxy_task)
+            assert ok
+            assert up_res.is_ok()
+            assert proxy_res.is_ok()
+        }
+
+        assert released_after_ev1
+        assert full.contains("Content-Type: text/event-stream")
+        assert full.contains("data: sse-event-1\n\n")
+        assert full.contains("data: sse-event-2\n\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Go/No-Go Proof 3: WebSocket 101 + subprotocol + trailing bytes + 403 rejection
+// ---------------------------------------------------------------------------
+
+test "go-nogo 3a: ws upgrade negotiates vite-hmr, preserves post-101 trailing bytes, and classifies Hmr" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (up_listener, up_port) = bind_test_upstream()?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let obs_store = new_event_store()
+        defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+
+        let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false }
+        let target = RouteTarget {
+            addr: std.sys.SocketAddr.localhost(up_port),
+            linkage: TraceLinkage { preview_id: "vite-app", generation: 1u64 },
+        }
+        let client_key = "dGhlIHNhbXBsZSBub25jZQ=="
+        let expected_accept = http.websocket_accept_key(client_key)
+        assert expected_accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+        scope {
+            let proxy_task = fork {
+                run_plain_proxy_worker(cfg, target, ctrl_ch, obs_store)?
+            }
+            let up_task = fork {
+                let conn = std.sys.Net.accept(up_listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                let head_end = read_head_from_fd(conn, mut rx)?
+                let got_key = extract_header_value_from_raw(rx.view_range(0u64, head_end), "Sec-WebSocket-Key") ?? ""
+                let got_proto = extract_header_value_from_raw(rx.view_range(0u64, head_end), "Sec-WebSocket-Protocol") ?? ""
+                assert got_key == client_key
+                assert got_proto == "vite-hmr"
+
+                let accept = http.websocket_accept_key(got_key)
+                let out = std.bytes.Bytes.new()
+                out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\nSec-WebSocket-Protocol: vite-hmr\r\n\r\n")
+                http.ws_encode_frame_into(mut out, true, 1u8, "server-trailing", .None)
+                send_all(conn, out.view_of())?
+
+                let body = std.bytes.Bytes.new()
+                if rx.len() > head_end {
+                    body.push_bytes(rx.view_range(head_end, rx.len()))
+                }
+                let f1 = http.ws_encode_frame(true, 1u8, "client-pipelined", .Some([1u8, 2u8, 3u8, 4u8]))
+                let f2 = http.ws_encode_frame(true, 1u8, "ping-from-client", .Some([5u8, 6u8, 7u8, 8u8]))
+                read_exact_from_fd(conn, mut body, f1.len() + f2.len())?
+                assert body.view_range(0u64, f1.len()).eq(f1.view_of())
+                assert body.view_range(f1.len(), f1.len() + f2.len()).eq(f2.view_of())
+
+                let reply = http.ws_encode_frame(true, 1u8, "pong-from-server", .None)
+                send_all(conn, reply.view_of())?
+            }
+
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            let ok = match move ctrl_opt {
+                .None => false,
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let proxy_port = control.port()
+                    try {
+                        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+                        defer std.sys.Net.close_quiet(move cli)
+                        let req = std.bytes.Bytes.new()
+                        req.push_str("GET /@vite/client HTTP/1.1\r\nHost: web.bdev.localhost\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: $client_key\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: vite-hmr\r\n\r\n")
+                        http.ws_encode_frame_into(mut req, true, 1u8, "client-pipelined", .Some([1u8, 2u8, 3u8, 4u8]))
+                        send_all(cli, req.view_of())?
+
+                        let rx = std.bytes.Bytes.new()
+                        let head_end = read_head_from_fd(cli, mut rx)?
+                        let head_str = std.bytes.to_str(rx.view_range(0u64, head_end)) ?? ""
+                        assert head_str.starts_with("HTTP/1.1 101 ")
+                        assert (extract_header_value_from_raw(rx.view_range(0u64, head_end), "Sec-WebSocket-Accept") ?? "") == expected_accept
+                        assert (extract_header_value_from_raw(rx.view_range(0u64, head_end), "Sec-WebSocket-Protocol") ?? "") == "vite-hmr"
+
+                        let tail = std.bytes.Bytes.new()
+                        if rx.len() > head_end {
+                            tail.push_bytes(rx.view_range(head_end, rx.len()))
+                        }
+                        let expected_s1 = http.ws_encode_frame(true, 1u8, "server-trailing", .None)
+                        read_exact_from_fd(cli, mut tail, expected_s1.len())?
+                        assert tail.view_range(0u64, expected_s1.len()).eq(expected_s1.view_of())
+
+                        let c2 = http.ws_encode_frame(true, 1u8, "ping-from-client", .Some([5u8, 6u8, 7u8, 8u8]))
+                        send_all(cli, c2.view_of())?
+                        let expected_s2 = http.ws_encode_frame(true, 1u8, "pong-from-server", .None)
+                        read_exact_from_fd(cli, mut tail, expected_s1.len() + expected_s2.len())?
+                        assert tail.view_range(expected_s1.len(), expected_s1.len() + expected_s2.len()).eq(expected_s2.view_of())
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                },
+            }
+            let up_res = std.tasks.Task.join(move up_task)
+            let proxy_res = std.tasks.Task.join(move proxy_task)
+            assert ok
+            assert up_res.is_ok()
+            assert proxy_res.is_ok()
+        }
+
+        let ok_ws = std.sync.Shared.with_mutex<RecordedEvents, bool>(obs_store, |mut st: RecordedEvents| -> bool {
+            st.ws_upgraded.len() == 1u64
+                && st.ws_upgraded[0].0 == SocketKind.Hmr
+                && st.ws_upgraded[0].1 == .Some("vite-hmr")
+        })
+        assert ok_ws
+    }
+}
+
+test "go-nogo 3b: ws upgrade relays upstream 403 rejection verbatim and never synthesizes 101" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (up_listener, up_port) = bind_test_upstream()?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let obs_store = new_event_store()
+        defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+
+        let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false }
+        let target = RouteTarget {
+            addr: std.sys.SocketAddr.localhost(up_port),
+            linkage: TraceLinkage { preview_id: "auth-ws", generation: 1u64 },
+        }
+        let resp_text: str = ""
+
+        scope {
+            let proxy_task = fork {
+                run_plain_proxy_worker(cfg, target, ctrl_ch, obs_store)?
+            }
+            let up_task = fork {
+                let conn = std.sys.Net.accept(up_listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                let _ = read_head_from_fd(conn, mut rx)?
+                let body = r#"{"error":"origin_denied"}"#
+                let resp = "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nX-Upstream-Reject: forbidden-origin\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+                send_all(conn, resp)?
+            }
+
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            let ok = match move ctrl_opt {
+                .None => false,
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let proxy_port = control.port()
+                    try {
+                        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+                        defer std.sys.Net.close_quiet(move cli)
+                        let req = "GET /ws/private HTTP/1.1\r\nHost: web.bdev.localhost\r\nOrigin: https://evil.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                        send_all(cli, req)?
+                        resp_text = read_until_eof(cli)?.to_str() ?? ""
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                },
+            }
+            let up_res = std.tasks.Task.join(move up_task)
+            let proxy_res = std.tasks.Task.join(move proxy_task)
+            assert ok
+            assert up_res.is_ok()
+            assert proxy_res.is_ok()
+        }
+
+        assert resp_text.starts_with("HTTP/1.1 403 Forbidden\r\n")
+        assert resp_text.contains("X-Upstream-Reject: forbidden-origin")
+        assert resp_text.contains(r#"{"error":"origin_denied"}"#)
+        let ok_rej = std.sync.Shared.with_mutex<RecordedEvents, bool>(obs_store, |mut st: RecordedEvents| -> bool {
+            st.ws_upgraded.len() == 0u64 && st.ws_rejected.len() == 1u64 && st.ws_rejected[0] == 403u16
+        })
+        assert ok_rej
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Go/No-Go Proof 4: TLS 1.3 HTTPS and wss:// to web-4c91e0b2.bdev.localhost
+// ---------------------------------------------------------------------------
+
+test "go-nogo 4: TLS 1.3 HTTPS and wss:// to web-4c91e0b2.bdev.localhost over local P-256 CA" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bundle = mint_default_tls_bundle()?
+        let (up_listener, up_port) = bind_test_upstream()?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let obs_store = new_event_store()
+        defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+
+        let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false }
+        let target = RouteTarget {
+            addr: std.sys.SocketAddr.localhost(up_port),
+            linkage: TraceLinkage { preview_id: "web-4c91e0b2", generation: 1u64 },
+        }
+        let client_key = "dGhlIHNhbXBsZSBub25jZQ=="
+
+        scope {
+            let proxy_task = fork {
+                run_tls_proxy_worker(cfg, bundle, target, ctrl_ch, obs_store)?
+            }
+            let up_task = fork {
+                // Connection 1: HTTPS GET
+                let c1 = std.sys.Net.accept(up_listener)?
+                defer std.sys.Net.close_quiet(move c1)
+                let rx1 = std.bytes.Bytes.new()
+                let h1 = read_head_from_fd(c1, mut rx1)?
+                let proto = extract_header_value_from_raw(rx1.view_range(0u64, h1), "X-Forwarded-Proto") ?? ""
+                let body1 = "tls-ok proto=$proto"
+                send_all(c1, "HTTP/1.1 200 OK\r\nContent-Length: ${body1.len()}\r\nConnection: close\r\n\r\n$body1")?
+
+                // Connection 2: WSS tunnel (Stateful classification on /ws/live)
+                let c2 = std.sys.Net.accept(up_listener)?
+                defer std.sys.Net.close_quiet(move c2)
+                let rx2 = std.bytes.Bytes.new()
+                let h2 = read_head_from_fd(c2, mut rx2)?
+                let key = extract_header_value_from_raw(rx2.view_range(0u64, h2), "Sec-WebSocket-Key") ?? ""
+                let accept = http.websocket_accept_key(key)
+                let out = std.bytes.Bytes.new()
+                out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
+                http.ws_encode_frame_into(mut out, true, 1u8, "wss-welcome", .None)
+                send_all(c2, out.view_of())?
+
+                let in_ws = std.bytes.Bytes.new()
+                if rx2.len() > h2 { in_ws.push_bytes(rx2.view_range(h2, rx2.len())) }
+                let expect_c = http.ws_encode_frame(true, 1u8, "hello-over-wss", .Some([9u8, 8u8, 7u8, 6u8]))
+                read_exact_from_fd(c2, mut in_ws, expect_c.len())?
+                assert in_ws.view_range(0u64, expect_c.len()).eq(expect_c.view_of())
+                let reply_s = http.ws_encode_frame(true, 1u8, "echo-over-wss", .None)
+                send_all(c2, reply_s.view_of())?
+            }
+
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            let ok = match move ctrl_opt {
+                .None => false,
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let proxy_port = control.port()
+                    try {
+                        // 1. HTTPS GET verifying wildcard SAN `*.bdev.localhost` + ALPN `http/1.1`.
+                        let s1 = connect_tls_client(std.sys.SocketAddr.localhost(proxy_port), "web-4c91e0b2.bdev.localhost", bundle)?
+                        assert s1.alpn() == .Some("http/1.1")
+                        s1 = tls_write_all(move s1, "GET /tls-check HTTP/1.1\r\nHost: web-4c91e0b2.bdev.localhost:$proxy_port\r\nConnection: close\r\n\r\n")?
+                        let rx1 = std.bytes.Bytes.new()
+                        s1 = loop (cur: tls.io.Stream = move s1) {
+                            let (next, alive) = tls_read_some(move cur, mut rx1)?
+                            if !alive { break move next }
+                            continue(move next)
+                        }
+                        let _ = s1.shutdown_write().close()
+                        let t1 = rx1.to_str() ?? ""
+                        assert t1.starts_with("HTTP/1.1 200 OK\r\n")
+                        assert t1.contains("tls-ok proto=https")
+
+                        // 2. WSS upgrade + bidirectional tunnel to `web-4c91e0b2.bdev.localhost`.
+                        let s2 = connect_tls_client(std.sys.SocketAddr.localhost(proxy_port), "web-4c91e0b2.bdev.localhost", bundle)?
+                        assert s2.alpn() == .Some("http/1.1")
+                        s2 = tls_write_all(move s2, "GET /ws/live HTTP/1.1\r\nHost: web-4c91e0b2.bdev.localhost:$proxy_port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $client_key\r\nSec-WebSocket-Version: 13\r\n\r\n")?
+                        let rx2 = std.bytes.Bytes.new()
+                        let scan2: u64 = 0u64
+                        let h2_end: u64 = 0u64
+                        s2 = loop (cur: tls.io.Stream = move s2) {
+                            let found: Option<u64> = try { .Some(http.scan_head(rx2.view_of(), mut scan2)?) } catch { std.NotFound {} => .None }
+                            if found is .Some(e) {
+                                h2_end = e
+                                break move cur
+                            }
+                            let (next, alive) = tls_read_some(move cur, mut rx2)?
+                            assert alive
+                            continue(move next)
+                        }
+                        let h2_str = std.bytes.to_str(rx2.view_range(0u64, h2_end)) ?? ""
+                        assert h2_str.starts_with("HTTP/1.1 101 ")
+
+                        let expected_w = http.ws_encode_frame(true, 1u8, "wss-welcome", .None)
+                        let expected_e = http.ws_encode_frame(true, 1u8, "echo-over-wss", .None)
+                        s2 = loop (cur: tls.io.Stream = move s2) {
+                            if rx2.len() >= h2_end + expected_w.len() { break move cur }
+                            let (next, alive) = tls_read_some(move cur, mut rx2)?
+                            assert alive
+                            continue(move next)
+                        }
+                        assert rx2.view_range(h2_end, h2_end + expected_w.len()).eq(expected_w.view_of())
+
+                        let msg = http.ws_encode_frame(true, 1u8, "hello-over-wss", .Some([9u8, 8u8, 7u8, 6u8]))
+                        s2 = tls_write_all(move s2, msg.view_of())?
+                        s2 = loop (cur: tls.io.Stream = move s2) {
+                            if rx2.len() >= h2_end + expected_w.len() + expected_e.len() { break move cur }
+                            let (next, alive) = tls_read_some(move cur, mut rx2)?
+                            assert alive
+                            continue(move next)
+                        }
+                        assert rx2.view_range(h2_end + expected_w.len(), h2_end + expected_w.len() + expected_e.len()).eq(expected_e.view_of())
+                        let _ = s2.shutdown_write().close()
+                        true
+                    } catch {
+                        std.sys.IoError { .. } | tls.Error.Io { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | TlsSetupError.TrustStoreFailed | TlsSetupError.RandomFailed | TlsSetupError.CertWrite { .. } | TlsSetupError.BadSan { .. } | TlsSetupError.EmptySanList | TlsSetupError.InvalidCaCert | TlsSetupError.ServerConfig { .. } | tls.BadServerName { .. } => false,
+                    }
+                },
+            }
+            let up_res = std.tasks.Task.join(move up_task)
+            let proxy_res = std.tasks.Task.join(move proxy_task)
+            assert ok
+            assert up_res.is_ok()
+            assert proxy_res.is_ok()
+        }
+
+        let stateful_ok = std.sync.Shared.with_mutex<RecordedEvents, bool>(obs_store, |mut st: RecordedEvents| -> bool {
+            st.ws_upgraded.len() == 1u64 && st.ws_upgraded[0].0 == SocketKind.Stateful
+        })
+        assert stateful_ok
+        bundle.wipe_key()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Go/No-Go Proof 5: Dual-stack loopback (BOTH 127.0.0.1 and [::1])
+// ---------------------------------------------------------------------------
+
+test "go-nogo 5: dual-stack loopback serves both 127.0.0.1 and [::1] on the same port" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (up_listener, up_port) = bind_test_upstream()?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let obs_store = new_event_store()
+        defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+
+        let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: true }
+        let target = RouteTarget {
+            addr: std.sys.SocketAddr.localhost(up_port),
+            linkage: TraceLinkage { preview_id: "dual-stack", generation: 1u64 },
+        }
+        let r4: str = ""
+        let r6: str = ""
+        let has_v6: bool = false
+
+        scope {
+            let proxy_task = fork {
+                run_plain_proxy_worker(cfg, target, ctrl_ch, obs_store)?
+            }
+            let up_task = fork {
+                for _ in 0u64..2u64 {
+                    let conn = std.sys.Net.accept(up_listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    let rx = std.bytes.Bytes.new()
+                    let h = read_head_from_fd(conn, mut rx)?
+                    let xff = extract_header_value_from_raw(rx.view_range(0u64, h), "X-Forwarded-For") ?? ""
+                    let body = "xff=$xff"
+                    send_all(conn, "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+                }
+            }
+
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            let ok = match move ctrl_opt {
+                .None => false,
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    has_v6 = control.has_v6()
+                    let proxy_port = control.port()
+                    try {
+                        let c4 = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+                        defer std.sys.Net.close_quiet(move c4)
+                        send_all(c4, "GET /v4 HTTP/1.1\r\nHost: web.bdev.localhost\r\nConnection: close\r\n\r\n")?
+                        r4 = read_until_eof(c4)?.to_str() ?? ""
+
+                        let c6 = std.sys.Net.connect(std.sys.SocketAddr.localhost_v6(proxy_port), .None)?
+                        defer std.sys.Net.close_quiet(move c6)
+                        send_all(c6, "GET /v6 HTTP/1.1\r\nHost: web.bdev.localhost\r\nConnection: close\r\n\r\n")?
+                        r6 = read_until_eof(c6)?.to_str() ?? ""
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                },
+            }
+            let up_res = std.tasks.Task.join(move up_task)
+            let proxy_res = std.tasks.Task.join(move proxy_task)
+            assert ok
+            assert up_res.is_ok()
+            assert proxy_res.is_ok()
+        }
+
+        assert has_v6
+        assert r4.starts_with("HTTP/1.1 200 OK\r\n")
+        assert r4.contains("xff=127.0.0.1")
+        assert r6.starts_with("HTTP/1.1 200 OK\r\n")
+        assert r6.contains("xff=::1")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Go/No-Go Proof 6: Post-commit ambiguous failure (ZERO retry!)
+// ---------------------------------------------------------------------------
+
+test "go-nogo 6: post-commit upstream reset returns 502 ambiguous-upstream-failure with zero retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (up_listener, up_port) = bind_test_upstream()?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let obs_store = new_event_store()
+        defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+        let counter = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move counter)
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+        let done_gate = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move done_gate)
+
+        let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false }
+        let target = RouteTarget {
+            addr: std.sys.SocketAddr.localhost(up_port),
+            linkage: TraceLinkage { preview_id: "billing-4c91e0b2", generation: 7u64 },
+        }
+        let raw_resp = std.bytes.Bytes.new()
+
+        scope {
+            let proxy_task = fork {
+                run_plain_proxy_worker(cfg, target, ctrl_ch, obs_store)?
+            }
+            let up_task = fork {
+                let conn = std.sys.Net.accept(up_listener)?
+                let rx = std.bytes.Bytes.new()
+                let read_res: Result<u64, std.sys.IoError> = try {
+                    Result.Ok(read_head_from_fd(conn, mut rx)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                std.sys.Net.close_quiet(move conn)
+                if read_res is .Ok(_) {
+                    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(counter, |c: std.sync.Atomic<u64>| {
+                        let _ = c.fetch_add(1u64, std.sync.Ordering.SeqCst)
+                    })
+                }
+                std.sys.Net.set_nonblocking(up_listener, true)?
+                // Wait until client has finished reading the 502 response, then verify no retry socket arrived.
+                let _ = done_gate.wait_timeout(5000000000u64)
+                let extra: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.accept_nonblocking(up_listener)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                match move extra {
+                    .Some(fd2) => {
+                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(counter, |c: std.sync.Atomic<u64>| {
+                            let _ = c.fetch_add(1u64, std.sync.Ordering.SeqCst)
+                        })
+                        std.sys.Net.close_quiet(move fd2)
+                    },
+                    .None => (),
+                }
+            }
+
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            let ok = match move ctrl_opt {
+                .None => false,
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let proxy_port = control.port()
+                    try {
+                        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+                        defer std.sys.Net.close_quiet(move cli)
+                        let payload = r#"{"amount":500}"#
+                        send_all(cli, "POST /charges HTTP/1.1\r\nHost: billing.bdev.localhost\r\nContent-Length: ${payload.len()}\r\nConnection: close\r\n\r\n$payload")?
+                        raw_resp = read_until_eof(cli)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                },
+            }
+            done_gate.notify_all()
+            let up_res = std.tasks.Task.join(move up_task)
+            let proxy_res = std.tasks.Task.join(move proxy_task)
+            assert ok
+            assert up_res.is_ok()
+            assert proxy_res.is_ok()
+        }
+
+        let scan: u64 = 0u64
+        let head_end = http.scan_head(raw_resp.view_of(), mut scan)?
+        let head_bytes = raw_resp.view_range(0u64, head_end)
+        let head_text = std.bytes.to_str(head_bytes)?
+        let body_text = std.bytes.to_str(raw_resp.view_range(head_end, raw_resp.len()))?
+
+        assert head_text.starts_with("HTTP/1.1 502 Bad Gateway\r\n")
+        assert (extract_header_value_from_raw(head_bytes, "x-bdev-failure") ?? "") == "ambiguous-upstream-failure"
+        assert (extract_header_value_from_raw(head_bytes, "x-bdev-request-committed") ?? "") == "true"
+        assert (extract_header_value_from_raw(head_bytes, "x-bdev-retry-blocked") ?? "") == "true"
+        assert (extract_header_value_from_raw(head_bytes, "x-bdev-preview-id") ?? "") == "billing-4c91e0b2"
+        assert (extract_header_value_from_raw(head_bytes, "x-bdev-generation") ?? "") == "7"
+        assert (extract_header_value_from_raw(head_bytes, "x-bdev-request-id") ?? "").len() > 0u64
+
+        let decoded = std.json.decode<ProxyErrorBody>(body_text)?
+        assert decoded.status == 502u16
+        assert decoded.error == "ambiguous-upstream-failure"
+        assert decoded.preview_id == "billing-4c91e0b2"
+        assert decoded.generation == 7u64
+        assert decoded.request_committed
+        assert decoded.retry_blocked
+
+        let hits = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(counter, |c: std.sync.Atomic<u64>| -> u64 {
+            c.load(std.sync.Ordering.SeqCst)
+        })
+        assert hits == 1u64
+
+        let obs_ok = std.sync.Shared.with_mutex<RecordedEvents, bool>(obs_store, |mut st: RecordedEvents| -> bool {
+            st.ambiguous_count == 1u64
+                && st.phases.len() >= 2u64
+                && st.phases[0].0 == WritePhase.PreCommit
+                && st.phases[0].1 == WritePhase.Committed
+                && st.phases[1].0 == WritePhase.Committed
+                && st.phases[1].1 == WritePhase.Ambiguous
+        })
+        assert obs_ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Go/No-Go Proof 7: Header & cookie security + HTTP/1.1 protocol fidelity
+// ---------------------------------------------------------------------------
+
+test "go-nogo 7a: strips spoofed headers, injects authoritative correlation/traceparent, preserves repeated Set-Cookie and blocks parent-domain cookies" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (up_listener, up_port) = bind_test_upstream()?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let obs_store = new_event_store()
+        defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+
+        let cfg = ProxyConfig { bind_port: 0u16, public_port: .Some(8443u16), bind_ipv6: false }
+        let target = RouteTarget {
+            addr: std.sys.SocketAddr.localhost(up_port),
+            linkage: TraceLinkage {
+                project_id: "proj-1",
+                worktree_id: "wt-main",
+                preview_id: "web-4c91e0b2",
+                group_id: "grp-1",
+                service_id: "svc-web",
+                run_id: "run-101",
+                process_run_id: "proc-202",
+                generation: 3u64,
+                scenario_id: "scen-9",
+                checkpoint_id: "chk-4",
+                fork_id: "fork-2",
+                verification_id: "ver-8",
+            },
+        }
+        let raw_resp = std.bytes.Bytes.new()
+
+        scope {
+            let proxy_task = fork {
+                run_plain_proxy_worker(cfg, target, ctrl_ch, obs_store)?
+            }
+            let up_task = fork {
+                // Request 1 (keep-alive downstream, fresh upstream socket #1)
+                let conn = std.sys.Net.accept(up_listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                let h = read_head_from_fd(conn, mut rx)?
+                let raw_head = std.bytes.to_str(rx.view_range(0u64, h)) ?? ""
+                let resp = std.bytes.Bytes.new()
+                resp.push_str("HTTP/1.1 200 OK\r\n")
+                resp.push_str("Content-Type: text/plain\r\n")
+                resp.push_str("Connection: close, X-Resp-Hop\r\n")
+                resp.push_str("X-Resp-Hop: should-be-stripped\r\n")
+                resp.push_str("Set-Cookie: a=hostonly; Path=/; HttpOnly\r\n")
+                resp.push_str("Set-Cookie: leak=bad; Domain=bdev.localhost; Path=/\r\n")
+                resp.push_str("Set-Cookie: leak2=bad2; Domain=.bdev.localhost; Path=/\r\n")
+                resp.push_str("Set-Cookie: b=subonly; Domain=web-4c91e0b2.bdev.localhost; Path=/\r\n")
+                resp.push_str("Content-Length: ${raw_head.len()}\r\n\r\n")
+                resp.push_str(raw_head)
+                send_all(conn, resp.view_of())?
+
+                // Request 2 on the SAME downstream keep-alive socket MUST dial a fresh upstream socket #2!
+                let conn2 = std.sys.Net.accept(up_listener)?
+                defer std.sys.Net.close_quiet(move conn2)
+                let rx2 = std.bytes.Bytes.new()
+                let _ = read_head_from_fd(conn2, mut rx2)?
+                send_all(conn2, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")?
+            }
+
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            let second_resp: str = ""
+            let ok = match move ctrl_opt {
+                .None => false,
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let proxy_port = control.port()
+                    try {
+                        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+                        defer std.sys.Net.close_quiet(move cli)
+                        let req = "GET /api/v1/items%2F42?a=1&b=two%20three HTTP/1.1\r\n"
+                        req.push("Host: web-4c91e0b2.bdev.localhost:8443\r\n")
+                        req.push("Origin: https://web-4c91e0b2.bdev.localhost:8443\r\n")
+                        req.push("Connection: keep-alive, X-Custom-Hop\r\n")
+                        req.push("X-Custom-Hop: secret-hop\r\n")
+                        req.push("x-bdev-preview-id: evil-spoof\r\n")
+                        req.push("x-bdev-request-id: 999999\r\n")
+                        req.push("x-bdev-contract: forged/0.0\r\n")
+                        req.push("X-Blood-App: legacy-spoof\r\n")
+                        req.push("X-Forwarded-For: 8.8.8.8\r\n")
+                        req.push("X-Forwarded-Proto: ftp\r\n")
+                        req.push("tracestate: bdev=forged,vendor=keepme\r\n")
+                        req.push("\r\n")
+                        send_all(cli, req)?
+                        let h1 = read_head_from_fd(cli, mut raw_resp)?
+                        let cl_str = extract_header_value_from_raw(raw_resp.view_range(0u64, h1), "Content-Length") ?? "0"
+                        let cl_len = try { std.num.parse_u64(cl_str)? } catch { std.Malformed { .. } | std.Overflow {} => 0u64 }
+                        read_exact_from_fd(cli, mut raw_resp, h1 + cl_len)?
+                        // Reuse the SAME downstream keep-alive socket for request 2 (with Connection: close)!
+                        send_all(cli, "GET /second HTTP/1.1\r\nHost: web-4c91e0b2.bdev.localhost:8443\r\nConnection: close\r\n\r\n")?
+                        second_resp = read_until_eof(cli)?.to_str() ?? ""
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                },
+            }
+            let up_res = std.tasks.Task.join(move up_task)
+            let proxy_res = std.tasks.Task.join(move proxy_task)
+            assert ok
+            assert second_resp.starts_with("HTTP/1.1 200 OK\r\n")
+            assert second_resp.ends_with("\r\n\r\nok")
+            assert up_res.is_ok()
+            assert proxy_res.is_ok()
+        }
+
+        let scan: u64 = 0u64
+        let head_end = http.scan_head(raw_resp.view_of(), mut scan)?
+        let resp_head = std.bytes.to_str(raw_resp.view_range(0u64, head_end))?
+        let echoed_req = std.bytes.to_str(raw_resp.view_range(head_end, raw_resp.len()))?
+
+        assert echoed_req.starts_with("GET /api/v1/items%2F42?a=1&b=two%20three HTTP/1.1\r\n")
+        assert echoed_req.contains("Host: web-4c91e0b2.bdev.localhost:8443\r\n")
+        assert echoed_req.contains("Origin: https://web-4c91e0b2.bdev.localhost:8443\r\n")
+        assert echoed_req.contains("X-Forwarded-Host: web-4c91e0b2.bdev.localhost:8443\r\n")
+        assert echoed_req.contains("X-Forwarded-Proto: http\r\n")
+        assert echoed_req.contains("X-Forwarded-Port: 8443\r\n")
+        assert echoed_req.contains("X-Forwarded-For: 127.0.0.1\r\n")
+        assert echoed_req.contains("x-bdev-contract: bdev.run-trace-linkage/1.0.0-rc1\r\n")
+        assert echoed_req.contains("x-bdev-project-id: proj-1\r\n")
+        assert echoed_req.contains("x-bdev-worktree-id: wt-main\r\n")
+        assert echoed_req.contains("x-bdev-preview-id: web-4c91e0b2\r\n")
+        assert echoed_req.contains("x-bdev-group-id: grp-1\r\n")
+        assert echoed_req.contains("x-bdev-service-id: svc-web\r\n")
+        assert echoed_req.contains("x-bdev-run-id: run-101\r\n")
+        assert echoed_req.contains("x-bdev-process-run-id: proc-202\r\n")
+        assert echoed_req.contains("x-bdev-generation: 3\r\n")
+        assert echoed_req.contains("x-bdev-request-id: 1\r\n")
+        assert echoed_req.contains("x-bdev-scenario-id: scen-9\r\n")
+        assert echoed_req.contains("x-bdev-checkpoint-id: chk-4\r\n")
+        assert echoed_req.contains("x-bdev-fork-id: fork-2\r\n")
+        assert echoed_req.contains("x-bdev-verification-id: ver-8\r\n")
+        assert echoed_req.contains("tracestate: bdev=web-4c91e0b2:3:1,vendor=keepme\r\n")
+        assert !echoed_req.contains("evil-spoof")
+        assert !echoed_req.contains("legacy-spoof")
+        assert !echoed_req.contains("forged/0.0")
+        assert !echoed_req.contains("bdev=forged")
+        assert !echoed_req.contains("999999")
+        assert !echoed_req.contains("8.8.8.8")
+        assert !echoed_req.contains("ftp")
+        assert !echoed_req.contains("X-Custom-Hop")
+        assert !echoed_req.contains("secret-hop")
+
+        let tp = extract_header_value_from_raw(raw_resp.view_range(head_end, raw_resp.len()), "traceparent") ?? ""
+        assert http.TraceContext.parse(tp) is .Some(_)
+
+        assert resp_head.contains("Set-Cookie: a=hostonly; Path=/; HttpOnly\r\n")
+        assert resp_head.contains("Set-Cookie: b=subonly; Domain=web-4c91e0b2.bdev.localhost; Path=/\r\n")
+        assert !resp_head.contains("leak=bad")
+        assert !resp_head.contains("leak2=bad2")
+        assert !resp_head.contains("X-Resp-Hop")
+        assert resp_head.contains("x-bdev-cookie-policy: stripped-parent-domain\r\n")
+        assert resp_head.contains("x-bdev-stripped-parent-cookies: 2\r\n")
+
+        let stripped = std.sync.Shared.with_mutex<RecordedEvents, u64>(obs_store, |mut st: RecordedEvents| -> u64 { st.stripped_cookies })
+        assert stripped == 2u64
+    }
+}
+
+test "go-nogo 7b: protocol fidelity for Expect 100-continue, HEAD, 204, 304, chunked req/resp, and close-delimited resp" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (up_listener, up_port) = bind_test_upstream()?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let obs_store = new_event_store()
+        defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+
+        let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false }
+        let target = RouteTarget {
+            addr: std.sys.SocketAddr.localhost(up_port),
+            linkage: TraceLinkage { preview_id: "proto-app", generation: 1u64 },
+        }
+
+        scope {
+            let proxy_task = fork {
+                run_plain_proxy_worker(cfg, target, ctrl_ch, obs_store)?
+            }
+            let up_task = fork {
+                // 1. Expect: 100-continue
+                let c1 = std.sys.Net.accept(up_listener)?
+                defer std.sys.Net.close_quiet(move c1)
+                let rx1 = std.bytes.Bytes.new()
+                let h1 = read_head_from_fd(c1, mut rx1)?
+                assert (extract_header_value_from_raw(rx1.view_range(0u64, h1), "Expect") ?? "") == "100-continue"
+                send_all(c1, "HTTP/1.1 100 Continue\r\n\r\n")?
+                read_exact_from_fd(c1, mut rx1, h1 + 11u64)?
+                let got1 = std.bytes.to_str(rx1.view_range(h1, h1 + 11u64)) ?? ""
+                assert got1 == "after-100!!"
+                send_all(c1, "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n$got1")?
+
+                // 2. HEAD
+                let c2 = std.sys.Net.accept(up_listener)?
+                defer std.sys.Net.close_quiet(move c2)
+                let rx2 = std.bytes.Bytes.new()
+                let _ = read_head_from_fd(c2, mut rx2)?
+                send_all(c2, "HTTP/1.1 200 OK\r\nContent-Length: 99999\r\nConnection: close\r\n\r\n")?
+
+                // 3. 204 No Content
+                let c3 = std.sys.Net.accept(up_listener)?
+                defer std.sys.Net.close_quiet(move c3)
+                let rx3 = std.bytes.Bytes.new()
+                let _ = read_head_from_fd(c3, mut rx3)?
+                send_all(c3, "HTTP/1.1 204 No Content\r\nX-Empty: yes\r\nConnection: close\r\n\r\n")?
+
+                // 4. 304 Not Modified
+                let c4 = std.sys.Net.accept(up_listener)?
+                defer std.sys.Net.close_quiet(move c4)
+                let rx4 = std.bytes.Bytes.new()
+                let _ = read_head_from_fd(c4, mut rx4)?
+                send_all(c4, "HTTP/1.1 304 Not Modified\r\nETag: \"abc\"\r\nConnection: close\r\n\r\n")?
+
+                // 5. Chunked request + Chunked response
+                let c5 = std.sys.Net.accept(up_listener)?
+                defer std.sys.Net.close_quiet(move c5)
+                let rx5 = std.bytes.Bytes.new()
+                let h5 = read_head_from_fd(c5, mut rx5)?
+                let dec = http.ChunkedDecoder.new()
+                let decoded = std.bytes.Bytes.new()
+                let off = h5
+                while !dec.is_done() {
+                    if off < rx5.len() {
+                        let used = dec.feed(rx5.view_range(off, rx5.len()), mut decoded) ?? 0u64
+                        off += used
+                    } else {
+                        let n = std.sys.Net.recv_upto(c5, mut rx5, 4096u64)?
+                        if n == 0u64 { break }
+                    }
+                }
+                assert (decoded.to_str() ?? "") == "hello-chunked"
+                send_all(c5, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nworld\r\n4\r\n-ok!\r\n0\r\n\r\n")?
+
+                // 6. Close-delimited (UntilClose) response
+                let c6 = std.sys.Net.accept(up_listener)?
+                defer std.sys.Net.close_quiet(move c6)
+                let rx6 = std.bytes.Bytes.new()
+                let _ = read_head_from_fd(c6, mut rx6)?
+                send_all(c6, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nclose-delimited-body")?
+            }
+
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            let ok = match move ctrl_opt {
+                .None => false,
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let proxy_port = control.port()
+                    try {
+                        // 1. Expect: 100-continue
+                        let cli1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+                        defer std.sys.Net.close_quiet(move cli1)
+                        send_all(cli1, "POST /expect HTTP/1.1\r\nHost: web.bdev.localhost\r\nExpect: 100-continue\r\nContent-Length: 11\r\nConnection: close\r\n\r\n")?
+                        let rx1 = std.bytes.Bytes.new()
+                        let h100 = read_head_from_fd(cli1, mut rx1)?
+                        assert (std.bytes.to_str(rx1.view_range(0u64, h100)) ?? "").starts_with("HTTP/1.1 100 Continue\r\n")
+                        send_all(cli1, "after-100!!")?
+                        let rest1 = read_until_eof(cli1)?.to_str() ?? ""
+                        assert rest1.starts_with("HTTP/1.1 200 OK\r\n")
+                        assert rest1.ends_with("after-100!!")
+
+                        // 2. HEAD
+                        let cli2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+                        defer std.sys.Net.close_quiet(move cli2)
+                        send_all(cli2, "HEAD /big HTTP/1.1\r\nHost: web.bdev.localhost\r\nConnection: close\r\n\r\n")?
+                        let r2 = read_until_eof(cli2)?.to_str() ?? ""
+                        assert r2.starts_with("HTTP/1.1 200 OK\r\n")
+                        assert r2.contains("Content-Length: 99999\r\n")
+                        assert r2.ends_with("\r\n\r\n")
+
+                        // 3. 204
+                        let cli3 = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+                        defer std.sys.Net.close_quiet(move cli3)
+                        send_all(cli3, "DELETE /item HTTP/1.1\r\nHost: web.bdev.localhost\r\nConnection: close\r\n\r\n")?
+                        let r3 = read_until_eof(cli3)?.to_str() ?? ""
+                        assert r3.starts_with("HTTP/1.1 204 No Content\r\n")
+                        assert r3.ends_with("\r\n\r\n")
+
+                        // 4. 304
+                        let cli4 = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+                        defer std.sys.Net.close_quiet(move cli4)
+                        send_all(cli4, "GET /cached HTTP/1.1\r\nHost: web.bdev.localhost\r\nConnection: close\r\n\r\n")?
+                        let r4 = read_until_eof(cli4)?.to_str() ?? ""
+                        assert r4.starts_with("HTTP/1.1 304 Not Modified\r\n")
+                        assert r4.contains("ETag: \"abc\"\r\n")
+                        assert r4.ends_with("\r\n\r\n")
+
+                        // 5. Chunked req/resp
+                        let cli5 = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+                        defer std.sys.Net.close_quiet(move cli5)
+                        send_all(cli5, "POST /chunked HTTP/1.1\r\nHost: web.bdev.localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\nhello-\r\n7\r\nchunked\r\n0\r\n\r\n")?
+                        let raw5 = read_until_eof(cli5)?
+                        let rep5 = http.parse_reply(raw5.view_of(), false)?
+                        assert rep5.status == 200u16
+                        assert (http.body_text(rep5) ?? "") == "world-ok!"
+
+                        // 6. Close-delimited
+                        let cli6 = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+                        defer std.sys.Net.close_quiet(move cli6)
+                        send_all(cli6, "GET /until-close HTTP/1.1\r\nHost: web.bdev.localhost\r\n\r\n")?
+                        let raw6 = read_until_eof(cli6)?
+                        let rep6 = http.parse_reply(raw6.view_of(), false)?
+                        assert rep6.status == 200u16
+                        assert (http.body_text(rep6) ?? "") == "close-delimited-body"
+                        true
+                    } catch {
+                        std.sys.IoError { .. } | http.BadReply { .. } | http.BodyTooLarge { .. } => false,
+                    }
+                },
+            }
+            let up_res = std.tasks.Task.join(move up_task)
+            let proxy_res = std.tasks.Task.join(move proxy_task)
+            assert ok
+            assert up_res.is_ok()
+            assert proxy_res.is_ok()
+        }
+    }
+}
+
+test "go-nogo 7c: upstream mid-body truncation aborts downstream connection cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (up_listener, up_port) = bind_test_upstream()?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let obs_store = new_event_store()
+        defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+
+        let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false }
+        let target = RouteTarget {
+            addr: std.sys.SocketAddr.localhost(up_port),
+            linkage: TraceLinkage { preview_id: "trunc-app", generation: 1u64 },
+        }
+        let raw_resp = std.bytes.Bytes.new()
+
+        scope {
+            let proxy_task = fork {
+                run_plain_proxy_worker(cfg, target, ctrl_ch, obs_store)?
+            }
+            let up_task = fork {
+                let conn = std.sys.Net.accept(up_listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                let _ = read_head_from_fd(conn, mut rx)?
+                send_all(conn, "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npartial")?
+            }
+
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            let ok = match move ctrl_opt {
+                .None => false,
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let proxy_port = control.port()
+                    try {
+                        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+                        defer std.sys.Net.close_quiet(move cli)
+                        send_all(cli, "GET /truncated HTTP/1.1\r\nHost: web.bdev.localhost\r\n\r\n")?
+                        raw_resp = read_until_eof(cli)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                },
+            }
+            let up_res = std.tasks.Task.join(move up_task)
+            let proxy_res = std.tasks.Task.join(move proxy_task)
+            assert ok
+            assert up_res.is_ok()
+            assert proxy_res.is_ok()
+        }
+
+        let truncated_detected: bool = try {
+            let _ = http.parse_reply(raw_resp.view_of(), false)?
+            false
+        } catch {
+            http.BadReply { .. } | http.BodyTooLarge { .. } => true,
+        }
+        assert truncated_detected
+    }
+}
