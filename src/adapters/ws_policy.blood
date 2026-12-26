@@ -1,0 +1,296 @@
+/// Conservative WebSocket classification policy for Blood Localhost.
+///
+/// Guarantees:
+/// - Unknown or unrecognized WebSockets ALWAYS fail closed as `StatefulWebSocket`, blocking
+///   idle/memory-pressure eviction.
+/// - `HmrWebSocket` exemption is granted ONLY when an upgrade matches an exact adapter-declared
+///   path AND subprotocol AND (when required) canonicalized `Origin` allowlist entry.
+/// - Prefix/suffix lookalikes (e.g. `/_next/hmr-chat`, `/_next/webpack-hmr/custom`, `/vite-hmr`)
+///   and path-traversal encodings (`..`, `//`, `%2f`, `%2e`, `\`) are NEVER exempted.
+namespace bdev.adapters
+
+/// Metadata describing an inbound or negotiated WebSocket upgrade request.
+@derive(Eq, Show)
+pub struct WsUpgradeRequest {
+    /// Raw HTTP request-target (e.g. `"/_next/hmr?v=1"` or `"/"`).
+    pub request_target: str,
+    /// Tokens from inbound `Sec-WebSocket-Protocol` request header(s).
+    pub requested_subprotocols: Vec<str> = [],
+    /// Negotiated `Sec-WebSocket-Protocol` from upstream `101 Switching Protocols` when known.
+    pub negotiated_subprotocol: Option<str> = .None,
+    /// Inbound `Origin` header value, if present.
+    pub origin: Option<str> = .None,
+    /// Inbound `Host` header value.
+    pub host: str = "",
+}
+
+/// Exact diagnostic reason for a WebSocket classification decision.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum WsClassificationReason {
+    MatchedAdapterHmrRule { rule_index: u64 },
+    NoHmrRulesConfigured,
+    InvalidTargetPath,
+    PathMismatch,
+    SubprotocolMismatch,
+    OriginMissing,
+    OriginMismatch,
+}
+
+/// Result of classifying a WebSocket upgrade under a `WsPolicy`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct WsClassification {
+    pub kind: bdev.kernel.RequestKind,
+    pub reason: WsClassificationReason,
+}
+
+/// Classifies `req` conservatively under `policy`.
+///
+/// Returns `RequestKind.HmrWebSocket` ONLY if an exact rule in `policy.hmr_rules` matches on:
+/// 1. Exact normalized target path (query stripped, no traversal or double slashes)
+/// 2. Exact RFC 6455 subprotocol policy
+/// 3. Exact canonicalized `Origin` match when required by the rule
+///
+/// Every other upgrade returns `RequestKind.StatefulWebSocket`.
+pub fn classify_websocket(policy: WsPolicy, req: WsUpgradeRequest) -> WsClassification {
+    if policy.hmr_rules.is_empty() {
+        return WsClassification {
+            kind: bdev.kernel.RequestKind.StatefulWebSocket,
+            reason: WsClassificationReason.NoHmrRulesConfigured,
+        }
+    }
+
+    let .Some(clean_path) = extract_strict_ws_path(req.request_target) else {
+        return WsClassification {
+            kind: bdev.kernel.RequestKind.StatefulWebSocket,
+            reason: WsClassificationReason.InvalidTargetPath,
+        }
+    }
+
+    let best_failure = WsClassificationReason.PathMismatch
+    let saw_path_match = false
+
+    for i in 0u64..policy.hmr_rules.len() {
+        let rule = policy.hmr_rules[i]
+        if clean_path != rule.path {
+            continue
+        }
+        saw_path_match = true
+
+        if !matches_subprotocol_rule(rule, req.requested_subprotocols, req.negotiated_subprotocol) {
+            best_failure = WsClassificationReason.SubprotocolMismatch
+            continue
+        }
+
+        if rule.require_origin_match {
+            match req.origin {
+                .None => {
+                    best_failure = WsClassificationReason.OriginMissing
+                    continue
+                },
+                .Some(raw_origin) => {
+                    match normalize_origin(raw_origin) {
+                        .None => {
+                            best_failure = WsClassificationReason.OriginMismatch
+                            continue
+                        },
+                        .Some(norm_origin) => {
+                            if !vec_contains_str(rule.allowed_origins, norm_origin) {
+                                best_failure = WsClassificationReason.OriginMismatch
+                                continue
+                            }
+                        },
+                    }
+                },
+            }
+        }
+
+        return WsClassification {
+            kind: bdev.kernel.RequestKind.HmrWebSocket,
+            reason: WsClassificationReason.MatchedAdapterHmrRule { rule_index: i },
+        }
+    }
+
+    WsClassification {
+        kind: bdev.kernel.RequestKind.StatefulWebSocket,
+        reason: if saw_path_match { best_failure } else { WsClassificationReason.PathMismatch },
+    }
+}
+
+/// Validates and strips the query portion from `request_target`, rejecting relative paths,
+/// backslashes, control characters, double slashes, dot-segments, and percent-encoded
+/// path delimiters (`%2f`, `%2e`, `%5c`, `%00`) fail-closed.
+pub fn extract_strict_ws_path(request_target: str) -> Option<str> {
+    if request_target.is_empty() {
+        return .None
+    }
+    let n = request_target.len()
+    let end = n
+    for i in 0u64..n {
+        let b = request_target.byte(i)
+        if b == '?' {
+            end = i
+            break
+        }
+        if b <= 0x20u8 || b == 0x7fu8 || b == '#' || b == '\\' {
+            return .None
+        }
+    }
+    if end == 0u64 || request_target.byte(0u64) != '/' {
+        return .None
+    }
+    let path = request_target[0u64..end]
+    // Reject double slashes, dot segments, and encoded path separators/dots/NUL.
+    for i in 0u64..end {
+        let b = path.byte(i)
+        if b == '/' && i + 1u64 < end && path.byte(i + 1u64) == '/' {
+            return .None
+        }
+        if b == '%' {
+            if i + 2u64 >= end {
+                return .None
+            }
+            let h1 = lower_ascii_byte(path.byte(i + 1u64))
+            let h2 = lower_ascii_byte(path.byte(i + 2u64))
+            if (h1 == '2' && (h2 == 'f' || h2 == 'e'))
+                || (h1 == '5' && h2 == 'c')
+                || (h1 == '0' && h2 == '0')
+            {
+                return .None
+            }
+        }
+    }
+    // Check dot segments (`/.`, `/..`, `/./`, `/../`).
+    let seg_start: u64 = 1u64
+    let idx: u64 = 1u64
+    while idx <= end {
+        if idx == end || path.byte(idx) == '/' {
+            let seg_len = idx - seg_start
+            if seg_len == 1u64 && path.byte(seg_start) == '.' {
+                return .None
+            }
+            if seg_len == 2u64 && path.byte(seg_start) == '.' && path.byte(seg_start + 1u64) == '.' {
+                return .None
+            }
+            seg_start = idx + 1u64
+        }
+        idx += 1u64
+    }
+    .Some(path.clone())
+}
+
+/// Canonicalizes an RFC 6454 HTTP/HTTPS origin (`http://host[:port]` or `https://host[:port]`).
+///
+/// Rejects `"null"`, non-HTTP(S) schemes, userinfo (`@`), paths/queries/fragments, whitespace,
+/// empty hosts, and invalid ports (`0` or `> 65535`). Strips default ports (`:80` for `http`,
+/// `:443` for `https`).
+pub fn normalize_origin(raw: str) -> Option<str> {
+    if raw.is_empty() || has_ctrl_or_space(raw) {
+        return .None
+    }
+    let lower = bdev.transport.ascii_lower_owned(raw)
+    let (scheme, default_port, rest) = if lower.starts_with("http://") {
+        ("http", 80u16, lower[7u64..lower.len()].clone())
+    } else if lower.starts_with("https://") {
+        ("https", 443u16, lower[8u64..lower.len()].clone())
+    } else {
+        return .None
+    }
+    if rest.is_empty() {
+        return .None
+    }
+    // Origin must contain ONLY authority (no path, query, fragment, userinfo, backslash).
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' || b == '@' || b == '\\' {
+            return .None
+        }
+    }
+    let (host, port_opt): (str, Option<u16>) = if rest.byte(0u64) == '[' {
+        let close_opt: Option<u64> = try { .Some(rest.find("]")?) } catch { std.NotFound {} => .None }
+        let .Some(close) = close_opt else { return .None }
+        if close <= 1u64 {
+            return .None
+        }
+        let h = rest[0u64..close + 1u64].clone()
+        if close + 1u64 == rest.len() {
+            (h, Option.None)
+        } else if rest.byte(close + 1u64) == ':' {
+            let p = parse_strict_port(rest[close + 2u64..rest.len()])?
+            (h, Option.Some(p))
+        } else {
+            return .None
+        }
+    } else {
+        let colon_opt: Option<u64> = try { .Some(rest.find(":")?) } catch { std.NotFound {} => .None }
+        match colon_opt {
+            .None => (rest, Option.None),
+            .Some(colon) => {
+                if colon == 0u64 {
+                    return .None
+                }
+                let h = rest[0u64..colon].clone()
+                let p = parse_strict_port(rest[colon + 1u64..rest.len()])?
+                (h, Option.Some(p))
+            },
+        }
+    }
+    if host.is_empty() {
+        return .None
+    }
+    match port_opt {
+        .Some(p) if p != default_port => .Some("${scheme}://${host}:${p}"),
+        _ => .Some("${scheme}://${host}"),
+    }
+}
+
+priv fn matches_subprotocol_rule(
+    rule: HmrWebSocketRule,
+    requested: Vec<str>,
+    negotiated: Option<str>,
+) -> bool {
+    if negotiated is .Some(proto) {
+        if proto.is_empty() {
+            return rule.allow_empty_subprotocol && rule.allowed_subprotocols.is_empty()
+        }
+        return vec_contains_str(rule.allowed_subprotocols, proto)
+    }
+
+    if requested.is_empty() {
+        return rule.allow_empty_subprotocol
+    }
+
+    // Before upstream negotiation completes, every requested subprotocol must be explicitly
+    // allowlisted so a stateful subprotocol cannot piggyback on an HMR upgrade request.
+    if rule.allowed_subprotocols.is_empty() {
+        return false
+    }
+    for i in 0u64..requested.len() {
+        if !vec_contains_str(rule.allowed_subprotocols, requested[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_strict_port(raw: str) -> Option<u16> {
+    if raw.is_empty() || raw.len() > 5u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    if acc == 0u64 || acc > 65535u64 {
+        .None
+    } else {
+        .Some(acc.to_u16())
+    }
+}
+
+priv fn lower_ascii_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}

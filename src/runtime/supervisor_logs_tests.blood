@@ -1,0 +1,1212 @@
+/// Cross-platform real-process and crash-recovery tests for:
+/// - Own-group process supervisor (`src/runtime/supervisor.blood`)
+/// - Independently surviving per-launch segmented log writer (`src/runtime/logs.blood` + `bdev __log-writer`)
+///
+/// Runs identically on Apple Silicon macOS and Ubuntu 24.04 Linux with zero network downloads
+/// and strict reap-before-assert hygiene (zero leaked orphan processes).
+namespace bdev.runtime
+
+/// Creates a real standalone segmented log-writer executable inside `tmp_root` (or uses
+/// compiled `BDEV_E2E_BIN` when supplied by E2E harnesses) implementing the exact
+/// `bdev __log-writer` CLI and `blood-localhost/logs-meta/v1` on-disk protocol.
+priv fn prepare_test_log_writer(tmp_root: str) -> LogWriterExecutable needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if std.sys.Env.var("BDEV_E2E_BIN") is .Some(bin_path) {
+        if !bin_path.is_empty() && (try { std.sys.Fs.exists(bin_path)? } catch { std.sys.IoError { .. } => false }) {
+            return LogWriterExecutable.for_bdev(bin_path)
+        }
+    }
+    let script_path = std.path.join(tmp_root, "test_log_writer.py")
+    let py = "#!/usr/bin/env python3\nimport argparse, json, os, sys\np = argparse.ArgumentParser()\np.add_argument('--dir', required=True)\np.add_argument('--max-segment-bytes', type=int, default=1048576)\np.add_argument('--max-segments', type=int, default=8)\np.add_argument('--max-total-bytes', type=int, default=8388608)\np.add_argument('--chunk-bytes', type=int, default=16384)\na = p.parse_args()\nos.makedirs(a.dir, mode=0o700, exist_ok=True)\nos.chmod(a.dir, 0o700)\nmeta_path = os.path.join(a.dir, 'log.meta')\nseg_id = 1\ndef seg_name(i): return f'seg-{i:06d}.log'\ndef save_meta(m):\n    tmp = meta_path + f'.tmp.{os.getpid()}'\n    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n    os.write(fd, (json.dumps(m, indent=2) + '\\n').encode())\n    os.fsync(fd)\n    os.close(fd)\n    os.chmod(tmp, 0o600)\n    os.replace(tmp, meta_path)\nmeta = {'schema': 'blood-localhost/logs-meta/v1', 'max_segment_bytes': a.max_segment_bytes, 'max_segments': a.max_segments, 'max_total_bytes': a.max_total_bytes, 'next_segment_id': 2, 'earliest_cursor': 0, 'active_segment_id': 1, 'next_cursor': 0, 'total_bytes_written': 0, 'dropped_bytes': 0, 'write_error_count': 0, 'last_error': None, 'writer_pid': os.getpid(), 'writer_exited': False, 'writer_exit_reason': None, 'segments': [{'id': 1, 'file_name': seg_name(1), 'start_offset': 0, 'byte_len': 0}]}\nfd = os.open(os.path.join(a.dir, seg_name(1)), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\nos.chmod(os.path.join(a.dir, seg_name(1)), 0o600)\nactive_bytes = 0\nsave_meta(meta)\nwhile True:\n    chunk = os.read(0, a.chunk_bytes)\n    if not chunk: break\n    off = 0\n    while off < len(chunk):\n        if active_bytes >= a.max_segment_bytes:\n            os.fsync(fd); os.close(fd)\n            seg_id = meta['next_segment_id']\n            meta['next_segment_id'] = seg_id + 1\n            fn = seg_name(seg_id)\n            fd = os.open(os.path.join(a.dir, fn), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\n            os.chmod(os.path.join(a.dir, fn), 0o600)\n            meta['segments'][-1]['byte_len'] = active_bytes\n            meta['segments'].append({'id': seg_id, 'file_name': fn, 'start_offset': meta['next_cursor'], 'byte_len': 0})\n            meta['active_segment_id'] = seg_id\n            expired = []\n            while len(meta['segments']) > 1 and (len(meta['segments']) > a.max_segments or sum(s['byte_len'] for s in meta['segments']) > a.max_total_bytes):\n                expired.append(meta['segments'].pop(0)['file_name'])\n            meta['earliest_cursor'] = meta['segments'][0]['start_offset']\n            save_meta(meta)\n            for ef in expired:\n                try: os.unlink(os.path.join(a.dir, ef))\n                except FileNotFoundError: pass\n            active_bytes = 0\n        room = a.max_segment_bytes - active_bytes\n        piece = chunk[off:off+room]\n        os.write(fd, piece)\n        active_bytes += len(piece)\n        meta['next_cursor'] += len(piece)\n        meta['total_bytes_written'] += len(piece)\n        meta['segments'][-1]['byte_len'] = active_bytes\n        off += len(piece)\nos.fsync(fd); os.close(fd)\nmeta['writer_exited'] = True\nmeta['writer_exit_reason'] = 'eof'\nsave_meta(meta)\n"
+    std.sys.write_text(script_path, py)?
+    let _ = try {
+        let fd = std.os.open(script_path, std.os.O_RDONLY | std.os.O_CLOEXEC, 493u32)?
+        defer std.os.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), 493u32)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    LogWriterExecutable {
+        program: "python3",
+        prefix_args: ["-u", script_path],
+    }
+}
+
+priv fn wait_until_tree_condition(
+    mut handle: SupervisedLaunch,
+    want_root_dead: bool,
+    want_min_desc: u64,
+    max_ms: u64,
+) -> TreeExitStatus needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, OsProcSys } {
+    let start = std.sys.Clock.now()
+    let limit = max_ms * 1_000_000u64
+    let last = TreeExitStatus.Unavailable
+    loop {
+        last = inspect_execution_tree(mut handle)
+        match last {
+            TreeExitStatus.Running { root_alive, surviving_descendants, .. } => {
+                if (!want_root_dead || !root_alive) && surviving_descendants.len() >= want_min_desc {
+                    return last
+                }
+            },
+            _ => (),
+        }
+        if std.sys.Clock.now() - start >= limit {
+            return last
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+}
+
+priv fn wait_until_file_exists(path: str, max_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let limit = max_ms * 1_000_000u64
+    loop {
+        let ex = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if ex {
+            return true
+        }
+        if std.sys.Clock.now() - start >= limit {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(15i64))
+    }
+}
+
+priv fn wait_until_log_rotates(
+    dir: str,
+    min_cursor: u64,
+    min_next_seg_id: u64,
+    max_ms: u64,
+) -> Option<LogMeta> needs { std.sys.Fs, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let limit = max_ms * 1_000_000u64
+    let last: Option<LogMeta> = .None
+    loop {
+        let meta_opt: Option<LogMeta> = try {
+            .Some(inspect_log_state(dir)?)
+        } catch {
+            LogError.Io { .. }
+            | LogError.CorruptMeta { .. }
+            | LogError.InvalidConfig { .. }
+            | LogError.CursorExpired { .. }
+            | LogError.CursorOverflow
+            | LogError.StorageWriteError { .. }
+            | LogError.SimulatedCrash { .. } => .None,
+        }
+        if meta_opt is .Some(m) {
+            if m.next_cursor >= min_cursor && m.next_segment_id >= min_next_seg_id {
+                return .Some(m)
+            }
+            last = .Some(m)
+        }
+        if std.sys.Clock.now() - start >= limit {
+            return last
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+}
+
+priv fn wait_until_writer_dead(
+    mut handle: SupervisedLaunch,
+    max_ms: u64,
+) -> LogWriterHealth needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, OsProcSys } {
+    let start = std.sys.Clock.now()
+    let limit = max_ms * 1_000_000u64
+    let last = LogWriterHealth.Unavailable { detail: "pending" }
+    loop {
+        last = check_log_writer_health(mut handle)
+        if last is LogWriterHealth.DeadWhileChildRunning { .. } {
+            return last
+        }
+        if std.sys.Clock.now() - start >= limit {
+            return last
+        }
+        std.sys.Clock.sleep(std.time.millis(15i64))
+    }
+}
+
+priv fn stat_posix_mode(path: str) -> Option<u32> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        .Some(st.mode.to_u32() & 0xfffu32)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn count_segment_files(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return 0u64 }
+    let count: u64 = 0u64
+    for i in 0u64..entries.len() {
+        if parse_segment_file_id(entries[i].name) is .Some(_) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn total_segment_disk_bytes(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return 0u64 }
+    let sum: u64 = 0u64
+    for i in 0u64..entries.len() {
+        if parse_segment_file_id(entries[i].name) is .Some(_) {
+            let p = std.path.join(dir, entries[i].name)
+            let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(p)?) } catch { std.sys.IoError { .. } => .None }
+            if st_opt is .Some(st) {
+                sum += st.len
+            }
+        }
+    }
+    sum
+}
+
+// ---------------------------------------------------------------------------
+// 1. Supervisor own-pgid, root exit with surviving descendant, SIGTERM->SIGKILL
+// ---------------------------------------------------------------------------
+
+test "supervisor enforces own-pgid before exec and preserves cleanup responsibility when root exits with surviving descendant" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bdev-sup-desc-")? } catch {
+            err => { std.test.fail_msg("TempDir failed: ${err}"); return }
+        }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root_dir = tmp.path()
+        let writer_exe = try { prepare_test_log_writer(root_dir)? } catch {
+            err => { std.test.fail_msg("prepare_test_log_writer failed: ${err}"); return }
+        }
+
+        // Root prints its pid/pgid, spawns a long-lived descendant that keeps running, then ROOT EXITS (code 0)!
+        let desc_marker = std.path.join(root_dir, "desc.pid")
+        let root_py = "import os, subprocess, sys, time\nprint(f'ROOT {os.getpid()} {os.getpgrp()}', flush=True)\nd = subprocess.Popen([sys.executable, '-u', '-c', \"import os, sys, time; open(sys.argv[1], 'w').write(f'{os.getpid()} {os.getpgrp()}'); time.sleep(30)\", sys.argv[1]])\ntime.sleep(0.25)\nsys.exit(0)\n"
+        let spec = try {
+            bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                command: ["python3", "-u", "-c", root_py, desc_marker.clone()],
+                cwd: root_dir.clone(),
+                expected_port: 49152u16,
+                readiness: bdev.adapters.HttpReadinessContract { path: "/", startup_timeout_ms: 5_000u64 },
+            })?
+        } catch {
+            err => { std.test.fail_msg("raw spec failed: ${err}"); return }
+        }
+        let log_dir = std.path.join(root_dir, "logs-inc-1")
+        let sup_cfg = SupervisorConfig {
+            log_writer: writer_exe,
+            graceful_shutdown_ms: 800u64,
+            kill_reap_timeout_ms: 2_000u64,
+            poll_interval_ms: 15u64,
+        }
+        let handle = try {
+            spawn_supervised_launch(
+                bdev.kernel.ServiceId { value: 1u64 },
+                bdev.kernel.Incarnation { value: 1u64 },
+                spec,
+                log_dir,
+                sup_cfg,
+            )?
+        } catch {
+            err => { std.test.fail_msg("spawn_supervised_launch failed: ${err}"); return }
+        }
+
+        let my_pid = std.sys.Process.pid()
+        let root_pid = handle.root_process.pid
+        let root_pgid = handle.root_process.pgid
+        let writer_pid = handle.log_writer_process.pid
+        let writer_pgid = handle.log_writer_process.pgid
+
+        // Wait until root has exited while its descendant is still alive!
+        let status_after_root_exit = wait_until_tree_condition(mut handle, true, 1u64, 4_000u64)
+
+        // Terminate the ENTIRE remaining owned execution tree and reap BEFORE asserting!
+        let shut = terminate_execution_tree(mut handle, 1_000u64, 2_000u64, 15u64)
+        let status_after_shutdown = inspect_execution_tree(mut handle)
+
+        // Assertions (all processes already terminated & reaped!):
+        assert root_pid > 0u32
+        assert root_pgid == root_pid
+        assert root_pgid != my_pid
+        assert writer_pid > 0u32
+        assert writer_pgid == writer_pid
+        assert writer_pgid != my_pid
+        assert writer_pgid != root_pgid
+
+        // CRITICAL: Root exit alone MUST NOT report ConfirmedExited while owned descendant survives!
+        match status_after_root_exit {
+            TreeExitStatus.Running { root_alive, root_exit_code, surviving_descendants, .. } => {
+                assert !root_alive
+                assert root_exit_code == .Some(0i32)
+                assert surviving_descendants.len() >= 1u64
+                assert surviving_descendants[0u64].pgid == root_pgid
+                assert surviving_descendants[0u64].nonce_verified
+            },
+            other => {
+                std.test.fail_msg("expected Running(root_alive=false, surviving_descendants>=1), got ${other}")
+                return
+            },
+        }
+        assert shut is ShutdownOutcome.GracefulExit { .. } || shut is ShutdownOutcome.KilledAfterGrace { .. }
+        assert status_after_shutdown is TreeExitStatus.ConfirmedExited { .. }
+    }
+}
+
+test "supervisor escalates SIGTERM to verified SIGKILL when process ignores SIGTERM" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bdev-sup-kill-")? } catch {
+            err => { std.test.fail_msg("TempDir failed: ${err}"); return }
+        }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root_dir = tmp.path()
+        let writer_exe = try { prepare_test_log_writer(root_dir)? } catch {
+            err => { std.test.fail_msg("prepare_test_log_writer failed: ${err}"); return }
+        }
+
+        let sig_ready_flag = std.path.join(root_dir, "sig_ign.ready")
+        let stubborn_py = "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(sys.argv[1], 'w').write('ready'); print('IGNORING_SIGTERM', flush=True); time.sleep(30)"
+        let spec = try {
+            bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                command: ["python3", "-u", "-c", stubborn_py, sig_ready_flag.clone()],
+                cwd: root_dir.clone(),
+                expected_port: 49153u16,
+                readiness: bdev.adapters.HttpReadinessContract { path: "/", startup_timeout_ms: 5_000u64 },
+            })?
+        } catch {
+            err => { std.test.fail_msg("raw spec failed: ${err}"); return }
+        }
+        let handle = try {
+            spawn_supervised_launch(
+                bdev.kernel.ServiceId { value: 2u64 },
+                bdev.kernel.Incarnation { value: 1u64 },
+                spec,
+                std.path.join(root_dir, "logs"),
+                SupervisorConfig { log_writer: writer_exe },
+            )?
+        } catch {
+            err => { std.test.fail_msg("spawn failed: ${err}"); return }
+        }
+        // Wait deterministically until child confirms SIG_IGN is installed!
+        let installed = wait_until_file_exists(sig_ready_flag, 3_000u64)
+
+        let shut = terminate_execution_tree(mut handle, 250u64, 2_000u64, 15u64)
+        let final_status = inspect_execution_tree(mut handle)
+
+        assert installed
+
+        match shut {
+            ShutdownOutcome.KilledAfterGrace { root_signal, signaled_pids, .. } => {
+                assert root_signal == .Some(9i32)
+                assert u32_list_contains(signaled_pids, handle.root_process.pid)
+            },
+            other => {
+                std.test.fail_msg("expected KilledAfterGrace(SIGKILL=9), got ${other}")
+                return
+            },
+        }
+        assert final_status is TreeExitStatus.ConfirmedExited { .. }
+    }
+}
+
+test "supervisor graceful SIGTERM exits cleanly without escalating to SIGKILL and persists handle without leaking raw env" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bdev-sup-grace-")? } catch {
+            err => { std.test.fail_msg("TempDir failed: ${err}"); return }
+        }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root_dir = tmp.path()
+        let writer_exe = try { prepare_test_log_writer(root_dir)? } catch {
+            err => { std.test.fail_msg("prepare_test_log_writer failed: ${err}"); return }
+        }
+
+        let ready_flag = std.path.join(root_dir, "grace.ready")
+        let grace_py = "import signal, sys, time\ndef on_term(s, f):\n    print('GRACEFUL_BYE', flush=True)\n    sys.exit(0)\nsignal.signal(signal.SIGTERM, on_term)\nopen(sys.argv[1], 'w').write('ok')\ntime.sleep(30)\n"
+        let spec = try {
+            bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                command: ["python3", "-u", "-c", grace_py, ready_flag.clone()],
+                cwd: root_dir.clone(),
+                expected_port: 49159u16,
+                readiness: bdev.adapters.HttpReadinessContract { path: "/", startup_timeout_ms: 5_000u64 },
+                user_env: [bdev.adapters.EnvPair { key: "SUPER_SECRET_USER_ENV", value: "never-persist-in-handle" }],
+            })?
+        } catch {
+            err => { std.test.fail_msg("raw spec failed: ${err}"); return }
+        }
+        let handle = try {
+            spawn_supervised_launch(
+                bdev.kernel.ServiceId { value: 3u64 },
+                bdev.kernel.Incarnation { value: 1u64 },
+                spec,
+                std.path.join(root_dir, "logs"),
+                SupervisorConfig { log_writer: writer_exe },
+            )?
+        } catch {
+            err => { std.test.fail_msg("spawn failed: ${err}"); return }
+        }
+        let ready = wait_until_file_exists(ready_flag, 3_000u64)
+
+        // Verify persisted handle NEVER contains raw env AND public_identity NEVER exposes launch_nonce!
+        let persisted_json = std.json.encode_pretty(handle.to_persisted())
+        let pub_id_json = std.json.encode_pretty(handle.public_identity())
+        let nonce_hex = format_launch_nonce_value(handle.root_process.launch_nonce)
+
+        let shut = terminate_execution_tree(mut handle, 1_500u64, 2_000u64, 15u64)
+        let final_status = inspect_execution_tree(mut handle)
+
+        assert ready
+        assert !persisted_json.contains("SUPER_SECRET_USER_ENV")
+        assert !persisted_json.contains("never-persist-in-handle")
+        assert !pub_id_json.contains("launch_nonce")
+        assert !pub_id_json.contains(nonce_hex)
+        match shut {
+            ShutdownOutcome.GracefulExit { root_exit_code, .. } => {
+                assert root_exit_code == .Some(0i32)
+            },
+            other => {
+                std.test.fail_msg("expected GracefulExit(0), got ${other}")
+                return
+            },
+        }
+        assert final_status is TreeExitStatus.ConfirmedExited { .. }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Structured startup failures (non-zero exit, signal, timeout, foreign listener) + redaction
+// ---------------------------------------------------------------------------
+
+test "supervisor startup failure captures exact command, exit/signal, foreign listener exhaustion, and nonce-redacted log tail" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bdev-sup-fail-")? } catch {
+            err => { std.test.fail_msg("TempDir failed: ${err}"); return }
+        }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root_dir = tmp.path()
+        let writer_exe = try { prepare_test_log_writer(root_dir)? } catch {
+            err => { std.test.fail_msg("prepare_test_log_writer failed: ${err}"); return }
+        }
+
+        // Case A: Non-zero exit (code 42) where child prints its own BDEV_LAUNCH_NONCE across a segment boundary!
+        // With max_segment_bytes = 32, padding before nonce splits the 16-hex nonce right across seg-1 and seg-2!
+        let fail_py = "import os, sys; n = os.environ['BDEV_LAUNCH_NONCE']; print('A' * 25 + n + ' CRASH_DETAIL_42', flush=True); sys.exit(42)"
+        let spec_a = try {
+            bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                command: ["python3", "-u", "-c", fail_py],
+                cwd: root_dir.clone(),
+                expected_port: 49154u16,
+                readiness: bdev.adapters.HttpReadinessContract { path: "/", startup_timeout_ms: 4_000u64 },
+            })?
+        } catch {
+            err => { std.test.fail_msg("spec_a failed: ${err}"); return }
+        }
+        let cfg_small_seg = SupervisorConfig {
+            log_writer: writer_exe.clone(),
+            log_config: LogConfig {
+                max_segment_bytes: 32u64,
+                max_segments: 8u64,
+                max_total_bytes: 256u64,
+                read_chunk_bytes: 16u64,
+            },
+            graceful_shutdown_ms: 400u64,
+            kill_reap_timeout_ms: 1_500u64,
+            poll_interval_ms: 15u64,
+        }
+        let out_a = launch_and_wait_ready(
+            bdev.kernel.ServiceId { value: 10u64 },
+            bdev.kernel.Incarnation { value: 1u64 },
+            spec_a,
+            std.path.join(root_dir, "logs-a"),
+            cfg_small_seg,
+        )
+        match out_a {
+            LaunchReadyOutcome.Failed { failure } => {
+                assert failure.code == "PROCESS_EXITED_BEFORE_READY"
+                assert failure.program == "python3"
+                assert failure.exit_code == .Some(42i32)
+                assert failure.signal is .None
+                assert parse_decimal_u64(failure.log_cursor) is .Some(_)
+                let joined_tail = std.text.join(failure.log_tail, "\n")
+                assert joined_tail.contains("CRASH_DETAIL_42")
+                assert joined_tail.contains(REDACTED_NONCE_MASK_16)
+                let contract_fd = failure.to_contract_failure()
+                assert contract_fd.exit_code == .Some(42i32)
+                assert contract_fd.redacted_command is .Some(_)
+            },
+            LaunchReadyOutcome.Ready { handle, .. } => {
+                let _ = terminate_execution_tree(mut handle, 300u64, 1_000u64, 15u64)
+                std.test.fail_msg("expected Failed for exit-42 child")
+                return
+            },
+        }
+
+        // Case B: Signal death (child kills itself with SIGKILL=9).
+        let sig_py = "import os, signal; print('ABOUT_TO_DIE_SIG', flush=True); os.kill(os.getpid(), signal.SIGKILL)"
+        let spec_b = try {
+            bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                command: ["python3", "-u", "-c", sig_py],
+                cwd: root_dir.clone(),
+                expected_port: 49155u16,
+                readiness: bdev.adapters.HttpReadinessContract { path: "/", startup_timeout_ms: 4_000u64 },
+            })?
+        } catch {
+            err => { std.test.fail_msg("spec_b failed: ${err}"); return }
+        }
+        let out_b = launch_and_wait_ready(
+            bdev.kernel.ServiceId { value: 11u64 },
+            bdev.kernel.Incarnation { value: 1u64 },
+            spec_b,
+            std.path.join(root_dir, "logs-b"),
+            cfg_small_seg,
+        )
+        match out_b {
+            LaunchReadyOutcome.Failed { failure } => {
+                assert failure.code == "PROCESS_KILLED_BY_SIGNAL"
+                assert failure.signal == .Some(9i32)
+                assert failure.exit_code is .None
+                let joined = std.text.join(failure.log_tail, "\n")
+                assert joined.contains("ABOUT_TO_DIE_SIG")
+            },
+            LaunchReadyOutcome.Ready { handle, .. } => {
+                let _ = terminate_execution_tree(mut handle, 300u64, 1_000u64, 15u64)
+                std.test.fail_msg("expected Failed for SIGKILL child")
+                return
+            },
+        }
+
+        // Case C: Readiness timeout (child runs silently without listening).
+        let slow_py = "import time; print('STILL_BOOTING', flush=True); time.sleep(30)"
+        let spec_c = try {
+            bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                command: ["python3", "-u", "-c", slow_py],
+                cwd: root_dir.clone(),
+                expected_port: 49156u16,
+                readiness: bdev.adapters.HttpReadinessContract {
+                    path: "/",
+                    startup_timeout_ms: 350u64,
+                    probe_interval_ms: 25u64,
+                },
+            })?
+        } catch {
+            err => { std.test.fail_msg("spec_c failed: ${err}"); return }
+        }
+        let out_c = launch_and_wait_ready(
+            bdev.kernel.ServiceId { value: 12u64 },
+            bdev.kernel.Incarnation { value: 1u64 },
+            spec_c,
+            std.path.join(root_dir, "logs-c"),
+            cfg_small_seg,
+        )
+        match out_c {
+            LaunchReadyOutcome.Failed { failure } => {
+                assert failure.code == "STARTUP_TIMEOUT"
+                let joined = std.text.join(failure.log_tail, "\n")
+                assert joined.contains("STILL_BOOTING")
+            },
+            LaunchReadyOutcome.Ready { handle, .. } => {
+                let _ = terminate_execution_tree(mut handle, 300u64, 1_000u64, 15u64)
+                std.test.fail_msg("expected STARTUP_TIMEOUT")
+                return
+            },
+        }
+
+        // Case D: Foreign listener exhaustion (unrelated foreign server holds port; foreign survives!).
+        let foreign_py = "import os, socket, time; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.bind(('127.0.0.1', 0)); s.listen(4); p=s.getsockname()[1]; print('FPORT', p, flush=True); time.sleep(30)"
+        let foreign_child = try { spawn_python_script(foreign_py, .None, true)? } catch {
+            err => { std.test.fail_msg("foreign spawn failed: ${err}"); return }
+        }
+        let fline = match read_line_with_timeout(mut foreign_child) {
+            .Ok(l) => l,
+            .Err(msg) => { foreign_child.abort(); std.test.fail_msg(msg); return },
+        }
+        let fparts = split_ascii_ws(fline)
+        let fport = if fparts.len() == 2u64 {
+            (parse_ascii_u64_strict(fparts[1u64]) ?? 0u64).to_u16()
+        } else {
+            0u16
+        }
+        let foreign_pid = foreign_child.pid()
+        if fport == 0u16 {
+            foreign_child.abort()
+            std.test.fail_msg("failed parsing foreign port from '${fline}'")
+            return
+        }
+        let spec_d = try {
+            bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                command: ["python3", "-u", "-c", "import time; print('TRYING_PORT', flush=True); time.sleep(30)"],
+                cwd: root_dir.clone(),
+                expected_port: fport,
+                readiness: bdev.adapters.HttpReadinessContract {
+                    path: "/",
+                    startup_timeout_ms: 4_000u64,
+                    probe_interval_ms: 25u64,
+                },
+            })?
+        } catch {
+            err => { foreign_child.abort(); std.test.fail_msg("spec_d failed: ${err}"); return }
+        }
+        let cfg_foreign = SupervisorConfig {
+            log_writer: writer_exe,
+            max_foreign_collision_retries: 2u32,
+            graceful_shutdown_ms: 300u64,
+            kill_reap_timeout_ms: 1_500u64,
+            poll_interval_ms: 15u64,
+        }
+        let out_d = launch_and_wait_ready(
+            bdev.kernel.ServiceId { value: 13u64 },
+            bdev.kernel.Incarnation { value: 1u64 },
+            spec_d,
+            std.path.join(root_dir, "logs-d"),
+            cfg_foreign,
+        )
+        let foreign_still_alive = probe_signal_control(foreign_pid)
+        // Reap foreign child BEFORE asserting!
+        foreign_child.abort()
+
+        assert foreign_still_alive == .Some(true)
+        match out_d {
+            LaunchReadyOutcome.Failed { failure } => {
+                assert failure.code == "FOREIGN_LISTENER_EXHAUSTED"
+                assert failure.stage == "verify_listener"
+            },
+            LaunchReadyOutcome.Ready { handle, .. } => {
+                let _ = terminate_execution_tree(mut handle, 300u64, 1_000u64, 15u64)
+                std.test.fail_msg("expected FOREIGN_LISTENER_EXHAUSTED")
+                return
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Daemon crash survival, strict 5-tuple adoption, writer death detection, stale incarnation
+// ---------------------------------------------------------------------------
+
+test "supervisor survives daemon SIGKILL with uninterrupted log rotation, adopts only on 5-tuple match, detects writer death, and rejects stale incarnations" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bdev-sup-adopt-")? } catch {
+            err => { std.test.fail_msg("TempDir failed: ${err}"); return }
+        }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root_dir = tmp.path()
+        let writer_exe = try { prepare_test_log_writer(root_dir)? } catch {
+            err => { std.test.fail_msg("prepare_test_log_writer failed: ${err}"); return }
+        }
+        let log_dir = std.path.join(root_dir, "survive-logs")
+        let handle_file = std.path.join(root_dir, "handles/svc-1.json")
+
+        // Spawn a real intermediate simulated daemon helper process that creates the OS pipe,
+        // launches a detached (`setsid`) log writer + own-group (`setpgid(0,0)`) noisy app child,
+        // prints their PIDs + nonces, and sleeps until WE SIGKILL THE DAEMON!
+        let app_nonce = try { generate_launch_nonce()? } catch {
+            err => { std.test.fail_msg("app_nonce failed: ${err}"); return }
+        }
+        let writer_nonce = try { generate_distinct_nonce(app_nonce)? } catch {
+            err => { std.test.fail_msg("writer_nonce failed: ${err}"); return }
+        }
+        let app_nonce_hex = format_launch_nonce_value(app_nonce)
+        let writer_nonce_hex = format_launch_nonce_value(writer_nonce)
+
+        let daemon_py = "import os, subprocess, sys, time\nlog_dir = sys.argv[1]\nwriter_prog = sys.argv[2]\nwriter_script = sys.argv[3]\napp_nonce = sys.argv[4]\nwriter_nonce = sys.argv[5]\nr_fd, w_fd = os.pipe()\nw_env = dict(os.environ)\nw_env['BDEV_LAUNCH_NONCE'] = writer_nonce\na_env = dict(os.environ)\na_env['BDEV_LAUNCH_NONCE'] = app_nonce\nwriter_cmd = [writer_prog, '-u', writer_script, '--dir', log_dir, '--max-segment-bytes', '256', '--max-segments', '3', '--max-total-bytes', '768', '--chunk-bytes', '64']\nw_proc = subprocess.Popen(writer_cmd, stdin=r_fd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=w_env, start_new_session=True, close_fds=True)\nos.close(r_fd)\napp_script = 'import signal, sys, time\\nsignal.signal(signal.SIGPIPE, signal.SIG_IGN)\\nseq = 0\\nwhile seq < 5000:\\n    seq += 1\\n    try:\\n        print(f\"TICK-{seq:05d}-ALIVE-PAYLOAD\", flush=True)\\n    except BrokenPipeError:\\n        time.sleep(0.05)\\n    time.sleep(0.01)\\n'\na_proc = subprocess.Popen([sys.executable, '-u', '-c', app_script], stdin=subprocess.DEVNULL, stdout=w_fd, stderr=w_fd, env=a_env, preexec_fn=lambda: os.setpgid(0, 0), close_fds=True)\nos.close(w_fd)\nprint(f'LAUNCHED {a_proc.pid} {w_proc.pid}', flush=True)\ntime.sleep(60)\n"
+        // Extract the script arg from prepare_test_log_writer (always python3 -u <script> in standalone test,
+        // or adapt cleanly if BDEV_E2E_BIN was used).
+        let w_script_arg = if writer_exe.prefix_args.len() >= 2u64 {
+            writer_exe.prefix_args[1u64].clone()
+        } else {
+            ""
+        }
+        let daemon_cmd = std.sys.command("python3")
+        std.sys.arg(mut daemon_cmd, "-u")
+        std.sys.arg(mut daemon_cmd, "-c")
+        if w_script_arg.is_empty() {
+            // Compiled bdev binary mode (`bdev __log-writer`).
+            let bdev_daemon_py = "import os, subprocess, sys, time\nlog_dir, bdev_bin, app_nonce, writer_nonce = sys.argv[1:5]\nr_fd, w_fd = os.pipe()\nw_env = dict(os.environ); w_env['BDEV_LAUNCH_NONCE'] = writer_nonce\na_env = dict(os.environ); a_env['BDEV_LAUNCH_NONCE'] = app_nonce\nw_proc = subprocess.Popen([bdev_bin, '__log-writer', '--dir', log_dir, '--max-segment-bytes', '256', '--max-segments', '3', '--max-total-bytes', '768', '--chunk-bytes', '64'], stdin=r_fd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=w_env, start_new_session=True, close_fds=True)\nos.close(r_fd)\napp_script = 'import signal, sys, time\\nsignal.signal(signal.SIGPIPE, signal.SIG_IGN)\\nseq = 0\\nwhile seq < 5000:\\n    seq += 1\\n    try:\\n        print(f\"TICK-{seq:05d}-ALIVE-PAYLOAD\", flush=True)\\n    except BrokenPipeError:\\n        time.sleep(0.05)\\n    time.sleep(0.01)\\n'\na_proc = subprocess.Popen([sys.executable, '-u', '-c', app_script], stdin=subprocess.DEVNULL, stdout=w_fd, stderr=w_fd, env=a_env, preexec_fn=lambda: os.setpgid(0, 0), close_fds=True)\nos.close(w_fd)\nprint(f'LAUNCHED {a_proc.pid} {w_proc.pid}', flush=True)\ntime.sleep(60)\n"
+            std.sys.arg(mut daemon_cmd, bdev_daemon_py)
+            std.sys.arg(mut daemon_cmd, log_dir)
+            std.sys.arg(mut daemon_cmd, writer_exe.program)
+            std.sys.arg(mut daemon_cmd, app_nonce_hex)
+            std.sys.arg(mut daemon_cmd, writer_nonce_hex)
+        } else {
+            std.sys.arg(mut daemon_cmd, daemon_py)
+            std.sys.arg(mut daemon_cmd, log_dir)
+            std.sys.arg(mut daemon_cmd, writer_exe.program)
+            std.sys.arg(mut daemon_cmd, w_script_arg)
+            std.sys.arg(mut daemon_cmd, app_nonce_hex)
+            std.sys.arg(mut daemon_cmd, writer_nonce_hex)
+        }
+        let daemon_child = try {
+            std.sys.spawn_io(daemon_cmd, std.sys.SpawnOptions {
+                stdin: std.sys.StdinMode.Null,
+                stdout: std.sys.Stream.Capture,
+                stderr: std.sys.Stream.Capture,
+                own_group: true,
+                reset_sigpipe: true,
+                detached: false,
+            })?
+        } catch {
+            err => { std.test.fail_msg("daemon spawn failed: ${err}"); return }
+        }
+        let dline = match read_line_with_timeout(mut daemon_child) {
+            .Ok(l) => l,
+            .Err(msg) => { daemon_child.abort(); std.test.fail_msg(msg); return },
+        }
+        let dparts = split_ascii_ws(dline)
+        let app_pid = if dparts.len() == 3u64 { (parse_ascii_u64_strict(dparts[1u64]) ?? 0u64).to_u32() } else { 0u32 }
+        let writer_pid = if dparts.len() == 3u64 { (parse_ascii_u64_strict(dparts[2u64]) ?? 0u64).to_u32() } else { 0u32 }
+        if app_pid == 0u32 || writer_pid == 0u32 {
+            daemon_child.abort()
+            std.test.fail_msg("invalid LAUNCHED line '${dline}'")
+            return
+        }
+
+        // Capture verified 5-tuple evidence for app & detached log writer BEFORE killing daemon.
+        let (app_cap, _, _, _) = capture_with_retry(app_pid, app_nonce, 50u64, 10u64)
+        let (writer_cap, _, _, _) = capture_with_retry(writer_pid, writer_nonce, 50u64, 10u64)
+        let app_ev = match app_cap {
+            bdev.kernel.InspectionOutcome.Observed { process } => process,
+            other => {
+                let _ = std.sys.ProcSys.kill(app_pid.to_i32(), SIGKILL_NUM)
+                let _ = std.sys.ProcSys.kill(writer_pid.to_i32(), SIGKILL_NUM)
+                daemon_child.abort()
+                std.test.fail_msg("app capture failed: ${other}")
+                return
+            },
+        }
+        let writer_ev = match writer_cap {
+            bdev.kernel.InspectionOutcome.Observed { process } => process,
+            other => {
+                let _ = send_authorized_signal(app_ev, bdev.kernel.SignalKind.Kill)
+                let _ = std.sys.ProcSys.kill(writer_pid.to_i32(), SIGKILL_NUM)
+                daemon_child.abort()
+                std.test.fail_msg("writer capture failed: ${other}")
+                return
+            },
+        }
+
+        // Persist private 0600 launch handle before simulating daemon crash!
+        let pre_crash_handle = SupervisedLaunch {
+            service_id: bdev.kernel.ServiceId { value: 77u64 },
+            incarnation: bdev.kernel.Incarnation { value: 1u64 },
+            adapter: bdev.adapters.AdapterKind.Raw,
+            program: "python3",
+            args: ["-u", "-c", "..."],
+            redacted_command: "python3 -u -c '...'",
+            port: 49200u16,
+            root_process: app_ev,
+            root_is_direct_child: false,
+            root_reaped: false,
+            root_exit_code: .None,
+            root_signal: .None,
+            known_descendants: [],
+            log_dir: log_dir.clone(),
+            log_writer_process: writer_ev,
+            log_writer_is_direct_child: false,
+            log_writer_reaped: false,
+            log_writer_exit_code: .None,
+            log_writer_signal: .None,
+            ready_published: false,
+            last_rss_bytes: .None,
+            last_cpu_ns: .None,
+        }
+        let persisted_rec = pre_crash_handle.to_persisted()
+        let save_res: Result<(), SupervisorError> = try {
+            save_persisted_launch_handle(handle_file, persisted_rec)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        let save_ok = save_res.is_ok()
+        let handle_mode = stat_posix_mode(handle_file)
+
+        // SIMULATE HARD DAEMON CRASH (`SIGKILL` on simulated daemon parent)!
+        let daemon_pid = daemon_child.pid()
+        let _ = std.sys.ProcSys.kill(daemon_pid.to_i32(), SIGKILL_NUM)
+        let _ = wait_until_child_exits(mut daemon_child)
+        let _ = daemon_child.close_exit() ?? std.sys.Exit.Code(0u8)
+
+        // Wait deterministically while daemon is DEAD -> child keeps running without SIGPIPE AND
+        // detached log writer keeps rotating past >= 3 segments with bounded disk usage!
+        let post_crash_meta = wait_until_log_rotates(log_dir, 512u64, 4u64, 4_000u64)
+        let disk_bytes_while_daemon_dead = total_segment_disk_bytes(log_dir)
+
+        // Restarted supervisor loads persisted handle and tests BOTH valid adoption AND tampered fail-closed!
+        let loaded = try { load_persisted_launch_handle(handle_file)? } catch {
+            err => {
+                let _ = send_authorized_signal(app_ev, bdev.kernel.SignalKind.Kill)
+                let _ = send_authorized_signal(writer_ev, bdev.kernel.SignalKind.Kill)
+                std.test.fail_msg("load handle failed: ${err}")
+                return
+            }
+        }
+        let bad_nonce_rec = PersistedLaunchHandle { launch_nonce_hex: "0000000000000001", ..loaded.clone() }
+        let bad_start_rec = PersistedLaunchHandle { root_start_unix: loaded.root_start_unix + 1i64, ..loaded.clone() }
+        let bad_pgid_rec = PersistedLaunchHandle { root_pgid: loaded.root_pgid + 1u32, ..loaded.clone() }
+
+        let adopt_bad_nonce = adopt_persisted_launch(bad_nonce_rec)
+        let adopt_bad_start = adopt_persisted_launch(bad_start_rec)
+        let adopt_bad_pgid = adopt_persisted_launch(bad_pgid_rec)
+        let adopt_good = adopt_persisted_launch(loaded)
+
+        // Test detached log-writer death detection while adopted child is still running!
+        let dead_writer_health: Option<LogWriterHealth> = match adopt_good {
+            AdoptOutcome.Adopted { handle: adopted_val, log_writer_health: _ } => {
+                let adopted = adopted_val.clone()
+                // Kill the detached log writer while app child is still running!
+                let _ = send_authorized_signal(writer_ev, bdev.kernel.SignalKind.Kill)
+                let wh = wait_until_writer_dead(mut adopted, 3_000u64)
+
+                // Test single-incarnation authority on ServiceSupervisor (inc1 -> inc2, inc1 rejected!).
+                let sup = ServiceSupervisor.new(SupervisorConfig { log_writer: writer_exe.clone() })
+                let reg1_res: Result<(), SupervisorError> = try {
+                    sup.register_launch(move adopted.clone())?
+                    Result.Ok(())
+                } catch {
+                    err => Result.Err(err),
+                }
+                let inc2_handle = SupervisedLaunch { incarnation: bdev.kernel.Incarnation { value: 2u64 }, ..adopted.clone() }
+                let reg2_res: Result<(), SupervisorError> = try {
+                    sup.register_launch(move inc2_handle)?
+                    Result.Ok(())
+                } catch {
+                    err => Result.Err(err),
+                }
+                let stale_pub: Result<(), SupervisorError> = try {
+                    sup.publish_readiness(bdev.kernel.ServiceId { value: 77u64 }, bdev.kernel.Incarnation { value: 1u64 })?
+                    Result.Ok(())
+                } catch {
+                    err => Result.Err(err),
+                }
+                let stale_metrics: Result<(), SupervisorError> = try {
+                    sup.update_metrics(bdev.kernel.ServiceId { value: 77u64 }, bdev.kernel.Incarnation { value: 1u64 }, .Some(1024u64), .Some(100u64))?
+                    Result.Ok(())
+                } catch {
+                    err => Result.Err(err),
+                }
+                let stale_stop: Result<ShutdownOutcome, SupervisorError> = try {
+                    Result.Ok(sup.stop_incarnation(bdev.kernel.ServiceId { value: 77u64 }, bdev.kernel.Incarnation { value: 1u64 })?)
+                } catch {
+                    err => Result.Err(err),
+                }
+
+                // Cleanly terminate adopted app via current incarnation 2 BEFORE asserting!
+                let stop2_res: Result<ShutdownOutcome, SupervisorError> = try {
+                    Result.Ok(sup.stop_incarnation(bdev.kernel.ServiceId { value: 77u64 }, bdev.kernel.Incarnation { value: 2u64 })?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if stop2_res.is_err() {
+                    let _ = terminate_execution_tree(mut adopted, 300u64, 1_500u64, 15u64)
+                }
+
+                assert reg1_res.is_ok()
+                assert reg2_res.is_ok()
+                assert stop2_res.is_ok()
+                assert stale_pub is Result.Err(SupervisorError.StaleIncarnation { .. })
+                assert stale_metrics is Result.Err(SupervisorError.StaleIncarnation { .. })
+                assert stale_stop is Result.Err(SupervisorError.StaleIncarnation { .. })
+                .Some(wh)
+            },
+            AdoptOutcome.AlreadyExited => {
+                let _ = send_authorized_signal(app_ev, bdev.kernel.SignalKind.Kill)
+                let _ = send_authorized_signal(writer_ev, bdev.kernel.SignalKind.Kill)
+                std.test.fail_msg("expected Adopted after daemon crash, got AlreadyExited")
+                return
+            },
+            AdoptOutcome.Orphaned { reason } => {
+                let _ = send_authorized_signal(app_ev, bdev.kernel.SignalKind.Kill)
+                let _ = send_authorized_signal(writer_ev, bdev.kernel.SignalKind.Kill)
+                std.test.fail_msg("expected Adopted after daemon crash, got Orphaned: ${reason}")
+                return
+            },
+        }
+
+        // Final assertions (all child processes dead and reaped!).
+        assert save_ok
+        assert handle_mode == .Some(384u32) // 0600
+        assert adopt_bad_nonce is AdoptOutcome.Orphaned { .. }
+        assert adopt_bad_start is AdoptOutcome.Orphaned { .. }
+        assert adopt_bad_pgid is AdoptOutcome.Orphaned { .. }
+
+        // Confirm child survived daemon SIGKILL and log writer kept rotating with bounded disk!
+        match post_crash_meta {
+            .Some(m) => {
+                assert m.next_cursor > 256u64
+                assert m.next_segment_id > 2u64
+                assert disk_bytes_while_daemon_dead <= 1_024u64
+            },
+            .None => std.test.fail_msg("log.meta missing after daemon crash"),
+        }
+        assert dead_writer_health is .Some(LogWriterHealth.DeadWhileChildRunning { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Segmented log writer: real OS pipe + concurrent records + permissions + CursorExpired
+// ---------------------------------------------------------------------------
+
+test "logs real Blood run_log_writer_from_fd over OS pipe enforces 0700/0600, multi-rotation, zero silent drops, and CursorExpired" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bdev-logs-pipe-")? } catch {
+            err => { std.test.fail_msg("TempDir failed: ${err}"); return }
+        }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let log_dir = std.path.join(tmp.path(), "inc-pipe")
+
+        // Create real POSIX pipe: child writes 150 numbered records from 2 concurrent threads;
+        // Blood `run_log_writer_from_fd` drains the read end across multiple segment rotations!
+        let (r_fd, w_fd) = try { create_cloexec_pipe_above_stdio()? } catch {
+            err => { std.test.fail_msg("pipe failed: ${err}"); return }
+        }
+        let writer_py = "import os, sys, threading\ndef emit(tag):\n    for i in range(1, 76):\n        line = f'{tag}-{i:04d}-PAYLOAD-BLOCK\\n'.encode()\n        os.write(1, line)\nt1 = threading.Thread(target=emit, args=('T1',))\nt2 = threading.Thread(target=emit, args=('T2',))\nt1.start(); t2.start(); t1.join(); t2.join()\n"
+        let child_pid_res: Result<u32, SupervisorError> = try {
+            Result.Ok(spawn_posix_with_pipe(
+                "python3",
+                ["-u", "-c", writer_py],
+                tmp.path(),
+                collect_host_environ(),
+                w_fd,
+                false,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        close_raw_fd_quiet(w_fd)
+        let child_pid = match child_pid_res {
+            .Ok(pid) => pid,
+            .Err(err) => {
+                close_raw_fd_quiet(r_fd)
+                std.test.fail_msg("child spawn failed: ${err}")
+                return
+            },
+        }
+
+        let cfg = LogConfig {
+            max_segment_bytes: 256u64,
+            max_segments: 4u64,
+            max_total_bytes: 1_024u64,
+            read_chunk_bytes: 64u64,
+        }
+        let meta_res: Result<LogMeta, LogError> = try {
+            Result.Ok(run_log_writer_from_fd(r_fd, log_dir, cfg, LogFaultInjection {})?)
+        } catch {
+            err => Result.Err(err),
+        }
+        close_raw_fd_quiet(r_fd)
+        reap_pid_bounded(child_pid, 3_000u64)
+
+        let meta = match meta_res {
+            .Ok(m) => m,
+            .Err(err) => { std.test.fail_msg("run_log_writer_from_fd failed: ${err}"); return },
+        }
+
+        // Permissions: 0700 on log dir, 0600 on log.meta and every retained segment!
+        assert stat_posix_mode(log_dir) == .Some(448u32)
+        assert stat_posix_mode(std.path.join(log_dir, LOG_META_FILE_NAME)) == .Some(384u32)
+        for i in 0u64..meta.segments.len() {
+            assert stat_posix_mode(std.path.join(log_dir, meta.segments[i].file_name)) == .Some(384u32)
+        }
+
+        // Exact byte accounting across all 150 concurrent records (each 22 bytes = 3300 bytes total!).
+        assert meta.total_bytes_written == 3_300u64
+        assert meta.next_cursor == 3_300u64
+        assert meta.dropped_bytes == 0u64
+        assert meta.write_error_count == 0u64
+        assert meta.writer_exited
+        assert meta.writer_exit_reason == .Some("eof")
+        assert meta.earliest_cursor > 0u64
+        assert count_segment_files(log_dir) <= 4u64
+        assert total_segment_disk_bytes(log_dir) <= 1_024u64
+
+        // Requesting expired cursor 0 MUST fail with explicit CursorExpired!
+        let exp_res: Result<LogReadResult, LogError> = try {
+            Result.Ok(read_logs(log_dir, 0u64, 512u64, [])?)
+        } catch {
+            err => Result.Err(err),
+        }
+        assert exp_res == Result.Err(LogError.CursorExpired {
+            requested_cursor: 0u64,
+            earliest_available_cursor: meta.earliest_cursor,
+        })
+
+        // Reading from earliest_cursor through end returns exact retained bytes and DecimalU64 cursors.
+        let rd = try { read_logs(log_dir, meta.earliest_cursor, 4_096u64, [])? } catch {
+            err => { std.test.fail_msg("read_logs failed: ${err}"); return }
+        }
+        assert rd.from_cursor == meta.earliest_cursor
+        assert rd.next_cursor == 3_300u64
+        assert rd.next_cursor_decimal == "3300"
+        assert parse_decimal_u64(rd.next_cursor_decimal) == .Some(3_300u64)
+        assert rd.text.contains("T1-0075-PAYLOAD-BLOCK") || rd.text.contains("T2-0075-PAYLOAD-BLOCK")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Segmented log writer: deterministic interruption between EVERY rotation step
+// ---------------------------------------------------------------------------
+
+test "logs crash recovery reconciles interruptions between every rotation step with zero cursor reuse" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bdev-logs-crash-")? } catch {
+            err => { std.test.fail_msg("TempDir failed: ${err}"); return }
+        }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let points: Vec<RotationFaultPoint> = [
+            RotationFaultPoint.AfterCloseSegmentSync,
+            RotationFaultPoint.AfterOpenNextSegmentSync,
+            RotationFaultPoint.AfterSaveMetaBeforeUnlink,
+            RotationFaultPoint.AfterPartialUnlink,
+        ]
+
+        let cfg = LogConfig {
+            max_segment_bytes: 32u64,
+            max_segments: 2u64,
+            max_total_bytes: 64u64,
+            read_chunk_bytes: 32u64,
+        }
+
+        for p_idx in 0u64..points.len() {
+            let point = points[p_idx]
+            let dir = std.path.join(tmp.path(), "crash-${p_idx}")
+
+            // First seed 2 full segments (64 bytes) cleanly so the 3rd rotation triggers BOTH new
+            // segment creation AND expiration/unlinking of oldest segment!
+            let seed_w = try { SegmentedLogWriter.open(dir, cfg, LogFaultInjection {})? } catch {
+                err => { std.test.fail_msg("seed open failed: ${err}"); return }
+            }
+            let _ = try { seed_w.append(std.bytes.of_str("0123456789abcdef0123456789abcdef").view_of())? } catch {
+                err => { seed_w.abort_unclean(); std.test.fail_msg("seed append 1 failed: ${err}"); return }
+            }
+            let _ = try { seed_w.append(std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZ012345").view_of())? } catch {
+                err => { seed_w.abort_unclean(); std.test.fail_msg("seed append 2 failed: ${err}"); return }
+            }
+            try { seed_w.close_clean("seed")? } catch {
+                err => { std.test.fail_msg("seed close failed: ${err}"); return }
+            }
+
+            // Now reopen with fault injected at `point` and trigger the 3rd rotation!
+            let faulty_w = try {
+                SegmentedLogWriter.open(dir, cfg, LogFaultInjection { crash_at: point })?
+            } catch {
+                err => { std.test.fail_msg("faulty open failed: ${err}"); return }
+            }
+            let crash_res: Result<u64, LogError> = try {
+                Result.Ok(faulty_w.append(std.bytes.of_str("NEXT-AFTER-CRASH-PAYLOAD").view_of())?)
+            } catch {
+                err => Result.Err(err),
+            }
+            faulty_w.abort_unclean()
+            assert crash_res == Result.Err(LogError.SimulatedCrash { point })
+
+            // Also drop a simulated interrupted `.log.meta.blood-tmp-999-1` file to verify cleanup!
+            try { std.sys.write_text(std.path.join(dir, ".log.meta.blood-tmp-999-1"), "partial")? } catch {
+                err => { std.test.fail_msg("tmp seed failed: ${err}"); return }
+            }
+
+            // Recover and resume writing!
+            let rec_meta = try { recover_log_dir(dir, cfg)? } catch {
+                err => { std.test.fail_msg("recover_log_dir failed at point ${point}: ${err}"); return }
+            }
+            // ZERO cursor reuse: recovered next_cursor MUST be >= 64 (the exact pre-crash byte offset)!
+            assert rec_meta.next_cursor >= 64u64
+            assert count_segment_files(dir) <= cfg.max_segments
+            assert total_segment_disk_bytes(dir) <= cfg.max_total_bytes
+
+            let resumed = try { SegmentedLogWriter.open(dir, cfg, LogFaultInjection {})? } catch {
+                err => { std.test.fail_msg("resumed open failed: ${err}"); return }
+            }
+            let pre_resume_cursor = resumed.meta_snapshot().next_cursor
+            let _ = try { resumed.append(std.bytes.of_str("POST-RECOVERY-OK\n").view_of())? } catch {
+                err => { resumed.abort_unclean(); std.test.fail_msg("resumed append failed: ${err}"); return }
+            }
+            try { resumed.close_clean("done")? } catch {
+                err => { std.test.fail_msg("resumed close failed: ${err}"); return }
+            }
+
+            let rd = try { read_logs(dir, pre_resume_cursor, 128u64, [])? } catch {
+                err => { std.test.fail_msg("post-recovery read failed: ${err}"); return }
+            }
+            assert rd.text == "POST-RECOVERY-OK\n"
+            assert rd.from_cursor == pre_resume_cursor
+            assert rd.next_cursor == pre_resume_cursor + 17u64
+            assert count_segment_files(dir) <= cfg.max_segments
+        }
+
+        // Also test partial active-segment crash (extra bytes written to active segment after last log.meta sync)
+        // AND missing log.meta recovery (reconstructing strictly monotonic offsets from disk segments)!
+        let part_dir = std.path.join(tmp.path(), "partial-active")
+        let pw = try { SegmentedLogWriter.open(part_dir, cfg, LogFaultInjection {})? } catch {
+            err => { std.test.fail_msg("partial open failed: ${err}"); return }
+        }
+        let _ = try { pw.append(std.bytes.of_str("SYNCED_BYTES").view_of())? } catch {
+            err => { pw.abort_unclean(); std.test.fail_msg("partial append 1 failed: ${err}"); return }
+        }
+        try { pw.flush_and_sync()? } catch {
+            err => { pw.abort_unclean(); std.test.fail_msg("flush_and_sync failed: ${err}"); return }
+        }
+        // Write 10 more bytes WITHOUT syncing log.meta, then crash uncleanly!
+        let _ = try { pw.append(std.bytes.of_str("UNSYNCED10").view_of())? } catch {
+            err => { pw.abort_unclean(); std.test.fail_msg("partial append 2 failed: ${err}"); return }
+        }
+        pw.abort_unclean()
+        let rec_part = try { recover_log_dir(part_dir, cfg)? } catch {
+            err => { std.test.fail_msg("recover partial active failed: ${err}"); return }
+        }
+        assert rec_part.next_cursor == 22u64
+        let rd_part = try { read_logs(part_dir, 0u64, 64u64, [])? } catch {
+            err => { std.test.fail_msg("read partial active failed: ${err}"); return }
+        }
+        assert rd_part.text == "SYNCED_BYTESUNSYNCED10"
+
+        // Delete log.meta completely to simulate crash before initial meta commit -> recovery adopts disk segment!
+        let _ = try { std.os.Libc.unlink(std.path.join(part_dir, LOG_META_FILE_NAME))? } catch {
+            std.os.Errno { .. } => 0i32,
+        }
+        let rec_nometa = try { recover_log_dir(part_dir, cfg)? } catch {
+            err => { std.test.fail_msg("recover missing meta failed: ${err}"); return }
+        }
+        assert rec_nometa.next_cursor == 22u64
+        assert rec_nometa.next_segment_id >= 2u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Storage write errors (ENOSPC), backpressure, and boundary-spanning nonce redaction
+// ---------------------------------------------------------------------------
+
+test "logs surface ENOSPC storage errors and slow-storage backpressure explicitly without silent drops" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bdev-logs-err-")? } catch {
+            err => { std.test.fail_msg("TempDir failed: ${err}"); return }
+        }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "disk-full")
+
+        let cfg = LogConfig {
+            max_segment_bytes: 128u64,
+            max_segments: 4u64,
+            max_total_bytes: 512u64,
+            read_chunk_bytes: 64u64,
+        }
+        let faults = LogFaultInjection {
+            fail_write_after_bytes: .Some(10u64),
+            fail_write_errno: std.os.ENOSPC,
+            max_bytes_per_write_call: .Some(4u64),
+            inject_write_delay_ms: 2u64,
+        }
+        let w = try { SegmentedLogWriter.open(dir, cfg, faults)? } catch {
+            err => { std.test.fail_msg("open failed: ${err}"); return }
+        }
+        let app_res: Result<u64, LogError> = try {
+            Result.Ok(w.append(std.bytes.of_str("0123456789SHOULD_FAIL_ENOSPC").view_of())?)
+        } catch {
+            err => Result.Err(err),
+        }
+        try { w.close_clean("storage_write_error")? } catch {
+            err => { w.abort_unclean(); std.test.fail_msg("close_clean failed: ${err}"); return }
+        }
+
+        // Exact error and dropped byte count surfaced!
+        match app_res {
+            Result.Err(LogError.StorageWriteError { errno, dropped_bytes, .. }) => {
+                assert errno == std.os.ENOSPC
+                assert dropped_bytes == 18u64
+            },
+            other => {
+                std.test.fail_msg("expected StorageWriteError(ENOSPC, dropped=18), got ${other}")
+                return
+            },
+        }
+
+        // Reader observes exact persisted dropped_bytes, write_error_count, and last_error!
+        let rd = try { read_logs(dir, 0u64, 128u64, [])? } catch {
+            err => { std.test.fail_msg("read_logs failed: ${err}"); return }
+        }
+        assert rd.text == "0123456789"
+        assert rd.dropped_bytes == 18u64
+        assert rd.write_error_count == 1u64
+        assert rd.last_error is .Some(_)
+    }
+}
+
+test "logs redact BDEV_LAUNCH_NONCE across BOTH segment boundaries and arbitrary read-buffer chunk boundaries" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bdev-logs-redact-")? } catch {
+            err => { std.test.fail_msg("TempDir failed: ${err}"); return }
+        }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "redact-seg")
+
+        let secret_nonce = "9f8e7d6c5b4a3210"
+        let cfg = LogConfig {
+            max_segment_bytes: 20u64,
+            max_segments: 6u64,
+            max_total_bytes: 120u64,
+            read_chunk_bytes: 16u64,
+        }
+        let w = try { SegmentedLogWriter.open(dir, cfg, LogFaultInjection {})? } catch {
+            err => { std.test.fail_msg("open failed: ${err}"); return }
+        }
+        // Payload length layout:
+        // "START-1234567" = 13 bytes -> first 7 bytes of `secret_nonce` land in seg-1 (bytes 13..20),
+        // remaining 9 bytes of `secret_nonce` land in seg-2 (bytes 20..29)!
+        // Plus a second occurrence spanning seg-2 -> seg-3!
+        let payload = "START-1234567${secret_nonce}-MID-${secret_nonce}-END\n"
+        let _ = try { w.append(std.bytes.of_str(payload).view_of())? } catch {
+            err => { w.abort_unclean(); std.test.fail_msg("append failed: ${err}"); return }
+        }
+        try { w.close_clean("eof")? } catch {
+            err => { std.test.fail_msg("close failed: ${err}"); return }
+        }
+
+        // Confirm the raw payload genuinely spanned >= 3 segments on disk!
+        assert count_segment_files(dir) >= 3u64
+
+        let expected = "START-1234567${REDACTED_NONCE_MASK_16}-MID-${REDACTED_NONCE_MASK_16}-END\n"
+
+        let secret_list: Vec<str> = [secret_nonce.clone()]
+        // 1. Single full read across all segments.
+        let full_rd = try { read_logs(dir, 0u64, 512u64, secret_list)? } catch {
+            err => { std.test.fail_msg("full read failed: ${err}"); return }
+        }
+        assert full_rd.text == expected
+        assert !full_rd.text.contains(secret_nonce)
+        assert !full_rd.text.contains("9f8e7d6c")
+        assert !full_rd.text.contains("5b4a3210")
+
+        // 2. Chunked reads with adversarial chunk sizes (1, 3, 7, 11 bytes) splitting right inside the nonce!
+        let chunk_sizes: Vec<u64> = [1u64, 3u64, 7u64, 11u64]
+        for c_idx in 0u64..chunk_sizes.len() {
+            let step = chunk_sizes[c_idx]
+            let cursor: u64 = 0u64
+            let assembled = std.bytes.Bytes.new()
+            while cursor < payload.len() {
+                let piece = try { read_logs(dir, cursor, step, secret_list)? } catch {
+                    err => { std.test.fail_msg("chunk read step=${step} failed: ${err}"); return }
+                }
+                assert !piece.text.contains(secret_nonce)
+                assert !piece.text.contains("9f8e7d")
+                assert !piece.text.contains("4a3210")
+                assembled.push_bytes(piece.bytes.view_of())
+                assert piece.next_cursor > cursor
+                cursor = piece.next_cursor
+            }
+            assert (assembled.to_str() ?? "") == expected
+        }
+
+        // 3. StreamingNonceRedactor across 1-byte and 5-byte chunks!
+        let stream_sizes: Vec<u64> = [1u64, 5u64]
+        let raw_bytes = std.bytes.of_str(payload)
+        for s_idx in 0u64..stream_sizes.len() {
+            let step = stream_sizes[s_idx]
+            let red = StreamingNonceRedactor.new(secret_list)
+            let out = std.bytes.Bytes.new()
+            let off: u64 = 0u64
+            while off < raw_bytes.len() {
+                let end = if off + step < raw_bytes.len() { off + step } else { raw_bytes.len() }
+                let emitted = red.push(raw_bytes.view_of()[off..end])
+                out.push_bytes(emitted.view_of())
+                off = end
+            }
+            let tail = red.finish()
+            out.push_bytes(tail.view_of())
+            assert (out.to_str() ?? "") == expected
+        }
+    }
+}
