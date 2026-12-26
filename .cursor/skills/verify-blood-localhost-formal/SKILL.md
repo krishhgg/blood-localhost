@@ -5,7 +5,7 @@ description: Formal verification skill for the Blood Localhost pure lifecycle ke
 
 # Verify Blood Localhost formal properties
 
-This skill runs exhaustive native Blood `pkg/verify` checks against the production lifecycle reducer in `src/kernel/`. Every reference `Model<S, A>` and signal-authorization check in `src/kernel/formal_tests.blood` is written without calling production helpers and checked against `bdev.kernel.step` using `try_explore`, `try_liveness`, `try_refine_out` (`max_stutter: 0`), `try_linearizable`, `ReachTracker`, and `verify.breaks`.
+This skill runs exhaustive native Blood `pkg/verify` checks against the production lifecycle reducer in `src/kernel/`. Every reference `Model<S, A>` and signal-authorization check in `src/kernel/formal_tests.blood` is written without calling production helpers and checked against `bdev.kernel.step` using `try_explore`, `try_liveness`, `try_refine_out` (`max_stutter: 0`, verifying full exact ordered `Vec<Effect>` outputs across all seven models with zero partial wildcards on semantic fields), `try_linearizable`, `ReachTracker`, and `verify.breaks`.
 
 ## Tool choice
 
@@ -63,7 +63,7 @@ Run the mandatory uncached formal and inventory gate from the repository root:
 BLOOD_NO_VERDICT_CACHE=1 ./scripts/ci/verify-formal-inventory.sh
 ```
 
-This script verifies `blood pkg info verify --json` (`test_only: true`, `caps: []`, `allow_ffi: false`) and parses `package.blood` with a balanced-bracket scan to keep `verify` out of runtime `deps`. It then runs `BLOOD_NO_VERDICT_CACHE=1 blood test --json --tag formal`, checks that all 35 required tests executed without verdict caching, and rejects any missing, skipped, refused, or failed test.
+This script verifies `blood pkg info verify --json` (`test_only: true`, `caps: []`, `allow_ffi: false`) and parses `package.blood` with a balanced-bracket scan to keep `verify` out of runtime `deps`. It then runs `BLOOD_NO_VERDICT_CACHE=1 blood test --json --tag formal`, checks that all 38 required tests executed without verdict caching, and rejects any missing, skipped, refused, or failed test.
 
 Run the tagged suite directly during local iteration:
 
@@ -116,11 +116,11 @@ Additional formal checks in the same `@tag("formal")` run:
 - `formal_linearizability`: Wing-Gong linearizability with Lowe memoization over five production-driven `bdev.kernel.step` histories (concurrent wake, leader cancel, indeterminate `:info`, cross-service budget LRU with indeterminate touches, and 2-key coupled per-client program order), plus two production-driven negative controls (`prod_mutant_non_linearizable_wrong_lru_victim`, `prod_mutant_non_linearizable_leader_cancel_drops_follower`) and a synthetic verifier self-test (`verifier_selftest_non_linearizable_stale_read`).
 - `formal_liveness_negative_control`: Temporal liveness negative control proving a deliberately stranded waiter fails liveness with a concrete `Witness.Lasso` counterexample.
 - `formal_reachability`: `verify.ReachTracker` asserting 43 predeclared positive, negative, `Always`, and production-output guard sites across all seven models plus an unreached-site vacuity negative control.
-- `formal_mutants_all_24`: `verify.assert_all_break` asserting `Result.Ok(24)` across all 24 pinned mutants.
+- `formal_mutants_all_27`: `verify.assert_all_break` asserting `Result.Ok(27)` across all 27 pinned mutants.
 
 ## Pinned fail-first mutant catalog
 
-Every mutant is pinned by exact `op` and typed `FailureKind` via `verify.breaks`. Unrelated errors, timeouts, or `Bounded`, `Sampled`, or `Unknown` verdicts count as `Survived` and fail CI.
+Every mutant is pinned by exact `op` and typed `FailureKind` via `verify.breaks`. Unrelated errors, timeouts, or `Bounded`, `Sampled`, or `Unknown` verdicts count as `Survived` and fail CI. Behavioral guard mutants (such as M1, M6, M19, and M21) exercise real reducer transitions via controlled input or pending-operation substitutions in the test SUT, whereas cold scratch-break validation tests literal source edits in `src/kernel/`.
 
 | # | Mutant | Model | Pinned `op` | Pinned `FailureKind` | Shortest reproducible witness |
 | ---: | --- | --- | --- | --- | --- |
@@ -148,6 +148,9 @@ Every mutant is pinned by exact `op` and typed `FailureKind` via `verify.breaks`
 | 22 | `mutant_reprobe_emits_stale_effect_token` | `formal_process_identity` | `readiness_not_listening` | `conform.output` | `port_reserved -> spawn_capable -> readiness_not_listening` |
 | 23 | `mutant_wrong_signal_expected_process` | `formal_composed_lifecycle` | `s0_remove_worktree` | `conform.output` | `c0_arrive_s0 -> s0_process_spawned -> s0_remove_worktree` |
 | 24 | `mutant_extra_intervening_effect_on_orphan` | `formal_process_identity` | `live_inspect_mismatch` | `conform.output` | `port_reserved -> spawn_capable -> readiness_verified_owned -> live_inspect_mismatch` |
+| 25 | `mutant_wrong_eviction_signal_target` | `formal_eviction` | `drain_expire_s0` | `conform.output` | `budget_tick -> drain_expire_s0` |
+| 26 | `mutant_extra_replacement_effect` | `formal_write_safety` | `replace_inc2` | `conform.output` | `crash_inc1 -> replace_inc2` |
+| 27 | `mutant_wrong_retry_port` | `formal_write_safety` | `upstream_fail_r0` | `conform.output` | `admit_r0 -> upstream_fail_r0` |
 
 ## Bounds, fairness assumptions, and what is not covered
 
@@ -175,7 +178,7 @@ When `BLOOD_NO_VERDICT_CACHE=1 ./scripts/ci/verify-formal-inventory.sh` fails, r
 - **`conform.drift` or `conform.output` on a production `refine_out` test:**
   1. Replay the shortest witness action sequence step by step against `src/kernel/reducer.blood` and `src/kernel/eviction.blood`.
   2. Check `docs/contract.md` and the seven properties above. If the production reducer broke a contract promise (for example publishing `Ready` without `VerifiedOwned`, retrying after `Committed`, miscounting `pending_reclaim_bytes`, accepting pre-spawn or stale worker metrics, leaving signal authorization active after `Unavailable` or `control_capable: false`, emitting stale effect tokens, or falling back on `Removed`), fix `src/kernel/`. Never weaken the model or `check_out` to make a real bug pass.
-  3. If an intentional contract or effect-ordering change was made (for example adding a new `Effect` variant or changing an intentional error code), update the reference model, `check_out`, and `docs/contract.md` together, confirm all 24 mutants still trip their pinned `(op, FailureKind)`, and only then advance `Sync commit`.
+  3. If an intentional contract or effect-ordering change was made (for example adding a new `Effect` variant or changing an intentional error code), update the reference model, `check_out`, and `docs/contract.md` together, confirm all 27 mutants still trip their pinned `(op, FailureKind)`, and only then advance `Sync commit`.
 - **`conform.accepted` or `conform.refused`:**
   - `conform.accepted` means the production reducer accepted an action the model marks illegal (`Model.step == .None`). Check missing `RevisionMismatch`, `ServiceRemoved`, `OperationKindMismatch`, or state-precondition guards in `src/kernel/reducer.blood`.
   - `conform.refused` means the production reducer rejected a legal transition. Check whether an over-strict precondition or test SUT mapping drifted.
