@@ -85,12 +85,25 @@ pub struct TrackedDescendant {
     pub nonce_verified: bool,
 }
 
+/// Optional caller-prepared per-launch overrides (allowing durable daemon intent records to
+/// pre-generate and persist both `app_nonce` and `writer_nonce` before spawning either process).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct LaunchOptions {
+    pub writer_nonce: Option<u64> = .None,
+}
+
 /// Typed errors for supervisor operations and single-incarnation authority enforcement.
 @derive(Eq, Show)
 pub enum SupervisorError {
     SpawnFailed { detail: str },
-    LogWriterSpawnFailed { detail: str },
-    IdentityCaptureFailed { detail: str },
+    LogWriterSpawnFailed {
+        detail: str,
+        unresolved_cleanup: Option<CleanupRecord>,
+    },
+    IdentityCaptureFailed {
+        detail: str,
+        unresolved_cleanup: Option<CleanupRecord>,
+    },
     StaleIncarnation {
         service_id: bdev.kernel.ServiceId,
         expected: bdev.kernel.Incarnation,
@@ -255,12 +268,25 @@ pub fn StartupFailure.to_contract_failure(failure: StartupFailure) -> bdev.contr
 /// Explicit cleanup ownership record retained whenever a launch is superseded while live or
 /// fails to reach confirmed exit (`Orphaned`), preserving its handle and quarantined port until
 /// verified full-tree exit.
-@derive(Eq)
+@derive(Eq, Show)
 pub struct CleanupRecord {
     pub handle: SupervisedLaunch,
     pub quarantined_port: Option<u16>,
     pub reason: str,
     pub last_outcome: ShutdownOutcome,
+}
+
+/// Applies port quarantine from an unresolved `CleanupRecord` onto `alloc`, moving the port
+/// reservation into `PortSlotState.Quarantined` so it cannot be reused until cleanup resolves.
+pub fn quarantine_cleanup_port(
+    mut alloc: PortAllocator,
+    record: CleanupRecord,
+) {
+    if record.quarantined_port is .Some(port) {
+        if port > 0u16 {
+            alloc.quarantine(record.handle.service_id, record.handle.incarnation, port)
+        }
+    }
 }
 
 /// Result of launching a service and waiting for verified process, Option A listener ownership,
@@ -281,7 +307,7 @@ pub enum LaunchReadyOutcome {
 }
 
 /// Active supervised launch handle for one `(service_id, incarnation)`.
-@derive(Eq)
+@derive(Eq, Show)
 pub struct SupervisedLaunch {
     pub service_id: bdev.kernel.ServiceId,
     pub incarnation: bdev.kernel.Incarnation,
@@ -400,6 +426,29 @@ pub fn spawn_prepared_launch(
     std.sys.ProcSys,
     OsProcSys,
 } fails { SupervisorError } {
+    spawn_prepared_launch_with_options(prepared, spec, log_dir, config, LaunchOptions {})?
+}
+
+/// Same as `spawn_prepared_launch`, allowing callers to supply an optional pre-generated
+/// CSPRNG `writer_nonce` via `LaunchOptions` (falling back to `generate_auxiliary_nonce` when
+/// `.None`) so durable launch intents can persist both nonces before spawning either process.
+pub fn spawn_prepared_launch_with_options(
+    prepared: PreparedLaunch,
+    spec: bdev.adapters.LaunchSpec,
+    log_dir: str,
+    config: SupervisorConfig,
+    options: LaunchOptions,
+) -> SupervisedLaunch needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.os.Libc,
+    std.sys.ProcSys,
+    OsProcSys,
+} fails { SupervisorError } {
     if prepared.launch_attempt == 0u32
         || prepared.launch_nonce == 0u64
         || prepared.port() == 0u16
@@ -416,6 +465,7 @@ pub fn spawn_prepared_launch(
         prepared.launch_attempt,
         .Some(prepared.effect_id),
         prepared.launch_nonce,
+        options.writer_nonce,
         spec,
         log_dir,
         config,
@@ -455,6 +505,7 @@ pub fn spawn_supervised_launch(
         1u32,
         .None,
         app_nonce,
+        .None,
         spec,
         log_dir,
         config,
@@ -467,6 +518,7 @@ priv fn spawn_supervised_launch_core(
     launch_attempt: u32,
     spawn_effect_id: Option<bdev.kernel.EffectId>,
     app_nonce: u64,
+    writer_nonce_override: Option<u64>,
     spec: bdev.adapters.LaunchSpec,
     log_dir: str,
     config: SupervisorConfig,
@@ -499,14 +551,27 @@ priv fn spawn_supervised_launch_core(
     try {
         ensure_private_log_dir(log_dir)?
     } catch {
-        err => fail SupervisorError.LogWriterSpawnFailed { detail: "failed creating private log dir: ${err}" },
+        err => fail SupervisorError.LogWriterSpawnFailed {
+            detail: "failed creating private log dir: ${err}",
+            unresolved_cleanup: .None,
+        },
     }
 
     // Keep the detached log-writer nonce strictly separate from the app's authoritative `launch_nonce`.
-    let writer_nonce = try {
-        generate_auxiliary_nonce(app_nonce)?
-    } catch {
-        err => fail SupervisorError.RuntimeFailed { error: err },
+    let writer_nonce = match writer_nonce_override {
+        .Some(wn) => {
+            if wn == 0u64 || wn == app_nonce {
+                fail SupervisorError.RuntimeFailed {
+                    error: Error.InvalidLaunchIdentity,
+                }
+            }
+            wn
+        },
+        .None => try {
+            generate_auxiliary_nonce(app_nonce)?
+        } catch {
+            err => fail SupervisorError.RuntimeFailed { error: err },
+        },
     }
 
     let inherited = collect_host_environ()
@@ -586,6 +651,7 @@ priv fn spawn_supervised_launch_core(
         }
         fail SupervisorError.LogWriterSpawnFailed {
             detail: "detached log writer failed readiness handshake before app launch: ${ready_err}",
+            unresolved_cleanup: .None,
         }
     }
 
@@ -615,78 +681,9 @@ priv fn spawn_supervised_launch_core(
         },
     }
 
-    // 3. Capture & verify 5-tuple ProcessEvidence for both app child and detached log writer.
-    let my_pid = std.sys.Process.pid()
-    let (app_cap, app_reaped, app_exit_code, app_signal) = capture_with_retry(
-        app_pid,
-        app_nonce,
-        config.max_capture_retries,
-        10u64,
-    )
-    let app_ev = match app_cap {
-        bdev.kernel.InspectionOutcome.Observed { process } => {
-            if process.pgid != process.pid || process.pgid == my_pid {
-                let _ = send_authorized_signal(process, bdev.kernel.SignalKind.Kill)
-                reap_pid_bounded(app_pid, 1_000u64)
-                reap_pid_bounded(writer_pid, 1_000u64)
-                fail SupervisorError.IdentityCaptureFailed {
-                    detail: "spawned child failed own-pgid invariant (pid=${process.pid}, pgid=${process.pgid}, supervisor_pid=${my_pid})",
-                }
-            }
-            process
-        },
-        bdev.kernel.InspectionOutcome.ConfirmedExited { .. } => {
-            // Child exited rapidly before capture completed; return handle marked exited so caller
-            // can still construct exact structured StartupFailure with exit_code/signal + log tail!
-            bdev.kernel.ProcessEvidence {
-                pid: app_pid,
-                pgid: app_pid,
-                start_unix: 0i64,
-                start_usec: 0u32,
-                launch_nonce: app_nonce,
-                control_capable: false,
-            }
-        },
-        other => {
-            let _ = std.sys.ProcSys.kill(app_pid.to_i32(), SIGKILL_NUM)
-            reap_pid_bounded(app_pid, 1_000u64)
-            reap_pid_bounded(writer_pid, 1_000u64)
-            fail SupervisorError.IdentityCaptureFailed {
-                detail: "unable to verify spawned child 5-tuple identity (${other})",
-            }
-        },
-    }
-
-    let (writer_cap, writer_reaped, writer_exit_code, writer_signal) = capture_with_retry(
-        writer_pid,
-        writer_nonce,
-        config.max_capture_retries,
-        10u64,
-    )
-    let writer_ev = match writer_cap {
-        bdev.kernel.InspectionOutcome.Observed { process } => process,
-        bdev.kernel.InspectionOutcome.ConfirmedExited { .. } => bdev.kernel.ProcessEvidence {
-            pid: writer_pid,
-            pgid: writer_pid,
-            start_unix: 0i64,
-            start_usec: 0u32,
-            launch_nonce: writer_nonce,
-            control_capable: false,
-        },
-        other => {
-            if !app_reaped && app_ev.control_capable {
-                let _ = send_authorized_signal(app_ev, bdev.kernel.SignalKind.Kill)
-                reap_pid_bounded(app_pid, 1_000u64)
-            }
-            let _ = std.sys.ProcSys.kill(writer_pid.to_i32(), SIGKILL_NUM)
-            reap_pid_bounded(writer_pid, 1_000u64)
-            fail SupervisorError.LogWriterSpawnFailed {
-                detail: "unable to verify detached log writer 5-tuple identity (${other})",
-            }
-        },
-    }
-
-    SupervisedLaunch {
+    // 2b. Immediately construct the provisional launch record after `app_pid` has been spawned so
+    //     subsequent identity-capture failures NEVER drop descendant cleanup responsibility or port quarantine!
+    let provisional = SupervisedLaunch {
         service_id,
         incarnation,
         launch_attempt,
@@ -697,22 +694,270 @@ priv fn spawn_supervised_launch_core(
         redacted_command: spec.redacted_command(),
         port: spec.port,
         published_endpoint: .None,
-        root_process: app_ev,
+        root_process: bdev.kernel.ProcessEvidence {
+            pid: app_pid,
+            pgid: app_pid,
+            start_unix: 0i64,
+            start_usec: 0u32,
+            launch_nonce: app_nonce,
+            control_capable: false,
+        },
         root_is_direct_child: true,
-        root_reaped: app_reaped,
-        root_exit_code: app_exit_code,
-        root_signal: app_signal,
+        root_reaped: false,
+        root_exit_code: .None,
+        root_signal: .None,
         known_descendants: [],
         log_dir: log_dir.clone(),
-        log_writer_process: writer_ev,
+        log_writer_process: bdev.kernel.ProcessEvidence {
+            pid: writer_pid,
+            pgid: writer_pid,
+            start_unix: 0i64,
+            start_usec: 0u32,
+            launch_nonce: writer_nonce,
+            control_capable: false,
+        },
         log_writer_is_direct_child: true,
-        log_writer_reaped: writer_reaped,
-        log_writer_exit_code: writer_exit_code,
-        log_writer_signal: writer_signal,
+        log_writer_reaped: false,
+        log_writer_exit_code: .None,
+        log_writer_signal: .None,
         confirmed_exited: false,
         ready_published: false,
         last_rss_bytes: .None,
         last_cpu_ns: .None,
+    }
+
+    // 3. Capture & verify 5-tuple ProcessEvidence for both app child and detached log writer.
+    let my_pid = std.sys.Process.pid()
+    let (app_cap, app_reaped, app_exit_code, app_signal) = capture_with_retry(
+        app_pid,
+        app_nonce,
+        config.max_capture_retries,
+        10u64,
+    )
+    let (writer_cap, writer_reaped, writer_exit_code, writer_signal) = capture_with_retry(
+        writer_pid,
+        writer_nonce,
+        config.max_capture_retries,
+        10u64,
+    )
+    finalize_post_spawn_capture(
+        provisional,
+        PostSpawnCapture {
+            app_cap,
+            app_reaped,
+            app_exit_code,
+            app_signal,
+            writer_cap,
+            writer_reaped,
+            writer_exit_code,
+            writer_signal,
+            supervisor_pid: my_pid,
+        },
+        config,
+    )?
+}
+
+priv struct PostSpawnCapture {
+    app_cap: bdev.kernel.InspectionOutcome,
+    app_reaped: bool,
+    app_exit_code: Option<i32>,
+    app_signal: Option<i32>,
+    writer_cap: bdev.kernel.InspectionOutcome,
+    writer_reaped: bool,
+    writer_exit_code: Option<i32>,
+    writer_signal: Option<i32>,
+    supervisor_pid: u32,
+}
+
+/// Discovers any live verified descendants sharing `provisional.root_process.pgid` and exact
+/// `BDEV_LAUNCH_NONCE` (plus their transitive live children) so post-spawn identity-capture
+/// failures preserve full descendant cleanup visibility.
+priv fn discover_provisional_nonce_descendants(
+    mut provisional: SupervisedLaunch,
+) needs { std.sys.Fs, std.sys.Process, OsProcSys } {
+    if provisional.root_process.pgid == 0u32 || provisional.root_process.launch_nonce == 0u64 {
+        return
+    }
+    let enum_snap = os_enumerate_basic_procs()
+    let owned: Vec<BasicProcInfo> = []
+    let nonce_pids: Vec<u32> = []
+    for i in 0u64..enum_snap.procs.len() {
+        let cand = enum_snap.procs[i]
+        if cand.is_zombie
+            || cand.pid == 0u32
+            || cand.pid == provisional.root_process.pid
+            || (provisional.log_writer_process.pid > 0u32 && cand.pid == provisional.log_writer_process.pid)
+        {
+            continue
+        }
+        if cand.pgid == provisional.root_process.pgid {
+            if os_read_candidate_launch_nonce(cand.pid)
+                == (NonceReadOutcome.Found { nonce: provisional.root_process.launch_nonce })
+            {
+                owned.push(cand)
+                nonce_pids.push(cand.pid)
+            }
+        }
+    }
+    if !owned.is_empty() {
+        let _ = expand_ancestor_chain_bounded(mut owned, provisional.root_process, enum_snap.procs, MAX_TREE_WALK_ITERS)
+        for i in 0u64..owned.len() {
+            let node = owned[i]
+            if node.pid == provisional.root_process.pid {
+                continue
+            }
+            let td = TrackedDescendant {
+                pid: node.pid,
+                ppid: node.ppid,
+                pgid: node.pgid,
+                start_unix: node.start_unix,
+                start_usec: node.start_usec,
+                nonce_verified: u32_list_contains(nonce_pids, node.pid),
+            }
+            remember_descendant(mut provisional.known_descendants, td, true)
+        }
+    }
+}
+
+/// Finalizes a provisional launch handle after `capture_with_retry`, ensuring post-spawn
+/// identity-capture or own-pgid failures NEVER silently drop surviving descendants: routes
+/// verified trees through `terminate_execution_tree`, and retains an explicit `CleanupRecord`
+/// with quarantined port whenever full-tree cleanup cannot confirm exit.
+priv fn finalize_post_spawn_capture(
+    provisional_in: SupervisedLaunch,
+    cap: PostSpawnCapture,
+    config: SupervisorConfig,
+) -> SupervisedLaunch needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.os.Libc,
+    std.sys.ProcSys,
+    OsProcSys,
+} fails { SupervisorError } {
+    let provisional = provisional_in.clone()
+    provisional.log_writer_reaped = cap.writer_reaped
+    provisional.log_writer_exit_code = cap.writer_exit_code
+    provisional.log_writer_signal = cap.writer_signal
+    if cap.writer_cap is bdev.kernel.InspectionOutcome.Observed { process: wproc } {
+        provisional.log_writer_process = wproc
+    }
+
+    provisional.root_reaped = cap.app_reaped
+    provisional.root_exit_code = cap.app_exit_code
+    provisional.root_signal = cap.app_signal
+
+    let writer_verified = cap.writer_cap is bdev.kernel.InspectionOutcome.Observed { .. }
+        || cap.writer_cap is bdev.kernel.InspectionOutcome.ConfirmedExited { .. }
+
+    match cap.app_cap {
+        bdev.kernel.InspectionOutcome.Observed { process } => {
+            provisional.root_process = process
+            if process.pgid != process.pid || process.pgid == cap.supervisor_pid {
+                let detail = "spawned child failed own-pgid invariant (pid=${process.pid}, pgid=${process.pgid}, supervisor_pid=${cap.supervisor_pid})"
+                let shut = terminate_execution_tree(
+                    mut provisional,
+                    config.graceful_shutdown_ms,
+                    config.kill_reap_timeout_ms,
+                    config.poll_interval_ms,
+                )
+                if shut is ShutdownOutcome.AlreadyExited { .. }
+                    || shut is ShutdownOutcome.GracefulExit { .. }
+                    || shut is ShutdownOutcome.KilledAfterGrace { .. }
+                {
+                    reap_pid_bounded(provisional.log_writer_process.pid, 500u64)
+                }
+                let unresolved = cleanup_record_if_unresolved(provisional, shut, detail)
+                fail SupervisorError.IdentityCaptureFailed {
+                    detail,
+                    unresolved_cleanup: unresolved,
+                }
+            }
+            if !writer_verified {
+                let detail = "unable to verify detached log writer 5-tuple identity (${cap.writer_cap})"
+                let shut = terminate_execution_tree(
+                    mut provisional,
+                    config.graceful_shutdown_ms,
+                    config.kill_reap_timeout_ms,
+                    config.poll_interval_ms,
+                )
+                reap_pid_bounded(provisional.log_writer_process.pid, 500u64)
+                let unresolved = cleanup_record_if_unresolved(provisional, shut, detail)
+                fail SupervisorError.LogWriterSpawnFailed {
+                    detail,
+                    unresolved_cleanup: unresolved,
+                }
+            }
+            move provisional
+        },
+        bdev.kernel.InspectionOutcome.ConfirmedExited { .. } => {
+            ensure_direct_root_reaped(mut provisional, 250u64)
+            if !writer_verified {
+                discover_provisional_nonce_descendants(mut provisional)
+                let detail = "unable to verify detached log writer 5-tuple identity (${cap.writer_cap})"
+                let shut = terminate_execution_tree(
+                    mut provisional,
+                    config.graceful_shutdown_ms,
+                    config.kill_reap_timeout_ms,
+                    config.poll_interval_ms,
+                )
+                reap_pid_bounded(provisional.log_writer_process.pid, 500u64)
+                let unresolved = cleanup_record_if_unresolved(provisional, shut, detail)
+                fail SupervisorError.LogWriterSpawnFailed {
+                    detail,
+                    unresolved_cleanup: unresolved,
+                }
+            }
+            move provisional
+        },
+        other => {
+            // Root identity capture failed (`IdentityMismatch` or `Unavailable`) AFTER app spawn!
+            // Discover any surviving nonce-carrying descendants the wrapper already started.
+            discover_provisional_nonce_descendants(mut provisional)
+            let detail = "unable to verify spawned child 5-tuple identity (${other})"
+            if !provisional.root_reaped {
+                if try_reap_direct_child(provisional.root_process.pid) is .Some((code, sig)) {
+                    provisional.root_reaped = true
+                    provisional.root_exit_code = code
+                    provisional.root_signal = sig
+                }
+            }
+            if provisional.root_reaped {
+                // Root already exited and was reaped; route surviving descendants through verified tree cleanup!
+                let shut = terminate_execution_tree(
+                    mut provisional,
+                    config.graceful_shutdown_ms,
+                    config.kill_reap_timeout_ms,
+                    config.poll_interval_ms,
+                )
+                if shut is ShutdownOutcome.AlreadyExited { .. }
+                    || shut is ShutdownOutcome.GracefulExit { .. }
+                    || shut is ShutdownOutcome.KilledAfterGrace { .. }
+                {
+                    reap_pid_bounded(provisional.log_writer_process.pid, 500u64)
+                }
+                let unresolved = cleanup_record_if_unresolved(provisional, shut, detail)
+                fail SupervisorError.IdentityCaptureFailed {
+                    detail,
+                    unresolved_cleanup: unresolved,
+                }
+            }
+            // Root itself remains live/unverifiable: NEVER issue unverified root-only SIGKILL and
+            // NEVER drop cleanup ownership! Retain explicit CleanupRecord with quarantined port.
+            let qport: Option<u16> = if provisional.port > 0u16 { .Some(provisional.port) } else { .None }
+            let rec = CleanupRecord {
+                handle: provisional,
+                quarantined_port: qport,
+                reason: detail.clone(),
+                last_outcome: ShutdownOutcome.Orphaned {
+                    reason: detail.clone(),
+                },
+            }
+            fail SupervisorError.IdentityCaptureFailed {
+                detail,
+                unresolved_cleanup: .Some(rec),
+            }
+        },
     }
 }
 
@@ -742,7 +987,10 @@ pub fn inspect_execution_tree(
     let root_alive = if handle.root_reaped {
         false
     } else if handle.root_process.start_unix == 0i64 && !handle.root_process.control_capable {
-        false
+        // Provisional/unverified root that has NOT been reaped via waitpid: fail closed to
+        // Unavailable so cleanup ownership and port quarantine remain held until verified exit!
+        handle.confirmed_exited = false
+        return TreeExitStatus.Unavailable
     } else {
         match inspect_process(handle.root_process) {
             bdev.kernel.InspectionOutcome.Observed { process } => {
@@ -779,6 +1027,19 @@ pub fn inspect_execution_tree(
         handle.known_descendants,
     ) {
         EnumReconcileOutcome.Complete { procs } => procs,
+        EnumReconcileOutcome.RootIdentityMismatch { observed } => {
+            handle.confirmed_exited = false
+            return TreeExitStatus.IdentityMismatch {
+                observed: bdev.kernel.ProcessEvidence {
+                    pid: observed.pid,
+                    pgid: observed.pgid,
+                    start_unix: observed.start_unix,
+                    start_usec: observed.start_usec,
+                    launch_nonce: 0u64,
+                    control_capable: false,
+                },
+            }
+        },
         EnumReconcileOutcome.Unavailable => return TreeExitStatus.Unavailable,
     }
 
@@ -786,17 +1047,35 @@ pub fn inspect_execution_tree(
     let nonce_verified_pids: Vec<u32> = []
 
     if root_alive {
-        match find_proc_in_list(all_procs, handle.root_process.pid) {
-            .Some(rinfo) => owned_nodes.push(rinfo),
-            .None => owned_nodes.push(BasicProcInfo {
-                pid: handle.root_process.pid,
-                ppid: 0u32,
-                pgid: handle.root_process.pgid,
-                start_unix: handle.root_process.start_unix,
-                start_usec: handle.root_process.start_usec,
-                is_zombie: false,
-            }),
+        let found_root: Option<BasicProcInfo> = .None
+        for i in 0u64..all_procs.len() {
+            let entry = all_procs[i]
+            if entry.pid == handle.root_process.pid {
+                if entry.is_zombie {
+                    handle.confirmed_exited = false
+                    return TreeExitStatus.Unavailable
+                }
+                if !basic_proc_matches_root(entry, handle.root_process) {
+                    handle.confirmed_exited = false
+                    return TreeExitStatus.IdentityMismatch {
+                        observed: bdev.kernel.ProcessEvidence {
+                            pid: entry.pid,
+                            pgid: entry.pgid,
+                            start_unix: entry.start_unix,
+                            start_usec: entry.start_usec,
+                            launch_nonce: 0u64,
+                            control_capable: false,
+                        },
+                    }
+                }
+                found_root = .Some(entry)
+            }
         }
+        let .Some(rinfo) = found_root else {
+            handle.confirmed_exited = false
+            return TreeExitStatus.Unavailable
+        }
+        owned_nodes.push(rinfo)
         nonce_verified_pids.push(handle.root_process.pid)
     }
 
@@ -850,6 +1129,25 @@ pub fn inspect_execution_tree(
     // fail closed as `Unavailable` if bounded closure exhausts `MAX_TREE_WALK_ITERS`!
     if !owned_nodes.is_empty() {
         if !expand_ancestor_chain_bounded(mut owned_nodes, handle.root_process, all_procs, MAX_TREE_WALK_ITERS) {
+            handle.confirmed_exited = false
+            return TreeExitStatus.Unavailable
+        }
+    }
+
+    // P1-B: If ANY previously tracked `known_descendants` member is still alive with the exact
+    // same `(pid, start_unix, start_usec)` whose changed `pgid` could NOT be reauthorized by
+    // nonce or live ancestry, NEVER return `ConfirmedExited` and NEVER authorize signaling it
+    // solely from `(pid, start)` — fail closed as `Unavailable` so cleanup ownership is retained!
+    for i in 0u64..all_procs.len() {
+        let cand = all_procs[i]
+        if cand.is_zombie || cand.pid == 0u32 || cand.pid == handle.root_process.pid {
+            continue
+        }
+        if tree_contains_pid(owned_nodes, cand.pid) {
+            continue
+        }
+        if matches_known_descendant_pid_start(handle.known_descendants, cand) {
+            handle.confirmed_exited = false
             return TreeExitStatus.Unavailable
         }
     }
@@ -1365,15 +1663,14 @@ pub fn adopt_persisted_launch(
                 control_capable: writer_nonce != 0u64 && record.log_writer_pid > 0u32,
             }
             let adapter = parse_adapter_kind_wire(record.adapter)
-            let restored_ep = decode_persisted_endpoint(
-                record.published_endpoint_family,
-                record.published_endpoint_port,
-            )
+            let restored_attempt = if record.launch_attempt == 0u32 { 1u32 } else { record.launch_attempt }
             let restored_eff: Option<bdev.kernel.EffectId> = match record.spawn_effect_id {
                 .Some(v) => .Some(bdev.kernel.EffectId { value: v }),
                 .None => .None,
             }
-            let restored_attempt = if record.launch_attempt == 0u32 { 1u32 } else { record.launch_attempt }
+            // P1-C: Always restore adopted launches unpublished (`ready_published: false`,
+            // `published_endpoint: .None`) until fresh listener ownership AND HTTP readiness
+            // checks succeed against the currently running process!
             let handle = SupervisedLaunch {
                 service_id: bdev.kernel.ServiceId { value: record.service_id },
                 incarnation: bdev.kernel.Incarnation { value: record.incarnation },
@@ -1384,7 +1681,7 @@ pub fn adopt_persisted_launch(
                 args: record.args.clone(),
                 redacted_command: record.redacted_command.clone(),
                 port: record.port,
-                published_endpoint: restored_ep,
+                published_endpoint: .None,
                 root_process: obs,
                 root_is_direct_child: false,
                 root_reaped: false,
@@ -1398,7 +1695,7 @@ pub fn adopt_persisted_launch(
                 log_writer_exit_code: .None,
                 log_writer_signal: .None,
                 confirmed_exited: false,
-                ready_published: restored_ep.is_some(),
+                ready_published: false,
                 last_rss_bytes: .None,
                 last_cpu_ns: .None,
             }
@@ -1423,10 +1720,7 @@ pub fn adopt_persisted_launch(
                 args: record.args.clone(),
                 redacted_command: record.redacted_command.clone(),
                 port: record.port,
-                published_endpoint: decode_persisted_endpoint(
-                    record.published_endpoint_family,
-                    record.published_endpoint_port,
-                ),
+                published_endpoint: .None,
                 root_process: expected_root,
                 root_is_direct_child: false,
                 root_reaped: true,
@@ -1473,6 +1767,94 @@ pub fn adopt_persisted_launch(
 // ---------------------------------------------------------------------------
 // Direct loopback HTTP readiness prober & full startup orchestration
 // ---------------------------------------------------------------------------
+
+/// Pure verification gate requiring exact `LoopbackEndpoint` equality (`family`, `address`,
+/// `port`) between the endpoint that passed HTTP readiness probing (`probed`) and the freshly
+/// rechecked `ListenerOwnership` (`rechecked`).
+///
+/// Prevents publishing an unprobed IPv6/IPv4 listener that replaced the probed endpoint on the
+/// same port mid-startup; callers MUST NOT publish and MUST reprobe on `.None`.
+pub fn readiness_publish_endpoint_matches(
+    probed: bdev.kernel.LoopbackEndpoint,
+    rechecked: bdev.kernel.ListenerOwnership,
+    expected_root: bdev.kernel.ProcessEvidence,
+    expected_incarnation: bdev.kernel.Incarnation,
+    expected_port: u16,
+) -> Option<bdev.kernel.LoopbackEndpoint> {
+    if !rechecked.authorizes_route_publish(expected_root, expected_incarnation, expected_port) {
+        return .None
+    }
+    let .Some(verified_ep) = rechecked.verified_endpoint() else { return .None }
+    if verified_ep != probed {
+        return .None
+    }
+    .Some(verified_ep)
+}
+
+/// Revalidates an adopted launch's live listener ownership and HTTP readiness from scratch,
+/// updating `handle.ready_published` and `handle.published_endpoint` ONLY when fresh ownership,
+/// fresh HTTP readiness probing, and post-probe exact endpoint equality all succeed.
+pub fn verify_adopted_launch_ready(
+    mut handle: SupervisedLaunch,
+    contract: bdev.adapters.HttpReadinessContract,
+) -> ReadinessProbeOutcome needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.os.Libc,
+    OsProcSys,
+} {
+    handle.ready_published = false
+    handle.published_endpoint = .None
+    let ownership = inspect_listener_ownership_with_known(
+        handle.root_process,
+        handle.incarnation,
+        handle.port,
+        known_descendant_pids(handle.known_descendants),
+    )
+    if !ownership.authorizes_route_publish(handle.root_process, handle.incarnation, handle.port) {
+        return ReadinessProbeOutcome.NotReady {
+            status: .None,
+            detail: "adopted process does not currently own a verified loopback listener on port ${handle.port}",
+        }
+    }
+    let .Some(probed_ep) = ownership.verified_endpoint() else {
+        return ReadinessProbeOutcome.NotReady {
+            status: .None,
+            detail: "adopted process has no verified loopback endpoint",
+        }
+    }
+    let probe_out = probe_http_readiness(probed_ep, contract)
+    match probe_out {
+        ReadinessProbeOutcome.Passed { status } => {
+            let recheck = inspect_listener_ownership_with_known(
+                handle.root_process,
+                handle.incarnation,
+                handle.port,
+                known_descendant_pids(handle.known_descendants),
+            )
+            if readiness_publish_endpoint_matches(
+                probed_ep,
+                recheck,
+                handle.root_process,
+                handle.incarnation,
+                handle.port,
+            ) is .Some(verified_ep) {
+                handle.ready_published = true
+                handle.published_endpoint = .Some(verified_ep)
+                ReadinessProbeOutcome.Passed { status }
+            } else {
+                ReadinessProbeOutcome.NotReady {
+                    status: .None,
+                    detail: "adopted listener endpoint changed or lost ownership after readiness probe",
+                }
+            }
+        },
+        other => other,
+    }
+}
 
 /// Performs one direct loopback HTTP/1.1 `GET` readiness probe against `endpoint` bounded by
 /// a single monotonic deadline covering connect, send, and receive.
@@ -1988,20 +2370,39 @@ priv fn launch_and_wait_ready_impl(
     let handle = match spawn_res {
         .Ok(h) => h,
         .Err(err) => {
+            let (code, stage, unresolved): (str, str, Option<CleanupRecord>) = match err {
+                SupervisorError.IdentityCaptureFailed { unresolved_cleanup, .. } => {
+                    ("IDENTITY_CAPTURE_FAILED", "verify_process", unresolved_cleanup.clone())
+                },
+                SupervisorError.LogWriterSpawnFailed { unresolved_cleanup, .. } => {
+                    ("LOG_WRITER_SPAWN_FAILED", "spawn", unresolved_cleanup.clone())
+                },
+                _ => ("SPAWN_FAILED", "spawn", .None),
+            }
+            let secrets: Vec<str> = match unresolved {
+                .Some(rec) => rec.handle.redaction_secrets(),
+                .None => [],
+            }
+            let (cursor, tail) = read_redacted_log_tail(
+                log_dir,
+                config.failure_tail_bytes,
+                config.failure_tail_lines,
+                secrets,
+            )
             return LaunchReadyOutcome.Failed {
                 failure: StartupFailure {
-                    code: "SPAWN_FAILED",
-                    stage: "spawn",
-                    message: "process launch failed: ${err}",
+                    code,
+                    stage,
+                    message: "process launch failed: ${supervisor_error_public_detail(err)}",
                     program: spec.program.clone(),
                     args: spec.args.clone(),
                     redacted_command: spec.redacted_command(),
                     exit_code: .None,
                     signal: .None,
-                    log_cursor: "0",
-                    log_tail: [],
+                    log_cursor: cursor,
+                    log_tail: tail,
                 },
-                unresolved_cleanup: .None,
+                unresolved_cleanup: unresolved,
             }
         },
     }
@@ -2140,25 +2541,31 @@ priv fn launch_and_wait_ready_impl(
                                     }
                                     match probe_http_readiness_impl(endpoint, spec.readiness, probe_deadline, cancel_flag) {
                                         ReadinessProbeOutcome.Passed { status } => {
-                                            // Revalidate ownership after probe passes and preserve exact verified LoopbackEndpoint!
+                                            // Revalidate ownership after probe passes and require exact LoopbackEndpoint
+                                            // equality (family, address, port) with the probed endpoint before publishing!
+                                            // If the endpoint changed (e.g. IPv4 -> IPv6), do NOT publish; loop to reprobe!
                                             let recheck = inspect_listener_ownership_with_known(
                                                 handle.root_process,
                                                 incarnation,
                                                 spec.port,
                                                 known_descendant_pids(handle.known_descendants),
                                             )
-                                            if recheck.authorizes_route_publish(handle.root_process, incarnation, spec.port) {
-                                                if recheck.verified_endpoint() is .Some(verified_ep) {
-                                                    handle.ready_published = true
-                                                    handle.published_endpoint = .Some(verified_ep)
-                                                    let att = handle.launch_attempt
-                                                    return LaunchReadyOutcome.Ready {
-                                                        handle,
-                                                        listener: recheck,
-                                                        endpoint: verified_ep,
-                                                        http_status: status,
-                                                        attempts: att,
-                                                    }
+                                            if readiness_publish_endpoint_matches(
+                                                endpoint,
+                                                recheck,
+                                                handle.root_process,
+                                                incarnation,
+                                                spec.port,
+                                            ) is .Some(verified_ep) {
+                                                handle.ready_published = true
+                                                handle.published_endpoint = .Some(verified_ep)
+                                                let att = handle.launch_attempt
+                                                return LaunchReadyOutcome.Ready {
+                                                    handle,
+                                                    listener: recheck,
+                                                    endpoint: verified_ep,
+                                                    http_status: status,
+                                                    attempts: att,
                                                 }
                                             }
                                         },
@@ -2789,7 +3196,10 @@ priv fn spawn_posix_log_writer(
     let actions = std.sys.SpawnActions { words: [0u64; 12] }
     let init_a = std.sys.ProcSys.actions_init(mut actions)
     if init_a != 0i32 {
-        fail SupervisorError.LogWriterSpawnFailed { detail: "posix_spawn_file_actions_init failed (${init_a})" }
+        fail SupervisorError.LogWriterSpawnFailed {
+            detail: "posix_spawn_file_actions_init failed (${init_a})",
+            unresolved_cleanup: .None,
+        }
     }
     defer {
         let _ = std.sys.ProcSys.actions_destroy(mut actions)
@@ -2798,7 +3208,10 @@ priv fn spawn_posix_log_writer(
     let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
     let init_at = std.sys.ProcSys.attrs_init(mut attrs)
     if init_at != 0i32 {
-        fail SupervisorError.LogWriterSpawnFailed { detail: "posix_spawnattr_init failed (${init_at})" }
+        fail SupervisorError.LogWriterSpawnFailed {
+            detail: "posix_spawnattr_init failed (${init_at})",
+            unresolved_cleanup: .None,
+        }
     }
     defer {
         let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
@@ -2811,12 +3224,14 @@ priv fn spawn_posix_log_writer(
     {
         fail SupervisorError.LogWriterSpawnFailed {
             detail: "failed setting file actions for detached log writer",
+            unresolved_cleanup: .None,
         }
     }
     let flags_rc = std.sys.ProcSys.attrs_flags(mut attrs, SPAWN_FLAG_SETSID)
     if flags_rc != 0i32 {
         fail SupervisorError.LogWriterSpawnFailed {
             detail: "posix_spawnattr_setflags(POSIX_SPAWN_SETSID) failed (${flags_rc})",
+            unresolved_cleanup: .None,
         }
     }
 
@@ -2837,11 +3252,13 @@ priv fn spawn_posix_log_writer(
     } catch {
         std.os.Errno { code } => fail SupervisorError.LogWriterSpawnFailed {
             detail: "posix_spawnp('${program}') failed (errno ${code})",
+            unresolved_cleanup: .None,
         },
     }
     if spawn_rc != 0i32 || out_pid.value <= 0i32 {
         fail SupervisorError.LogWriterSpawnFailed {
             detail: "posix_spawnp('${program}') returned rc=${spawn_rc} pid=${out_pid.value}",
+            unresolved_cleanup: .None,
         }
     }
     out_pid.value.to_u32()
@@ -3097,6 +3514,9 @@ priv fn wait_for_log_writer_eof(
 }
 
 /// Signals root (if alive) and every verified owned descendant using immediate identity revalidation.
+///
+/// P1-D: If root signal authorization fails (`IdentityMismatchRefused` or `UnverifiableOrphaned`),
+/// aborts IMMEDIATELY (`return false`) and does NOT continue signaling descendants!
 priv fn signal_tree_members(
     handle: SupervisedLaunch,
     root_alive: bool,
@@ -3116,7 +3536,7 @@ priv fn signal_tree_members(
             bdev.kernel.SignalOutcome.AlreadyExited => (),
             bdev.kernel.SignalOutcome.IdentityMismatchRefused
             | bdev.kernel.SignalOutcome.UnverifiableOrphaned => {
-                all_ok = false
+                return false
             },
         }
     }
@@ -3293,21 +3713,18 @@ priv fn linux_signal_revalidated_4tuple(
     }
 }
 
-priv fn decode_persisted_endpoint(
-    family: Option<str>,
-    port: Option<u16>,
-) -> Option<bdev.kernel.LoopbackEndpoint> {
-    let .Some(fam) = family else { return .None }
-    let .Some(p) = port else { return .None }
-    if p == 0u16 {
-        return .None
-    }
-    if fam == "ipv4" {
-        .Some(bdev.kernel.LoopbackEndpoint.ipv4_loopback(p))
-    } else if fam == "ipv6" {
-        .Some(bdev.kernel.LoopbackEndpoint.ipv6_loopback(p))
-    } else {
-        .None
+priv fn supervisor_error_public_detail(err: SupervisorError) -> str {
+    match err {
+        SupervisorError.SpawnFailed { detail } => detail.clone(),
+        SupervisorError.LogWriterSpawnFailed { detail, .. } => detail.clone(),
+        SupervisorError.IdentityCaptureFailed { detail, .. } => detail.clone(),
+        SupervisorError.StaleIncarnation { service_id, expected, actual } => {
+            "stale incarnation for service ${service_id.value}: expected ${expected.value}, got ${actual.value}"
+        },
+        SupervisorError.UnknownService { service_id } => "unknown service ${service_id.value}",
+        SupervisorError.PersistenceFailed { path, detail } => "persistence failed (${path}): ${detail}",
+        SupervisorError.AdapterInvalid { detail } => detail.clone(),
+        SupervisorError.RuntimeFailed { error } => "${error}",
     }
 }
 
@@ -3328,6 +3745,9 @@ priv fn known_descendant_pids(known: Vec<TrackedDescendant>) -> Vec<u32> {
 /// Guarantees:
 /// - `snapshot.scan_incomplete == true` ALWAYS fails closed (`EnumReconcileOutcome.Unavailable`),
 ///   ensuring `inspect_execution_tree` NEVER returns `ConfirmedExited` on an incomplete scan!
+/// - When `root_alive == true`, validates the bulk root's COMPLETE basic identity
+///   (`pid`, `pgid`, `start_unix`, `start_usec`, `!is_zombie`) before accepting it or seeding
+///   ancestry expansion (rejecting same-PID different-start or different-PGID recycled entries!).
 /// - Every previously tracked descendant in `known_descendants` missing from `snapshot.procs`
 ///   (or listed in `snapshot.unreadable_pids`) MUST be independently revalidated:
 ///   - `BasicProcRead.Exited` (`ESRCH`/`ENOENT`) or zombie: confirmed exited, safely absent.
@@ -3345,25 +3765,30 @@ priv fn reconcile_supervisor_enum_snapshot(
         return EnumReconcileOutcome.Unavailable
     }
     let procs: Vec<BasicProcInfo> = []
+    let root_matched = false
     for i in 0u64..snapshot.procs.len() {
-        procs.push(snapshot.procs[i])
+        let entry = snapshot.procs[i]
+        if root_alive && entry.pid == root_process.pid {
+            if entry.is_zombie {
+                return EnumReconcileOutcome.Unavailable
+            }
+            if !basic_proc_matches_root(entry, root_process) {
+                return EnumReconcileOutcome.RootIdentityMismatch { observed: entry }
+            }
+            root_matched = true
+        }
+        procs.push(entry)
     }
 
     if root_alive {
-        let root_present = match find_proc_in_list(procs, root_process.pid) {
-            .Some(info) => !info.is_zombie,
-            .None => false,
-        }
-        if !root_present || u32_list_contains(snapshot.unreadable_pids, root_process.pid) {
+        if !root_matched || u32_list_contains(snapshot.unreadable_pids, root_process.pid) {
             match find_direct_revalidation(direct_rechecks, root_process.pid) {
                 .Some(BasicProcRead.Live { info }) => {
-                    if info.is_zombie
-                        || info.pid != root_process.pid
-                        || info.pgid != root_process.pgid
-                        || info.start_unix != root_process.start_unix
-                        || info.start_usec != root_process.start_usec
-                    {
+                    if info.is_zombie {
                         return EnumReconcileOutcome.Unavailable
+                    }
+                    if !basic_proc_matches_root(info, root_process) {
+                        return EnumReconcileOutcome.RootIdentityMismatch { observed: info }
                     }
                     if find_proc_in_list(procs, info.pid) is .None {
                         procs.push(info)
@@ -3412,11 +3837,20 @@ priv fn reconcile_supervisor_live_enum(
     let direct_rechecks: Vec<DirectRevalidation> = []
 
     if root_alive {
-        let root_present = match find_proc_in_list(snapshot.procs, root_process.pid) {
-            .Some(info) => !info.is_zombie,
-            .None => false,
+        let root_matched = false
+        for i in 0u64..snapshot.procs.len() {
+            let entry = snapshot.procs[i]
+            if entry.pid == root_process.pid {
+                if entry.is_zombie {
+                    return EnumReconcileOutcome.Unavailable
+                }
+                if !basic_proc_matches_root(entry, root_process) {
+                    return EnumReconcileOutcome.RootIdentityMismatch { observed: entry }
+                }
+                root_matched = true
+            }
         }
-        if !root_present || u32_list_contains(snapshot.unreadable_pids, root_process.pid) {
+        if !root_matched || u32_list_contains(snapshot.unreadable_pids, root_process.pid) {
             direct_rechecks.push(DirectRevalidation {
                 pid: root_process.pid,
                 result: os_read_basic_proc(root_process.pid),
