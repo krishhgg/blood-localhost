@@ -205,7 +205,9 @@ required_tests = [
     "bdev.kernel.formal_mutant_33: mutant_collision_retry_drops_waiters",
     "bdev.kernel.formal_mutant_34: mutant_collision_retry_ignores_retry_bound",
     "bdev.kernel.formal_mutant_35: mutant_stale_collided_exit_finalizes_retry",
-    "bdev.kernel.formal_mutants_all_35: verify.assert_all_break catches all 35 pinned mutants",
+    "bdev.kernel.formal_mutant_36: mutant_stale_collided_metrics_accepted",
+    "bdev.kernel.formal_mutant_37: mutant_stale_collided_listener_kills_retry",
+    "bdev.kernel.formal_mutants_all_37: verify.assert_all_break catches all 37 pinned mutants",
 ]
 
 for key in ("executed", "passed", "cached", "failed", "skipped", "refused", "omitted"):
