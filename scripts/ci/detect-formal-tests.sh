@@ -4,7 +4,12 @@ set -euo pipefail
 output_file=""
 stderr_file=""
 cleanup() {
-  rm -f -- "${output_file}" "${stderr_file}"
+  if [[ -n "$output_file" && -f "$output_file" ]]; then
+    rm -f -- "$output_file"
+  fi
+  if [[ -n "$stderr_file" && -f "$stderr_file" ]]; then
+    rm -f -- "$stderr_file"
+  fi
 }
 trap cleanup EXIT
 
@@ -41,6 +46,9 @@ def fail(msg: str) -> None:
 def is_non_bool_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
+def is_exact_int(value: object, target: int) -> bool:
+    return is_non_bool_int(value) and value == target
+
 try:
     data = json.loads(raw_out)
 except Exception as exc:
@@ -61,9 +69,9 @@ if rc == 0:
     skipped = data.get("skipped")
     if (
         data.get("ok") is not True
-        or data.get("exit_code") != 0
-        or data.get("failed") != 0
-        or data.get("refused") != 0
+        or not is_exact_int(data.get("exit_code"), 0)
+        or not is_exact_int(data.get("failed"), 0)
+        or not is_exact_int(data.get("refused"), 0)
         or not is_non_bool_int(listed)
         or not is_non_bool_int(skipped)
         or not isinstance(choices, list)
@@ -78,13 +86,13 @@ if rc == 0:
 is_empty_formal_tag = (
     rc == 2
     and data.get("ok") is False
-    and data.get("exit_code") == 2
-    and data.get("listed") == 0
-    and data.get("picked") == 0
-    and data.get("executed") == 0
-    and data.get("failed") == 0
-    and data.get("skipped") == 0
-    and data.get("refused") == 1
+    and is_exact_int(data.get("exit_code"), 2)
+    and is_exact_int(data.get("listed"), 0)
+    and is_exact_int(data.get("picked"), 0)
+    and is_exact_int(data.get("executed"), 0)
+    and is_exact_int(data.get("failed"), 0)
+    and is_exact_int(data.get("skipped"), 0)
+    and is_exact_int(data.get("refused"), 1)
     and choices == []
     and exclusions == []
     and refusals == [{"name": "--tag formal", "why": "no matching tests"}]

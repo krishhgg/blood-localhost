@@ -23,8 +23,10 @@ check_path() {
   local path="$1"
   local reason=""
 
-  if [[ "$path" =~ (^|/)\.env($|\.|/) && ! "$path" =~ (^|/)\.env\.(example|sample|template)$ ]]; then
-    reason="environment file or directory (.env)"
+  if [[ "$path" =~ (^|/)\.env(\.[^/]+)?/ ]]; then
+    reason="environment directory (.env/)"
+  elif [[ "$path" =~ (^|/)\.env($|\.) && ! "$path" =~ (^|/)\.env\.(example|sample|template)$ ]]; then
+    reason="environment file (.env)"
   elif [[ "$path" =~ (^|/)\.envrc$ ]]; then
     reason="direnv file (.envrc)"
   elif [[ "$path" =~ \.secret$ ]]; then

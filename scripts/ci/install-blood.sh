@@ -15,7 +15,8 @@ if [[ ! "$BLOOD_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   die "invalid BLOOD_VERSION '${BLOOD_VERSION}': expected X.Y.Z"
 fi
 
-if [[ ! "$BLOOD_RELEASE_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+if [[ ! "$BLOOD_RELEASE_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
+  || [[ "$BLOOD_RELEASE_REPO" == "."/* || "$BLOOD_RELEASE_REPO" == ".."/* || "$BLOOD_RELEASE_REPO" == */"." || "$BLOOD_RELEASE_REPO" == */".." ]]; then
   die "invalid BLOOD_RELEASE_REPO '${BLOOD_RELEASE_REPO}': expected owner/repo"
 fi
 
@@ -23,22 +24,25 @@ if [[ -n "$BLOOD_EXPECTED_SHA256" && ! "$BLOOD_EXPECTED_SHA256" =~ ^[0-9a-f]{64}
   die "invalid BLOOD_EXPECTED_SHA256 '${BLOOD_EXPECTED_SHA256}': expected 64 lowercase hex characters"
 fi
 
-manifest_file=""
-if [[ -f workspace.blood ]]; then
-  manifest_file="workspace.blood"
-elif [[ -f package.blood ]]; then
-  manifest_file="package.blood"
-fi
+while [[ "$BLOOD_HOME" == */ && "$BLOOD_HOME" != "/" ]]; do
+  BLOOD_HOME="${BLOOD_HOME%/}"
+done
+[[ -n "$BLOOD_HOME" && "$BLOOD_HOME" != "/" ]] || die "invalid BLOOD_HOME '${BLOOD_HOME}'"
 
-if [[ -n "$manifest_file" ]]; then
-  pkg_toolchain="$(
-    { grep -Eo '^[[:space:]]*toolchain[[:space:]]*:[[:space:]]*"[^"]+"' "$manifest_file" || true; } \
-      | sed -En '1s/.*"([^"]+)"$/\1/p'
-  )"
-  if [[ -n "$pkg_toolchain" && "$pkg_toolchain" != "$BLOOD_VERSION" ]]; then
-    die "${manifest_file} toolchain '${pkg_toolchain}' does not match BLOOD_VERSION '${BLOOD_VERSION}'"
+for manifest_file in workspace.blood package.blood; do
+  if [[ -f "$manifest_file" ]]; then
+    pkg_toolchain="$(
+      { grep -Eo '^[[:space:]]*toolchain[[:space:]]*:[[:space:]]*"[^"]+"' "$manifest_file" || true; } \
+        | sed -En '1s/.*"([^"]+)"$/\1/p'
+    )"
+    if [[ -n "$pkg_toolchain" ]]; then
+      if [[ "$pkg_toolchain" != "$BLOOD_VERSION" ]]; then
+        die "${manifest_file} toolchain '${pkg_toolchain}' does not match BLOOD_VERSION '${BLOOD_VERSION}'"
+      fi
+      break
+    fi
   fi
-fi
+done
 
 detect_host_target() {
   local os arch
@@ -263,7 +267,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if verify_installed_toolchain "$target_dir"; then
+if [[ -d "${BLOOD_HOME}" && ! -L "${BLOOD_HOME}" && -d "${BLOOD_HOME}/toolchains" && ! -L "${BLOOD_HOME}/toolchains" ]] \
+  && verify_installed_toolchain "$target_dir"; then
   ensure_symlinks "$target_dir"
   echo "ok: using cached Blood ${BLOOD_VERSION} toolchain at ${target_dir}"
 else
@@ -299,7 +304,7 @@ else
           print "BAD_COUNT:" count > "/dev/stderr"
           exit 1
         }
-        if (sum !~ /^[0-9a-f]{64}$/) {
+        if (length(sum) != 64 || sum !~ /^[0-9a-f]+$/) {
           print "BAD_SUM:" sum > "/dev/stderr"
           exit 1
         }
