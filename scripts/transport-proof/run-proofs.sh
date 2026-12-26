@@ -125,7 +125,7 @@ if grep -qi "parent_leak" "$HDR_V4"; then
 fi
 grep -qi "^x-bdev-contract: blood-localhost/v1" "$BODY_V4"
 grep -qi "^x-bdev-preview-id: web-4c91e0b2" "$BODY_V4"
-grep -qiE "^x-bdev-request-id: req_[0-9a-f]{12}_[1-9][0-9]*" "$BODY_V4"
+grep -qiE "^x-bdev-request-id: req_[0-9a-f]{24}_[1-9][0-9]*" "$BODY_V4"
 grep -qi "^traceparent: 00-" "$BODY_V4"
 grep -qi "^tracestate: bdev=" "$BODY_V4"
 grep -qi "^x-forwarded-proto: https" "$BODY_V4"
@@ -144,10 +144,10 @@ HTTP_REQ_ID="$(grep -i "^x-bdev-request-id:" "$HTTP_ECHO_BODY" | head -n 1 | tr 
 node -e '
   const assert = require("node:assert/strict");
   const [httpsId, httpId] = process.argv.slice(1);
-  const re = /^req_[0-9a-f]{12}_[1-9][0-9]*$/;
+  const re = /^req_[0-9a-f]{24}_[1-9][0-9]*$/;
   assert(re.test(httpsId), "invalid HTTPS request_id: " + httpsId);
   assert(re.test(httpId), "invalid HTTP request_id: " + httpId);
-  assert.notEqual(httpsId.slice(0, 16), httpId.slice(0, 16), "HTTP and HTTPS engines collided on request_id nonce");
+  assert.notEqual(httpsId.slice(0, 28), httpId.slice(0, 28), "HTTP and HTTPS engines collided on request_id nonce");
 ' "$HTTPS_REQ_ID" "$HTTP_REQ_ID"
 echo "[curl] PASS: TLS 1.3 wildcard HTTPS over 127.0.0.1 + x-bdev-* headers + disjoint request_ids ($HTTPS_REQ_ID vs $HTTP_REQ_ID) + Set-Cookie policy"
 
@@ -241,7 +241,7 @@ node -e '
   assert.equal(body.retry_blocked, true);
   assert.equal(body.preview_id, "web-4c91e0b2");
   assert.equal(body.generation, 1);
-  assert(typeof body.request_id === "string" && /^req_[0-9a-f]{12}_[1-9][0-9]*$/.test(body.request_id));
+  assert(typeof body.request_id === "string" && /^req_[0-9a-f]{24}_[1-9][0-9]*$/.test(body.request_id));
 ' "$AMB_BODY"
 
 AMB_COUNT="$(curl -sS --fail --http1.1 \
