@@ -71,7 +71,6 @@ pub fn RuntimeState.live_service_list(
             err => fail map_identity_error(err),
         }
     }
-    rt.store.reload_from_disk()?
     let persisted = rt.store.snapshot()
     let live_launches = rt.supervisor.launches_snapshot()
     let services: Vec<bdev.contract.ServiceSnapshot> = []
@@ -776,6 +775,48 @@ pub fn ServerControl.release(move ctrl: ServerControl) {
     std.sync.Shared.release_atomic<bool>(move stop_flag)
 }
 
+priv const ADOPTED_REVAL_POLL_TICK_NS: u64 = 25_000_000u64
+priv const ADOPTED_REVAL_RETRY_NS: u64 = 75_000_000u64
+priv const ADOPTED_REVAL_ATTEMPT_TIMEOUT_NS: u64 = 1_000_000_000u64
+priv const ADOPTED_REVAL_DEFAULT_TIMEOUT_MS: u64 = 5_000u64
+priv const ADOPTED_REVAL_MAX_TIMEOUT_MS: u64 = 30_000u64
+
+priv enum AdoptedProbePhase {
+    WaitingRetry,
+    Connecting {
+        token: u64,
+        raw_fd: i32,
+        endpoint: bdev.kernel.LoopbackEndpoint,
+    },
+    Sending {
+        token: u64,
+        raw_fd: i32,
+        endpoint: bdev.kernel.LoopbackEndpoint,
+        tx: std.bytes.Bytes,
+        tx_off: u64,
+    },
+    Reading {
+        token: u64,
+        raw_fd: i32,
+        endpoint: bdev.kernel.LoopbackEndpoint,
+        rx: std.bytes.Bytes,
+    },
+}
+
+priv struct AdoptedRevalidation {
+    service_id: str,
+    numeric_service_id: u64,
+    incarnation: u64,
+    generation: u64,
+    port: u16,
+    readiness_path: str,
+    deadline_ns: u64,
+    next_attempt_ns: u64,
+    attempt_deadline_ns: u64,
+    ever_verified_owner: bool,
+    phase: AdoptedProbePhase,
+}
+
 @derive(Copy, std.Eq)
 priv enum ClientConnMode {
     ReadingRequest,
@@ -1086,6 +1127,7 @@ pub fn Server.run(
     std.sys.Random,
     std.sys.Process,
     std.sys.ProcSys,
+    std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
     bdev.runtime.OsProcSys,
@@ -1107,6 +1149,11 @@ pub fn Server.run(
 
     let my_euid = lock.euid()
     let conns: Vec<ClientConn> = []
+    let adopted_tasks = build_initial_adopted_revalidations(
+        runtime.store,
+        runtime.recovery_report,
+        std.sys.Clock.now(),
+    )
     let next_token: u64 = TOKEN_CONN_BASE
     let ready_events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64u64)
     let shutdown_draining = false
@@ -1120,8 +1167,26 @@ pub fn Server.run(
             break
         }
 
+        // Drive non-blocking adopted-launch revalidation before polling so newly adopted
+        // launches begin bounded ownership + HTTP readiness checks promptly without stalling IPC.
+        if !shutdown_draining && !adopted_tasks.is_empty() {
+            advance_adopted_revalidations(
+                mut runtime,
+                mut poller,
+                mut conns,
+                mut adopted_tasks,
+                mut next_token,
+            )
+        }
+
         ready_events.clear()
-        let wait_ns: u64 = if shutdown_draining { 10_000_000u64 } else { POLL_TICK_NS }
+        let wait_ns: u64 = if shutdown_draining {
+            10_000_000u64
+        } else if !adopted_tasks.is_empty() {
+            ADOPTED_REVAL_POLL_TICK_NS
+        } else {
+            POLL_TICK_NS
+        }
         let _ = try {
             std.sys.Poll.wait(mut poller, mut ready_events, .Some(wait_ns))?
         } catch {
@@ -1160,6 +1225,22 @@ pub fn Server.run(
                 continue
             }
 
+            // Drive non-blocking adopted-launch HTTP readiness probe sockets if matched.
+            if !shutdown_draining {
+                let a_idx_opt = find_adopted_index_by_token(adopted_tasks, tok)
+                if a_idx_opt is .Some(a_idx) {
+                    drive_adopted_probe_event(
+                        mut runtime,
+                        mut poller,
+                        mut conns,
+                        mut adopted_tasks,
+                        a_idx,
+                        ready_events[ev_i],
+                    )
+                    continue
+                }
+            }
+
             // Drive client connection readable/writable events.
             let c_idx_opt = find_conn_index(conns, tok)
             if c_idx_opt is .Some(c_idx) {
@@ -1180,8 +1261,18 @@ pub fn Server.run(
             }
         }
 
-        // Periodic maintenance tick when active: reconcile pending cleanups & ensure fallback socket exists.
+        // Periodic maintenance tick when active: reconcile pending cleanups, advance adopted
+        // revalidations, and ensure fallback socket exists.
         if !shutdown_draining {
+            if !adopted_tasks.is_empty() {
+                advance_adopted_revalidations(
+                    mut runtime,
+                    mut poller,
+                    mut conns,
+                    mut adopted_tasks,
+                    mut next_token,
+                )
+            }
             if runtime.supervisor.pending_cleanup_count() > 0u64 {
                 let _ = runtime.supervisor.reconcile_pending_cleanups()
             }
@@ -1237,7 +1328,11 @@ pub fn Server.run(
     }
 
     // Graceful shutdown cleanup sequence (ordered!):
-    // 1. Close all client/SSE descriptors.
+    // 1. Close all client/SSE and active adopted-revalidation probe descriptors.
+    while !adopted_tasks.is_empty() {
+        let last_i = adopted_tasks.len() - 1u64
+        remove_adopted_task(mut poller, mut adopted_tasks, last_i)
+    }
     while !conns.is_empty() {
         close_and_remove_conn(mut poller, mut conns, conns.len() - 1u64)
     }
@@ -1279,6 +1374,870 @@ pub fn Server.run(
     // 6. Release exclusive daemon.lock and stop flag last!
     lock.release()
     std.sync.Shared.release_atomic<bool>(move stop_flag)
+}
+
+priv fn build_initial_adopted_revalidations(
+    store: StateStore,
+    report: RecoveryReport,
+    now_ns: u64,
+) -> Vec<AdoptedRevalidation> {
+    let out: Vec<AdoptedRevalidation> = []
+    for i in 0u64..report.actions.len() {
+        let pair_opt: Option<(str, u64)> = match report.actions[i] {
+            RecoveryAction.RecordAdoptedUnpublished { service_id, incarnation, .. } => {
+                .Some((service_id.clone(), incarnation))
+            },
+            RecoveryAction.IntentRecoveredUnpublished { service_id, incarnation, .. } => {
+                .Some((service_id.clone(), incarnation))
+            },
+            _ => .None,
+        }
+        let .Some((svc_id, inc)) = pair_opt else { continue }
+        let already_queued = for q in 0u64..out.len() {
+            if out[q].service_id == svc_id && out[q].incarnation == inc {
+                break true
+            }
+        } else {
+            false
+        }
+        if already_queued {
+            continue
+        }
+        let .Some(rec) = store.find_launch_record(svc_id) else { continue }
+        if rec.incarnation != inc {
+            continue
+        }
+        if rec.phase is bdev.identity.PersistedLaunchPhase.Draining
+            | bdev.identity.PersistedLaunchPhase.Stopping
+            | bdev.identity.PersistedLaunchPhase.Orphaned
+        {
+            continue
+        }
+        let raw_timeout = if rec.startup_timeout_ms == 0u64 {
+            ADOPTED_REVAL_DEFAULT_TIMEOUT_MS
+        } else if rec.startup_timeout_ms > ADOPTED_REVAL_MAX_TIMEOUT_MS {
+            ADOPTED_REVAL_MAX_TIMEOUT_MS
+        } else {
+            rec.startup_timeout_ms
+        }
+        let path = if rec.readiness_path.starts_with("/") {
+            rec.readiness_path.clone()
+        } else {
+            "/"
+        }
+        out.push(AdoptedRevalidation {
+            service_id: rec.service_id.clone(),
+            numeric_service_id: rec.numeric_service_id,
+            incarnation: rec.incarnation,
+            generation: rec.generation,
+            port: rec.port,
+            readiness_path: path,
+            deadline_ns: now_ns + raw_timeout * 1_000_000u64,
+            next_attempt_ns: now_ns,
+            attempt_deadline_ns: 0u64,
+            ever_verified_owner: false,
+            phase: AdoptedProbePhase.WaitingRetry,
+        })
+    }
+    out
+}
+
+priv fn find_adopted_index_by_token(tasks: Vec<AdoptedRevalidation>, tok: u64) -> Option<u64> {
+    for i in 0u64..tasks.len() {
+        let matches = match tasks[i].phase {
+            AdoptedProbePhase.Connecting { token, .. } => token == tok,
+            AdoptedProbePhase.Sending { token, .. } => token == tok,
+            AdoptedProbePhase.Reading { token, .. } => token == tok,
+            AdoptedProbePhase.WaitingRetry => false,
+        }
+        if matches {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn close_adopted_probe_fd(
+    mut poller: std.sys.Poller,
+    mut tasks: Vec<AdoptedRevalidation>,
+    idx: u64,
+) needs { std.os.Libc, std.sys.Poll } {
+    if idx >= tasks.len() {
+        return
+    }
+    let fd_opt: Option<i32> = match tasks[idx].phase {
+        AdoptedProbePhase.Connecting { raw_fd, .. } => .Some(raw_fd),
+        AdoptedProbePhase.Sending { raw_fd, .. } => .Some(raw_fd),
+        AdoptedProbePhase.Reading { raw_fd, .. } => .Some(raw_fd),
+        AdoptedProbePhase.WaitingRetry => .None,
+    }
+    if fd_opt is .Some(raw_fd) {
+        std.sys.Poll.deregister(mut poller, raw_fd) ?? ()
+        let owned = std.os.from_raw(raw_fd)
+        std.os.close_quiet(move owned)
+    }
+    tasks[idx].phase = AdoptedProbePhase.WaitingRetry
+}
+
+priv fn remove_adopted_task(
+    mut poller: std.sys.Poller,
+    mut tasks: Vec<AdoptedRevalidation>,
+    idx: u64,
+) needs { std.os.Libc, std.sys.Poll } {
+    if idx >= tasks.len() {
+        return
+    }
+    close_adopted_probe_fd(mut poller, mut tasks, idx)
+    let _ = try {
+        let _ = tasks.remove(idx)?
+        true
+    } catch {
+        std.NotFound {} => false,
+    }
+}
+
+priv fn update_supervisor_launch_quiet(
+    mut sup: bdev.runtime.ServiceSupervisor,
+    handle: bdev.runtime.SupervisedLaunch,
+) {
+    let _ = try {
+        sup.update_active_launch(handle.clone())?
+        true
+    } catch {
+        bdev.runtime.SupervisorError.UnknownService { .. }
+        | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+        | bdev.runtime.SupervisorError.SpawnFailed { .. }
+        | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+        | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+        | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+        | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+        | bdev.runtime.SupervisorError.RuntimeFailed { .. } => false,
+    }
+}
+
+priv fn correlate_adopted_handle(
+    runtime: RuntimeState,
+    task: AdoptedRevalidation,
+) -> Option<bdev.runtime.SupervisedLaunch> {
+    let .Some(rec) = runtime.store.find_launch_record(task.service_id) else {
+        return .None
+    }
+    if rec.incarnation != task.incarnation || rec.numeric_service_id != task.numeric_service_id {
+        return .None
+    }
+    if rec.phase is bdev.identity.PersistedLaunchPhase.Draining
+        | bdev.identity.PersistedLaunchPhase.Stopping
+        | bdev.identity.PersistedLaunchPhase.Orphaned
+    {
+        return .None
+    }
+    let sid = bdev.kernel.ServiceId { value: task.numeric_service_id }
+    let inc = bdev.kernel.Incarnation { value: task.incarnation }
+    let handle_opt: Option<bdev.runtime.SupervisedLaunch> = try {
+        .Some(runtime.supervisor.get_launch(sid, inc)?)
+    } catch {
+        bdev.runtime.SupervisorError.UnknownService { .. }
+        | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+        | bdev.runtime.SupervisorError.SpawnFailed { .. }
+        | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+        | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+        | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+        | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+        | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
+    }
+    match handle_opt {
+        .Some(h) if !h.confirmed_exited && !h.ready_published => .Some(h),
+        _ => .None,
+    }
+}
+
+priv fn collect_descendant_pids(descs: Vec<bdev.runtime.TrackedDescendant>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u64..descs.len() {
+        out.push(descs[i].pid)
+    }
+    out
+}
+
+priv fn map_descendants_for_store(
+    descs: Vec<bdev.runtime.TrackedDescendant>,
+) -> Vec<bdev.identity.PersistedDescendant> {
+    let out: Vec<bdev.identity.PersistedDescendant> = []
+    for i in 0u64..descs.len() {
+        let d = descs[i]
+        out.push(bdev.identity.PersistedDescendant {
+            pid: d.pid,
+            ppid: d.ppid,
+            pgid: d.pgid,
+            start_unix: d.start_unix,
+            start_usec: d.start_usec,
+            nonce_verified: d.nonce_verified,
+        })
+    }
+    out
+}
+
+priv fn format_reval_event_json(
+    service_id: str,
+    incarnation: u64,
+    generation: u64,
+    state: str,
+    pid: Option<u32>,
+) -> str {
+    match pid {
+        .Some(p) => "{\"service_id\":\"${service_id}\",\"incarnation\":${incarnation},\"generation\":${generation},\"state\":\"${state}\",\"pid\":${p}}",
+        .None => "{\"service_id\":\"${service_id}\",\"incarnation\":${incarnation},\"generation\":${generation},\"state\":\"${state}\",\"pid\":null}",
+    }
+}
+
+priv fn finalize_adopted_exited(
+    mut runtime: RuntimeState,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ClientConn>,
+    mut tasks: Vec<AdoptedRevalidation>,
+    idx: u64,
+    handle: bdev.runtime.SupervisedLaunch,
+) needs { std.sys.Fs, std.os.Libc, std.sys.Poll } {
+    let task = tasks[idx].clone()
+    let sid = bdev.kernel.ServiceId { value: task.numeric_service_id }
+    let inc = bdev.kernel.Incarnation { value: task.incarnation }
+    let _ = runtime.ports.release(sid, inc, task.port)
+    update_supervisor_launch_quiet(mut runtime.supervisor, handle)
+    let fail_detail = bdev.contract.FailureDetail {
+        code: "ADOPTED_PROCESS_EXITED",
+        stage: "revalidation",
+        message: "Adopted service process exited before passing readiness revalidation.",
+        redacted_command: .None,
+        exit_code: .None,
+        signal: .None,
+        log_cursor: "0",
+        log_tail: [],
+    }
+    let _ = try {
+        runtime.store.clear_launch_record(
+            task.service_id,
+            task.incarnation,
+            bdev.contract.LifecycleState.Failed,
+            task.generation,
+            .Some(fail_detail),
+        )?
+        true
+    } catch {
+        Error.StoreCorrupt { .. }
+        | Error.StoreIo { .. }
+        | Error.ContractViolation { .. }
+        | Error.InvalidStateDir { .. }
+        | Error.InsecureLayout { .. }
+        | Error.AlreadyRunning { .. }
+        | Error.NotRunning { .. }
+        | Error.Busy { .. }
+        | Error.PeerAuthRejected { .. }
+        | Error.IpcError { .. }
+        | Error.IdentityFailed { .. }
+        | Error.Conflict { .. }
+        | Error.SupervisorFailed { .. }
+        | Error.BadRequest { .. } => false,
+    }
+    let ev = runtime.events.push(
+        runtime.store.event_cursor(),
+        "service.failed",
+        format_reval_event_json(task.service_id, task.incarnation, task.generation, "failed", .None),
+    )
+    fanout_sse_event(mut poller, mut conns, ev)
+    remove_adopted_task(mut poller, mut tasks, idx)
+}
+
+priv fn finalize_adopted_orphaned(
+    mut runtime: RuntimeState,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ClientConn>,
+    mut tasks: Vec<AdoptedRevalidation>,
+    idx: u64,
+    mut handle: bdev.runtime.SupervisedLaunch,
+    code: str,
+    message: str,
+) needs { std.sys.Fs, std.os.Libc, std.sys.Poll } {
+    let task = tasks[idx].clone()
+    let sid = bdev.kernel.ServiceId { value: task.numeric_service_id }
+    let inc = bdev.kernel.Incarnation { value: task.incarnation }
+    handle.ready_published = false
+    handle.published_endpoint = .None
+    update_supervisor_launch_quiet(mut runtime.supervisor, handle)
+    if task.port > 0u16 {
+        runtime.ports.quarantine(sid, inc, task.port)
+    }
+    let qport: Option<u16> = if task.port > 0u16 { .Some(task.port) } else { .None }
+    let fail_detail = bdev.contract.FailureDetail {
+        code: code.clone(),
+        stage: "revalidation",
+        message: message.clone(),
+        redacted_command: .None,
+        exit_code: .None,
+        signal: .None,
+        log_cursor: "0",
+        log_tail: [],
+    }
+    let _ = try {
+        runtime.store.persist_launch_phase_with_failure(
+            task.service_id,
+            task.incarnation,
+            bdev.identity.PersistedLaunchPhase.Orphaned,
+            task.generation,
+            qport,
+            map_descendants_for_store(handle.known_descendants),
+            .Some(fail_detail),
+        )?
+        true
+    } catch {
+        Error.StoreCorrupt { .. }
+        | Error.StoreIo { .. }
+        | Error.ContractViolation { .. }
+        | Error.InvalidStateDir { .. }
+        | Error.InsecureLayout { .. }
+        | Error.AlreadyRunning { .. }
+        | Error.NotRunning { .. }
+        | Error.Busy { .. }
+        | Error.PeerAuthRejected { .. }
+        | Error.IpcError { .. }
+        | Error.IdentityFailed { .. }
+        | Error.Conflict { .. }
+        | Error.SupervisorFailed { .. }
+        | Error.BadRequest { .. } => false,
+    }
+    let ev = runtime.events.push(
+        runtime.store.event_cursor(),
+        "service.orphaned",
+        format_reval_event_json(
+            task.service_id,
+            task.incarnation,
+            task.generation,
+            "orphaned",
+            .Some(handle.root_process.pid),
+        ),
+    )
+    fanout_sse_event(mut poller, mut conns, ev)
+    remove_adopted_task(mut poller, mut tasks, idx)
+}
+
+priv fn finalize_adopted_timeout(
+    mut runtime: RuntimeState,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ClientConn>,
+    mut tasks: Vec<AdoptedRevalidation>,
+    idx: u64,
+    mut handle: bdev.runtime.SupervisedLaunch,
+) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Poll,
+    bdev.runtime.OsProcSys,
+} {
+    close_adopted_probe_fd(mut poller, mut tasks, idx)
+    let tree = bdev.runtime.inspect_execution_tree(mut handle)
+    match tree {
+        bdev.runtime.TreeExitStatus.ConfirmedExited { .. } => {
+            finalize_adopted_exited(mut runtime, mut poller, mut conns, mut tasks, idx, handle)
+        },
+        bdev.runtime.TreeExitStatus.IdentityMismatch { .. } => {
+            finalize_adopted_orphaned(
+                mut runtime,
+                mut poller,
+                mut conns,
+                mut tasks,
+                idx,
+                mut handle,
+                "ADOPTED_OWNERSHIP_FAILED",
+                "Adopted service failed process ownership verification during revalidation.",
+            )
+        },
+        bdev.runtime.TreeExitStatus.Running { .. } | bdev.runtime.TreeExitStatus.Unavailable => {
+            let (code, msg): (str, str) = if tasks[idx].ever_verified_owner {
+                ("ADOPTED_READINESS_TIMEOUT", "Adopted service did not pass bounded HTTP readiness revalidation before deadline.")
+            } else {
+                ("ADOPTED_OWNERSHIP_FAILED", "Adopted service did not establish verified loopback listener ownership before deadline.")
+            }
+            finalize_adopted_orphaned(
+                mut runtime,
+                mut poller,
+                mut conns,
+                mut tasks,
+                idx,
+                mut handle,
+                code,
+                msg,
+            )
+        },
+    }
+}
+
+priv fn advance_adopted_revalidations(
+    mut runtime: RuntimeState,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ClientConn>,
+    mut tasks: Vec<AdoptedRevalidation>,
+    mut next_token: u64,
+) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Net,
+    std.sys.Poll,
+    bdev.runtime.OsProcSys,
+} {
+    let idx: u64 = 0u64
+    while idx < tasks.len() {
+        let now = std.sys.Clock.now()
+        let handle_opt = correlate_adopted_handle(runtime, tasks[idx])
+        let .Some(handle) = handle_opt else {
+            remove_adopted_task(mut poller, mut tasks, idx)
+            continue
+        }
+        if now >= tasks[idx].deadline_ns {
+            finalize_adopted_timeout(mut runtime, mut poller, mut conns, mut tasks, idx, mut handle)
+            continue
+        }
+
+        if !(tasks[idx].phase is AdoptedProbePhase.WaitingRetry) {
+            if now >= tasks[idx].attempt_deadline_ns {
+                close_adopted_probe_fd(mut poller, mut tasks, idx)
+                tasks[idx].next_attempt_ns = now + ADOPTED_REVAL_RETRY_NS
+            }
+            idx += 1u64
+            continue
+        }
+
+        if now < tasks[idx].next_attempt_ns {
+            idx += 1u64
+            continue
+        }
+
+        // Step 1: Verify live process identity before probing loopback listener.
+        let tree = bdev.runtime.inspect_execution_tree(mut handle)
+        match tree {
+            bdev.runtime.TreeExitStatus.ConfirmedExited { .. } => {
+                finalize_adopted_exited(mut runtime, mut poller, mut conns, mut tasks, idx, handle)
+                continue
+            },
+            bdev.runtime.TreeExitStatus.IdentityMismatch { .. } => {
+                finalize_adopted_orphaned(
+                    mut runtime,
+                    mut poller,
+                    mut conns,
+                    mut tasks,
+                    idx,
+                    mut handle,
+                    "ADOPTED_OWNERSHIP_FAILED",
+                    "Adopted service failed process identity verification during revalidation.",
+                )
+                continue
+            },
+            bdev.runtime.TreeExitStatus.Running { .. } | bdev.runtime.TreeExitStatus.Unavailable => {
+                update_supervisor_launch_quiet(mut runtime.supervisor, handle)
+            },
+        }
+
+        // Step 2: Verify Option A loopback listener ownership on the recorded port.
+        let ownership = bdev.runtime.inspect_listener_ownership_with_known(
+            handle.root_process,
+            handle.incarnation,
+            handle.port,
+            collect_descendant_pids(handle.known_descendants),
+        )
+        if !ownership.authorizes_route_publish(handle.root_process, handle.incarnation, handle.port) {
+            tasks[idx].next_attempt_ns = now + ADOPTED_REVAL_RETRY_NS
+            idx += 1u64
+            continue
+        }
+        let .Some(probed_ep) = ownership.verified_endpoint() else {
+            tasks[idx].next_attempt_ns = now + ADOPTED_REVAL_RETRY_NS
+            idx += 1u64
+            continue
+        }
+        if !probed_ep.is_exact_loopback() || probed_ep.port == 0u16 {
+            tasks[idx].next_attempt_ns = now + ADOPTED_REVAL_RETRY_NS
+            idx += 1u64
+            continue
+        }
+        tasks[idx].ever_verified_owner = true
+
+        // Step 3: Open non-blocking loopback TCP socket for bounded HTTP readiness probe.
+        let addr = match probed_ep.family {
+            bdev.kernel.LoopbackFamily.Ipv4 => std.sys.SocketAddr.localhost(probed_ep.port),
+            bdev.kernel.LoopbackFamily.Ipv6 => std.sys.SocketAddr.localhost_v6(probed_ep.port),
+        }
+        let dial_res: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.connect_start(addr)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let (sock_fd, in_progress) = match move dial_res {
+            .Ok(std.os.TcpConnectStart.Connected { fd }) => (move fd, false),
+            .Ok(std.os.TcpConnectStart.InProgress { fd }) => (move fd, true),
+            .Err(_) => {
+                tasks[idx].next_attempt_ns = now + ADOPTED_REVAL_RETRY_NS
+                idx += 1u64
+                continue
+            },
+        }
+        let nb_ok = try {
+            std.sys.Net.set_nonblocking(sock_fd, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !nb_ok {
+            std.sys.Net.close_quiet(move sock_fd)
+            tasks[idx].next_attempt_ns = now + ADOPTED_REVAL_RETRY_NS
+            idx += 1u64
+            continue
+        }
+
+        let tok = next_token
+        next_token += 1u64
+        let raw_fd = sock_fd.borrow().raw_fd()
+        let reg_ok = try {
+            std.sys.Poll.register(
+                mut poller,
+                raw_fd,
+                std.sys.Token { raw: tok },
+                std.sys.Interest.of(std.sys.InterestFlag.Writable),
+            )?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !reg_ok {
+            std.sys.Net.close_quiet(move sock_fd)
+            tasks[idx].next_attempt_ns = now + ADOPTED_REVAL_RETRY_NS
+            idx += 1u64
+            continue
+        }
+
+        let owned_raw = std.os.into_raw(move sock_fd)
+        let cap_deadline = now + ADOPTED_REVAL_ATTEMPT_TIMEOUT_NS
+        tasks[idx].attempt_deadline_ns = if cap_deadline < tasks[idx].deadline_ns {
+            cap_deadline
+        } else {
+            tasks[idx].deadline_ns
+        }
+        if in_progress {
+            tasks[idx].phase = AdoptedProbePhase.Connecting {
+                token: tok,
+                raw_fd: owned_raw,
+                endpoint: probed_ep,
+            }
+            idx += 1u64
+        } else {
+            tasks[idx].phase = AdoptedProbePhase.Sending {
+                token: tok,
+                raw_fd: owned_raw,
+                endpoint: probed_ep,
+                tx: build_adopted_probe_request_bytes(probed_ep, tasks[idx].readiness_path),
+                tx_off: 0u64,
+            }
+            let removed = drive_adopted_probe_sending(mut poller, mut tasks, idx)
+            if !removed {
+                idx += 1u64
+            }
+        }
+    }
+}
+
+priv fn build_adopted_probe_request_bytes(
+    endpoint: bdev.kernel.LoopbackEndpoint,
+    readiness_path: str,
+) -> std.bytes.Bytes {
+    let host_val = match endpoint.family {
+        bdev.kernel.LoopbackFamily.Ipv4 => "127.0.0.1:${endpoint.port}",
+        bdev.kernel.LoopbackFamily.Ipv6 => "[::1]:${endpoint.port}",
+    }
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("GET ${readiness_path} HTTP/1.1\r\nHost: ${host_val}\r\nConnection: close\r\n\r\n")
+    tx
+}
+
+priv fn drive_adopted_probe_sending(
+    mut poller: std.sys.Poller,
+    mut tasks: Vec<AdoptedRevalidation>,
+    idx: u64,
+) -> bool needs { std.os.Libc, std.sys.Poll, std.sys.Clock } {
+    let (tok, raw_fd, endpoint, tx, tx_off) = match tasks[idx].phase {
+        AdoptedProbePhase.Sending { token, raw_fd, endpoint, tx, tx_off } => (token, raw_fd, endpoint, tx.clone(), tx_off),
+        _ => return false,
+    }
+    let off = tx_off
+    let slice = tx.view_of()
+    while off < slice.len {
+        let wr_res: Result<i64, i32> = try {
+            Result.Ok(std.os.Libc.write(raw_fd, slice[off..slice.len])?)
+        } catch {
+            std.os.Errno { code } => Result.Err(code),
+        }
+        match wr_res {
+            Result.Ok(n) if n > 0i64 => {
+                off += n.to_u64()
+            },
+            Result.Ok(_) => {
+                close_adopted_probe_fd(mut poller, mut tasks, idx)
+                tasks[idx].next_attempt_ns = std.sys.Clock.now() + ADOPTED_REVAL_RETRY_NS
+                return false
+            },
+            Result.Err(code) if code == std.os.EINTR => continue,
+            Result.Err(code) if code == std.os.EAGAIN || code == 35i32 => {
+                tasks[idx].phase = AdoptedProbePhase.Sending {
+                    token: tok,
+                    raw_fd,
+                    endpoint,
+                    tx,
+                    tx_off: off,
+                }
+                return false
+            },
+            Result.Err(_) => {
+                close_adopted_probe_fd(mut poller, mut tasks, idx)
+                tasks[idx].next_attempt_ns = std.sys.Clock.now() + ADOPTED_REVAL_RETRY_NS
+                return false
+            },
+        }
+    }
+
+    let mod_ok = try {
+        std.sys.Poll.modify(
+            mut poller,
+            raw_fd,
+            std.sys.Token { raw: tok },
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !mod_ok {
+        close_adopted_probe_fd(mut poller, mut tasks, idx)
+        tasks[idx].next_attempt_ns = std.sys.Clock.now() + ADOPTED_REVAL_RETRY_NS
+        return false
+    }
+    tasks[idx].phase = AdoptedProbePhase.Reading {
+        token: tok,
+        raw_fd,
+        endpoint,
+        rx: std.bytes.Bytes.new(),
+    }
+    false
+}
+
+priv fn drive_adopted_probe_event(
+    mut runtime: RuntimeState,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ClientConn>,
+    mut tasks: Vec<AdoptedRevalidation>,
+    idx: u64,
+    ev: std.sys.PollEvent,
+) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    bdev.runtime.OsProcSys,
+} {
+    if idx >= tasks.len() {
+        return
+    }
+    let handle_opt = correlate_adopted_handle(runtime, tasks[idx])
+    let .Some(handle) = handle_opt else {
+        remove_adopted_task(mut poller, mut tasks, idx)
+        return
+    }
+
+    match tasks[idx].phase {
+        AdoptedProbePhase.WaitingRetry => (),
+        AdoptedProbePhase.Connecting { token, raw_fd, endpoint } => {
+            if ev.error {
+                close_adopted_probe_fd(mut poller, mut tasks, idx)
+                tasks[idx].next_attempt_ns = std.sys.Clock.now() + ADOPTED_REVAL_RETRY_NS
+                return
+            }
+            let owned = std.os.from_raw(raw_fd)
+            let fin_res: Result<(), std.sys.IoError> = try {
+                std.sys.Net.connect_finish(owned)?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            let _ = std.os.into_raw(move owned)
+            match fin_res {
+                .Ok(()) => {
+                    tasks[idx].phase = AdoptedProbePhase.Sending {
+                        token,
+                        raw_fd,
+                        endpoint,
+                        tx: build_adopted_probe_request_bytes(endpoint, tasks[idx].readiness_path),
+                        tx_off: 0u64,
+                    }
+                    let _ = drive_adopted_probe_sending(mut poller, mut tasks, idx)
+                },
+                .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => (),
+                .Err(std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. }) if code == std.os.EINTR => (),
+                .Err(_) => {
+                    close_adopted_probe_fd(mut poller, mut tasks, idx)
+                    tasks[idx].next_attempt_ns = std.sys.Clock.now() + ADOPTED_REVAL_RETRY_NS
+                },
+            }
+        },
+        AdoptedProbePhase.Sending { .. } => {
+            if ev.error || ev.hangup {
+                close_adopted_probe_fd(mut poller, mut tasks, idx)
+                tasks[idx].next_attempt_ns = std.sys.Clock.now() + ADOPTED_REVAL_RETRY_NS
+                return
+            }
+            let _ = drive_adopted_probe_sending(mut poller, mut tasks, idx)
+        },
+        AdoptedProbePhase.Reading { token, raw_fd, endpoint, rx } => {
+            let acc = rx.clone()
+            let scratch: Vec<u8> = Vec.filled<u8>(1_024u64, 0u8)
+            let eof = false
+            loop {
+                let rd_res: Result<i64, i32> = try {
+                    Result.Ok(std.os.Libc.read(raw_fd, mut scratch.items.slice_mut(0u64, 1_024u64))?)
+                } catch {
+                    std.os.Errno { code } => Result.Err(code),
+                }
+                match rd_res {
+                    Result.Ok(0i64) => {
+                        eof = true
+                        break
+                    },
+                    Result.Ok(n) if n > 0i64 => {
+                        acc.push_bytes(scratch.view_of()[0u64..n.to_u64()])
+                        if acc.len() >= 4_096u64 || bytes_contain_lf(acc.view_of()) {
+                            break
+                        }
+                    },
+                    Result.Ok(_) => {
+                        eof = true
+                        break
+                    },
+                    Result.Err(code) if code == std.os.EINTR => continue,
+                    Result.Err(code) if code == std.os.EAGAIN || code == 35i32 => break,
+                    Result.Err(_) => {
+                        eof = true
+                        break
+                    },
+                }
+            }
+
+            let have_line = bytes_contain_lf(acc.view_of()) || eof || ev.error || ev.hangup || acc.len() >= 4_096u64
+            if !have_line {
+                tasks[idx].phase = AdoptedProbePhase.Reading {
+                    token,
+                    raw_fd,
+                    endpoint,
+                    rx: acc,
+                }
+                return
+            }
+
+            let status_opt = parse_adopted_http_status_code(acc.view_of())
+            close_adopted_probe_fd(mut poller, mut tasks, idx)
+
+            let status_passed = match status_opt {
+                .Some(st) => st >= 200u16 && st <= 399u16,
+                .None => false,
+            }
+            if !status_passed {
+                tasks[idx].next_attempt_ns = std.sys.Clock.now() + ADOPTED_REVAL_RETRY_NS
+                return
+            }
+
+            // Re-correlate active launch + post-probe exact LoopbackEndpoint ownership equality
+            // BEFORE publishing `ready_published = true`!
+            let .Some(fresh_handle) = correlate_adopted_handle(runtime, tasks[idx]) else {
+                remove_adopted_task(mut poller, mut tasks, idx)
+                return
+            }
+            let recheck = bdev.runtime.inspect_listener_ownership_with_known(
+                fresh_handle.root_process,
+                fresh_handle.incarnation,
+                fresh_handle.port,
+                collect_descendant_pids(fresh_handle.known_descendants),
+            )
+            let verified_ep_opt = bdev.runtime.readiness_publish_endpoint_matches(
+                endpoint,
+                recheck,
+                fresh_handle.root_process,
+                fresh_handle.incarnation,
+                fresh_handle.port,
+            )
+            match verified_ep_opt {
+                .Some(verified_ep) => {
+                    let published = fresh_handle.clone()
+                    published.ready_published = true
+                    published.published_endpoint = .Some(verified_ep)
+                    update_supervisor_launch_quiet(mut runtime.supervisor, published)
+                    let ev_ready = runtime.events.push(
+                        runtime.store.event_cursor(),
+                        "service.ready",
+                        format_reval_event_json(
+                            tasks[idx].service_id,
+                            tasks[idx].incarnation,
+                            tasks[idx].generation,
+                            "ready",
+                            .Some(published.root_process.pid),
+                        ),
+                    )
+                    fanout_sse_event(mut poller, mut conns, ev_ready)
+                    remove_adopted_task(mut poller, mut tasks, idx)
+                },
+                .None => {
+                    tasks[idx].next_attempt_ns = std.sys.Clock.now() + ADOPTED_REVAL_RETRY_NS
+                },
+            }
+        },
+    }
+}
+
+priv fn bytes_contain_lf(raw: [u8]) -> bool {
+    for i in 0u64..raw.len {
+        if raw[i] == 10u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_adopted_http_status_code(raw: [u8]) -> Option<u16> {
+    let end: u64 = 0u64
+    while end < raw.len && raw[end] != 10u8 && raw[end] != 13u8 {
+        end += 1u64
+    }
+    let line_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(raw[0u64..end])?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(line) = line_opt else { return .None }
+    if !line.starts_with("HTTP/1.") {
+        return .None
+    }
+    let parts = line.split(" ")
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(parts[1u64])?)
+    } catch {
+        std.Malformed { .. } | std.Overflow {} => .None,
+    }
+    match parsed {
+        .Some(v) if v >= 100u64 && v <= 599u64 => .Some(v.to_u16()),
+        _ => .None,
+    }
 }
 
 priv fn accept_pending_clients(
