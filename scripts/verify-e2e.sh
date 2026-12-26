@@ -3,7 +3,11 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
-SCRATCH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bdev-e2e-${RUN_ID}.XXXXXX")"
+TMP_BASE="${TMPDIR:-/tmp}"
+while [[ "${TMP_BASE}" == */ && "${TMP_BASE}" != "/" ]]; do
+  TMP_BASE="${TMP_BASE%/}"
+done
+SCRATCH_DIR="$(mktemp -d "${TMP_BASE}/bdev-e2e-${RUN_ID}.XXXXXX")"
 EVIDENCE_DIR="${BDEV_E2E_EVIDENCE_DIR:-${REPO_ROOT}/evidence/e2e-${RUN_ID}}"
 SCENARIOS_LOG="${SCRATCH_DIR}/scenarios.jsonl"
 
@@ -93,7 +97,7 @@ if [[ -s "${VERSION_STDERR}" ]]; then
 fi
 record_scenario "doctor-version" "bdev --version" 0 "passed" "01-version.stdout.txt" "01-version.stderr.txt"
 
-python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --bdev "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/02-contract-validate.txt"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} --bdev "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/02-contract-validate.txt"
 record_scenario "doctor-contract-parity" "python3 scripts/validate-contract.py --bdev bdev" 0 "passed" "02-contract-validate.txt"
 
 init_repo() {
@@ -133,7 +137,7 @@ git clone -q "${ORIGIN_REPO}" "${CLONE_B}"
 "${BDEV_BIN}" register --path "${CLONE_B}" --json >"${EVIDENCE_DIR}/04-register-clone-b.json" 2>"${EVIDENCE_DIR}/04-register-clone-b.stderr.txt"
 [[ ! -s "${EVIDENCE_DIR}/04-register-clone-b.stderr.txt" ]] || { echo "error: unexpected stderr registering clone-b" >&2; exit 1; }
 
-python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" \
+python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} \
   --payload-only \
   --payload "${EVIDENCE_DIR}/03-register-clone-a.json" \
   --payload "${EVIDENCE_DIR}/04-register-clone-b.json"
@@ -168,7 +172,7 @@ ambig_rc=$?
 set -e
 [[ "${ambig_rc}" -ne 0 ]] || { echo "error: ambiguous branch resolve unexpectedly exited 0" >&2; exit 1; }
 [[ ! -s "${EVIDENCE_DIR}/05-ambiguous-branch.stdout.txt" ]] || { echo "error: ambiguous branch resolve polluted stdout" >&2; exit 1; }
-python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/05-ambiguous-branch.stderr.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} --payload-only --payload "${EVIDENCE_DIR}/05-ambiguous-branch.stderr.json"
 python3 - "${EVIDENCE_DIR}/05-ambiguous-branch.stderr.json" <<'PY'
 import json, sys
 doc = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -184,13 +188,13 @@ WT_B="${SCRATCH_DIR}/repos/wt-b"
 git -C "${CLONE_A}" worktree add -q -b feat/linked "${WT_A}"
 "${BDEV_BIN}" register --path "${WT_A}" --service api --json >"${EVIDENCE_DIR}/06-register-linked.json" 2>"${EVIDENCE_DIR}/06-register-linked.stderr.txt"
 [[ ! -s "${EVIDENCE_DIR}/06-register-linked.stderr.txt" ]] || { echo "error: unexpected stderr registering linked worktree" >&2; exit 1; }
-python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/06-register-linked.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} --payload-only --payload "${EVIDENCE_DIR}/06-register-linked.json"
 
 LINKED_PREVIEW_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["preview_id"])' "${EVIDENCE_DIR}/06-register-linked.json")"
 git -C "${CLONE_A}" worktree move "${WT_A}" "${WT_B}"
 "${BDEV_BIN}" resolve "${LINKED_PREVIEW_ID}" --json >"${EVIDENCE_DIR}/07-resolved-moved.json" 2>"${EVIDENCE_DIR}/07-resolved-moved.stderr.txt"
 [[ ! -s "${EVIDENCE_DIR}/07-resolved-moved.stderr.txt" ]] || { echo "error: unexpected stderr resolving moved worktree" >&2; exit 1; }
-python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/07-resolved-moved.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} --payload-only --payload "${EVIDENCE_DIR}/07-resolved-moved.json"
 python3 - "${EVIDENCE_DIR}/03-register-clone-a.json" "${EVIDENCE_DIR}/06-register-linked.json" "${EVIDENCE_DIR}/07-resolved-moved.json" "${WT_B}" <<'PY'
 import json, pathlib, sys
 main_s = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -215,7 +219,7 @@ git -C "${CLONE_A}" checkout -q -b feat/live-switch
 git -C "${CLONE_A}" branch -m feat/live-renamed
 printf 'dirty\n' > "${CLONE_A}/dirty.txt"
 "${BDEV_BIN}" resolve "${CLONE_A_PREVIEW_ID}" --json >"${EVIDENCE_DIR}/08-branch-switched.json"
-python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/08-branch-switched.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} --payload-only --payload "${EVIDENCE_DIR}/08-branch-switched.json"
 python3 - "${EVIDENCE_DIR}/03-register-clone-a.json" "${EVIDENCE_DIR}/08-branch-switched.json" <<'PY'
 import json, sys
 orig = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -228,7 +232,7 @@ PY
 
 git -C "${CLONE_A}" checkout -q --detach HEAD
 "${BDEV_BIN}" resolve "${CLONE_A_PREVIEW_ID}" --json >"${EVIDENCE_DIR}/09-detached.json"
-python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/09-detached.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} --payload-only --payload "${EVIDENCE_DIR}/09-detached.json"
 python3 - "${EVIDENCE_DIR}/09-detached.json" <<'PY'
 import json, sys
 cur = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -240,7 +244,7 @@ UNBORN_REPO="${SCRATCH_DIR}/repos/unborn"
 mkdir -p "${UNBORN_REPO}"
 git init -q -b trunk "${UNBORN_REPO}"
 "${BDEV_BIN}" register --path "${UNBORN_REPO}" --json >"${EVIDENCE_DIR}/10-unborn.json"
-python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/10-unborn.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} --payload-only --payload "${EVIDENCE_DIR}/10-unborn.json"
 python3 - "${EVIDENCE_DIR}/10-unborn.json" <<'PY'
 import json, sys
 cur = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -255,7 +259,7 @@ echo "==> [drive 4/7] Copy protection (cp -R) and read-only repo"
 COPY_REPO="${SCRATCH_DIR}/repos/clone-b-copy"
 cp -R "${CLONE_B}" "${COPY_REPO}"
 "${BDEV_BIN}" register --path "${COPY_REPO}" --json >"${EVIDENCE_DIR}/11-cp-copy.json"
-python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/11-cp-copy.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} --payload-only --payload "${EVIDENCE_DIR}/11-cp-copy.json"
 python3 - "${EVIDENCE_DIR}/04-register-clone-b.json" "${EVIDENCE_DIR}/11-cp-copy.json" <<'PY'
 import json, sys
 orig = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -269,7 +273,7 @@ RO_REPO="${SCRATCH_DIR}/repos/ro-repo"
 init_repo "${RO_REPO}" "ro-main"
 chmod -R a-w "${RO_REPO}"
 "${BDEV_BIN}" register --path "${RO_REPO}" --json >"${EVIDENCE_DIR}/12-readonly.json"
-python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/12-readonly.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} --payload-only --payload "${EVIDENCE_DIR}/12-readonly.json"
 chmod -R u+w "${RO_REPO}"
 record_scenario "drive-4-copy-and-readonly" "bdev register --path clone-b-copy --json && bdev register --path ro-repo --json" 0 "passed" \
   "11-cp-copy.json" "12-readonly.json"
@@ -291,7 +295,7 @@ nested_rc=$?
 set -e
 [[ "${nested_rc}" -ne 0 ]] || { echo "error: deleted nested worktree unexpectedly resolved" >&2; exit 1; }
 [[ ! -s "${EVIDENCE_DIR}/14-nested-removed.stdout.txt" ]] || { echo "error: deleted nested worktree polluted stdout" >&2; exit 1; }
-python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/14-nested-removed.stderr.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} --payload-only --payload "${EVIDENCE_DIR}/14-nested-removed.stderr.json"
 python3 - "${EVIDENCE_DIR}/14-nested-removed.stderr.json" <<'PY'
 import json, sys
 doc = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -304,7 +308,7 @@ record_scenario "drive-5-nested-tombstone" "bdev resolve <nested_preview_id> --j
 rm -rf -- "${NESTED_REPO}"
 init_repo "${NESTED_REPO}" "nested-reborn"
 "${BDEV_BIN}" register --path "${NESTED_REPO}" --json >"${EVIDENCE_DIR}/15-nested-recreated.json"
-python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/15-nested-recreated.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} --payload-only --payload "${EVIDENCE_DIR}/15-nested-recreated.json"
 python3 - "${EVIDENCE_DIR}/13-nested-before.json" "${EVIDENCE_DIR}/15-nested-recreated.json" <<'PY'
 import json, sys
 old = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -339,7 +343,7 @@ record_scenario "drive-6-concurrent-register" "4x parallel bdev register --path 
 
 "${BDEV_BIN}" list --json >"${EVIDENCE_DIR}/17-list-all.json" 2>"${EVIDENCE_DIR}/17-list-all.stderr.txt"
 [[ ! -s "${EVIDENCE_DIR}/17-list-all.stderr.txt" ]] || { echo "error: unexpected stderr on list --json" >&2; exit 1; }
-python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/17-list-all.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} --payload-only --payload "${EVIDENCE_DIR}/17-list-all.json"
 record_scenario "drive-6-list-all" "bdev list --json" 0 "passed" "17-list-all.json" "17-list-all.stderr.txt"
 
 echo "==> [drive 7/7] Strict CLI negative checks"
@@ -376,7 +380,7 @@ check_cli_reject "version-extra" --version --invalid
 check_cli_reject "unknown-subcmd" bogus-subcommand
 check_cli_reject "bare-no-args"
 check_cli_reject "bogus-json" --bogus --json
-python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/18-cli-bogus-json.stderr.txt"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} --payload-only --payload "${EVIDENCE_DIR}/18-cli-bogus-json.stderr.txt"
 
 python3 - "${EVIDENCE_DIR}" "${RUN_ID}" "${SCENARIOS_LOG}" <<'PY'
 import json, pathlib, sys
