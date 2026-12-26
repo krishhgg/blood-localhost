@@ -25,8 +25,10 @@ mkdir -p "${SCRATCH_DIR}/state" "${SCRATCH_DIR}/repos" "${EVIDENCE_DIR}"
 
 DAEMON_STATE_DIR="${SCRATCH_DIR}/daemon-state"
 LIVE_PROXY_STATE_DIR="${SCRATCH_DIR}/live-proxy-state"
+SLEEP_WAKE_STATE_DIR="${SCRATCH_DIR}/sleep-wake-state"
 DAEMON_FALLBACK_SOCKET_DIR=""
 LIVE_PROXY_FALLBACK_SOCKET_DIR=""
+SLEEP_WAKE_FALLBACK_SOCKET_DIR=""
 
 cleanup_scratch() {
   if [[ -n "${BDEV_BIN:-}" && -x "${BDEV_BIN}" && -d "${DAEMON_STATE_DIR}" ]]; then
@@ -35,11 +37,17 @@ cleanup_scratch() {
   if [[ -n "${BDEV_BIN:-}" && -x "${BDEV_BIN}" && -d "${LIVE_PROXY_STATE_DIR}" ]]; then
     "${BDEV_BIN}" daemon stop --state-dir "${LIVE_PROXY_STATE_DIR}" >/dev/null 2>&1 || true
   fi
+  if [[ -n "${BDEV_BIN:-}" && -x "${BDEV_BIN}" && -d "${SLEEP_WAKE_STATE_DIR}" ]]; then
+    "${BDEV_BIN}" daemon stop --state-dir "${SLEEP_WAKE_STATE_DIR}" >/dev/null 2>&1 || true
+  fi
   if [[ -n "${DAEMON_FALLBACK_SOCKET_DIR}" && -d "${DAEMON_FALLBACK_SOCKET_DIR}" ]]; then
     rm -rf -- "${DAEMON_FALLBACK_SOCKET_DIR}" 2>/dev/null || true
   fi
   if [[ -n "${LIVE_PROXY_FALLBACK_SOCKET_DIR}" && -d "${LIVE_PROXY_FALLBACK_SOCKET_DIR}" ]]; then
     rm -rf -- "${LIVE_PROXY_FALLBACK_SOCKET_DIR}" 2>/dev/null || true
+  fi
+  if [[ -n "${SLEEP_WAKE_FALLBACK_SOCKET_DIR}" && -d "${SLEEP_WAKE_FALLBACK_SOCKET_DIR}" ]]; then
+    rm -rf -- "${SLEEP_WAKE_FALLBACK_SOCKET_DIR}" 2>/dev/null || true
   fi
   if [[ -d "${SCRATCH_DIR}/repos" ]]; then
     chmod -R u+rwx "${SCRATCH_DIR}/repos" 2>/dev/null || true
@@ -1184,6 +1192,455 @@ PY
 
 record_scenario "drive-12-live-proxy-tls-diag-cli" "bdev tls init/renew/trust/untrust + daemon start --tls + bdev run/logs/inspect/stop/start/remove + HTTP/SSE/WS/HTTPS/WSS + IPv4/IPv6 + CSRF negative/positive + zero orphans" 0 "passed" \
   "37-tls-before-init.stderr.json" "38-tls-init.json" "39-tls-renew.json" "40-tls-trust-1.json" "41-tls-status.json" "42-live-daemon-start.json" "42-live-discovery.json" "43-live-run-v4.json" "44-live-run-v6.json" "45-curl-https-strict.json" "46-live-proxy-matrix.txt" "47-live-logs.json" "48-live-inspect.json" "49-tls-untrust-1.json" "50-live-stop.json" "51-live-start.json" "53-live-remove.json" "54-live-daemon-stop.json"
+
+echo "==> [drive 13] Live sleep/wake, single-flight coalescing, post-commit 502, HMR WS soak, blockers, RSS drop, and unknown-RSS uncertainty"
+mkdir -p "${SLEEP_WAKE_STATE_DIR}"
+chmod 700 "${SLEEP_WAKE_STATE_DIR}"
+
+SW_REPO_VITE="${SCRATCH_DIR}/repos/sw-vite"
+SW_REPO_NEXT="${SCRATCH_DIR}/repos/sw-next"
+SW_REPO_WRITE="${SCRATCH_DIR}/repos/sw-write"
+SW_REPO_MEM="${SCRATCH_DIR}/repos/sw-mem"
+SW_REPO_WORKER="${SCRATCH_DIR}/repos/sw-worker"
+for sw_repo in "${SW_REPO_VITE}" "${SW_REPO_NEXT}" "${SW_REPO_WRITE}" "${SW_REPO_MEM}" "${SW_REPO_WORKER}"; do
+  mkdir -p "${sw_repo}"
+  git init -q -b main "${sw_repo}"
+  git -C "${sw_repo}" config user.email "e2e-sw@blood-localhost.invalid"
+  git -C "${sw_repo}" config user.name "E2E Sleep Wake"
+  printf 'ok\n' >"${sw_repo}/README.md"
+  git -C "${sw_repo}" add README.md
+  git -C "${sw_repo}" commit -q -m "init"
+done
+
+SW_FIXTURE_JS="${SCRATCH_DIR}/sw-fixture.cjs"
+cat >"${SW_FIXTURE_JS}" <<'JS'
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const http = require("node:http");
+
+const port = Number(process.env.PORT);
+const delayMs = Number(process.argv[2] || "0");
+const spawnLog = process.argv[3] || "";
+const writeLog = process.argv[4] || "";
+const allocMb = Number(process.argv[5] || "0");
+
+let memHold = null;
+if (allocMb > 0) {
+  memHold = Buffer.alloc(allocMb * 1024 * 1024);
+  for (let i = 0; i < memHold.length; i += 4096) memHold[i] = (i >>> 12) & 0xff;
+}
+
+if (spawnLog) {
+  fs.appendFileSync(spawnLog, `${process.pid}\n`);
+}
+
+function startServer() {
+  const server = http.createServer((req, res) => {
+    if (req.method === "POST" && req.url.startsWith("/write")) {
+      req.on("data", () => {});
+      req.on("end", () => {
+        if (writeLog) {
+          const fd = fs.openSync(writeLog, "a", 0o600);
+          fs.writeSync(fd, "COMMITTED\n");
+          fs.fsyncSync(fd);
+          fs.closeSync(fd);
+        }
+        process.exit(1);
+      });
+      return;
+    }
+    if (req.url.startsWith("/events")) {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "close",
+      });
+      res.write("data: sse-open\n\n");
+      const timer = setInterval(() => {
+        try { res.write(": ping\n\n"); } catch { clearInterval(timer); }
+      }, 250);
+      req.on("close", () => clearInterval(timer));
+      return;
+    }
+    const body = JSON.stringify({
+      pid: process.pid,
+      path: req.url,
+      process_run_id: req.headers["x-bdev-process-run-id"] || "",
+      mem_bytes: memHold ? memHold.length : 0,
+    });
+    res.writeHead(200, {
+      "Content-Type": "application/json",
+      "Content-Length": String(Buffer.byteLength(body)),
+      Connection: "close",
+    });
+    res.end(body);
+  });
+
+  server.on("upgrade", (req, socket) => {
+    const key = req.headers["sec-websocket-key"] || "";
+    const accept = crypto
+      .createHash("sha1")
+      .update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+      .digest("base64");
+    const offered = String(req.headers["sec-websocket-protocol"] || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    let protoLine = "";
+    if (offered.some((p) => p.toLowerCase() === "vite-hmr")) {
+      protoLine = "Sec-WebSocket-Protocol: vite-hmr\r\n";
+    } else if (offered.length > 0) {
+      protoLine = `Sec-WebSocket-Protocol: ${offered[0]}\r\n`;
+    }
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${protoLine}\r\n`
+    );
+    socket.on("data", () => {});
+    socket.on("end", () => socket.end());
+    socket.on("error", () => {});
+  });
+
+  server.listen(port, "127.0.0.1");
+}
+
+if (delayMs > 0) {
+  setTimeout(startServer, delayMs);
+} else {
+  startServer();
+}
+JS
+
+"${BDEV_BIN}" daemon start --background --state-dir "${SLEEP_WAKE_STATE_DIR}" --json \
+  >"${EVIDENCE_DIR}/55-sw-daemon-start.json" 2>"${EVIDENCE_DIR}/55-sw-daemon-start.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/55-sw-daemon-start.stderr.txt" ]] || { echo "error: unexpected stderr on sw daemon start" >&2; exit 1; }
+python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} --payload-only --payload "${EVIDENCE_DIR}/55-sw-daemon-start.json"
+
+SW_HTTP_PORT="$(python3 -c 'import json,urllib.parse,sys; u=urllib.parse.urlparse(json.load(open(sys.argv[1]))["ui_url"]); print(u.port)' "${EVIDENCE_DIR}/55-sw-daemon-start.json")"
+SW_SOCK_PATH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["control_socket"])' "${EVIDENCE_DIR}/55-sw-daemon-start.json")"
+case "${SW_SOCK_PATH}" in
+  /tmp/bdev-*) SLEEP_WAKE_FALLBACK_SOCKET_DIR="$(dirname "${SW_SOCK_PATH}")" ;;
+esac
+SW_CONTROL_TOKEN="$(tr -d '\r\n' <"${SLEEP_WAKE_STATE_DIR}/control.token")"
+
+SW_VITE_SPAWN_LOG="${SCRATCH_DIR}/sw-vite-spawns.log"
+SW_WRITE_LOG="${SCRATCH_DIR}/sw-write-effects.log"
+
+"${BDEV_BIN}" run --cwd "${SW_REPO_VITE}" --name vite-e2e --adapter vite --state-dir "${SLEEP_WAKE_STATE_DIR}" --json \
+  -- node "${SW_FIXTURE_JS}" 200 "${SW_VITE_SPAWN_LOG}" "" 0 \
+  >"${EVIDENCE_DIR}/56-sw-run-vite.json" 2>"${EVIDENCE_DIR}/56-sw-run-vite.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/56-sw-run-vite.stderr.txt" ]] || { echo "error: unexpected stderr on sw run vite" >&2; exit 1; }
+python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} --payload-only --payload "${EVIDENCE_DIR}/56-sw-run-vite.json"
+
+"${BDEV_BIN}" run --cwd "${SW_REPO_NEXT}" --name next-e2e --adapter next --state-dir "${SLEEP_WAKE_STATE_DIR}" --json \
+  -- node "${SW_FIXTURE_JS}" 0 "" "" 0 \
+  >"${EVIDENCE_DIR}/57-sw-run-next.json" 2>"${EVIDENCE_DIR}/57-sw-run-next.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/57-sw-run-next.stderr.txt" ]] || { echo "error: unexpected stderr on sw run next" >&2; exit 1; }
+python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} --payload-only --payload "${EVIDENCE_DIR}/57-sw-run-next.json"
+
+"${BDEV_BIN}" run --cwd "${SW_REPO_WRITE}" --name writer-e2e --adapter custom --state-dir "${SLEEP_WAKE_STATE_DIR}" --json \
+  -- node "${SW_FIXTURE_JS}" 0 "" "${SW_WRITE_LOG}" 0 \
+  >"${EVIDENCE_DIR}/58-sw-run-writer.json" 2>"${EVIDENCE_DIR}/58-sw-run-writer.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/58-sw-run-writer.stderr.txt" ]] || { echo "error: unexpected stderr on sw run writer" >&2; exit 1; }
+
+"${BDEV_BIN}" run --cwd "${SW_REPO_MEM}" --name mem-e2e --adapter custom --state-dir "${SLEEP_WAKE_STATE_DIR}" --json \
+  -- node "${SW_FIXTURE_JS}" 0 "" "" 32 \
+  >"${EVIDENCE_DIR}/59-sw-run-mem.json" 2>"${EVIDENCE_DIR}/59-sw-run-mem.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/59-sw-run-mem.stderr.txt" ]] || { echo "error: unexpected stderr on sw run mem" >&2; exit 1; }
+
+"${BDEV_BIN}" run --cwd "${SW_REPO_WORKER}" --name worker-e2e --adapter custom --worker --state-dir "${SLEEP_WAKE_STATE_DIR}" --json \
+  -- node "${SW_FIXTURE_JS}" 0 "" "" 0 \
+  >"${EVIDENCE_DIR}/60-sw-run-worker.json" 2>"${EVIDENCE_DIR}/60-sw-run-worker.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/60-sw-run-worker.stderr.txt" ]] || { echo "error: unexpected stderr on sw run worker" >&2; exit 1; }
+
+SW_VITE_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["preview_id"])' "${EVIDENCE_DIR}/56-sw-run-vite.json")"
+SW_VITE_HOST="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["host"])' "${EVIDENCE_DIR}/56-sw-run-vite.json")"
+SW_NEXT_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["preview_id"])' "${EVIDENCE_DIR}/57-sw-run-next.json")"
+SW_NEXT_HOST="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["host"])' "${EVIDENCE_DIR}/57-sw-run-next.json")"
+SW_WRITE_HOST="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["host"])' "${EVIDENCE_DIR}/58-sw-run-writer.json")"
+SW_MEM_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["preview_id"])' "${EVIDENCE_DIR}/59-sw-run-mem.json")"
+SW_MEM_SVC_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["service_id"])' "${EVIDENCE_DIR}/59-sw-run-mem.json")"
+SW_MEM_HOST="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["host"])' "${EVIDENCE_DIR}/59-sw-run-mem.json")"
+SW_WORKER_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["preview_id"])' "${EVIDENCE_DIR}/60-sw-run-worker.json")"
+
+node - "${BDEV_BIN}" "${SLEEP_WAKE_STATE_DIR}" "${SW_HTTP_PORT}" "${SW_CONTROL_TOKEN}" \
+  "${SW_VITE_ID}" "${SW_VITE_HOST}" "${SW_VITE_SPAWN_LOG}" \
+  "${SW_NEXT_ID}" "${SW_NEXT_HOST}" \
+  "${SW_WRITE_HOST}" "${SW_WRITE_LOG}" \
+  "${SW_MEM_ID}" "${SW_MEM_SVC_ID}" "${SW_MEM_HOST}" \
+  "${SW_WORKER_ID}" "${EVIDENCE_DIR}" >"${EVIDENCE_DIR}/61-sw-protocol-matrix.json" <<'NODE'
+const assert = require("node:assert");
+const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+const net = require("node:net");
+const path = require("node:path");
+
+const [
+  bdevBin, stateDir, portStr, ctrlTok,
+  viteId, viteHost, viteSpawnLog,
+  nextId, nextHost,
+  writeHost, writeLog,
+  memId, memSvcId, memHost,
+  workerId, evidenceDir,
+] = process.argv.slice(2);
+const httpPort = Number(portStr);
+
+function bdev(args, allowFail = false) {
+  const res = spawnSync(bdevBin, [...args, "--state-dir", stateDir, "--json"], { encoding: "utf8" });
+  if (res.status !== 0 && !allowFail) {
+    throw new Error(`bdev ${args.join(" ")} failed (${res.status}):\nSTDOUT:${res.stdout}\nSTDERR:${res.stderr}`);
+  }
+  return {
+    status: res.status,
+    stdout: res.stdout ? JSON.parse(res.stdout) : null,
+    stderr: res.stderr ? JSON.parse(res.stderr) : null,
+  };
+}
+
+function rawHttp(rawReq) {
+  return new Promise((resolve, reject) => {
+    const s = net.createConnection({ host: "127.0.0.1", port: httpPort }, () => s.write(rawReq));
+    const chunks = [];
+    s.on("data", (d) => chunks.push(d));
+    s.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    s.on("error", reject);
+  });
+}
+
+function openPersistent(rawReq) {
+  return new Promise((resolve, reject) => {
+    const s = net.createConnection({ host: "127.0.0.1", port: httpPort }, () => s.write(rawReq));
+    let buf = "";
+    const onData = (d) => {
+      buf += d.toString("utf8");
+      if (buf.includes("\r\n\r\n")) {
+        s.off("data", onData);
+        resolve({ socket: s, head: buf });
+      }
+    };
+    s.on("data", onData);
+    s.on("error", reject);
+  });
+}
+
+function waitMs(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+async function waitLeasesClear(target) {
+  for (let i = 0; i < 40; i++) {
+    const s = bdev(["resolve", target]).stdout;
+    if (s.metrics.active_http === 0 && s.metrics.active_sse === 0 && s.metrics.stateful_ws === 0) return s;
+    await waitMs(25);
+  }
+  throw new Error(`Timed out waiting for leases to clear on ${target}`);
+}
+
+async function ctrlPost(apiPath, payload) {
+  const body = JSON.stringify(payload);
+  const resp = await rawHttp(
+    `POST ${apiPath} HTTP/1.1\r\nHost: bdev.localhost:${httpPort}\r\nOrigin: http://bdev.localhost:${httpPort}\r\nX-Bdev-Control-Token: ${ctrlTok}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`
+  );
+  assert(resp.startsWith("HTTP/1.1 200 OK\r\n"), `POST ${apiPath} failed: ${resp}`);
+  return JSON.parse(resp.split("\r\n\r\n")[1]);
+}
+
+(async () => {
+  const report = {};
+
+  // 1. Open Vite (vite-hmr), Next 16.0 (/_next/webpack-hmr), Next 16.5+ (/_next/hmr) HMR WS -> non-blocking!
+  const viteWs = await openPersistent(
+    `GET / HTTP/1.1\r\nHost: ${viteHost}:${httpPort}\r\nOrigin: http://${viteHost}:${httpPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: vite-hmr\r\n\r\n`
+  );
+  assert(viteWs.head.startsWith("HTTP/1.1 101 "), viteWs.head);
+  const next160Ws = await openPersistent(
+    `GET /_next/webpack-hmr HTTP/1.1\r\nHost: ${nextHost}:${httpPort}\r\nOrigin: http://${nextHost}:${httpPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`
+  );
+  assert(next160Ws.head.startsWith("HTTP/1.1 101 "), next160Ws.head);
+  const next165Ws = await openPersistent(
+    `GET /_next/hmr HTTP/1.1\r\nHost: ${nextHost}:${httpPort}\r\nOrigin: http://${nextHost}:${httpPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`
+  );
+  assert(next165Ws.head.startsWith("HTTP/1.1 101 "), next165Ws.head);
+
+  const viteSnapWs = bdev(["resolve", viteId]).stdout;
+  const nextSnapWs = bdev(["resolve", nextId]).stdout;
+  assert.strictEqual(viteSnapWs.metrics.hmr_ws, 1);
+  assert.strictEqual(viteSnapWs.metrics.stateful_ws, 0);
+  assert.strictEqual(viteSnapWs.eviction.eligible, true);
+  assert.strictEqual(nextSnapWs.metrics.hmr_ws, 2);
+  assert.strictEqual(nextSnapWs.metrics.stateful_ws, 0);
+  assert.strictEqual(nextSnapWs.eviction.eligible, true);
+
+  // Sleep BOTH while HMR WS clients are open!
+  const viteSlept = bdev(["sleep", viteId, "--drain-ms", "0"]).stdout;
+  const nextSlept = bdev(["sleep", nextId, "--drain-ms", "0"]).stdout;
+  viteWs.socket.destroy();
+  next160Ws.socket.destroy();
+  next165Ws.socket.destroy();
+  assert.strictEqual(viteSlept.state, "sleeping");
+  assert.strictEqual(viteSlept.process, null);
+  assert.strictEqual(viteSlept.last_capture_at, null);
+  assert.strictEqual(nextSlept.state, "sleeping");
+  fs.writeFileSync(path.join(evidenceDir, "62-sw-vite-sleeping.json"), JSON.stringify(viteSlept, null, 2) + "\n");
+
+  // Reconnect soak loops during sleep -> EVERY HMR WS / Vite ping returns 503 with 0 unintended wakes!
+  let refused503 = 0;
+  for (let i = 0; i < 4; i++) {
+    for (const req of [
+      `GET / HTTP/1.1\r\nHost: ${viteHost}:${httpPort}\r\nOrigin: http://${viteHost}:${httpPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: vite-hmr\r\n\r\n`,
+      `GET / HTTP/1.1\r\nHost: ${viteHost}:${httpPort}\r\nOrigin: http://${viteHost}:${httpPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: vite-ping\r\n\r\n`,
+      `GET / HTTP/1.1\r\nHost: ${viteHost}:${httpPort}\r\nAccept: text/x-vite-ping\r\nConnection: close\r\n\r\n`,
+      `GET /_next/webpack-hmr HTTP/1.1\r\nHost: ${nextHost}:${httpPort}\r\nOrigin: http://${nextHost}:${httpPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+      `GET /_next/hmr HTTP/1.1\r\nHost: ${nextHost}:${httpPort}\r\nOrigin: http://${nextHost}:${httpPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+    ]) {
+      const r = await rawHttp(req);
+      assert(r.startsWith("HTTP/1.1 503 ") && r.includes("HMR_REFUSED_WHILE_INACTIVE"), `expected 503 HMR refusal, got: ${r}`);
+      refused503 += 1;
+    }
+  }
+  assert.strictEqual(bdev(["resolve", viteId]).stdout.state, "sleeping");
+  assert.strictEqual(bdev(["resolve", nextId]).stdout.state, "sleeping");
+  report.hmr_sleep_503_refusals = refused503;
+
+  // 2. 8 concurrent cold HTTP requests waking sleeping Vite preview -> strictly 1 spawn, all 8 receive 200 + identical process_run_id!
+  const wakeResponses = await Promise.all(
+    Array.from({ length: 8 }, (_, idx) =>
+      rawHttp(`GET /cold-${idx} HTTP/1.1\r\nHost: ${viteHost}:${httpPort}\r\nConnection: close\r\n\r\n`)
+    )
+  );
+  const runIds = new Set();
+  for (const r of wakeResponses) {
+    assert(r.startsWith("HTTP/1.1 200 OK\r\n"), `expected 200 from coalesced wake, got: ${r}`);
+    const body = JSON.parse(r.split("\r\n\r\n")[1]);
+    assert(body.process_run_id.length > 0);
+    runIds.add(body.process_run_id);
+  }
+  assert.strictEqual(runIds.size, 1, `expected 1 single-flight process_run_id, got: ${[...runIds]}`);
+  const spawnLines = fs.readFileSync(viteSpawnLog, "utf8").trim().split(/\r?\n/).filter(Boolean);
+  assert.strictEqual(spawnLines.length, 2, `expected 1 initial + 1 single-flight wake spawn, got ${spawnLines.length}`);
+  const wokeSnap = await waitLeasesClear(viteId);
+  assert(wokeSnap.last_wake_ms > 0, `expected last_wake_ms > 0: ${JSON.stringify(wokeSnap)}`);
+  assert.strictEqual(wokeSnap.last_capture_at, null);
+  const capSnap = await ctrlPost("/v1/services/capture", { target: viteId, captured_at: "2026-04-01T15:30:00Z" });
+  assert.strictEqual(capSnap.last_capture_at, "2026-04-01T15:30:00Z");
+  fs.writeFileSync(path.join(evidenceDir, "63-sw-vite-woke-captured.json"), JSON.stringify(capSnap, null, 2) + "\n");
+  report.concurrent_wake_count = 8;
+  report.concurrent_wake_spawns = spawnLines.length;
+  report.vite_last_wake_ms = wokeSnap.last_wake_ms;
+
+  // 3. Post-commit POST /write crash -> 502 UPSTREAM_AMBIGUOUS_AFTER_COMMIT, side-effect count == 1!
+  const postBody = JSON.stringify({ op: "debit", amount: 42 });
+  const writeResp = await rawHttp(
+    `POST /write HTTP/1.1\r\nHost: ${writeHost}:${httpPort}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(postBody)}\r\nConnection: close\r\n\r\n${postBody}`
+  );
+  assert(writeResp.startsWith("HTTP/1.1 502 Bad Gateway\r\n"), writeResp);
+  assert(writeResp.includes("UPSTREAM_AMBIGUOUS_AFTER_COMMIT"), writeResp);
+  const effects = fs.readFileSync(writeLog, "utf8").trim().split(/\r?\n/).filter(Boolean);
+  assert.strictEqual(effects.length, 1, `expected exactly 1 side effect, got ${effects.length}`);
+  report.post_commit_502_side_effects = effects.length;
+
+  // 4. Stateful WS, SSE, Pin, Non-Restartable, and Unobserved Worker blockers!
+  const chatWs = await openPersistent(
+    `GET /app-chat HTTP/1.1\r\nHost: ${viteHost}:${httpPort}\r\nOrigin: http://${viteHost}:${httpPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: app-chat\r\n\r\n`
+  );
+  assert(chatWs.head.startsWith("HTTP/1.1 101 "), chatWs.head);
+  const chatBlocked = bdev(["sleep", viteId, "--drain-ms", "0"], true);
+  assert.notStrictEqual(chatBlocked.status, 0);
+  assert.strictEqual(chatBlocked.stderr.error.code, "EVICTION_BLOCKED");
+  assert(bdev(["resolve", viteId]).stdout.eviction.blockers.includes("stateful_ws"));
+  chatWs.socket.destroy();
+  await waitLeasesClear(viteId);
+
+  const sseConn = await openPersistent(
+    `GET /events HTTP/1.1\r\nHost: ${viteHost}:${httpPort}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n`
+  );
+  assert(sseConn.head.startsWith("HTTP/1.1 200 OK\r\n") && sseConn.head.includes("text/event-stream"));
+  assert(bdev(["resolve", viteId]).stdout.eviction.blockers.includes("active_sse"));
+  sseConn.socket.destroy();
+  await waitLeasesClear(viteId);
+
+  assert.strictEqual(bdev(["pin", viteId]).stdout.eviction.pinned, true);
+  assert(bdev(["resolve", viteId]).stdout.eviction.blockers.includes("pinned"));
+  assert.strictEqual(bdev(["unpin", viteId]).stdout.eviction.pinned, false);
+
+  assert.strictEqual(bdev(["restartable", viteId, "--off"]).stdout.eviction.restartable, false);
+  assert(bdev(["resolve", viteId]).stdout.eviction.blockers.includes("not_restartable"));
+  assert.strictEqual(bdev(["restartable", viteId, "--on"]).stdout.eviction.restartable, true);
+
+  const workerSnap = bdev(["resolve", workerId]).stdout;
+  assert(workerSnap.eviction.blockers.includes("job_visibility_unavailable"), JSON.stringify(workerSnap));
+
+  // Pin vite & stop writer/worker so mem-e2e is the sole over-budget eviction target for crisp RSS measurement.
+  bdev(["pin", viteId]);
+  bdev(["stop", workerId]);
+
+  // 5. Unknown-RSS uncertainty when known RSS <= budget, then real OS RSS drop on memory-target LRU eviction!
+  await ctrlPost("/v1/services/metrics", { target: memId, force_rss_unknown: true });
+  const uncReport = bdev(["budget", "--memory-mb", "10000"]).stdout;
+  assert.strictEqual(uncReport.budget_status, "uncertain", JSON.stringify(uncReport));
+  assert.strictEqual(uncReport.remaining_deficit_bytes, 0);
+  assert(uncReport.unknown_rss_services.includes(memSvcId), JSON.stringify(uncReport));
+  fs.writeFileSync(path.join(evidenceDir, "64-sw-budget-uncertain.json"), JSON.stringify(uncReport, null, 2) + "\n");
+
+  await ctrlPost("/v1/services/metrics", { target: memId, force_rss_unknown: false });
+  const beforeEvict = bdev(["budget"]).stdout;
+  assert(beforeEvict.physical_rss_bytes > 20 * 1024 * 1024, `expected >20 MiB RSS before eviction: ${JSON.stringify(beforeEvict)}`);
+  // Touch memHost once so everything is valid, then trigger tiny memory budget eviction!
+  const memResp = await rawHttp(`GET /mem HTTP/1.1\r\nHost: ${memHost}:${httpPort}\r\nConnection: close\r\n\r\n`);
+  assert(memResp.startsWith("HTTP/1.1 200 OK\r\n"));
+  await waitLeasesClear(memId);
+
+  const afterEvict = bdev(["budget", "--memory-bytes", "1048576", "--drain-ms", "0", "--tick"]).stdout;
+  assert(afterEvict.evicted_services.includes(memSvcId), JSON.stringify(afterEvict));
+  const rssDelta = beforeEvict.physical_rss_bytes - afterEvict.physical_rss_bytes;
+  assert(rssDelta > 20 * 1024 * 1024, `expected >20 MiB real OS RSS drop, got ${rssDelta} (${beforeEvict.physical_rss_bytes} -> ${afterEvict.physical_rss_bytes})`);
+  const memAfter = bdev(["resolve", memId]).stdout;
+  assert.strictEqual(memAfter.state, "sleeping");
+  assert.strictEqual(memAfter.process, null);
+  fs.writeFileSync(path.join(evidenceDir, "65-sw-budget-evicted.json"), JSON.stringify(afterEvict, null, 2) + "\n");
+
+  report.rss_before_bytes = beforeEvict.physical_rss_bytes;
+  report.rss_after_bytes = afterEvict.physical_rss_bytes;
+  report.rss_drop_bytes = rssDelta;
+  report.unknown_rss_status = uncReport.budget_status;
+  console.log(JSON.stringify(report, null, 2));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+NODE
+
+python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} --payload-only --payload "${EVIDENCE_DIR}/62-sw-vite-sleeping.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} --payload-only --payload "${EVIDENCE_DIR}/63-sw-vite-woke-captured.json"
+
+SW_DAEMON_PID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' "${SLEEP_WAKE_STATE_DIR}/daemon.lock")"
+"${BDEV_BIN}" daemon stop --state-dir "${SLEEP_WAKE_STATE_DIR}" --json \
+  >"${EVIDENCE_DIR}/66-sw-daemon-stop.json" 2>"${EVIDENCE_DIR}/66-sw-daemon-stop.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/66-sw-daemon-stop.stderr.txt" ]] || { echo "error: unexpected stderr on sw daemon stop" >&2; exit 1; }
+
+python3 - "${SW_DAEMON_PID}" "${SW_VITE_SPAWN_LOG}" <<'PY'
+import os, pathlib, sys, time
+pids = [int(sys.argv[1])]
+p = pathlib.Path(sys.argv[2])
+if p.exists():
+    for ln in p.read_text(encoding="utf-8").splitlines():
+        if ln.strip().isdigit():
+            pids.append(int(ln.strip()))
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    alive = []
+    for pid in pids:
+        try:
+            os.kill(pid, 0)
+            alive.append(pid)
+        except ProcessLookupError:
+            pass
+    if not alive:
+        sys.exit(0)
+    time.sleep(0.05)
+print(f"error: orphan processes survived drive-13 daemon stop: {alive}", file=sys.stderr)
+sys.exit(1)
+PY
+
+record_scenario "drive-13-live-sleep-wake-eviction-hmr-soak" "bdev sleep/wake/pin/unpin/restartable/budget + 8x single-flight wake + post-commit 502 write-once + Vite/Next 16.0/16.5+ HMR 503 soak + stateful WS/SSE/worker blockers + real OS RSS drop + unknown-RSS uncertainty" 0 "passed" \
+  "55-sw-daemon-start.json" "56-sw-run-vite.json" "57-sw-run-next.json" "58-sw-run-writer.json" "59-sw-run-mem.json" "60-sw-run-worker.json" "61-sw-protocol-matrix.json" "62-sw-vite-sleeping.json" "63-sw-vite-woke-captured.json" "64-sw-budget-uncertain.json" "65-sw-budget-evicted.json" "66-sw-daemon-stop.json"
 
 python3 - "${EVIDENCE_DIR}" "${RUN_ID}" "${SCENARIOS_LOG}" <<'PY'
 import json, pathlib, sys
