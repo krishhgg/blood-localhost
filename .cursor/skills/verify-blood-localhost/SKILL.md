@@ -89,5 +89,5 @@ Rules:
   - Default run: `./scripts/verify-e2e.sh`
   - Custom evidence path: `BDEV_E2E_EVIDENCE_DIR=/tmp/bdev-proof ./scripts/verify-e2e.sh`
   - Require Draft 2020-12 `jsonschema` evaluation: `BDEV_E2E_REQUIRE_JSONSCHEMA=1 ./scripts/verify-e2e.sh`
-- `scripts/validate-contract.py`: Python 3 validator running Draft 2020-12 JSON Schema validation (mandatory with `--require-jsonschema`, automatic when `jsonschema` is installed) plus stdlib semantic checks over `contracts/localhost-v1.schema.json`, positive and negative examples, the DevTools companion fixture (`devtools-localhost-event.json`), individual JSON snapshots (`--payload FILE`), and live binary parity (`--bdev PATH`).
+- `scripts/validate-contract.py`: Python 3 validator running Draft 2020-12 JSON Schema validation (mandatory with `--require-jsonschema`, automatic when `jsonschema` is installed) plus stdlib semantic checks over `contracts/localhost-v1.schema.json`, `contracts/vendor/devtools-run-trace-linkage-1.0.0-rc1.schema.json`, positive and negative examples (including `devtools-localhost-event.json` with exact parity against `service-snapshot-ready.json` and `devtools-localhost-event-bad-envelope.json`), individual JSON snapshots (`--payload FILE`), and live binary parity (`--bdev PATH`).
   - Invocation: `python3 scripts/validate-contract.py --require-jsonschema --bdev "${BDEV_BIN}"`
