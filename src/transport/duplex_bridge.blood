@@ -1,0 +1,413 @@
+/// Generational poll registration table, bounded per-leg stream buffer, and non-blocking
+/// `http.Duplex` I/O and TLS shutdown helpers.
+///
+/// Generation counters guarantee that stale readiness events delivered in a `Poll.wait` batch
+/// after a descriptor is closed and reused can NEVER affect the new registration.
+namespace bdev.transport
+
+/// Reserved high tokens for static listener and wake registrations (never collide with dynamic
+/// generational tokens, whose upper 32 bits are in `1..=0xFFFF_FFFE`).
+pub const TOKEN_LISTENER_V4: u64 = 0xffff_ffff_0000_0001u64
+pub const TOKEN_LISTENER_V6: u64 = 0xffff_ffff_0000_0002u64
+pub const TOKEN_WAKE: u64 = 0xffff_ffff_0000_0003u64
+pub const INVALID_POLL_SLOT: u32 = 0xffff_ffffu32
+
+/// Role of a registered dynamic descriptor in the proxy poller.
+@derive(Copy, Eq, Show)
+pub enum PollRole {
+    Unused,
+    ClientHandshake,
+    ClientOpen,
+    UpstreamConnecting,
+    UpstreamOpen,
+}
+
+/// One slot in the generational `PollTable`.
+@derive(Copy)
+pub struct PollSlot {
+    pub active: bool,
+    pub fd: i32,
+    pub gen: u32,
+    pub role: PollRole,
+    pub conn_idx: u32,
+    pub interest: std.sys.Interest,
+}
+
+/// Lookup result after validating an incoming `std.sys.PollEvent` against `PollTable`.
+@derive(Copy, Eq, Show)
+pub enum ResolvedPollEvent {
+    Stale,
+    Active {
+        slot_idx: u32,
+        role: PollRole,
+        conn_idx: u32,
+    },
+}
+
+/// Generational table mapping `(slot_idx, gen)` poll tokens to live connection legs.
+pub struct PollTable {
+    priv slots: Vec<PollSlot>,
+    priv free: Vec<u32>,
+}
+
+pub fn PollTable.new() -> PollTable {
+    PollTable {
+        slots: Vec.new<PollSlot>(),
+        free: Vec.new<u32>(),
+    }
+}
+
+/// Encodes `(slot_idx, gen)` into a `std.sys.Token`.
+pub fn pack_poll_token(slot_idx: u32, gen: u32) -> std.sys.Token {
+    std.sys.Token { raw: (gen.to_u64() << 32u64) | slot_idx.to_u64() }
+}
+
+/// Advances a generation counter in `1..=0xFFFF_FFFE`, avoiding `0` and `0xFFFF_FFFF`.
+pub fn next_poll_gen(gen: u32) -> u32 {
+    if gen == 0u32 || gen >= 0xffff_fffeu32 {
+        1u32
+    } else {
+        gen + 1u32
+    }
+}
+
+/// Allocates a slot with a fresh generation counter and registers `fd` in `poller`.
+pub fn PollTable.register(
+    mut t: PollTable,
+    mut poller: std.sys.Poller,
+    fd: i32,
+    role: PollRole,
+    conn_idx: u32,
+    interest: std.sys.Interest,
+) -> u32 needs { std.sys.Poll } fails { std.sys.IoError } {
+    let slot_idx: u32 = if (try t.free.pop()).ok() is .Some(reused) {
+        reused
+    } else {
+        let idx = t.slots.len().to_u32()
+        t.slots.push(PollSlot {
+            active: false,
+            fd: -1i32,
+            gen: 0u32,
+            role: PollRole.Unused,
+            conn_idx: 0u32,
+            interest: std.sys.Interest.empty(),
+        })
+        idx
+    }
+    let gen = next_poll_gen(t.slots[slot_idx.to_u64()].gen)
+    let token = pack_poll_token(slot_idx, gen)
+    std.sys.Poll.register(mut poller, fd, token, interest)?
+    t.slots[slot_idx.to_u64()] = PollSlot {
+        active: true,
+        fd,
+        gen,
+        role,
+        conn_idx,
+        interest,
+    }
+    slot_idx
+}
+
+/// Updates the role and/or interest of an active slot. Only invokes `Poll.modify` when the
+/// desired `Interest` changed.
+pub fn PollTable.update(
+    mut t: PollTable,
+    mut poller: std.sys.Poller,
+    slot_idx: u32,
+    role: PollRole,
+    interest: std.sys.Interest,
+) -> bool needs { std.sys.Poll } {
+    if slot_idx == INVALID_POLL_SLOT || slot_idx.to_u64() >= t.slots.len() {
+        return false
+    }
+    let s = t.slots[slot_idx.to_u64()]
+    if !s.active {
+        return false
+    }
+    let same_interest = interest_eq(s.interest, interest)
+    if same_interest {
+        t.slots[slot_idx.to_u64()].role = role
+        return true
+    }
+    let token = pack_poll_token(slot_idx, s.gen)
+    let ok: bool = try {
+        std.sys.Poll.modify(mut poller, s.fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if ok {
+        t.slots[slot_idx.to_u64()].role = role
+        t.slots[slot_idx.to_u64()].interest = interest
+    }
+    ok
+}
+
+/// Deregisters `slot_idx` from `poller` (best-effort if already closed), bumps its generation
+/// counter so any in-flight readiness events become stale, and returns the slot to the free list.
+pub fn PollTable.deregister(
+    mut t: PollTable,
+    mut poller: std.sys.Poller,
+    slot_idx: u32,
+    still_open: bool,
+) needs { std.sys.Poll } {
+    if slot_idx == INVALID_POLL_SLOT || slot_idx.to_u64() >= t.slots.len() {
+        return
+    }
+    let s = t.slots[slot_idx.to_u64()]
+    if !s.active {
+        return
+    }
+    if still_open && s.fd >= 0i32 {
+        std.sys.Poll.deregister(mut poller, s.fd) ?? ()
+    }
+    t.slots[slot_idx.to_u64()] = PollSlot {
+        active: false,
+        fd: -1i32,
+        gen: next_poll_gen(s.gen),
+        role: PollRole.Unused,
+        conn_idx: 0u32,
+        interest: std.sys.Interest.empty(),
+    }
+    t.free.push(slot_idx)
+}
+
+/// Validates an incoming `PollEvent` token against the current slot state and generation counter.
+pub fn PollTable.resolve(t: PollTable, token: std.sys.Token) -> ResolvedPollEvent {
+    let ev_gen = (token.raw >> 32u64).to_u32()
+    if ev_gen == 0u32 || ev_gen == 0xffff_ffffu32 {
+        return ResolvedPollEvent.Stale
+    }
+    let slot_idx = (token.raw & 0xffff_ffffu64).to_u32()
+    if slot_idx.to_u64() >= t.slots.len() {
+        return ResolvedPollEvent.Stale
+    }
+    let s = t.slots[slot_idx.to_u64()]
+    if !s.active || s.gen != ev_gen {
+        return ResolvedPollEvent.Stale
+    }
+    ResolvedPollEvent.Active {
+        slot_idx,
+        role: s.role,
+        conn_idx: s.conn_idx,
+    }
+}
+
+/// Returns how many slots are currently active.
+pub fn PollTable.active_count(t: PollTable) -> u64 {
+    let n: u64 = 0u64
+    for s in t.slots {
+        if s.active { n += 1u64 }
+    }
+    n
+}
+
+pub fn interest_eq(a: std.sys.Interest, b: std.sys.Interest) -> bool {
+    a.contains(std.sys.InterestFlag.Readable) == b.contains(std.sys.InterestFlag.Readable)
+        && a.contains(std.sys.InterestFlag.Writable) == b.contains(std.sys.InterestFlag.Writable)
+        && a.contains(std.sys.InterestFlag.Edge) == b.contains(std.sys.InterestFlag.Edge)
+}
+
+priv fn interest_rw(read: bool, write: bool) -> std.sys.Interest {
+    let i = std.sys.Interest.empty()
+    if read { i = i.with(std.sys.InterestFlag.Readable) }
+    if write { i = i.with(std.sys.InterestFlag.Writable) }
+    i
+}
+
+/// Bounded per-leg byte queue with cursor compaction and peak-occupancy tracking.
+pub struct LegBuf {
+    pub data: std.bytes.Bytes,
+    pub off: u64,
+    pub limit: u64,
+    pub peak: u64,
+}
+
+pub fn LegBuf.new(limit: u64) -> LegBuf {
+    LegBuf {
+        data: std.bytes.Bytes.new(),
+        off: 0u64,
+        limit,
+        peak: 0u64,
+    }
+}
+
+pub fn LegBuf.pending(b: LegBuf) -> u64 {
+    if b.off >= b.data.len() { 0u64 } else { b.data.len() - b.off }
+}
+
+pub fn LegBuf.is_empty(b: LegBuf) -> bool {
+    b.pending() == 0u64
+}
+
+pub fn LegBuf.available(b: LegBuf) -> u64 {
+    let p = b.pending()
+    if p >= b.limit { 0u64 } else { b.limit - p }
+}
+
+pub fn LegBuf.readable_view(b: LegBuf) -> [u8] from { b } {
+    if b.off >= b.data.len() {
+        return ""
+    }
+    b.data.view_range(b.off, b.data.len())
+}
+
+pub fn LegBuf.record_peak(mut b: LegBuf) {
+    let p = b.pending()
+    if p > b.peak {
+        b.peak = p
+    }
+}
+
+pub fn LegBuf.push_bytes(mut b: LegBuf, src: [u8]) {
+    if src.len == 0u64 {
+        return
+    }
+    b.compact_if_empty()
+    b.data.push_bytes(src)
+    b.record_peak()
+}
+
+pub fn LegBuf.consume(mut b: LegBuf, n: u64) {
+    b.off += n
+    if b.off >= b.data.len() {
+        b.data.clear()
+        b.off = 0u64
+    } else if b.off >= 32768u64 && b.off * 2u64 >= b.data.len() {
+        b.data.consume(b.off)
+        b.off = 0u64
+    }
+}
+
+pub fn LegBuf.compact_if_empty(mut b: LegBuf) {
+    if b.off >= b.data.len() {
+        b.data.clear()
+        b.off = 0u64
+    }
+}
+
+pub fn LegBuf.clear(mut b: LegBuf) {
+    b.data.clear()
+    b.off = 0u64
+}
+
+/// Outcome of draining a `LegBuf` into an `http.Duplex` (and flushing TLS ciphertext).
+@derive(Copy, Eq, Show)
+pub enum DrainStatus {
+    /// All pending bytes (and any TLS ciphertext) drained cleanly.
+    Drained,
+    /// Socket hit backpressure (`WouldBlock` or TLS ciphertext still queued).
+    Blocked,
+    /// Fatal socket or TLS error.
+    Failed,
+}
+
+/// Drains pending bytes from `buf` into `duplex`, and flushes any queued TLS ciphertext.
+/// Returns `(duplex, status, bytes_moved)`.
+pub fn duplex_drain_buf(
+    move duplex: http.Duplex,
+    mut buf: LegBuf,
+) -> (http.Duplex, DrainStatus, u64) needs { std.sys.Net } {
+    let total_moved: u64 = 0u64
+    loop (d: http.Duplex = move duplex) {
+        if buf.pending() > 0u64 {
+            let (d2, flow) = d.write(buf.readable_view())
+            match flow {
+                http.DuplexFlow.Moved { n } => {
+                    if n == 0u64 {
+                        break (move d2, DrainStatus.Blocked, total_moved)
+                    }
+                    buf.consume(n)
+                    total_moved += n
+                    continue(move d2)
+                },
+                http.DuplexFlow.Blocked => break (move d2, DrainStatus.Blocked, total_moved),
+                http.DuplexFlow.Ended | http.DuplexFlow.Failed { .. } => {
+                    break (move d2, DrainStatus.Failed, total_moved)
+                },
+            }
+        } else if d.wants_write() {
+            let (d2, fl) = d.flush()
+            match fl {
+                http.DuplexFlush.Done => break (move d2, DrainStatus.Drained, total_moved),
+                http.DuplexFlush.Pending => break (move d2, DrainStatus.Blocked, total_moved),
+                http.DuplexFlush.Failed { .. } => break (move d2, DrainStatus.Failed, total_moved),
+            }
+        } else {
+            break (move d, DrainStatus.Drained, total_moved)
+        }
+    }
+}
+
+/// Result of one non-blocking read pump from `http.Duplex` into a `LegBuf`.
+@derive(Copy, Eq, Show)
+pub enum ReadPumpStatus {
+    /// Read stopped because socket would block or buffer reached its bound.
+    Ok,
+    /// Peer reached clean EOF (TCP FIN or TLS `close_notify`).
+    Eof,
+    /// Fatal socket or TLS error.
+    Failed,
+}
+
+/// Reads from `duplex` into `buf` up to `buf.available()` (respecting the per-leg bound and
+/// looping past zero-length TLS control records until `Blocked`, EOF, or buffer full).
+pub fn duplex_pump_read_bounded(
+    move duplex: http.Duplex,
+    mut buf: LegBuf,
+    max_cap: u64,
+) -> (http.Duplex, ReadPumpStatus, u64) needs { std.sys.Net } {
+    let total_read: u64 = 0u64
+    loop (d: http.Duplex = move duplex, rem: u64 = max_cap) {
+        let avail = buf.available()
+        let want = if rem < avail { rem } else { avail }
+        if want == 0u64 {
+            break (move d, ReadPumpStatus.Ok, total_read)
+        }
+        buf.compact_if_empty()
+        let (d2, flow) = d.read(mut buf.data, want)
+        match flow {
+            http.DuplexFlow.Moved { n } => {
+                buf.record_peak()
+                total_read += n
+                let next_rem = if rem >= n { rem - n } else { 0u64 }
+                if n == 0u64 && d2.needs_recv() {
+                    break (move d2, ReadPumpStatus.Ok, total_read)
+                }
+                if next_rem == 0u64 || buf.available() == 0u64 {
+                    break (move d2, ReadPumpStatus.Ok, total_read)
+                }
+                // Keep draining buffered TLS plaintext / coalesced records until Blocked or full.
+                continue(move d2, next_rem)
+            },
+            http.DuplexFlow.Blocked => break (move d2, ReadPumpStatus.Ok, total_read),
+            http.DuplexFlow.Ended => break (move d2, ReadPumpStatus.Eof, total_read),
+            http.DuplexFlow.Failed { .. } => break (move d2, ReadPumpStatus.Failed, total_read),
+        }
+    }
+}
+
+/// Drains any unread buffered plaintext already held inside a TLS `Duplex` (without reading new
+/// ciphertext from the OS socket) before closing or initiating `shutdown_write`.
+pub fn duplex_drain_buffered_plaintext(
+    move duplex: http.Duplex,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+) -> (http.Duplex, u64) needs { std.sys.Net } {
+    let taken: u64 = 0u64
+    loop (d: http.Duplex = move duplex) {
+        let blen = d.buffered_len()
+        if blen == 0u64 || taken >= max_bytes {
+            break (move d, taken)
+        }
+        let step = if blen < (max_bytes - taken) { blen } else { max_bytes - taken }
+        let (d2, flow) = d.read(mut into, step)
+        match flow {
+            http.DuplexFlow.Moved { n } if n > 0u64 => {
+                taken += n
+                continue(move d2)
+            },
+            _ => break (move d2, taken),
+        }
+    }
+}
