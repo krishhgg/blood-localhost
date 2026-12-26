@@ -602,7 +602,7 @@ test "supervisor survives daemon SIGKILL with uninterrupted log rotation, adopts
         let app_nonce = try { generate_launch_nonce()? } catch {
             err => { std.test.fail_msg("app_nonce failed: ${err}"); return }
         }
-        let writer_nonce = try { generate_distinct_nonce(app_nonce)? } catch {
+        let writer_nonce = try { generate_auxiliary_nonce(app_nonce)? } catch {
             err => { std.test.fail_msg("writer_nonce failed: ${err}"); return }
         }
         let app_nonce_hex = format_launch_nonce_value(app_nonce)
@@ -689,11 +689,14 @@ test "supervisor survives daemon SIGKILL with uninterrupted log rotation, adopts
         let pre_crash_handle = SupervisedLaunch {
             service_id: bdev.kernel.ServiceId { value: 77u64 },
             incarnation: bdev.kernel.Incarnation { value: 1u64 },
+            launch_attempt: 1u32,
+            spawn_effect_id: .None,
             adapter: bdev.adapters.AdapterKind.Raw,
             program: "python3",
             args: ["-u", "-c", "..."],
             redacted_command: "python3 -u -c '...'",
             port: 49200u16,
+            published_endpoint: .None,
             root_process: app_ev,
             root_is_direct_child: false,
             root_reaped: false,
@@ -2355,5 +2358,513 @@ test "supervisor writer readiness handshake prevents orphan app launch, unreadab
             },
             other => std.test.fail_msg("expected writer_task Ok(Ok(meta)), got ${other}"),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. Phase 3 Astra P1-1 (supervisor side): Incomplete scan & tracked descendant revalidation
+// ---------------------------------------------------------------------------
+
+test "supervisor execution-tree enumeration fails closed on incomplete scans and unconfirmed missing descendants" {
+    let root_ev = bdev.kernel.ProcessEvidence {
+        pid: 4100u32,
+        pgid: 4100u32,
+        start_unix: 1_700_000_000i64,
+        start_usec: 100u32,
+        launch_nonce: 0x1111_2222_3333_4444u64,
+        control_capable: true,
+    }
+    let known_desc = TrackedDescendant {
+        pid: 4101u32,
+        ppid: 4100u32,
+        pgid: 4100u32,
+        start_unix: 1_700_000_001i64,
+        start_usec: 200u32,
+        nonce_verified: false,
+    }
+    let desc_live_info = BasicProcInfo {
+        pid: 4101u32,
+        ppid: 1u32,
+        pgid: 4100u32,
+        start_unix: 1_700_000_001i64,
+        start_usec: 200u32,
+        is_zombie: false,
+    }
+
+    // 1. `scan_incomplete == true` MUST fail closed as `Unavailable` even when root has exited
+    //    and `known_descendants` is empty (NEVER falsely declaring ConfirmedExited!).
+    let incomplete_out = reconcile_supervisor_enum_snapshot(
+        ProcEnumSnapshot { procs: [], unreadable_pids: [], scan_incomplete: true },
+        false,
+        root_ev,
+        [],
+        [],
+    )
+    assert incomplete_out == EnumReconcileOutcome.Unavailable
+
+    // 2. Missing tracked descendant with `Unavailable` direct recheck -> MUST fail closed!
+    let unavail_desc_out = reconcile_supervisor_enum_snapshot(
+        ProcEnumSnapshot { procs: [], unreadable_pids: [4101u32], scan_incomplete: false },
+        false,
+        root_ev,
+        [known_desc],
+        [DirectRevalidation { pid: 4101u32, result: BasicProcRead.Unavailable }],
+    )
+    assert unavail_desc_out == EnumReconcileOutcome.Unavailable
+
+    // 3. Missing tracked descendant with `Live` direct recheck -> restored into `procs`!
+    let restored_desc_out = reconcile_supervisor_enum_snapshot(
+        ProcEnumSnapshot { procs: [], unreadable_pids: [], scan_incomplete: false },
+        false,
+        root_ev,
+        [known_desc],
+        [DirectRevalidation { pid: 4101u32, result: BasicProcRead.Live { info: desc_live_info } }],
+    )
+    match restored_desc_out {
+        EnumReconcileOutcome.Complete { procs } => {
+            assert procs.len() == 1u64
+            assert procs[0u64].pid == 4101u32
+        },
+        EnumReconcileOutcome.Unavailable => std.test.fail_msg("expected restored live descendant in Complete"),
+    }
+
+    // 4. Missing tracked descendant confirmed `Exited` + unrelated inaccessible system PID `9999`
+    //    in `unreadable_pids` -> cleanly `Complete` with empty `procs`!
+    let exited_desc_out = reconcile_supervisor_enum_snapshot(
+        ProcEnumSnapshot { procs: [], unreadable_pids: [9999u32], scan_incomplete: false },
+        false,
+        root_ev,
+        [known_desc],
+        [DirectRevalidation { pid: 4101u32, result: BasicProcRead.Exited }],
+    )
+    match exited_desc_out {
+        EnumReconcileOutcome.Complete { procs } => {
+            assert procs.is_empty()
+        },
+        EnumReconcileOutcome.Unavailable => std.test.fail_msg("expected Complete when tracked descendant confirmed exited"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. Phase 3 Astra P1-4: Real kernel-to-supervisor PreparedLaunch & collision retry
+// ---------------------------------------------------------------------------
+
+test "kernel-to-supervisor collision retry reserves new port, preserves authoritative PreparedLaunch identity and verified LoopbackEndpoint, and leaves foreign listener untouched" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bdev-sup-p14-")? } catch {
+            err => { std.test.fail_msg("TempDir failed: ${err}"); return }
+        }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root_dir = tmp.path()
+        let writer_exe = try { prepare_test_log_writer(root_dir)? } catch {
+            err => { std.test.fail_msg("prepare_test_log_writer failed: ${err}"); return }
+        }
+        let sup_cfg = SupervisorConfig {
+            log_writer: writer_exe,
+            graceful_shutdown_ms: 500u64,
+            kill_reap_timeout_ms: 1_500u64,
+            poll_interval_ms: 15u64,
+        }
+
+        // 1. Initialize pure kernel reducer + real dual-stack PortAllocator.
+        let sid = bdev.kernel.ServiceId { value: 301u64 }
+        let inc1 = bdev.kernel.Incarnation { value: 1u64 }
+        let k0 = try {
+            bdev.kernel.step(
+                bdev.kernel.State.new(bdev.kernel.Config { max_port_retries: 2u32 }),
+                bdev.kernel.Event.RegisterService {
+                    service_id: sid,
+                    host: "p-coll-real.bdev.localhost",
+                    restartable: true,
+                    pinned: false,
+                    is_worker: false,
+                    job_observation_trusted: true,
+                },
+            )?.state
+        } catch {
+            err => { std.test.fail_msg("kernel RegisterService failed: ${err}"); return }
+        }
+
+        // Two concurrent waiters wake the cold service!
+        let w1 = try {
+            bdev.kernel.step(k0, bdev.kernel.Event.IncomingRequest {
+                request_id: bdev.kernel.RequestId { value: 10u64 },
+                host: "p-coll-real.bdev.localhost",
+                kind: bdev.kernel.RequestKind.NormalHttp,
+                now_tick: 1u64,
+            })?
+        } catch {
+            err => { std.test.fail_msg("kernel IncomingRequest 1 failed: ${err}"); return }
+        }
+        let res_eff1 = match w1.effects[0u64] {
+            bdev.kernel.Effect.ReservePort { effect_id, .. } => effect_id,
+            _ => { std.test.fail_msg("expected ReservePort attempt 1"); return },
+        }
+        let dl1 = match w1.effects[1u64] {
+            bdev.kernel.Effect.ArmStartupTimer { effect_id, .. } => effect_id,
+            _ => { std.test.fail_msg("expected ArmStartupTimer"); return },
+        }
+        let w2 = try {
+            bdev.kernel.step(w1.state, bdev.kernel.Event.IncomingRequest {
+                request_id: bdev.kernel.RequestId { value: 11u64 },
+                host: "p-coll-real.bdev.localhost",
+                kind: bdev.kernel.RequestKind.NormalHttp,
+                now_tick: 2u64,
+            })?
+        } catch {
+            err => { std.test.fail_msg("kernel IncomingRequest 2 failed: ${err}"); return }
+        }
+
+        // 2. Attempt 1: Reserve real free port `p1` + fresh CSPRNG `nonce1` -> kernel emits SpawnProcess -> PreparedLaunch!
+        let alloc = PortAllocator.new(PortAllocatorConfig {})
+        let p1 = try { alloc.reserve_port(sid, inc1, 1u64)? } catch {
+            err => { std.test.fail_msg("reserve_port p1 failed: ${err}"); return }
+        }
+        let nonce1 = try { generate_launch_nonce()? } catch {
+            err => { let _ = alloc.release(sid, inc1, p1); std.test.fail_msg("nonce1 failed: ${err}"); return }
+        }
+        let pr1 = try {
+            bdev.kernel.step(w2.state, bdev.kernel.Event.PortReserved {
+                service_id: sid,
+                incarnation: inc1,
+                effect_id: res_eff1,
+                port: p1,
+                launch_nonce: nonce1,
+            })?
+        } catch {
+            err => { let _ = alloc.release(sid, inc1, p1); std.test.fail_msg("PortReserved 1 failed: ${err}"); return }
+        }
+        let spawn_eff1 = pr1.effects[0u64]
+        let sp_eff_id1 = match spawn_eff1 {
+            bdev.kernel.Effect.SpawnProcess { effect_id, .. } => effect_id,
+            _ => { let _ = alloc.release(sid, inc1, p1); std.test.fail_msg("expected SpawnProcess 1"); return },
+        }
+        let prepared1 = try { PreparedLaunch.from_spawn_effect(alloc, spawn_eff1, 1u32)? } catch {
+            err => { let _ = alloc.release(sid, inc1, p1); std.test.fail_msg("PreparedLaunch 1 failed: ${err}"); return }
+        }
+
+        // Verify fail-closed guard when spec.port disagrees with authoritative PreparedLaunch.port()!
+        let bad_port_spec = try {
+            bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                command: ["python3", "-u", "-c", "import time; time.sleep(1)"],
+                cwd: root_dir.clone(),
+                expected_port: if p1 == 49999u16 { 49998u16 } else { 49999u16 },
+                readiness: bdev.adapters.HttpReadinessContract { path: "/" },
+            })?
+        } catch {
+            err => { let _ = alloc.release(sid, inc1, p1); std.test.fail_msg("bad_port_spec failed: ${err}"); return }
+        }
+        let mismatch_res: Result<SupervisedLaunch, SupervisorError> = try {
+            Result.Ok(spawn_prepared_launch(prepared1, bad_port_spec, std.path.join(root_dir, "bad-prep"), sup_cfg)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        assert mismatch_res is Result.Err(SupervisorError.RuntimeFailed { error: Error.InvalidLaunchIdentity })
+
+        // 3. REAL TOCTOU FOREIGN LISTENER COLLISION: foreign process steals `p1` right after reservation!
+        let foreign_py = "import socket, time\ns = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', ${p1}))\ns.listen(4)\nprint('FOREIGN_BOUND', flush=True)\ntime.sleep(30)\n"
+        let foreign_child = try { spawn_python_script(foreign_py, .None, true)? } catch {
+            err => { let _ = alloc.release(sid, inc1, p1); std.test.fail_msg("foreign spawn failed: ${err}"); return }
+        }
+        let fline = match read_line_with_timeout(mut foreign_child) {
+            .Ok(l) => l,
+            .Err(msg) => { foreign_child.abort(); let _ = alloc.release(sid, inc1, p1); std.test.fail_msg(msg); return },
+        }
+        let foreign_pid = foreign_child.pid()
+
+        // Spawn child1 under authoritative `prepared1` (uses `nonce1` unchanged, distinct writer nonce!).
+        let spec1 = try {
+            bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                command: ["python3", "-u", "-c", "import time; print('ATTEMPT1_COLLIDED', flush=True); time.sleep(30)"],
+                cwd: root_dir.clone(),
+                expected_port: p1,
+                readiness: bdev.adapters.HttpReadinessContract { path: "/" },
+            })?
+        } catch {
+            err => { foreign_child.abort(); let _ = alloc.release(sid, inc1, p1); std.test.fail_msg("spec1 failed: ${err}"); return }
+        }
+        let h1 = try {
+            spawn_prepared_launch(prepared1, spec1, std.path.join(root_dir, "coll-attempt-1"), sup_cfg)?
+        } catch {
+            err => { foreign_child.abort(); let _ = alloc.release(sid, inc1, p1); std.test.fail_msg("spawn_prepared_launch 1 failed: ${err}"); return }
+        }
+        let h1_nonce_match = h1.root_process.launch_nonce == nonce1
+        let h1_writer_distinct = h1.log_writer_process.launch_nonce != nonce1 && h1.log_writer_process.launch_nonce != 0u64
+
+        // Feed ProcessSpawned(1) -> ProbeReadiness(1) -> REAL OS listener inspection detects ForeignOwner!
+        let sp1 = try {
+            bdev.kernel.step(pr1.state, bdev.kernel.Event.ProcessSpawned {
+                service_id: sid,
+                incarnation: inc1,
+                effect_id: sp_eff_id1,
+                process: h1.root_process,
+            })?
+        } catch {
+            err => {
+                let _ = terminate_execution_tree(mut h1, 300u64, 1_000u64, 15u64)
+                foreign_child.abort()
+                let _ = alloc.release(sid, inc1, p1)
+                std.test.fail_msg("ProcessSpawned 1 failed: ${err}")
+                return
+            }
+        }
+        let probe_eff1 = match sp1.effects[0u64] {
+            bdev.kernel.Effect.ProbeReadiness { effect_id, .. } => effect_id,
+            _ => {
+                let _ = terminate_execution_tree(mut h1, 300u64, 1_000u64, 15u64)
+                foreign_child.abort()
+                let _ = alloc.release(sid, inc1, p1)
+                std.test.fail_msg("expected ProbeReadiness 1")
+                return
+            },
+        }
+        let own1 = inspect_listener_ownership_with_known(h1.root_process, inc1, p1, [])
+        let coll1 = try {
+            bdev.kernel.step(sp1.state, bdev.kernel.Event.ReadinessObserved {
+                service_id: sid,
+                incarnation: inc1,
+                effect_id: probe_eff1,
+                inspection: bdev.kernel.InspectionOutcome.Observed { process: h1.root_process },
+                listener: own1,
+                probe_passed: false,
+                now_tick: 3u64,
+            })?
+        } catch {
+            err => {
+                let _ = terminate_execution_tree(mut h1, 300u64, 1_000u64, 15u64)
+                foreign_child.abort()
+                let _ = alloc.release(sid, inc1, p1)
+                std.test.fail_msg("ReadinessObserved ForeignOwner failed: ${err}")
+                return
+            }
+        }
+        let sig_eff1 = match coll1.effects[0u64] {
+            bdev.kernel.Effect.SendSignal { effect_id, expected_process, .. } => {
+                assert expected_process == h1.root_process
+                effect_id
+            },
+            _ => {
+                let _ = terminate_execution_tree(mut h1, 300u64, 1_000u64, 15u64)
+                foreign_child.abort()
+                let _ = alloc.release(sid, inc1, p1)
+                std.test.fail_msg("expected SendSignal on collided child1")
+                return
+            },
+        }
+
+        // Terminate collided child1 ONLY -> foreign_child on p1 stays ALIVE!
+        let shut1 = terminate_execution_tree(mut h1, 500u64, 1_500u64, 15u64)
+        let ack1 = try {
+            bdev.kernel.step(coll1.state, bdev.kernel.Event.SignalResultObserved {
+                service_id: sid,
+                incarnation: inc1,
+                effect_id: sig_eff1,
+                outcome: bdev.kernel.SignalOutcome.Signaled,
+            })?
+        } catch {
+            err => { foreign_child.abort(); let _ = alloc.release(sid, inc1, p1); std.test.fail_msg("SignalResultObserved failed: ${err}"); return }
+        }
+        let retry_out = try {
+            bdev.kernel.step(ack1.state, bdev.kernel.Event.ProcessInspectionObserved {
+                service_id: sid,
+                incarnation: inc1,
+                launch_nonce: nonce1,
+                source: bdev.kernel.ObservationSource.Unsolicited { watch_seq: 1u64 },
+                inspection: bdev.kernel.InspectionOutcome.ConfirmedExited { exit_code: h1.root_exit_code, signal: h1.root_signal },
+            })?
+        } catch {
+            err => { foreign_child.abort(); let _ = alloc.release(sid, inc1, p1); std.test.fail_msg("ConfirmedExited retry failed: ${err}"); return }
+        }
+        let (res_eff2, attempt2) = match retry_out.effects[1u64] {
+            bdev.kernel.Effect.ReservePort { effect_id, attempt, .. } => (effect_id, attempt),
+            _ => { foreign_child.abort(); let _ = alloc.release(sid, inc1, p1); std.test.fail_msg("expected ReservePort attempt 2"); return },
+        }
+
+        // 4. Attempt 2: Mark collision retry on p1 -> reserve brand-new port p2 != p1 + fresh nonce2 != nonce1!
+        alloc.mark_collision_retry(sid, inc1, p1, 2u64)
+        let p2 = try { alloc.reserve_port(sid, inc1, 2u64)? } catch {
+            err => { foreign_child.abort(); std.test.fail_msg("reserve_port p2 failed: ${err}"); return }
+        }
+        let nonce2 = try { generate_auxiliary_nonce(nonce1)? } catch {
+            err => { foreign_child.abort(); let _ = alloc.release(sid, inc1, p2); std.test.fail_msg("nonce2 failed: ${err}"); return }
+        }
+        let pr2 = try {
+            bdev.kernel.step(retry_out.state, bdev.kernel.Event.PortReserved {
+                service_id: sid,
+                incarnation: inc1,
+                effect_id: res_eff2,
+                port: p2,
+                launch_nonce: nonce2,
+            })?
+        } catch {
+            err => { foreign_child.abort(); let _ = alloc.release(sid, inc1, p2); std.test.fail_msg("PortReserved 2 failed: ${err}"); return }
+        }
+        let spawn_eff2 = pr2.effects[0u64]
+        let sp_eff_id2 = match spawn_eff2 {
+            bdev.kernel.Effect.SpawnProcess { effect_id, .. } => effect_id,
+            _ => { foreign_child.abort(); let _ = alloc.release(sid, inc1, p2); std.test.fail_msg("expected SpawnProcess 2"); return },
+        }
+        let prepared2 = try { PreparedLaunch.from_spawn_effect(alloc, spawn_eff2, attempt2)? } catch {
+            err => { foreign_child.abort(); let _ = alloc.release(sid, inc1, p2); std.test.fail_msg("PreparedLaunch 2 failed: ${err}"); return }
+        }
+
+        // Real HTTP server on p2 launched via authoritative `launch_prepared_and_wait_ready`!
+        let srv2_py = "import socket, threading, time\ns = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\ns.bind(('127.0.0.1', ${p2}))\ns.listen(8)\ndef h(c):\n    try:\n        c.recv(1024)\n        c.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Length: 7\\r\\nConnection: close\\r\\n\\r\\nRETRYOK')\n    finally:\n        c.close()\nfor _ in range(8):\n    c, _ = s.accept()\n    threading.Thread(target=h, args=(c,), daemon=True).start()\ntime.sleep(15)\n"
+        let spec2 = try {
+            bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                command: ["python3", "-u", "-c", srv2_py],
+                cwd: root_dir.clone(),
+                expected_port: p2,
+                readiness: bdev.adapters.HttpReadinessContract {
+                    path: "/",
+                    min_status: 200u16,
+                    max_status: 200u16,
+                    startup_timeout_ms: 5_000u64,
+                    probe_interval_ms: 25u64,
+                },
+            })?
+        } catch {
+            err => { foreign_child.abort(); let _ = alloc.release(sid, inc1, p2); std.test.fail_msg("spec2 failed: ${err}"); return }
+        }
+        let ready2 = launch_prepared_and_wait_ready(
+            prepared2,
+            spec2,
+            std.path.join(root_dir, "coll-attempt-2"),
+            sup_cfg,
+        )
+        let (h2, listener2, ep2, attempts2) = match ready2 {
+            LaunchReadyOutcome.Ready { handle, listener, endpoint, http_status: 200u16, attempts } => (handle, listener, endpoint, attempts),
+            LaunchReadyOutcome.Ready { handle, http_status, .. } => {
+                let _ = terminate_execution_tree(mut handle, 300u64, 1_000u64, 15u64)
+                foreign_child.abort()
+                let _ = alloc.release(sid, inc1, p2)
+                std.test.fail_msg("expected attempt 2 Ready 200, got status ${http_status}")
+                return
+            },
+            LaunchReadyOutcome.Failed { failure, .. } => {
+                foreign_child.abort()
+                let _ = alloc.release(sid, inc1, p2)
+                std.test.fail_msg("expected attempt 2 Ready 200, got Failed: ${failure}")
+                return
+            },
+        }
+
+        // Verify persisted handle + adoption preserves launch_attempt=2, spawn_effect_id, launch_nonce=nonce2, and published_endpoint!
+        let handle_file2 = std.path.join(root_dir, "handles/retry-2.json")
+        let persist_roundtrip_ok = try {
+            save_persisted_launch_handle(handle_file2, h2.to_persisted())?
+            let loaded2 = load_persisted_launch_handle(handle_file2)?
+            match adopt_persisted_launch(loaded2) {
+                AdoptOutcome.Adopted { handle: ad2, .. } => {
+                    ad2.launch_attempt == 2u32
+                        && ad2.spawn_effect_id == .Some(sp_eff_id2)
+                        && ad2.root_process.launch_nonce == nonce2
+                        && ad2.published_endpoint == .Some(ep2)
+                },
+                _ => false,
+            }
+        } catch {
+            SupervisorError.PersistenceFailed { .. }
+            | SupervisorError.SpawnFailed { .. }
+            | SupervisorError.LogWriterSpawnFailed { .. }
+            | SupervisorError.IdentityCaptureFailed { .. }
+            | SupervisorError.StaleIncarnation { .. }
+            | SupervisorError.UnknownService { .. }
+            | SupervisorError.AdapterInvalid { .. }
+            | SupervisorError.RuntimeFailed { .. } => false,
+        }
+
+        // Feed ProcessSpawned(2) + ReadinessObserved(2) into kernel -> kernel forwards BOTH preserved waiters on exact LoopbackEndpoint!
+        let sp2 = try {
+            bdev.kernel.step(pr2.state, bdev.kernel.Event.ProcessSpawned {
+                service_id: sid,
+                incarnation: inc1,
+                effect_id: sp_eff_id2,
+                process: h2.root_process,
+            })?
+        } catch {
+            err => {
+                let _ = terminate_execution_tree(mut h2, 300u64, 1_000u64, 15u64)
+                foreign_child.abort()
+                let _ = alloc.release(sid, inc1, p2)
+                std.test.fail_msg("ProcessSpawned 2 failed: ${err}")
+                return
+            }
+        }
+        let probe_eff2 = match sp2.effects[0u64] {
+            bdev.kernel.Effect.ProbeReadiness { effect_id, .. } => effect_id,
+            _ => {
+                let _ = terminate_execution_tree(mut h2, 300u64, 1_000u64, 15u64)
+                foreign_child.abort()
+                let _ = alloc.release(sid, inc1, p2)
+                std.test.fail_msg("expected ProbeReadiness 2")
+                return
+            },
+        }
+        let ok2 = try {
+            bdev.kernel.step(sp2.state, bdev.kernel.Event.ReadinessObserved {
+                service_id: sid,
+                incarnation: inc1,
+                effect_id: probe_eff2,
+                inspection: bdev.kernel.InspectionOutcome.Observed { process: h2.root_process },
+                listener: listener2,
+                probe_passed: true,
+                now_tick: 4u64,
+            })?
+        } catch {
+            err => {
+                let _ = terminate_execution_tree(mut h2, 300u64, 1_000u64, 15u64)
+                foreign_child.abort()
+                let _ = alloc.release(sid, inc1, p2)
+                std.test.fail_msg("ReadinessObserved 2 failed: ${err}")
+                return
+            }
+        }
+
+        // Forward real HTTP probe directly to the kernel-emitted `Effect.ForwardRequest.endpoint`!
+        let fwd1_ep: Option<bdev.kernel.LoopbackEndpoint> = match ok2.effects[1u64] {
+            bdev.kernel.Effect.ForwardRequest { request_id, endpoint, .. } => {
+                if request_id.value == 10u64 { .Some(endpoint) } else { .None }
+            },
+            _ => .None,
+        }
+        let fwd2_ep: Option<bdev.kernel.LoopbackEndpoint> = match ok2.effects[2u64] {
+            bdev.kernel.Effect.ForwardRequest { request_id, endpoint, .. } => {
+                if request_id.value == 11u64 { .Some(endpoint) } else { .None }
+            },
+            _ => .None,
+        }
+        let live_fwd_res = match fwd1_ep {
+            .Some(ep) => probe_http_readiness(ep, spec2.readiness),
+            .None => ReadinessProbeOutcome.NotReady { status: .None, detail: "missing forward endpoint" },
+        }
+        let foreign_still_alive = probe_signal_control(foreign_pid)
+
+        // Terminate BOTH child2 and foreign_child cleanly BEFORE asserting!
+        let shut2 = terminate_execution_tree(mut h2, 500u64, 1_500u64, 15u64)
+        foreign_child.abort()
+        let _ = alloc.release(sid, inc1, p2)
+
+        assert fline == "FOREIGN_BOUND"
+        assert h1_nonce_match && h1_writer_distinct
+        assert own1 == bdev.kernel.ListenerOwnership.ForeignOwner { port: p1, foreign_pid }
+        assert shut1 is ShutdownOutcome.GracefulExit { .. } || shut1 is ShutdownOutcome.KilledAfterGrace { .. }
+        assert attempt2 == 2u32
+        assert p2 != p1 && nonce2 != nonce1
+        assert attempts2 == 2u32
+        assert h2.root_process.launch_nonce == nonce2
+        assert h2.log_writer_process.launch_nonce != nonce2 && h2.log_writer_process.launch_nonce != 0u64
+        assert h2.launch_attempt == 2u32
+        assert h2.spawn_effect_id == .Some(sp_eff_id2)
+        assert h2.published_endpoint == .Some(ep2)
+        assert persist_roundtrip_ok
+        assert ok2.state.services[0u64].state == bdev.kernel.InternalState.Ready
+        assert ok2.state.services[0u64].published_endpoint == .Some(ep2)
+        assert ok2.effects[0u64] == bdev.kernel.Effect.CancelStartupTimer { service_id: sid, incarnation: inc1, effect_id: dl1 }
+        assert fwd1_ep == .Some(ep2)
+        assert fwd2_ep == .Some(ep2)
+        assert live_fwd_res == ReadinessProbeOutcome.Passed { status: 200u16 }
+        assert foreign_still_alive == .Some(true)
+        assert shut2 is ShutdownOutcome.GracefulExit { .. } || shut2 is ShutdownOutcome.KilledAfterGrace { .. }
     }
 }
