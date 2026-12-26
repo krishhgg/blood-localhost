@@ -1,0 +1,886 @@
+/// Live dual-stack loopback proxy route resolver, authenticated `bdev.localhost` HTTP
+/// control-plane security gate, CSPRNG session CSRF token management, and thread-safe
+/// single-writer control bridge connecting `bdev.transport.BoundProxy` to `bdev.daemon.Server`.
+namespace bdev.daemon
+
+pub const CONTROL_TOKEN_FILE_NAME: str = "control.token"
+pub const CONTROL_TOKEN_HEADER_LOWER: str = "x-bdev-control-token"
+pub const CONTROL_HOST_NAME: str = "bdev.localhost"
+priv const CONTROL_TOKEN_BYTES: u64 = 32u64
+priv const CONTROL_TOKEN_MODE_0600: u32 = 384u32
+priv const CONTROL_HTTP_MAX_BODY_BYTES: u64 = 1_048_576u64
+priv const CONTROL_BRIDGE_TIMEOUT_NS: u64 = 60_000_000_000u64
+priv const CONTROL_BRIDGE_MAX_PENDING: u64 = 64u64
+
+/// Transport provenance of an incoming control-plane request.
+@derive(Copy, std.Eq)
+pub enum ControlTransport {
+    UnixSocket,
+    LoopbackHttp {
+        is_tls: bool,
+        bound_port: u16,
+    },
+}
+
+/// Strict validation outcome for an HTTP `Host` header against `expected_port`.
+@derive(std.Eq)
+pub enum HostHeaderParse {
+    Valid {
+        hostname: str,
+        explicit_port: Option<u16>,
+    },
+    PortMismatch {
+        hostname: str,
+        observed_port: u16,
+        expected_port: u16,
+    },
+    Malformed {
+        reason: str,
+    },
+}
+
+/// Structured 503 proxy error response body when a registered service is not ready.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ServiceNotReadyProxyBody {
+    pub schema: str,
+    pub error: bdev.contract.ErrorDetail,
+    pub preview_id: str,
+    pub service_id: str,
+    pub state: str,
+    pub failure: Option<ProxyFailureSummary> = .None,
+}
+
+/// Strictly allowlisted failure summary exposed on `503 SERVICE_FAILED` responses
+/// (zero private nonces, zero raw environment variables).
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ProxyFailureSummary {
+    pub code: str,
+    pub stage: str,
+    pub message: str,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
+/// Mints a high-entropy 256-bit (32 random bytes -> 64 lowercase hex chars) per-daemon
+/// CSRF control token strictly from OS CSPRNG. Fails closed on any CSPRNG error.
+pub fn mint_control_token() -> str needs { std.sys.Random } fails { Error } {
+    let raw = try {
+        std.sys.Random.bytes(CONTROL_TOKEN_BYTES)?
+    } catch {
+        std.os.Errno { code } => fail Error.SupervisorFailed {
+            code: "ENTROPY_UNAVAILABLE",
+            message: "CSPRNG unavailable while minting daemon control token (errno ${code})",
+        },
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    if raw.len() != CONTROL_TOKEN_BYTES {
+        fail Error.SupervisorFailed {
+            code: "ENTROPY_UNAVAILABLE",
+            message: "short CSPRNG read while minting daemon control token",
+        }
+    }
+    bdev.transport.bytes_hex_lower(raw.view_of())
+}
+
+/// Atomically writes `<state_dir>/control.token` with strict mode `0600` (refusing symlinks).
+pub fn write_control_token_file(
+    state_dir: str,
+    token: str,
+) -> str needs { std.os.Libc, std.sys.Random, std.sys.Process } fails { Error } {
+    let payload = "${token}\n"
+    let raw = std.bytes.of_str(payload)
+    save_atomic_bytes_with_mode(state_dir, CONTROL_TOKEN_FILE_NAME, raw.view_of(), CONTROL_TOKEN_MODE_0600)?
+    std.path.join(state_dir, CONTROL_TOKEN_FILE_NAME)
+}
+
+/// Safely unlinks `<state_dir>/control.token` on graceful daemon shutdown and syncs parent dir.
+pub fn remove_control_token_file_quiet(state_dir: str, expected_uid: u32) needs { std.os.Libc } {
+    let path = std.path.join(state_dir, CONTROL_TOKEN_FILE_NAME)
+    if unlink_if_regular_owned_quiet(path, expected_uid) {
+        let _ = try { std.os.sync_dir(state_dir)?; true } catch { std.os.Errno { .. } => false }
+    }
+}
+
+/// Formats `discovery.json` `ui_url` strictly matching `contracts/localhost-v1.schema.json`.
+pub fn format_control_ui_url(is_tls: bool, port: u16) -> str {
+    if is_tls {
+        if port == 0u16 || port == 443u16 {
+            "https://${CONTROL_HOST_NAME}"
+        } else {
+            "https://${CONTROL_HOST_NAME}:${port}"
+        }
+    } else if port == 0u16 || port == 80u16 {
+        "http://${CONTROL_HOST_NAME}"
+    } else {
+        "http://${CONTROL_HOST_NAME}:${port}"
+    }
+}
+
+/// Formats `ServiceSnapshot.url` strictly matching `contracts/localhost-v1.schema.json`.
+pub fn format_preview_http_url(host: str, http_port: u16) -> str {
+    if http_port == 0u16 || http_port == 80u16 {
+        "http://${host}"
+    } else {
+        "http://${host}:${http_port}"
+    }
+}
+
+/// Formats `ServiceSnapshot.https_url` (`None` when HTTPS proxy is disabled).
+pub fn format_preview_https_url(host: str, https_port: Option<u16>) -> Option<str> {
+    match https_port {
+        .Some(p) if p > 0u16 => {
+            if p == 443u16 {
+                .Some("https://${host}")
+            } else {
+                .Some("https://${host}:${p}")
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Strictly parses and validates an HTTP `Host` header value against the listener's bound
+/// `expected_port`, normalizing ASCII case and optional `:port` suffix while rejecting
+/// malformed hosts, invalid ports, leading-zero ports, and mismatched explicit ports.
+pub fn parse_and_validate_host_header(raw_host: str, expected_port: u16) -> HostHeaderParse {
+    let trimmed = raw_host.trim()
+    if trimmed.is_empty() || trimmed.len() > 260u64 {
+        return HostHeaderParse.Malformed { reason: "empty or overlong Host header" }
+    }
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 || b == '/' || b == '\\' || b == '@' || b == '?' || b == '#' {
+            return HostHeaderParse.Malformed { reason: "Host header contains forbidden character" }
+        }
+    }
+
+    // Handle bracketed IPv6 literal (`[::1]` or `[::1]:8080`).
+    if trimmed.byte(0u64) == '[' {
+        let close_opt: Option<u64> = try { .Some(trimmed.find("]")?) } catch { std.NotFound {} => .None }
+        let .Some(close) = close_opt else {
+            return HostHeaderParse.Malformed { reason: "unclosed IPv6 bracket in Host header" }
+        }
+        let host_inner = bdev.transport.ascii_lower_owned(trimmed[1u64..close])
+        if host_inner.is_empty() {
+            return HostHeaderParse.Malformed { reason: "empty IPv6 host literal" }
+        }
+        let rest_start = close + 1u64
+        if rest_start == trimmed.len() {
+            return HostHeaderParse.Valid { hostname: host_inner, explicit_port: .None }
+        }
+        if trimmed.byte(rest_start) != ':' {
+            return HostHeaderParse.Malformed { reason: "unexpected trailing characters after IPv6 Host" }
+        }
+        let port_str = trimmed[rest_start + 1u64..trimmed.len()]
+        let .Some(port) = parse_strict_port(port_str) else {
+            return HostHeaderParse.Malformed { reason: "invalid port in Host header" }
+        }
+        if expected_port > 0u16 && port != expected_port {
+            return HostHeaderParse.PortMismatch {
+                hostname: host_inner,
+                observed_port: port,
+                expected_port,
+            }
+        }
+        return HostHeaderParse.Valid { hostname: host_inner, explicit_port: .Some(port) }
+    }
+
+    let first_colon: Option<u64> = try { .Some(trimmed.find(":")?) } catch { std.NotFound {} => .None }
+    let (host_part, port_opt): (str, Option<u16>) = match first_colon {
+        .Some(cpos) => {
+            let h = trimmed[0u64..cpos].clone()
+            let p_str = trimmed[cpos + 1u64..trimmed.len()].clone()
+            let .Some(p) = parse_strict_port(p_str) else {
+                return HostHeaderParse.Malformed { reason: "invalid port suffix in Host header" }
+            }
+            (h, .Some(p))
+        },
+        .None => (trimmed.clone(), .None),
+    }
+
+    let lower = bdev.transport.ascii_lower_owned(host_part)
+    if lower.is_empty() || lower.starts_with(".") || lower.ends_with(".") || lower.contains("..") {
+        return HostHeaderParse.Malformed { reason: "malformed hostname in Host header" }
+    }
+    for i in 0u64..lower.len() {
+        let b = lower.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.'
+        if !ok {
+            return HostHeaderParse.Malformed { reason: "invalid hostname character in Host header" }
+        }
+    }
+
+    if port_opt is .Some(p) {
+        if expected_port > 0u16 && p != expected_port {
+            return HostHeaderParse.PortMismatch {
+                hostname: lower,
+                observed_port: p,
+                expected_port,
+            }
+        }
+    }
+    HostHeaderParse.Valid {
+        hostname: lower,
+        explicit_port: port_opt,
+    }
+}
+
+priv fn parse_strict_port(raw: str) -> Option<u16> {
+    if raw.is_empty() || raw.len() > 5u64 || raw.byte(0u64) == '0' {
+        return .None
+    }
+    let v: Option<u64> = try { .Some(std.num.parse_u64(raw)?) } catch { std.Malformed { .. } | std.Overflow {} => .None }
+    match v {
+        .Some(n) if n >= 1u64 && n <= 65535u64 => .Some(n.to_u16()),
+        _ => .None,
+    }
+}
+
+/// Enforces ALL mandatory same-site / CSRF / DNS-rebinding defenses on the loopback
+/// HTTP/HTTPS control plane (`bdev.localhost`).
+///
+/// 1. Exact `Host` match (`bdev.localhost` or `bdev.localhost:<bound_port>`, case-insensitive).
+/// 2. Rejects `/v1/control/token` over HTTP/HTTPS (strictly Unix peer-UID socket only!).
+/// 3. For every mutating HTTP method (`POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, or any
+///    non-GET/HEAD method):
+///    - Exact `Origin` match (`http://bdev.localhost:<http_port>` or `https://bdev.localhost:<https_port>`).
+///      Rejects missing `Origin`, `"null"`, cross-origin, wrong scheme, wrong port, AND preview
+///      subdomain origins (`http://p-<token>.bdev.localhost:<port>`). NEVER trusts cookies or
+///      `Sec-Fetch-Site: same-site` alone!
+///    - Valid `X-Bdev-Control-Token` header verified via constant-time `std.crypto.ct_eq`.
+///      NEVER accepts the control token from a `Cookie` header!
+pub fn validate_http_control_request(
+    req: bdev.transport.LocalHttpRequest,
+    expected_port: u16,
+    is_tls: bool,
+    expected_token: str,
+) fails { Error } {
+    // 1. Exact Host match (`bdev.localhost` or `bdev.localhost:<bound_port>`).
+    match parse_and_validate_host_header(req.host, expected_port) {
+        HostHeaderParse.Valid { hostname, .. } => {
+            if hostname != CONTROL_HOST_NAME {
+                fail Error.HttpRejected {
+                    status: 403u16,
+                    code: "INVALID_CONTROL_HOST",
+                    message: "Control API accepts only Host 'bdev.localhost' (rejected '${req.host}').",
+                    hint: .Some("Send requests to http(s)://bdev.localhost:<port>."),
+                }
+            }
+        },
+        HostHeaderParse.PortMismatch { .. } | HostHeaderParse.Malformed { .. } => {
+            fail Error.HttpRejected {
+                status: 403u16,
+                code: "INVALID_CONTROL_HOST",
+                message: "Control API rejected malformed or mismatched Host header '${req.host}'.",
+                hint: .Some("Send Host: bdev.localhost:${expected_port}."),
+            }
+        },
+    }
+
+    // 2. Never expose the session CSRF token over loopback HTTP/HTTPS (peer-UID Unix socket only!).
+    let path_only = extract_path_without_query(req.target)
+    if path_only == "/v1/control/token" {
+        fail Error.HttpRejected {
+            status: 403u16,
+            code: "FORBIDDEN_OVER_HTTP",
+            message: "The daemon control token is readable only over the peer-UID-authenticated Unix socket or 0600 control.token file.",
+            hint: .None,
+        }
+    }
+
+    // 3. Enforce strict Origin + constant-time X-Bdev-Control-Token on EVERY mutating request.
+    let is_safe_read = req.method == "GET" || req.method == "HEAD"
+    if !is_safe_read {
+        let origin_opt = find_header_ci(req.headers, "origin")
+        let .Some(raw_origin) = origin_opt else {
+            fail Error.HttpRejected {
+                status: 403u16,
+                code: "INVALID_ORIGIN",
+                message: "Mutating control requests require an exact matching Origin header.",
+                hint: .Some("Send Origin matching the exact control listener scheme, host, and port."),
+            }
+        }
+        if !origin_matches_control_listener(raw_origin, expected_port, is_tls) {
+            fail Error.HttpRejected {
+                status: 403u16,
+                code: "INVALID_ORIGIN",
+                message: "Rejected mutating control request from untrusted or mismatched Origin '${raw_origin}'.",
+                hint: .Some("Only exact origin '${format_control_ui_url(is_tls, expected_port)}' is authorized."),
+            }
+        }
+
+        // Strict constant-time X-Bdev-Control-Token verification (NEVER read from Cookie!).
+        let provided_opt = find_header_ci(req.headers, CONTROL_TOKEN_HEADER_LOWER)
+        let .Some(provided_raw) = provided_opt else {
+            fail Error.HttpRejected {
+                status: 403u16,
+                code: "INVALID_CONTROL_TOKEN",
+                message: "Missing required X-Bdev-Control-Token header (cookies and Sec-Fetch-Site alone are never accepted).",
+                hint: .Some("Read the session token from <state_home>/control.token or Unix GET /v1/control/token."),
+            }
+        }
+        let provided = provided_raw.trim()
+        if expected_token.is_empty()
+            || provided.is_empty()
+            || provided.len() > 256u64
+            || !std.crypto.ct_eq(std.bytes.of_str(provided).view_of(), std.bytes.of_str(expected_token).view_of())
+        {
+            fail Error.HttpRejected {
+                status: 403u16,
+                code: "INVALID_CONTROL_TOKEN",
+                message: "Invalid X-Bdev-Control-Token header.",
+                hint: .Some("Read the active daemon session token from <state_home>/control.token or Unix GET /v1/control/token."),
+            }
+        }
+    }
+}
+
+priv fn origin_matches_control_listener(raw_origin: str, expected_port: u16, is_tls: bool) -> bool {
+    let trimmed = raw_origin.trim()
+    if trimmed.is_empty() || trimmed == "null" {
+        return false
+    }
+    let lower = bdev.transport.ascii_lower_owned(trimmed)
+    let expected_with_port = if is_tls {
+        "https://${CONTROL_HOST_NAME}:${expected_port}"
+    } else {
+        "http://${CONTROL_HOST_NAME}:${expected_port}"
+    }
+    if lower == expected_with_port {
+        return true
+    }
+    // Allow omitting default port ONLY when bound on the canonical default port (80 or 443).
+    if is_tls && expected_port == 443u16 && lower == "https://${CONTROL_HOST_NAME}" {
+        return true
+    }
+    if !is_tls && expected_port == 80u16 && lower == "http://${CONTROL_HOST_NAME}" {
+        return true
+    }
+    false
+}
+
+priv fn find_header_ci(headers: Vec<(str, str)>, name_lower: str) -> Option<str> {
+    for i in 0u64..headers.len() {
+        if bdev.transport.ascii_lower_owned(headers[i].0) == name_lower {
+            return .Some(headers[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn extract_path_without_query(target: str) -> str {
+    let qopt: Option<u64> = try { .Some(target.find("?")?) } catch { std.NotFound {} => .None }
+    match qopt {
+        .Some(pos) => target[0u64..pos].clone(),
+        .None => target.clone(),
+    }
+}
+
+priv fn split_target_path_query(target: str) -> (str, str) {
+    let qopt: Option<u64> = try { .Some(target.find("?")?) } catch { std.NotFound {} => .None }
+    match qopt {
+        .Some(pos) => (target[0u64..pos].clone(), target[pos + 1u64..target.len()].clone()),
+        .None => (target.clone(), ""),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thread-safe Bridge for Loopback HTTP Control Requests -> Daemon Main Thread
+// ---------------------------------------------------------------------------
+
+/// One authorized HTTP/HTTPS control request queued from a proxy worker thread onto the
+/// daemon's single-writer main loop.
+pub struct PendingControlJob {
+    pub req: ControlRequest,
+    pub transport: ControlTransport,
+    pub reply_slot: std.sync.Shared<std.sync.Mutex<Option<bdev.transport.LocalHttpResponse>>>,
+    pub reply_flag: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+pub fn PendingControlJob.complete(
+    move job: PendingControlJob,
+    resp: bdev.transport.LocalHttpResponse,
+) {
+    let PendingControlJob { req: _, transport: _, reply_slot, reply_flag } = move job
+    std.sync.Shared.with_mutex<Option<bdev.transport.LocalHttpResponse>, ()>(
+        reply_slot,
+        |mut slot: Option<bdev.transport.LocalHttpResponse>| {
+            slot = .Some(resp.clone())
+        },
+    )
+    std.sync.Shared.with<std.sync.WaitFlag, ()>(reply_flag, |wf: std.sync.WaitFlag| {
+        wf.notify_all()
+    })
+    std.sync.Shared.release_mutex<Option<bdev.transport.LocalHttpResponse>>(move reply_slot)
+    release_shared_waitflag(move reply_flag)
+}
+
+/// Shared queue of pending HTTP/HTTPS control requests awaiting execution on the daemon main thread.
+pub struct ControlBridgeState {
+    pub jobs: Vec<PendingControlJob>,
+    pub closed: bool,
+}
+
+pub fn ControlBridgeState.new() -> ControlBridgeState {
+    ControlBridgeState {
+        jobs: Vec.new_linear<PendingControlJob>(),
+        closed: false,
+    }
+}
+
+pub fn release_shared_waitflag(move flag: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with<std.sync.WaitFlag>(move flag, |move wf: std.sync.WaitFlag| {
+        std.sync.WaitFlag.close(move wf)
+    })
+}
+
+pub fn release_control_bridge(move bridge: std.sync.Shared<std.sync.Mutex<ControlBridgeState>>) {
+    std.sync.Shared.release_with<std.sync.Mutex<ControlBridgeState>>(
+        move bridge,
+        |move m: std.sync.Mutex<ControlBridgeState>| {
+            let st = std.sync.Mutex.into_inner<ControlBridgeState>(move m)
+            let ControlBridgeState { jobs, closed: _ } = move st
+            std.Vec.drain_with<PendingControlJob>(move jobs) { move job =>
+                job.complete(bridge_error_local_response(Error.Busy {
+                    state_dir: "",
+                    reason: "daemon is shutting down",
+                }))
+            }
+        },
+    )
+}
+
+priv fn bridge_error_local_response(err: Error) -> bdev.transport.LocalHttpResponse {
+    let status = err.http_status()
+    let resp = err.to_error_response()
+    bdev.transport.LocalHttpResponse {
+        status,
+        content_type: "application/json",
+        extra_headers: [],
+        body: "${std.json.encode_pretty(resp)}\n",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RouteResolver, LocalControlHandler, ProxyObserver
+// ---------------------------------------------------------------------------
+
+/// Serialized route resolver reading live verified state directly from the daemon's
+/// `Mutex<RuntimeState>`. Never routes unpublished, adopted-unverified, stopped, starting,
+/// draining, sleeping, failed, orphaned, or tombstoned services.
+pub struct RouteResolver {
+    pub shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    pub bound_port: u16,
+    pub is_tls: bool,
+}
+
+pub fn RouteResolver.release(move r: RouteResolver) {
+    let RouteResolver { shared_rt, bound_port: _, is_tls: _ } = move r
+    std.sync.Shared.release_mutex<RuntimeState>(move shared_rt)
+}
+
+impl bdev.transport.RouteResolver for RouteResolver {
+    fn resolve(mut r: RouteResolver, req: bdev.transport.RouteRequest) -> bdev.transport.RouteDecision {
+        let port = if req.public_port > 0u16 { req.public_port } else { r.bound_port }
+        let host_parsed = parse_and_validate_host_header(req.host, port)
+        let hostname = match host_parsed {
+            HostHeaderParse.Valid { hostname, .. } => hostname,
+            HostHeaderParse.PortMismatch { hostname, observed_port, expected_port } => {
+                if hostname == CONTROL_HOST_NAME {
+                    return respond_daemon_error(Error.HttpRejected {
+                        status: 403u16,
+                        code: "INVALID_CONTROL_HOST",
+                        message: "Control API Host port mismatch: got ${observed_port}, expected ${expected_port}.",
+                        hint: .None,
+                    })
+                }
+                return respond_daemon_error(Error.BadRequest {
+                    code: "INVALID_HOST_PORT",
+                    message: "Host header port ${observed_port} does not match bound proxy port ${expected_port}.",
+                })
+            },
+            HostHeaderParse.Malformed { reason } => {
+                return respond_daemon_error(Error.BadRequest {
+                    code: "INVALID_HOST_HEADER",
+                    message: "Malformed Host header: ${reason}.",
+                })
+            },
+        }
+
+        if hostname == CONTROL_HOST_NAME {
+            return bdev.transport.RouteDecision.HandleLocal {
+                max_body_bytes: CONTROL_HTTP_MAX_BODY_BYTES,
+            }
+        }
+
+        let target_path = req.target.clone()
+        std.sync.Shared.with_mutex<RuntimeState, bdev.transport.RouteDecision>(
+            r.shared_rt,
+            |mut rt: RuntimeState| -> bdev.transport.RouteDecision {
+                resolve_preview_route_locked(rt, hostname, target_path)
+            },
+        )
+    }
+}
+
+/// Pure serialized route resolution against live `RuntimeState` under single-writer mutex.
+pub fn resolve_preview_route_locked(
+    rt: RuntimeState,
+    hostname_lower: str,
+    target_path: str,
+) -> bdev.transport.RouteDecision {
+    let persisted = rt.store.snapshot()
+    let launches = rt.supervisor.launches_snapshot()
+
+    // Exact lowercased lookup against persisted `WorktreeRecord.host` ONLY!
+    // NEVER derive hostnames from raw `preview_id` or branch names.
+    let matched_opt: Option<bdev.identity.WorktreeRecord> = for i in 0u64..persisted.entries.len() {
+        let entry = persisted.entries[i]
+        if bdev.transport.ascii_lower_owned(entry.host) == hostname_lower {
+            break .Some(entry.clone())
+        }
+    } else {
+        .None
+    }
+
+    let .Some(entry) = matched_opt else {
+        if target_path.starts_with("/v1/") {
+            return respond_daemon_error(Error.HttpRejected {
+                status: 403u16,
+                code: "INVALID_CONTROL_HOST",
+                message: "Control API requests must use Host 'bdev.localhost' (rejected '${hostname_lower}').",
+                hint: .Some("Send control requests to bdev.localhost."),
+            })
+        }
+        return respond_daemon_error(Error.HttpRejected {
+            status: 404u16,
+            code: "ROUTE_NOT_FOUND",
+            message: "No preview service is registered for host '${hostname_lower}'.",
+            hint: .Some("Run 'bdev list' to inspect registered preview hosts."),
+        })
+    }
+
+    // Permanent removed tombstone -> 410 Gone (WORKTREE_REMOVED), NEVER falling back!
+    if entry.state == bdev.contract.LifecycleState.Removed {
+        return respond_daemon_error(Error.HttpRejected {
+            status: 410u16,
+            code: "WORKTREE_REMOVED",
+            message: "Preview '${entry.preview_id}' (${entry.host}) was removed and tombstoned.",
+            hint: .Some("Register a fresh checkout with 'bdev register' to mint a new preview route."),
+        })
+    }
+
+    // Check authoritative persisted launch record + live verified supervisor handle!
+    let rec_opt = rt.store.find_launch_record(entry.service_id)
+    if rec_opt is .Some(rec) {
+        let phase_blocks_routing = rec.phase is bdev.identity.PersistedLaunchPhase.Draining
+            || rec.phase is bdev.identity.PersistedLaunchPhase.Stopping
+            || rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned
+        if !phase_blocks_routing {
+            let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
+            let inc = bdev.kernel.Incarnation { value: rec.incarnation }
+            let live_opt: Option<bdev.runtime.SupervisedLaunch> = for j in 0u64..launches.len() {
+                if launches[j].service_id == sid && launches[j].incarnation == inc {
+                    break .Some(launches[j].clone())
+                }
+            } else {
+                .None
+            }
+            if live_opt is .Some(handle) {
+                if !handle.confirmed_exited && handle.ready_published {
+                    if handle.published_endpoint is .Some(ep) {
+                        let addr = match ep.family {
+                            bdev.kernel.LoopbackFamily.Ipv4 => std.sys.SocketAddr.localhost(ep.port),
+                            bdev.kernel.LoopbackFamily.Ipv6 => std.sys.SocketAddr.localhost_v6(ep.port),
+                        }
+                        let gen = if rec.generation > entry.generation { rec.generation } else { entry.generation }
+                        let linkage = bdev.transport.TraceLinkage {
+                            contract: bdev.contract.SCHEMA_VERSION,
+                            project_id: entry.project_id.clone(),
+                            worktree_id: entry.worktree_id.clone(),
+                            preview_id: entry.preview_id.clone(),
+                            group_id: entry.group_id.clone(),
+                            service_id: entry.service_id.clone(),
+                            run_id: entry.run_id.clone(),
+                            process_run_id: "prun_${rec.numeric_service_id}_${rec.incarnation}",
+                            generation: gen,
+                        }
+                        let ws_policy = transport_ws_policy_for_adapter(handle.adapter)
+                        return bdev.transport.RouteDecision.Forward {
+                            target: bdev.transport.RouteTarget {
+                                addr,
+                                linkage,
+                                ws_policy,
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Non-ready service -> structured 503 Service Unavailable with state-specific code!
+    let effective_state = compute_effective_nonready_state(entry, rec_opt, launches)
+    let (code, message): (str, str) = match effective_state {
+        bdev.contract.LifecycleState.Sleeping => (
+            "SERVICE_SLEEPING",
+            "Service '${entry.preview_id}' (${entry.host}) is sleeping and not currently running.",
+        ),
+        bdev.contract.LifecycleState.Failed => (
+            "SERVICE_FAILED",
+            "Service '${entry.preview_id}' (${entry.host}) failed to become ready.",
+        ),
+        bdev.contract.LifecycleState.Orphaned => (
+            "SERVICE_ORPHANED",
+            "Service '${entry.preview_id}' (${entry.host}) is orphaned with unresolved process cleanup.",
+        ),
+        bdev.contract.LifecycleState.Starting => (
+            "SERVICE_NOT_READY",
+            "Service '${entry.preview_id}' (${entry.host}) is starting and has not yet passed readiness verification.",
+        ),
+        bdev.contract.LifecycleState.Draining => (
+            "SERVICE_NOT_READY",
+            "Service '${entry.preview_id}' (${entry.host}) is draining/stopping.",
+        ),
+        _ => (
+            "SERVICE_NOT_READY",
+            "Service '${entry.preview_id}' (${entry.host}) is stopped; start it with 'bdev run' or 'bdev start'.",
+        ),
+    }
+
+    let failure_summary: Option<ProxyFailureSummary> = if effective_state == bdev.contract.LifecycleState.Failed {
+        match entry.failure {
+            .Some(f) => {
+                let clean_msg = redact_text_for_public_error(f.message, rt)
+                .Some(ProxyFailureSummary {
+                    code: f.code.clone(),
+                    stage: f.stage.clone(),
+                    message: clean_msg,
+                    exit_code: f.exit_code,
+                    signal: f.signal,
+                })
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+
+    let body = ServiceNotReadyProxyBody {
+        schema: bdev.contract.SCHEMA_VERSION,
+        error: bdev.contract.ErrorDetail {
+            code,
+            message,
+            http_status: .Some(503u16),
+            hint: .Some("Run 'bdev inspect ${entry.preview_id}' to view service state and diagnostics."),
+            candidates: [],
+        },
+        preview_id: entry.preview_id.clone(),
+        service_id: entry.service_id.clone(),
+        state: effective_state.wire_name(),
+        failure: failure_summary,
+    }
+    bdev.transport.RouteDecision.Respond {
+        status: 503u16,
+        content_type: "application/json",
+        extra_headers: [],
+        body: "${std.json.encode_pretty(body)}\n",
+    }
+}
+
+priv fn compute_effective_nonready_state(
+    entry: bdev.identity.WorktreeRecord,
+    rec_opt: Option<bdev.identity.PersistedLaunchRecord>,
+    launches: Vec<bdev.runtime.SupervisedLaunch>,
+) -> bdev.contract.LifecycleState {
+    if rec_opt is .Some(rec) {
+        let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
+        let inc = bdev.kernel.Incarnation { value: rec.incarnation }
+        let live_opt: Option<bdev.runtime.SupervisedLaunch> = for j in 0u64..launches.len() {
+            if launches[j].service_id == sid && launches[j].incarnation == inc {
+                break .Some(launches[j].clone())
+            }
+        } else {
+            .None
+        }
+        return match live_opt {
+            .Some(h) if h.confirmed_exited => bdev.contract.LifecycleState.Stopped,
+            _ => match rec.phase {
+                bdev.identity.PersistedLaunchPhase.Orphaned => bdev.contract.LifecycleState.Orphaned,
+                bdev.identity.PersistedLaunchPhase.Draining | bdev.identity.PersistedLaunchPhase.Stopping => bdev.contract.LifecycleState.Draining,
+                bdev.identity.PersistedLaunchPhase.Starting | bdev.identity.PersistedLaunchPhase.Running => bdev.contract.LifecycleState.Starting,
+            },
+        }
+    }
+    entry.state
+}
+
+priv fn transport_ws_policy_for_adapter(adapter: bdev.adapters.AdapterKind) -> bdev.transport.WebSocketClassificationPolicy {
+    match adapter {
+        bdev.adapters.AdapterKind.Vite => bdev.transport.WebSocketClassificationPolicy {
+            adapter: bdev.transport.AdapterKind.Vite,
+        },
+        bdev.adapters.AdapterKind.NextJs => bdev.transport.WebSocketClassificationPolicy {
+            adapter: bdev.transport.AdapterKind.NextJs,
+        },
+        bdev.adapters.AdapterKind.Custom | bdev.adapters.AdapterKind.Raw => bdev.transport.WebSocketClassificationPolicy {
+            adapter: bdev.transport.AdapterKind.Unknown,
+        },
+    }
+}
+
+priv fn respond_daemon_error(err: Error) -> bdev.transport.RouteDecision {
+    let status = err.http_status()
+    let resp = err.to_error_response()
+    bdev.transport.RouteDecision.Respond {
+        status,
+        content_type: "application/json",
+        extra_headers: [],
+        body: "${std.json.encode_pretty(resp)}\n",
+    }
+}
+
+priv fn redact_text_for_public_error(raw: str, rt: RuntimeState) -> str {
+    let out = raw.clone()
+    let secrets = collect_private_secrets_from_runtime(rt)
+    for i in 0u64..secrets.len() {
+        let s = secrets[i]
+        if s.len() >= 6u64 && out.contains(s) {
+            out = out.replace(s, "[REDACTED]")
+        }
+    }
+    out
+}
+
+/// Authenticated `bdev.localhost` HTTP/HTTPS control handler plugged into `BoundProxy`.
+pub struct LocalControlHandler {
+    pub shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    pub bridge: std.sync.Shared<std.sync.Mutex<ControlBridgeState>>,
+    pub main_waker: std.sys.Waker,
+    pub bound_port: u16,
+    pub is_tls: bool,
+}
+
+pub fn LocalControlHandler.release(move h: LocalControlHandler) {
+    let LocalControlHandler { shared_rt, bridge, main_waker, bound_port: _, is_tls: _ } = move h
+    std.sys.Waker.release(move main_waker)
+    std.sync.Shared.release_mutex<RuntimeState>(move shared_rt)
+    release_control_bridge(move bridge)
+}
+
+impl bdev.transport.LocalHttpHandler for LocalControlHandler {
+    fn handle_local(
+        mut h: LocalControlHandler,
+        req: bdev.transport.LocalHttpRequest,
+    ) -> bdev.transport.LocalHttpResponse {
+        let port = if req.public_port > 0u16 { req.public_port } else { h.bound_port }
+        let expected_token = std.sync.Shared.with_mutex<RuntimeState, str>(
+            h.shared_rt,
+            |mut rt: RuntimeState| -> str { rt.control_token.clone() },
+        )
+
+        let auth_res: Result<(), Error> = try {
+            validate_http_control_request(req, port, h.is_tls, expected_token)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        if auth_res is Result.Err(err) {
+            return bridge_error_local_response(err)
+        }
+
+        let (path, query) = split_target_path_query(req.target)
+        let ctrl_req = ControlRequest {
+            method: req.method.clone(),
+            path,
+            query,
+            headers: req.headers.clone(),
+            body: req.body.clone(),
+        }
+        let reply_slot = std.sync.Shared.new_mutex<Option<bdev.transport.LocalHttpResponse>>(.None)
+        let reply_flag = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+
+        let queued = std.sync.Shared.with_mutex<ControlBridgeState, bool>(
+            h.bridge,
+            |mut st: ControlBridgeState| -> bool {
+                if st.closed || st.jobs.len_linear() >= CONTROL_BRIDGE_MAX_PENDING {
+                    false
+                } else {
+                    st.jobs.push_linear(PendingControlJob {
+                        req: ctrl_req.clone(),
+                        transport: ControlTransport.LoopbackHttp { is_tls: h.is_tls, bound_port: port },
+                        reply_slot: reply_slot.share(),
+                        reply_flag: reply_flag.share(),
+                    })
+                    true
+                }
+            },
+        )
+        if !queued {
+            std.sync.Shared.release_mutex<Option<bdev.transport.LocalHttpResponse>>(move reply_slot)
+            release_shared_waitflag(move reply_flag)
+            return bridge_error_local_response(Error.Busy {
+                state_dir: "",
+                reason: "daemon control queue is full or shutting down",
+            })
+        }
+
+        h.main_waker.wake()
+        let _woke = std.sync.Shared.with<std.sync.WaitFlag, bool>(
+            reply_flag,
+            |wf: std.sync.WaitFlag| -> bool { wf.wait_timeout(CONTROL_BRIDGE_TIMEOUT_NS) },
+        )
+
+        let resp_opt = std.sync.Shared.with_mutex<Option<bdev.transport.LocalHttpResponse>, Option<bdev.transport.LocalHttpResponse>>(
+            reply_slot,
+            |mut slot: Option<bdev.transport.LocalHttpResponse>| -> Option<bdev.transport.LocalHttpResponse> {
+                slot.clone()
+            },
+        )
+        std.sync.Shared.release_mutex<Option<bdev.transport.LocalHttpResponse>>(move reply_slot)
+        release_shared_waitflag(move reply_flag)
+
+        match resp_opt {
+            .Some(resp) => resp,
+            .None => bridge_error_local_response(Error.Busy {
+                state_dir: "",
+                reason: "timed out awaiting daemon control response",
+            }),
+        }
+    }
+}
+
+/// Captures runtime proxy response telemetry (`Location` redirect escapes and stripped
+/// parent-domain `Set-Cookie` counts) directly into `RuntimeState.telemetry`.
+pub struct ProxyObserver {
+    pub shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+}
+
+pub fn ProxyObserver.release(move obs: ProxyObserver) {
+    let ProxyObserver { shared_rt } = move obs
+    std.sync.Shared.release_mutex<RuntimeState>(move shared_rt)
+}
+
+impl bdev.transport.RequestObserver for ProxyObserver {
+    fn on_event(mut obs: ProxyObserver, event: bdev.transport.RequestEvent) {
+        if event is bdev.transport.RequestEvent.UpstreamTelemetry {
+            request_id: _,
+            host,
+            preview_id,
+            service_id,
+            status,
+            location,
+            parent_cookie_stripped,
+        } {
+            let sid = service_id.clone()
+            let pid = preview_id.clone()
+            let h = host.clone()
+            let loc = location.clone()
+            std.sync.Shared.with_mutex<RuntimeState, ()>(obs.shared_rt, |mut rt: RuntimeState| {
+                rt.telemetry.record_response(sid, pid, h, status, loc, parent_cookie_stripped)
+            })
+        }
+    }
+}

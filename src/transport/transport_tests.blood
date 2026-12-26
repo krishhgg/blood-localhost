@@ -2524,3 +2524,294 @@ test "regression F9b: stalled TLS tunnel half-close reports TimedOut outcome" {
         bundle.wipe_key()
     }
 }
+
+priv layer FailingRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
+priv layer ShortRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        [1u8, 2u8, 3u8, 4u8]
+    }
+}
+
+priv struct LocalEchoHandler {
+    pub seen_port: std.sync.Shared<std.sync.Mutex<u16>>,
+}
+
+impl LocalHttpHandler for LocalEchoHandler {
+    fn handle_local(mut h: LocalEchoHandler, req: LocalHttpRequest) -> LocalHttpResponse {
+        let p = req.public_port
+        std.sync.Shared.with_mutex<u16, ()>(h.seen_port, |mut slot: u16| {
+            slot = p
+        })
+        LocalHttpResponse {
+            status: 200u16,
+            content_type: "application/json",
+            extra_headers: [],
+            body: "{\"method\":\"${req.method}\",\"target\":\"${req.target}\",\"body\":\"${req.body}\"}\n",
+        }
+    }
+}
+
+@derive(Copy)
+priv struct LocalOrRespondResolver {
+    pub upstream_port: u16,
+}
+
+impl RouteResolver for LocalOrRespondResolver {
+    fn resolve(mut r: LocalOrRespondResolver, req: RouteRequest) -> RouteDecision {
+        let host = ascii_lower_owned(req.host)
+        if host == "bdev.localhost" || host.starts_with("bdev.localhost:") {
+            return RouteDecision.HandleLocal { max_body_bytes: 65_536u64 }
+        }
+        if host.starts_with("gone.bdev.localhost") {
+            return RouteDecision.Respond {
+                status: 410u16,
+                content_type: "application/json",
+                extra_headers: [],
+                body: "{\"code\":\"WORKTREE_REMOVED\"}\n",
+            }
+        }
+        RouteDecision.Forward(RouteTarget {
+            addr: std.sys.SocketAddr.localhost(r.upstream_port),
+            linkage: TraceLinkage {
+                project_id: "prj_test",
+                worktree_id: "wt_test",
+                preview_id: "prv_test",
+                service_id: "svc_test",
+                generation: 1u64,
+            },
+        })
+    }
+}
+
+priv struct TelemetryCapture {
+    pub last_location: Option<str>,
+    pub total_stripped: u64,
+}
+
+priv struct TelemetryObserver {
+    pub store: std.sync.Shared<std.sync.Mutex<TelemetryCapture>>,
+}
+
+impl RequestObserver for TelemetryObserver {
+    fn on_event(mut o: TelemetryObserver, event: RequestEvent) {
+        if event is RequestEvent.UpstreamTelemetry {
+            location,
+            parent_cookie_stripped,
+            ..
+        } {
+            let loc = location.clone()
+            let stripped = parent_cookie_stripped
+            std.sync.Shared.with_mutex<TelemetryCapture, ()>(o.store, |mut st: TelemetryCapture| {
+                st.last_location = loc.clone()
+                st.total_stripped += stripped
+            })
+        }
+    }
+}
+
+test "PR10 CSPRNG hardening: >=96-bit engine nonce yields valid OpaqueId and CSPRNG failure fails closed" {
+    provide { std.sys.Host } {
+        let n1 = generate_engine_nonce()?
+        let n2 = generate_engine_nonce()?
+        assert n1.len() == 24u64
+        assert n2.len() == 24u64
+        assert n1 != n2
+        for i in 0u64..n1.len() {
+            let b = n1.byte(i)
+            assert (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        }
+        let req_id = "req_${n1}_42"
+        assert req_id.len() <= 128u64
+        assert is_valid_opaque_id(req_id)
+
+        let seed1 = random_seed_32()?
+        let seed2 = random_seed_32()?
+        let same = true
+        for i in 0u64..32u64 {
+            if seed1[i] != seed2[i] {
+                same = false
+            }
+        }
+        assert !same
+    }
+
+    // Failing OS CSPRNG MUST fail closed on engine nonce, TLS seed, and BoundProxy.run_with_local!
+    provide { std.sys.Host } {
+        provide { FailingRandom } {
+            let nonce_err: bool = try {
+                let _ = generate_engine_nonce()?
+                false
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            assert nonce_err
+
+            let seed_err: bool = try {
+                let _ = random_seed_32()?
+                false
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            assert seed_err
+
+            let no_tls: Option<tls.TlsServer> = .None
+            let (proxy, ctrl) = BoundProxy.bind(ProxyConfig { bind_port: 0u16, bind_ipv6: false }, move no_tls)?
+            let res = LocalOrRespondResolver { upstream_port: 1u16 }
+            let loc = NoopLocalHandler {}
+            let obs = NoopObserver {}
+            let proxy_failed_closed: bool = try {
+                proxy.run_with_local<LocalOrRespondResolver, NoopLocalHandler, NoopObserver>(mut res, mut loc, mut obs)?
+                false
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            ctrl.stop()
+            ctrl.release()
+            assert proxy_failed_closed
+        }
+    }
+
+    // Short CSPRNG read MUST also fail closed!
+    provide { std.sys.Host } {
+        provide { ShortRandom } {
+            let short_nonce_err: bool = try {
+                let _ = generate_engine_nonce()?
+                false
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            assert short_nonce_err
+
+            let short_seed_err: bool = try {
+                let _ = random_seed_32()?
+                false
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            assert short_seed_err
+        }
+    }
+}
+
+test "PR10 BoundProxy.run_with_local handles local control, structured Respond, and UpstreamTelemetry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (up_listener, up_port) = bind_test_upstream()?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+        let seen_port = std.sync.Shared.new_mutex<u16>(0u16)
+        defer std.sync.Shared.release_mutex<u16>(move seen_port)
+        let telem = std.sync.Shared.new_mutex<TelemetryCapture>(TelemetryCapture {
+            last_location: .None,
+            total_stripped: 0u64,
+        })
+        defer std.sync.Shared.release_mutex<TelemetryCapture>(move telem)
+
+        let local_resp_text = ""
+        let gone_resp_text = ""
+        let fwd_resp_text = ""
+
+        scope {
+            let proxy_task = fork {
+                let no_tls: Option<tls.TlsServer> = .None
+                let (proxy, ctrl) = BoundProxy.bind(ProxyConfig { bind_port: 0u16, bind_ipv6: false }, move no_tls)?
+                match ctrl_ch.try_send(move ctrl) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => {
+                        item.stop()
+                        item.release()
+                    },
+                }
+                let res = LocalOrRespondResolver { upstream_port: up_port }
+                let loc = LocalEchoHandler { seen_port: seen_port.share() }
+                let obs = TelemetryObserver { store: telem.share() }
+                let run_res: Result<(), std.sys.IoError> = try {
+                    proxy.run_with_local<LocalOrRespondResolver, LocalEchoHandler, TelemetryObserver>(mut res, mut loc, mut obs)?
+                    Result.Ok(())
+                } catch {
+                    err => Result.Err(err),
+                }
+                let LocalEchoHandler { seen_port: sp } = move loc
+                std.sync.Shared.release_mutex<u16>(move sp)
+                let TelemetryObserver { store: st } = move obs
+                std.sync.Shared.release_mutex<TelemetryCapture>(move st)
+                assert run_res.is_ok()
+            }
+
+            let up_task = fork {
+                let conn = std.sys.Net.accept(up_listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                let _ = read_head_from_fd(conn, mut rx)?
+                send_all(
+                    conn,
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:4123/login?secret=xyz\r\nSet-Cookie: bad=1; Domain=bdev.localhost; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )?
+            }
+
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            let ok = match move ctrl_opt {
+                .None => false,
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let port = control.port()
+                    try {
+                        // 1. Local control request (HandleLocal)
+                        let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                        defer std.sys.Net.close_quiet(move c1)
+                        send_all(c1, "POST /v1/test HTTP/1.1\r\nHost: bdev.localhost:${port}\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")?
+                        local_resp_text = read_until_eof(c1)?.to_str() ?? ""
+
+                        // 2. Structured Respond (410 Gone)
+                        let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                        defer std.sys.Net.close_quiet(move c2)
+                        send_all(c2, "GET / HTTP/1.1\r\nHost: gone.bdev.localhost:${port}\r\nConnection: close\r\n\r\n")?
+                        gone_resp_text = read_until_eof(c2)?.to_str() ?? ""
+
+                        // 3. Forwarded preview request emitting redirect + parent-domain Set-Cookie
+                        let c3 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                        defer std.sys.Net.close_quiet(move c3)
+                        send_all(c3, "GET /auth HTTP/1.1\r\nHost: p-abcd1234.bdev.localhost:${port}\r\nConnection: close\r\n\r\n")?
+                        fwd_resp_text = read_until_eof(c3)?.to_str() ?? ""
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                },
+            }
+
+            let up_res = std.tasks.Task.join(move up_task)
+            let proxy_res = std.tasks.Task.join(move proxy_task)
+            assert ok
+            assert up_res.is_ok()
+            assert proxy_res.is_ok()
+        }
+
+        assert local_resp_text.starts_with("HTTP/1.1 200 OK\r\n")
+        assert local_resp_text.contains("X-Frame-Options: DENY\r\n")
+        assert local_resp_text.contains("Cache-Control: no-store\r\n")
+        assert !local_resp_text.contains("Access-Control-Allow-Origin")
+        assert local_resp_text.contains("\"body\":\"hello\"")
+        let recorded_port = std.sync.Shared.with_mutex<u16, u16>(seen_port, |mut p: u16| -> u16 { p })
+        assert recorded_port > 0u16
+
+        assert gone_resp_text.starts_with("HTTP/1.1 410 Gone\r\n")
+        assert gone_resp_text.contains("WORKTREE_REMOVED")
+
+        assert fwd_resp_text.starts_with("HTTP/1.1 302 Found\r\n")
+        assert !fwd_resp_text.contains("bad=1")
+        let (loc_opt, stripped) = std.sync.Shared.with_mutex<TelemetryCapture, (Option<str>, u64)>(
+            telem,
+            |mut st: TelemetryCapture| -> (Option<str>, u64) {
+                (st.last_location.clone(), st.total_stripped)
+            },
+        )
+        assert loc_opt == .Some("http://127.0.0.1:4123/login?secret=xyz")
+        assert stripped == 1u64
+    }
+}

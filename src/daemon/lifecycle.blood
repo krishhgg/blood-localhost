@@ -1,0 +1,1530 @@
+/// Live vertical service lifecycle orchestration (`run`, `start`, `logs`, `inspect`,
+/// `diagnostics`) with 3-phase single-writer serialization so startup readiness waits never
+/// block proxy routing for other ready services or non-ready 503 responses.
+namespace bdev.daemon
+
+priv const DEFAULT_RUN_READY_PATH: str = "/"
+priv const DEFAULT_RUN_READY_TIMEOUT_MS: u64 = 15_000u64
+priv const DEFAULT_LOGS_LIMIT: u64 = 200u64
+priv const MAX_LOGS_LIMIT: u64 = 4_096u64
+priv const MAX_LOGS_READ_BYTES: u64 = 262_144u64
+
+/// Phase-1 result handed off to Phase 2 (readiness wait outside `Mutex<RuntimeState>`).
+priv struct LaunchedForWait {
+    service_id: str,
+    preview_id: str,
+    generation: u64,
+    spec: bdev.adapters.LaunchSpec,
+    handle: bdev.runtime.SupervisedLaunch,
+    sup_cfg: bdev.runtime.SupervisorConfig,
+}
+
+/// Phase-2 outcome handed back to Phase 3 (atomic publish or failure commit under mutex).
+priv enum WaitReadyPhaseOutcome {
+    Ready {
+        handle: bdev.runtime.SupervisedLaunch,
+        endpoint: bdev.kernel.LoopbackEndpoint,
+        http_status: u16,
+    },
+    Failed {
+        handle: bdev.runtime.SupervisedLaunch,
+        failure: bdev.contract.FailureDetail,
+        unresolved_cleanup: Option<bdev.runtime.CleanupRecord>,
+    },
+    CancelledByLifecycle,
+}
+
+/// Collects every private secret value held in `RuntimeState` (worktree `launch_nonce`,
+/// intent/record `app_nonce_hex` & `writer_nonce_hex`, decimal nonce forms, and session
+/// `control_token`) for redaction and fail-closed leak detection.
+pub fn collect_private_secrets_from_runtime(rt: RuntimeState) -> Vec<str> {
+    let secrets: Vec<str> = []
+    if !rt.control_token.is_empty() {
+        push_unique_secret(mut secrets, rt.control_token)
+    }
+    let persisted = rt.store.snapshot()
+    for i in 0u64..persisted.entries.len() {
+        let ln = persisted.entries[i].launch_nonce
+        if !ln.is_empty() {
+            push_unique_secret(mut secrets, ln)
+            if bdev.runtime.parse_launch_nonce_value(ln) is .Some(num) {
+                push_unique_secret(mut secrets, "${num}")
+            }
+        }
+    }
+    for i in 0u64..persisted.launch_intents.len() {
+        let it = persisted.launch_intents[i]
+        push_nonce_forms(mut secrets, it.app_nonce_hex)
+        push_nonce_forms(mut secrets, it.writer_nonce_hex)
+    }
+    for i in 0u64..persisted.launch_records.len() {
+        let rec = persisted.launch_records[i]
+        push_nonce_forms(mut secrets, rec.app_nonce_hex)
+        push_nonce_forms(mut secrets, rec.writer_nonce_hex)
+    }
+    let launches = rt.supervisor.launches_snapshot()
+    for i in 0u64..launches.len() {
+        let h = launches[i]
+        if h.root_process.launch_nonce != 0u64 {
+            push_unique_secret(mut secrets, bdev.runtime.format_launch_nonce_value(h.root_process.launch_nonce))
+            push_unique_secret(mut secrets, "${h.root_process.launch_nonce}")
+        }
+        if h.log_writer_process.launch_nonce != 0u64 {
+            push_unique_secret(mut secrets, bdev.runtime.format_launch_nonce_value(h.log_writer_process.launch_nonce))
+            push_unique_secret(mut secrets, "${h.log_writer_process.launch_nonce}")
+        }
+    }
+    secrets
+}
+
+priv fn push_nonce_forms(mut secrets: Vec<str>, hex_val: str) {
+    if hex_val.is_empty() {
+        return
+    }
+    push_unique_secret(mut secrets, hex_val)
+    if bdev.runtime.parse_launch_nonce_value(hex_val) is .Some(num) {
+        push_unique_secret(mut secrets, "${num}")
+    }
+}
+
+priv fn push_unique_secret(mut secrets: Vec<str>, s: str) {
+    if s.is_empty() {
+        return
+    }
+    for i in 0u64..secrets.len() {
+        if secrets[i] == s {
+            return
+        }
+    }
+    secrets.push(s.clone())
+}
+
+/// Resolves adapter (`auto | vite | next | nextjs | custom | raw`) and builds a deterministic
+/// `bdev.adapters.LaunchSpec` bound to `allocated_port`.
+pub fn build_launch_spec_for_request(
+    adapter_raw: str,
+    command: Vec<str>,
+    cwd: str,
+    allocated_port: u16,
+    ready_path_opt: Option<str>,
+    ready_timeout_ms_opt: Option<u64>,
+    preview_url: str,
+) -> (str, bdev.adapters.LaunchSpec) needs { std.sys.Fs } fails { Error } {
+    if command.is_empty() || command[0u64].trim().is_empty() {
+        fail Error.BadRequest {
+            code: "EMPTY_COMMAND",
+            message: "Launch command must not be empty.",
+        }
+    }
+    let norm = bdev.transport.ascii_lower_owned(adapter_raw.trim())
+    let resolved_adapter = if norm.is_empty() || norm == "auto" {
+        detect_auto_adapter(command, cwd)
+    } else if norm == "vite" {
+        "vite"
+    } else if norm == "next" || norm == "nextjs" {
+        "nextjs"
+    } else if norm == "custom" {
+        "custom"
+    } else if norm == "raw" {
+        "raw"
+    } else {
+        fail Error.BadRequest {
+            code: "INVALID_ADAPTER",
+            message: "Unknown adapter '${adapter_raw}'. Expected one of: auto, vite, next, custom, raw.",
+        }
+    }
+
+    let timeout_ms = match ready_timeout_ms_opt {
+        .Some(v) if v > 0u64 => v,
+        .Some(_) => fail Error.BadRequest {
+            code: "INVALID_READY_TIMEOUT",
+            message: "ready_timeout_ms must be greater than 0.",
+        },
+        .None => DEFAULT_RUN_READY_TIMEOUT_MS,
+    }
+    let ready_path = ready_path_opt ?? DEFAULT_RUN_READY_PATH
+
+    let spec_res: Result<bdev.adapters.LaunchSpec, bdev.adapters.AdapterError> = try {
+        let built = if resolved_adapter == "vite" {
+            bdev.adapters.build_vite_launch(bdev.adapters.ViteConfig {
+                command: command.clone(),
+                cwd: cwd.clone(),
+                port: allocated_port,
+                preview_origin: .Some(preview_url.clone()),
+                preview_url: .Some(preview_url.clone()),
+                readiness_path: .Some(ready_path.clone()),
+                startup_timeout_ms: timeout_ms,
+            })?
+        } else if resolved_adapter == "nextjs" {
+            bdev.adapters.build_nextjs_launch(bdev.adapters.NextJsConfig {
+                command: command.clone(),
+                cwd: cwd.clone(),
+                port: allocated_port,
+                preview_origin: preview_url.clone(),
+                preview_url: .Some(preview_url.clone()),
+                readiness_path: .Some(ready_path.clone()),
+                startup_timeout_ms: timeout_ms,
+            })?
+        } else if resolved_adapter == "raw" {
+            bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                command: command.clone(),
+                cwd: cwd.clone(),
+                expected_port: allocated_port,
+                readiness: bdev.adapters.HttpReadinessContract {
+                    path: ready_path.clone(),
+                    startup_timeout_ms: timeout_ms,
+                },
+            })?
+        } else {
+            bdev.adapters.build_custom_launch(bdev.adapters.CustomConfig {
+                command: command.clone(),
+                cwd: cwd.clone(),
+                port: .Some(allocated_port),
+                readiness_path: .Some(ready_path.clone()),
+                expected_status_min: 200u16,
+                expected_status_max: 399u16,
+                startup_timeout_ms: timeout_ms,
+                preview_url: .Some(preview_url.clone()),
+            })?
+        }
+        Result.Ok(built)
+    } catch {
+        err => Result.Err(err),
+    }
+
+    match spec_res {
+        Result.Ok(spec) => (resolved_adapter, spec),
+        Result.Err(err) => fail Error.BadRequest {
+            code: "INVALID_LAUNCH_SPEC",
+            message: "Invalid launch configuration for adapter '${resolved_adapter}': ${err}",
+        },
+    }
+}
+
+priv fn detect_auto_adapter(command: Vec<str>, cwd: str) -> str needs { std.sys.Fs } {
+    let prog = command_basename(command[0u64])
+    if prog == "vite" {
+        return "vite"
+    }
+    if prog == "next" {
+        return "nextjs"
+    }
+    for i in 1u64..command.len() {
+        let tok = command_basename(command[i])
+        if tok == "vite" {
+            return "vite"
+        }
+        if tok == "next" {
+            return "nextjs"
+        }
+    }
+    // Check package.json scripts when invoking npm/pnpm/yarn/bun.
+    if (prog == "npm" || prog == "pnpm" || prog == "yarn" || prog == "bun") && !cwd.is_empty() {
+        let pkg_path = std.path.join(cwd, "package.json")
+        let pkg_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(pkg_path)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None,
+        }
+        if pkg_opt is .Some(pkg_raw) {
+            let lower = bdev.transport.ascii_lower_owned(pkg_raw)
+            if lower.contains("\"vite\"") || lower.contains("vite ") {
+                return "vite"
+            }
+            if lower.contains("\"next\"") || lower.contains("next dev") {
+                return "nextjs"
+            }
+        }
+    }
+    "custom"
+}
+
+priv fn command_basename(raw: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0u64..raw.len() {
+        if raw.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    let base = match last_slash {
+        .Some(pos) if pos + 1u64 < raw.len() => raw[pos + 1u64..raw.len()].clone(),
+        _ => raw.clone(),
+    }
+    bdev.transport.ascii_lower_owned(base)
+}
+
+/// Executes a full 3-phase `POST /v1/services/run` against the shared `Mutex<RuntimeState>`:
+/// - Phase 1 (locked): register worktree if needed, persist `ServiceSpec`, allocate port,
+///   commit pre-spawn dual-nonce `LaunchIntent` (`fsync`), spawn child + detached log writer,
+///   persist `LaunchRecord` (`Starting`).
+/// - Phase 2 (unlocked): verify Option A listener ownership + HTTP readiness on exact
+///   `LoopbackEndpoint` (while other proxy requests continue serving unblocked!).
+/// - Phase 3 (locked): atomically publish verified route or commit structured `Failed` state.
+pub fn execute_run_service_shared(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    req: RunServiceRequest,
+) -> Result<(bdev.contract.ServiceSnapshot, bool), Error> needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    let phase1_res: Result<LaunchedForWait, Error> = std.sync.Shared.with_mutex<RuntimeState, Result<LaunchedForWait, Error>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Result<LaunchedForWait, Error> {
+            try {
+                Result.Ok(phase1_prepare_and_spawn_for_run(mut rt, req)?)
+            } catch {
+                err => Result.Err(err),
+            }
+        },
+    )
+    let launched = match phase1_res {
+        Result.Ok(l) => l,
+        Result.Err(err) => return Result.Err(err),
+    }
+
+    let phase2_out = phase2_wait_for_readiness(shared_rt, launched)
+
+    std.sync.Shared.with_mutex<RuntimeState, Result<(bdev.contract.ServiceSnapshot, bool), Error>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Result<(bdev.contract.ServiceSnapshot, bool), Error> {
+            try {
+                Result.Ok(phase3_finalize_launch_locked(mut rt, launched, phase2_out)?)
+            } catch {
+                err => Result.Err(err),
+            }
+        },
+    )
+}
+
+/// Executes a full 3-phase `POST /v1/services/start` for a stopped or failed configured service.
+pub fn execute_start_service_shared(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    req: StartServiceRequest,
+) -> Result<(bdev.contract.ServiceSnapshot, bool), Error> needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    let phase1_res: Result<LaunchedForWait, Error> = std.sync.Shared.with_mutex<RuntimeState, Result<LaunchedForWait, Error>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Result<LaunchedForWait, Error> {
+            try {
+                Result.Ok(phase1_prepare_and_spawn_for_start(mut rt, req)?)
+            } catch {
+                err => Result.Err(err),
+            }
+        },
+    )
+    let launched = match phase1_res {
+        Result.Ok(l) => l,
+        Result.Err(err) => return Result.Err(err),
+    }
+
+    let phase2_out = phase2_wait_for_readiness(shared_rt, launched)
+
+    std.sync.Shared.with_mutex<RuntimeState, Result<(bdev.contract.ServiceSnapshot, bool), Error>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Result<(bdev.contract.ServiceSnapshot, bool), Error> {
+            try {
+                Result.Ok(phase3_finalize_launch_locked(mut rt, launched, phase2_out)?)
+            } catch {
+                err => Result.Err(err),
+            }
+        },
+    )
+}
+
+priv fn phase1_prepare_and_spawn_for_run(
+    mut rt: RuntimeState,
+    req: RunServiceRequest,
+) -> LaunchedForWait needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} fails { Error } {
+    if req.command.is_empty() || req.command[0u64].trim().is_empty() {
+        fail Error.BadRequest {
+            code: "EMPTY_COMMAND",
+            message: "bdev run requires a command after '--'.",
+        }
+    }
+    let svc_name = req.service ?? bdev.identity.DEFAULT_SERVICE_NAME
+    let reg_snap = provide { bdev.identity.Store.AlreadyLocked } {
+        try {
+            bdev.identity.register(rt.store.state_dir(), req.cwd, svc_name)?
+        } catch {
+            err => fail map_identity_error(err),
+        }
+    }
+    rt.store.reload_from_disk()?
+    if reg_snap.state == bdev.contract.LifecycleState.Removed {
+        fail Error.HttpRejected {
+            status: 410u16,
+            code: "WORKTREE_REMOVED",
+            message: "Worktree '${reg_snap.preview_id}' has been removed.",
+            hint: .None,
+        }
+    }
+
+    ensure_service_not_currently_live(rt, reg_snap.service_id, reg_snap.preview_id)?
+
+    let numeric_id = rt.store.allocate_numeric_service_id(reg_snap.service_id)
+    let min_inc = next_strict_incarnation(rt, reg_snap.service_id, numeric_id)
+    let sid = bdev.kernel.ServiceId { value: numeric_id }
+    let inc = bdev.kernel.Incarnation { value: min_inc }
+    let now_tick = std.sys.Clock.now() / 1_000_000_000u64
+
+    let allocated_port = try {
+        match req.port {
+            .Some(p) if p > 0u16 => rt.ports.reserve_specific_port(sid, inc, p, now_tick)?,
+            .Some(_) => fail bdev.runtime.Error.InvalidPort,
+            .None => rt.ports.reserve_port(sid, inc, now_tick)?,
+        }
+    } catch {
+        err => fail Error.SupervisorFailed {
+            code: "PORT_RESERVATION_FAILED",
+            message: "failed reserving dual-stack loopback port: ${err}",
+        },
+    }
+
+    let preview_url = match format_preview_https_url(reg_snap.host, rt.https_port) {
+        .Some(u) => u,
+        .None => format_preview_http_url(reg_snap.host, rt.http_port),
+    }
+    let adapter_in = req.adapter ?? "auto"
+    let spec_build: Result<(str, bdev.adapters.LaunchSpec), Error> = try {
+        Result.Ok(build_launch_spec_for_request(
+            adapter_in,
+            req.command,
+            req.cwd,
+            allocated_port,
+            req.ready_path,
+            req.ready_timeout_ms,
+            preview_url,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let (resolved_adapter, launch_spec) = match spec_build {
+        Result.Ok(pair) => pair,
+        Result.Err(err) => {
+            let _ = rt.ports.release(sid, inc, allocated_port)
+            fail err
+        },
+    }
+
+    // Persist the pre-adapter command spec so `bdev start <target>` can restart cleanly later!
+    let orig_args: Vec<str> = []
+    for i in 1u64..req.command.len() {
+        orig_args.push(req.command[i].clone())
+    }
+    let prev_policy = match rt.store.find_service_spec(reg_snap.service_id) {
+        .Some(sp) => ServicePolicy { pinned: sp.pinned, restartable: sp.restartable },
+        .None => ServicePolicy { pinned: false, restartable: true },
+    }
+    let spec_save_res: Result<(), Error> = try {
+        rt.store.set_service_spec(bdev.identity.PersistedServiceSpec {
+            service_id: reg_snap.service_id.clone(),
+            numeric_service_id: numeric_id,
+            pinned: prev_policy.pinned,
+            restartable: prev_policy.restartable,
+            adapter: resolved_adapter,
+            program: req.command[0u64].clone(),
+            args: orig_args,
+            cwd: req.cwd.clone(),
+            readiness_path: launch_spec.readiness.path.clone(),
+            startup_timeout_ms: launch_spec.readiness.startup_timeout_ms,
+            preferred_port: req.port,
+            env_overrides: [],
+        })?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if spec_save_res is Result.Err(err) {
+        let _ = rt.ports.release(sid, inc, allocated_port)
+        fail err
+    }
+
+    // Release our probe reservation cleanly and let prepare_and_persist_launch_intent bind the
+    // exact same port atomically with dual CSPRNG nonces + fsynced LaunchIntent!
+    let _ = rt.ports.release(sid, inc, allocated_port)
+    let log_dir = service_incarnation_log_dir(rt.store.state_dir(), reg_snap.service_id, min_inc)
+
+    spawn_prepared_phase1_locked(
+        mut rt,
+        reg_snap.service_id,
+        reg_snap.preview_id,
+        reg_snap.generation,
+        min_inc,
+        launch_spec,
+        log_dir,
+        now_tick,
+    )?
+}
+
+priv fn phase1_prepare_and_spawn_for_start(
+    mut rt: RuntimeState,
+    req: StartServiceRequest,
+) -> LaunchedForWait needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} fails { Error } {
+    let current = resolve_live_target(mut rt, req.target)?
+    if current.state == bdev.contract.LifecycleState.Removed {
+        fail Error.HttpRejected {
+            status: 410u16,
+            code: "WORKTREE_REMOVED",
+            message: "Worktree '${current.preview_id}' has been removed.",
+            hint: .None,
+        }
+    }
+    ensure_service_not_currently_live(rt, current.service_id, current.preview_id)?
+
+    let .Some(saved_spec) = rt.store.find_service_spec(current.service_id) else {
+        fail Error.HttpRejected {
+            status: 400u16,
+            code: "SERVICE_NOT_CONFIGURED",
+            message: "Service '${current.preview_id}' has no configured launch command.",
+            hint: .Some("Run 'bdev run --cwd ${current.worktree_path} -- <cmd...>' first."),
+        }
+    }
+    if saved_spec.program.is_empty() {
+        fail Error.HttpRejected {
+            status: 400u16,
+            code: "SERVICE_NOT_CONFIGURED",
+            message: "Service '${current.preview_id}' has no configured launch command.",
+            hint: .Some("Run 'bdev run --cwd ${current.worktree_path} -- <cmd...>' first."),
+        }
+    }
+
+    let numeric_id = rt.store.allocate_numeric_service_id(current.service_id)
+    let min_inc = next_strict_incarnation(rt, current.service_id, numeric_id)
+    let sid = bdev.kernel.ServiceId { value: numeric_id }
+    let inc = bdev.kernel.Incarnation { value: min_inc }
+    let now_tick = std.sys.Clock.now() / 1_000_000_000u64
+
+    let allocated_port = try {
+        match saved_spec.preferred_port {
+            .Some(p) if p > 0u16 => rt.ports.reserve_specific_port(sid, inc, p, now_tick)?,
+            _ => rt.ports.reserve_port(sid, inc, now_tick)?,
+        }
+    } catch {
+        err => fail Error.SupervisorFailed {
+            code: "PORT_RESERVATION_FAILED",
+            message: "failed reserving dual-stack loopback port: ${err}",
+        },
+    }
+
+    let cmd: Vec<str> = [saved_spec.program.clone()]
+    for i in 0u64..saved_spec.args.len() {
+        cmd.push(saved_spec.args[i].clone())
+    }
+    let preview_url = match format_preview_https_url(current.host, rt.https_port) {
+        .Some(u) => u,
+        .None => format_preview_http_url(current.host, rt.http_port),
+    }
+    let cwd = if saved_spec.cwd.is_empty() { current.worktree_path.clone() } else { saved_spec.cwd.clone() }
+    let spec_build: Result<(str, bdev.adapters.LaunchSpec), Error> = try {
+        Result.Ok(build_launch_spec_for_request(
+            saved_spec.adapter,
+            cmd,
+            cwd,
+            allocated_port,
+            .Some(saved_spec.readiness_path),
+            .Some(saved_spec.startup_timeout_ms),
+            preview_url,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let (_, launch_spec) = match spec_build {
+        Result.Ok(pair) => pair,
+        Result.Err(err) => {
+            let _ = rt.ports.release(sid, inc, allocated_port)
+            fail err
+        },
+    }
+
+    let _ = rt.ports.release(sid, inc, allocated_port)
+    let log_dir = service_incarnation_log_dir(rt.store.state_dir(), current.service_id, min_inc)
+
+    spawn_prepared_phase1_locked(
+        mut rt,
+        current.service_id,
+        current.preview_id,
+        current.generation,
+        min_inc,
+        launch_spec,
+        log_dir,
+        now_tick,
+    )?
+}
+
+priv fn spawn_prepared_phase1_locked(
+    mut rt: RuntimeState,
+    service_id: str,
+    preview_id: str,
+    generation: u64,
+    min_incarnation: u64,
+    spec: bdev.adapters.LaunchSpec,
+    log_dir: str,
+    now_tick: u64,
+) -> LaunchedForWait needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} fails { Error } {
+    let prep = prepare_and_persist_launch_intent_with_min_incarnation(
+        mut rt.store,
+        mut rt.ports,
+        service_id,
+        generation,
+        min_incarnation,
+        spec,
+        log_dir,
+        now_tick,
+        LaunchCrashFault.None,
+    )?
+    let handle = spawn_and_record_launch_with_env(
+        mut rt.store,
+        mut rt.ports,
+        prep,
+        spec,
+        rt.sup_cfg,
+        rt.inherited_env,
+        LaunchCrashFault.None,
+    )?
+    rt.last_incarnations.insert(service_id.clone(), handle.incarnation.value)
+    rt.last_log_dirs.insert(service_id.clone(), handle.log_dir.clone())
+
+    let reg_res: Result<(), bdev.runtime.SupervisorError> = try {
+        rt.supervisor.register_launch(handle.clone())?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if reg_res is Result.Err(err) {
+        let _ = bdev.runtime.terminate_execution_tree(
+            mut handle,
+            rt.sup_cfg.graceful_shutdown_ms,
+            rt.sup_cfg.kill_reap_timeout_ms,
+            rt.sup_cfg.poll_interval_ms,
+        )
+        fail Error.SupervisorFailed {
+            code: "SUPERVISOR_REGISTER_FAILED",
+            message: "failed registering active launch: ${err}",
+        }
+    }
+
+    let _ = rt.events.push(
+        rt.store.event_cursor(),
+        "service.starting",
+        "{\"service_id\":\"${service_id}\",\"preview_id\":\"${preview_id}\",\"incarnation\":${handle.incarnation.value}}",
+    )
+
+    LaunchedForWait {
+        service_id: service_id.clone(),
+        preview_id: preview_id.clone(),
+        generation,
+        spec: spec.clone(),
+        handle,
+        sup_cfg: rt.sup_cfg.clone(),
+    }
+}
+
+priv fn phase2_wait_for_readiness(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    launched: LaunchedForWait,
+) -> WaitReadyPhaseOutcome needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    let handle = launched.handle.clone()
+    let spec = launched.spec.clone()
+    let cfg = launched.sup_cfg.clone()
+    let start_ns = std.sys.Clock.now()
+    let startup_deadline_ns = start_ns + spec.readiness.startup_timeout_ms * 1_000_000u64
+    let poll_ms = if spec.readiness.probe_interval_ms == 0u64 { 25u64 } else { spec.readiness.probe_interval_ms }
+
+    loop {
+        // Check under brief lock whether service was stopped/removed/superseded or daemon shutting down.
+        let still_active = std.sync.Shared.with_mutex<RuntimeState, bool>(
+            shared_rt,
+            |mut rt: RuntimeState| -> bool {
+                if rt.shutdown_requested {
+                    return false
+                }
+                let rec_opt = rt.store.find_launch_record(launched.service_id)
+                match rec_opt {
+                    .Some(rec) => {
+                        rec.incarnation == handle.incarnation.value
+                            && !(rec.phase is bdev.identity.PersistedLaunchPhase.Stopping | bdev.identity.PersistedLaunchPhase.Draining | bdev.identity.PersistedLaunchPhase.Orphaned)
+                    },
+                    .None => false,
+                }
+            },
+        )
+        if !still_active {
+            return WaitReadyPhaseOutcome.CancelledByLifecycle
+        }
+
+        let tree_status = bdev.runtime.inspect_execution_tree(mut handle)
+        match tree_status {
+            bdev.runtime.TreeExitStatus.ConfirmedExited { root_exit_code, root_signal } => {
+                handle.confirmed_exited = true
+                handle.root_exit_code = root_exit_code
+                handle.root_signal = root_signal
+                std.sys.Clock.sleep(std.time.millis(80i64))
+                let secrets = collect_secrets_for_handle(shared_rt, handle)
+                let (cursor, tail) = bdev.runtime.read_redacted_log_tail(
+                    handle.log_dir,
+                    cfg.failure_tail_bytes,
+                    cfg.failure_tail_lines,
+                    secrets,
+                )
+                let code = if root_signal is .Some(_) {
+                    "PROCESS_KILLED_BY_SIGNAL"
+                } else {
+                    "PROCESS_EXITED_BEFORE_READY"
+                }
+                let msg = match (root_exit_code, root_signal) {
+                    (_, .Some(sig)) => "process terminated by signal ${sig} before passing readiness",
+                    (.Some(ec), .None) => "process exited with code ${ec} before passing readiness",
+                    (.None, .None) => "process exited before passing readiness",
+                }
+                return WaitReadyPhaseOutcome.Failed {
+                    handle: handle.clone(),
+                    failure: bdev.contract.FailureDetail {
+                        code,
+                        stage: "readiness_probe",
+                        message: msg,
+                        redacted_command: .Some(handle.redacted_command.clone()),
+                        exit_code: root_exit_code,
+                        signal: root_signal,
+                        log_cursor: cursor,
+                        log_tail: tail,
+                    },
+                    unresolved_cleanup: .None,
+                }
+            },
+            bdev.runtime.TreeExitStatus.IdentityMismatch { .. } | bdev.runtime.TreeExitStatus.Unavailable => {
+                let shut = bdev.runtime.terminate_execution_tree(
+                    mut handle,
+                    cfg.graceful_shutdown_ms,
+                    cfg.kill_reap_timeout_ms,
+                    cfg.poll_interval_ms,
+                )
+                let secrets = collect_secrets_for_handle(shared_rt, handle)
+                let (cursor, tail) = bdev.runtime.read_redacted_log_tail(
+                    handle.log_dir,
+                    cfg.failure_tail_bytes,
+                    cfg.failure_tail_lines,
+                    secrets,
+                )
+                let unresolved = build_unresolved_cleanup(handle, shut, "process identity became unverifiable during startup")
+                return WaitReadyPhaseOutcome.Failed {
+                    handle: handle.clone(),
+                    failure: bdev.contract.FailureDetail {
+                        code: "PROCESS_UNVERIFIABLE",
+                        stage: "verify_process",
+                        message: "process identity became unverifiable during startup",
+                        redacted_command: .Some(handle.redacted_command.clone()),
+                        exit_code: handle.root_exit_code,
+                        signal: handle.root_signal,
+                        log_cursor: cursor,
+                        log_tail: tail,
+                    },
+                    unresolved_cleanup: unresolved,
+                }
+            },
+            bdev.runtime.TreeExitStatus.Running { root_alive, .. } => {
+                if root_alive {
+                    let known_pids = collect_known_desc_pids(handle.known_descendants)
+                    let ownership = bdev.runtime.inspect_listener_ownership_with_known(
+                        handle.root_process,
+                        handle.incarnation,
+                        spec.port,
+                        known_pids,
+                    )
+                    if ownership is bdev.kernel.ListenerOwnership.VerifiedOwned { endpoint, .. } {
+                        if ownership.authorizes_route_publish(handle.root_process, handle.incarnation, spec.port) {
+                            let now = std.sys.Clock.now()
+                            if now < startup_deadline_ns {
+                                let probe_cap = now + spec.readiness.probe_timeout_ms * 1_000_000u64
+                                let probe_dl = if probe_cap < startup_deadline_ns { probe_cap } else { startup_deadline_ns }
+                                match bdev.runtime.probe_http_readiness_until(endpoint, spec.readiness, probe_dl) {
+                                    bdev.runtime.ReadinessProbeOutcome.Passed { status } => {
+                                        let recheck = bdev.runtime.inspect_listener_ownership_with_known(
+                                            handle.root_process,
+                                            handle.incarnation,
+                                            spec.port,
+                                            collect_known_desc_pids(handle.known_descendants),
+                                        )
+                                        if bdev.runtime.readiness_publish_endpoint_matches(
+                                            endpoint,
+                                            recheck,
+                                            handle.root_process,
+                                            handle.incarnation,
+                                            spec.port,
+                                        ) is .Some(verified_ep) {
+                                            handle.ready_published = true
+                                            handle.published_endpoint = .Some(verified_ep)
+                                            return WaitReadyPhaseOutcome.Ready {
+                                                handle,
+                                                endpoint: verified_ep,
+                                                http_status: status,
+                                            }
+                                        }
+                                    },
+                                    _ => (),
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+
+        let now = std.sys.Clock.now()
+        if now >= startup_deadline_ns {
+            let shut = bdev.runtime.terminate_execution_tree(
+                mut handle,
+                cfg.graceful_shutdown_ms,
+                cfg.kill_reap_timeout_ms,
+                cfg.poll_interval_ms,
+            )
+            let secrets = collect_secrets_for_handle(shared_rt, handle)
+            let (cursor, tail) = bdev.runtime.read_redacted_log_tail(
+                handle.log_dir,
+                cfg.failure_tail_bytes,
+                cfg.failure_tail_lines,
+                secrets,
+            )
+            let unresolved = build_unresolved_cleanup(handle, shut, "startup readiness timed out")
+            return WaitReadyPhaseOutcome.Failed {
+                handle: handle.clone(),
+                failure: bdev.contract.FailureDetail {
+                    code: "READINESS_TIMEOUT",
+                    stage: "readiness_probe",
+                    message: "service did not pass Option A listener ownership and HTTP readiness on '${spec.readiness.path}' within ${spec.readiness.startup_timeout_ms}ms",
+                    redacted_command: .Some(handle.redacted_command.clone()),
+                    exit_code: handle.root_exit_code,
+                    signal: handle.root_signal,
+                    log_cursor: cursor,
+                    log_tail: tail,
+                },
+                unresolved_cleanup: unresolved,
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(poll_ms.to_i64()))
+    }
+}
+
+priv fn phase3_finalize_launch_locked(
+    mut rt: RuntimeState,
+    launched: LaunchedForWait,
+    outcome: WaitReadyPhaseOutcome,
+) -> (bdev.contract.ServiceSnapshot, bool) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} fails { Error } {
+    match outcome {
+        WaitReadyPhaseOutcome.CancelledByLifecycle => {
+            fail Error.Conflict {
+                code: "LAUNCH_CANCELLED",
+                message: "Service '${launched.preview_id}' launch was superseded or stopped before becoming ready.",
+                hint: .None,
+            }
+        },
+        WaitReadyPhaseOutcome.Ready { handle, endpoint, http_status: _ } => {
+            let h = handle.clone()
+            // Final atomic single-writer check: ensure incarnation was NOT stopped/removed/superseded!
+            let active_ok = match rt.store.find_launch_record(launched.service_id) {
+                .Some(rec) => {
+                    rec.incarnation == h.incarnation.value
+                        && !(rec.phase is bdev.identity.PersistedLaunchPhase.Stopping | bdev.identity.PersistedLaunchPhase.Draining | bdev.identity.PersistedLaunchPhase.Orphaned)
+                },
+                .None => false,
+            }
+            if !active_ok || rt.shutdown_requested {
+                let _ = bdev.runtime.terminate_execution_tree(
+                    mut h,
+                    rt.sup_cfg.graceful_shutdown_ms,
+                    rt.sup_cfg.kill_reap_timeout_ms,
+                    rt.sup_cfg.poll_interval_ms,
+                )
+                fail Error.Conflict {
+                    code: "LAUNCH_CANCELLED",
+                    message: "Service '${launched.preview_id}' was stopped or removed during startup.",
+                    hint: .None,
+                }
+            }
+
+            // Final listener-ownership verification under single-writer lock right before route publish!
+            let final_check = bdev.runtime.inspect_listener_ownership_with_known(
+                h.root_process,
+                h.incarnation,
+                h.port,
+                collect_known_desc_pids(h.known_descendants),
+            )
+            let .Some(verified_ep) = bdev.runtime.readiness_publish_endpoint_matches(
+                endpoint,
+                final_check,
+                h.root_process,
+                h.incarnation,
+                h.port,
+            ) else {
+                let _ = bdev.runtime.terminate_execution_tree(
+                    mut h,
+                    rt.sup_cfg.graceful_shutdown_ms,
+                    rt.sup_cfg.kill_reap_timeout_ms,
+                    rt.sup_cfg.poll_interval_ms,
+                )
+                fail Error.SupervisorFailed {
+                    code: "LISTENER_OWNERSHIP_LOST",
+                    message: "Verified listener ownership changed before route publication.",
+                }
+            }
+
+            h.ready_published = true
+            h.published_endpoint = .Some(verified_ep)
+            try {
+                rt.supervisor.update_active_launch(h.clone())?
+            } catch {
+                err => fail Error.SupervisorFailed {
+                    code: "SUPERVISOR_UPDATE_FAILED",
+                    message: "failed publishing readiness to supervisor: ${err}",
+                },
+            }
+            // Persist Running phase (NEVER persisting "ready": true to disk!).
+            rt.store.persist_launch_phase(
+                launched.service_id,
+                h.incarnation.value,
+                bdev.identity.PersistedLaunchPhase.Running,
+                launched.generation,
+                .None,
+                to_persisted_descendants(h.known_descendants),
+            )?
+            let snap = resolve_live_target(mut rt, launched.preview_id)?
+            let _ = rt.events.push(rt.store.event_cursor(), "service.ready", std.json.encode(snap))
+            (snap, true)
+        },
+        WaitReadyPhaseOutcome.Failed { handle, failure, unresolved_cleanup } => {
+            let h = handle.clone()
+            if unresolved_cleanup is .Some(clean_rec) {
+                bdev.runtime.quarantine_cleanup_port(mut rt.ports, clean_rec)
+                rt.supervisor.retain_unresolved_cleanup(clean_rec.clone())
+                rt.store.persist_launch_phase(
+                    launched.service_id,
+                    h.incarnation.value,
+                    bdev.identity.PersistedLaunchPhase.Orphaned,
+                    launched.generation,
+                    if h.port > 0u16 { .Some(h.port) } else { .None },
+                    to_persisted_descendants(h.known_descendants),
+                )?
+            } else {
+                h.confirmed_exited = true
+                h.ready_published = false
+                h.published_endpoint = .None
+                let _ = try {
+                    rt.supervisor.update_active_launch(h.clone())?
+                    true
+                } catch {
+                    bdev.runtime.SupervisorError.UnknownService { .. }
+                    | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+                    | bdev.runtime.SupervisorError.SpawnFailed { .. }
+                    | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+                    | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+                    | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+                    | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+                    | bdev.runtime.SupervisorError.RuntimeFailed { .. } => false,
+                }
+                rt.store.clear_launch_record(
+                    launched.service_id,
+                    h.incarnation.value,
+                    bdev.contract.LifecycleState.Failed,
+                    launched.generation,
+                    .Some(failure.clone()),
+                )?
+                let _ = rt.ports.release(h.service_id, h.incarnation, h.port)
+            }
+            let snap = resolve_live_target(mut rt, launched.preview_id)?
+            let _ = rt.events.push(rt.store.event_cursor(), "service.failed", std.json.encode(snap))
+            (snap, false)
+        },
+    }
+}
+
+/// Reads bounded, redacted logs with exact monotonic `DecimalU64` cursor pagination and
+/// explicit `CURSOR_EXPIRED` handling.
+pub fn read_service_logs_locked(
+    mut rt: RuntimeState,
+    req: ServiceLogsRequest,
+) -> ServiceLogsResponse needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let snap = resolve_live_target(mut rt, req.target)?
+    let log_dir_opt = resolve_service_log_dir(rt, snap.service_id)
+    let .Some(log_dir) = log_dir_opt else {
+        return ServiceLogsResponse {
+            schema: bdev.contract.SCHEMA_VERSION,
+            daemon_id: rt.store.daemon_id(),
+            service_id: snap.service_id,
+            preview_id: snap.preview_id,
+            from_cursor: "0",
+            next_cursor: "0",
+            earliest_cursor: "0",
+            available_end_cursor: "0",
+            lines: [],
+            truncated: false,
+            dropped_bytes: 0u64,
+            write_error_count: 0u64,
+            writer_exited: true,
+        }
+    }
+
+    let meta = try {
+        bdev.runtime.inspect_log_state(log_dir)?
+    } catch {
+        bdev.runtime.LogError.Io { code, .. } if code == std.os.ENOENT => {
+            return ServiceLogsResponse {
+                schema: bdev.contract.SCHEMA_VERSION,
+                daemon_id: rt.store.daemon_id(),
+                service_id: snap.service_id,
+                preview_id: snap.preview_id,
+                from_cursor: "0",
+                next_cursor: "0",
+                earliest_cursor: "0",
+                available_end_cursor: "0",
+                lines: [],
+                truncated: false,
+                dropped_bytes: 0u64,
+                write_error_count: 0u64,
+                writer_exited: true,
+            }
+        },
+        err => fail Error.StoreIo {
+            path: log_dir,
+            detail: "failed inspecting service log state: ${err}",
+        },
+    }
+
+    let from_cursor: u64 = match req.cursor {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            let .Some(parsed) = bdev.runtime.parse_decimal_u64(trimmed) else {
+                fail Error.BadRequest {
+                    code: "INVALID_LOG_CURSOR",
+                    message: "Log cursor '${raw}' must be a canonical DecimalU64.",
+                }
+            }
+            if parsed < meta.earliest_cursor {
+                fail Error.HttpRejected {
+                    status: 410u16,
+                    code: "CURSOR_EXPIRED",
+                    message: "Requested log cursor ${parsed} has expired; earliest available cursor is ${meta.earliest_cursor}.",
+                    hint: .Some("Retry with '--cursor ${meta.earliest_cursor}' or omit '--cursor' to read from the earliest available byte."),
+                }
+            }
+            parsed
+        },
+        .None => meta.earliest_cursor,
+    }
+
+    let limit = match req.limit {
+        .Some(0u64) => fail Error.BadRequest {
+            code: "INVALID_LOG_LIMIT",
+            message: "Log line limit must be greater than 0.",
+        },
+        .Some(v) => if v > MAX_LOGS_LIMIT { MAX_LOGS_LIMIT } else { v },
+        .None => DEFAULT_LOGS_LIMIT,
+    }
+
+    let secrets = collect_private_secrets_from_runtime(rt)
+    let read_res = try {
+        bdev.runtime.read_logs(log_dir, from_cursor, MAX_LOGS_READ_BYTES, secrets)?
+    } catch {
+        bdev.runtime.LogError.CursorExpired { requested_cursor, earliest_available_cursor } => {
+            fail Error.HttpRejected {
+                status: 410u16,
+                code: "CURSOR_EXPIRED",
+                message: "Requested log cursor ${requested_cursor} has expired; earliest available cursor is ${earliest_available_cursor}.",
+                hint: .Some("Retry with '--cursor ${earliest_available_cursor}'."),
+            }
+        },
+        err => fail Error.StoreIo {
+            path: log_dir,
+            detail: "failed reading service logs: ${err}",
+        },
+    }
+
+    let (lines, consumed_bytes, hit_limit) = slice_lines_exact_bytes(read_res.bytes.view_of(), limit)
+    let actual_next = read_res.from_cursor + consumed_bytes
+    let truncated = hit_limit || actual_next < read_res.available_end_cursor
+
+    ServiceLogsResponse {
+        schema: bdev.contract.SCHEMA_VERSION,
+        daemon_id: rt.store.daemon_id(),
+        service_id: snap.service_id,
+        preview_id: snap.preview_id,
+        from_cursor: bdev.runtime.format_decimal_u64(read_res.from_cursor),
+        next_cursor: bdev.runtime.format_decimal_u64(actual_next),
+        earliest_cursor: bdev.runtime.format_decimal_u64(read_res.earliest_cursor),
+        available_end_cursor: bdev.runtime.format_decimal_u64(read_res.available_end_cursor),
+        lines,
+        truncated,
+        dropped_bytes: read_res.dropped_bytes,
+        write_error_count: read_res.write_error_count,
+        writer_exited: read_res.writer_exited,
+    }
+}
+
+/// Inspects a single service, returning its validated live `ServiceSnapshot`, verified
+/// `LoopbackEndpoint` metadata (ONLY when `ready == true`), and secret-free diagnostics.
+pub fn inspect_service_locked(
+    mut rt: RuntimeState,
+    target: str,
+) -> InspectServiceResponse needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let snap = resolve_live_target(mut rt, target)?
+    let endpoint: Option<VerifiedEndpointInfo> = if snap.ready {
+        verified_endpoint_for_service(rt, snap.service_id)
+    } else {
+        .None
+    }
+    let secrets = collect_private_secrets_from_runtime(rt)
+    let diags = collect_service_diagnostics(snap, rt.telemetry, secrets)
+    let cursor = effective_runtime_event_cursor(rt)
+    InspectServiceResponse {
+        schema: bdev.contract.SCHEMA_VERSION,
+        daemon_id: rt.store.daemon_id(),
+        event_cursor: "${cursor}",
+        service: snap,
+        endpoint,
+        diagnostics: diags,
+    }
+}
+
+/// Collects secret-free diagnostics for either one optional `target` or all registered services.
+pub fn collect_diagnostics_locked(
+    mut rt: RuntimeState,
+    target_opt: Option<str>,
+) -> DiagnosticsResponse needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let secrets = collect_private_secrets_from_runtime(rt)
+    let all_diags: Vec<DiagnosticItem> = []
+    match target_opt {
+        .Some(target) if !target.trim().is_empty() => {
+            let snap = resolve_live_target(mut rt, target)?
+            let items = collect_service_diagnostics(snap, rt.telemetry, secrets)
+            for i in 0u64..items.len() {
+                all_diags.push(items[i].clone())
+            }
+        },
+        _ => {
+            let list = rt.live_service_list()?
+            for s_idx in 0u64..list.services.len() {
+                let items = collect_service_diagnostics(list.services[s_idx], rt.telemetry, secrets)
+                for i in 0u64..items.len() {
+                    all_diags.push(items[i].clone())
+                }
+            }
+        },
+    }
+    let cursor = effective_runtime_event_cursor(rt)
+    DiagnosticsResponse {
+        schema: bdev.contract.SCHEMA_VERSION,
+        daemon_id: rt.store.daemon_id(),
+        event_cursor: "${cursor}",
+        diagnostics: all_diags,
+    }
+}
+
+/// Resolves the verified live `LoopbackEndpoint` for `service_id`, returning `.None` unless
+/// the active incarnation is live and `ready_published == true`.
+pub fn verified_endpoint_for_service(
+    rt: RuntimeState,
+    service_id: str,
+) -> Option<VerifiedEndpointInfo> {
+    let .Some(rec) = rt.store.find_launch_record(service_id) else { return .None }
+    let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
+    let inc = bdev.kernel.Incarnation { value: rec.incarnation }
+    let launches = rt.supervisor.launches_snapshot()
+    for i in 0u64..launches.len() {
+        let h = launches[i]
+        if h.service_id == sid && h.incarnation == inc && h.ready_published && !h.confirmed_exited {
+            if h.published_endpoint is .Some(ep) {
+                return match ep.family {
+                    bdev.kernel.LoopbackFamily.Ipv4 => .Some(VerifiedEndpointInfo {
+                        family: "ipv4",
+                        address: "127.0.0.1",
+                        port: ep.port,
+                    }),
+                    bdev.kernel.LoopbackFamily.Ipv6 => .Some(VerifiedEndpointInfo {
+                        family: "ipv6",
+                        address: "::1",
+                        port: ep.port,
+                    }),
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Looks up the latest log directory for `service_id` (active launch record -> in-memory map ->
+/// latest `inc-*` subdirectory on disk).
+pub fn resolve_service_log_dir(rt: RuntimeState, service_id: str) -> Option<str> needs { std.sys.Fs } {
+    if rt.store.find_launch_record(service_id) is .Some(rec) {
+        if !rec.log_dir.is_empty() {
+            return .Some(rec.log_dir.clone())
+        }
+    }
+    if rt.last_log_dirs.get_view(service_id) is .Some(dir) {
+        if !dir.is_empty() {
+            return .Some(dir.to_owned())
+        }
+    }
+    let svc_logs_root = std.path.join(std.path.join(rt.store.state_dir(), "logs"), service_id)
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(svc_logs_root)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let best_inc: u64 = 0u64
+    let best_name: str = ""
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if name.starts_with("inc-") && name.len() > 4u64 {
+            let num_opt: Option<u64> = try {
+                .Some(std.num.parse_u64(name[4u64..name.len()])?)
+            } catch {
+                std.Malformed { .. } | std.Overflow {} => .None,
+            }
+            if num_opt is .Some(n) && n >= best_inc {
+                best_inc = n
+                best_name = name.clone()
+            }
+        }
+    }
+    if best_name.is_empty() {
+        .None
+    } else {
+        .Some(std.path.join(svc_logs_root, best_name))
+    }
+}
+
+/// Reads the latest `DecimalU64` log cursor for `service_id` (`"0"` if no logs exist yet).
+pub fn latest_service_log_cursor(rt: RuntimeState, service_id: str) -> str needs { std.sys.Fs } {
+    let .Some(log_dir) = resolve_service_log_dir(rt, service_id) else { return "0" }
+    let meta_opt: Option<bdev.runtime.LogMeta> = try {
+        .Some(bdev.runtime.inspect_log_state(log_dir)?)
+    } catch {
+        bdev.runtime.LogError.Io { .. }
+        | bdev.runtime.LogError.CorruptMeta { .. }
+        | bdev.runtime.LogError.InvalidConfig { .. }
+        | bdev.runtime.LogError.CursorExpired { .. }
+        | bdev.runtime.LogError.CursorOverflow
+        | bdev.runtime.LogError.StorageWriteError { .. }
+        | bdev.runtime.LogError.SimulatedCrash { .. } => .None,
+    }
+    match meta_opt {
+        .Some(m) => bdev.runtime.format_decimal_u64(m.next_cursor),
+        .None => "0",
+    }
+}
+
+/// Gracefully stops ALL active supervised launches on resident daemon shutdown so zero
+/// orphan processes survive `bdev daemon stop`.
+pub fn stop_all_live_services_on_shutdown(
+    mut rt: RuntimeState,
+) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    let snap = rt.store.snapshot()
+    for i in 0u64..snap.launch_records.len() {
+        let rec = snap.launch_records[i].clone()
+        let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
+        let inc = bdev.kernel.Incarnation { value: rec.incarnation }
+        let h_opt: Option<bdev.runtime.SupervisedLaunch> = try {
+            .Some(rt.supervisor.get_launch(sid, inc)?)
+        } catch {
+            bdev.runtime.SupervisorError.UnknownService { .. }
+            | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+            | bdev.runtime.SupervisorError.SpawnFailed { .. }
+            | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+            | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+            | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+            | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+            | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
+        }
+        let .Some(handle) = h_opt else { continue }
+        if handle.confirmed_exited {
+            continue
+        }
+        let next_gen = rec.generation + 1u64
+        let _ = try {
+            persist_shutdown_phase(
+                mut rt.store,
+                rec.service_id,
+                handle,
+                bdev.identity.PersistedLaunchPhase.Stopping,
+                next_gen,
+            )?
+            true
+        } catch {
+            Error.AlreadyRunning { .. }
+            | Error.NotRunning { .. }
+            | Error.Busy { .. }
+            | Error.InvalidStateDir { .. }
+            | Error.InsecureLayout { .. }
+            | Error.PeerAuthRejected { .. }
+            | Error.StoreCorrupt { .. }
+            | Error.StoreIo { .. }
+            | Error.IpcError { .. }
+            | Error.IdentityFailed { .. }
+            | Error.Conflict { .. }
+            | Error.SupervisorFailed { .. }
+            | Error.ContractViolation { .. }
+            | Error.BadRequest { .. }
+            | Error.HttpRejected { .. } => false,
+        }
+        let shut_opt: Option<bdev.runtime.ShutdownOutcome> = try {
+            .Some(rt.supervisor.stop_incarnation(sid, inc)?)
+        } catch {
+            bdev.runtime.SupervisorError.UnknownService { .. }
+            | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+            | bdev.runtime.SupervisorError.SpawnFailed { .. }
+            | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+            | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+            | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+            | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+            | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
+        }
+        if shut_opt is .Some(shut_out) {
+            let _ = try {
+                finalize_shutdown_in_store(
+                    mut rt.store,
+                    mut rt.ports,
+                    rec.service_id,
+                    handle,
+                    shut_out,
+                    next_gen,
+                    bdev.contract.LifecycleState.Stopped,
+                )?
+                true
+            } catch {
+                Error.AlreadyRunning { .. }
+                | Error.NotRunning { .. }
+                | Error.Busy { .. }
+                | Error.InvalidStateDir { .. }
+                | Error.InsecureLayout { .. }
+                | Error.PeerAuthRejected { .. }
+                | Error.StoreCorrupt { .. }
+                | Error.StoreIo { .. }
+                | Error.IpcError { .. }
+                | Error.IdentityFailed { .. }
+                | Error.Conflict { .. }
+                | Error.SupervisorFailed { .. }
+                | Error.ContractViolation { .. }
+                | Error.BadRequest { .. }
+                | Error.HttpRejected { .. } => false,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn ensure_service_not_currently_live(
+    rt: RuntimeState,
+    service_id: str,
+    preview_id: str,
+) fails { Error } {
+    if rt.store.find_launch_record(service_id) is .Some(rec) {
+        if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned {
+            fail Error.Conflict {
+                code: "SERVICE_ORPHANED",
+                message: "Service '${preview_id}' has an unresolved orphaned process tree on quarantined port ${rec.port}.",
+                hint: .None,
+            }
+        }
+        let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
+        let inc = bdev.kernel.Incarnation { value: rec.incarnation }
+        let launches = rt.supervisor.launches_snapshot()
+        for i in 0u64..launches.len() {
+            if launches[i].service_id == sid && launches[i].incarnation == inc && !launches[i].confirmed_exited {
+                fail Error.Conflict {
+                    code: "SERVICE_ALREADY_RUNNING",
+                    message: "Service '${preview_id}' is already active (incarnation ${rec.incarnation}).",
+                    hint: .Some("Run 'bdev stop ${preview_id}' before starting a new launch."),
+                }
+            }
+        }
+    }
+}
+
+priv fn next_strict_incarnation(rt: RuntimeState, service_id: str, numeric_id: u64) -> u64 {
+    let best = rt.store.next_incarnation_for(service_id)
+    if rt.last_incarnations.get_view(service_id) is .Some(prev) {
+        if prev + 1u64 > best {
+            best = prev + 1u64
+        }
+    }
+    let sid = bdev.kernel.ServiceId { value: numeric_id }
+    if rt.supervisor.current_incarnation(sid) is .Some(cur) {
+        if cur.value + 1u64 > best {
+            best = cur.value + 1u64
+        }
+    }
+    best
+}
+
+priv fn service_incarnation_log_dir(state_dir: str, service_id: str, incarnation: u64) -> str {
+    std.path.join(
+        std.path.join(std.path.join(state_dir, "logs"), service_id),
+        "inc-${incarnation}",
+    )
+}
+
+priv fn collect_known_desc_pids(known: Vec<bdev.runtime.TrackedDescendant>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u64..known.len() {
+        let p = known[i].pid
+        if p > 0u32 {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn collect_secrets_for_handle(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    handle: bdev.runtime.SupervisedLaunch,
+) -> Vec<str> {
+    let secrets = std.sync.Shared.with_mutex<RuntimeState, Vec<str>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Vec<str> { collect_private_secrets_from_runtime(rt) },
+    )
+    let h_secs = handle.redaction_secrets()
+    for i in 0u64..h_secs.len() {
+        push_unique_secret(mut secrets, h_secs[i])
+    }
+    if handle.root_process.launch_nonce != 0u64 {
+        push_unique_secret(mut secrets, "${handle.root_process.launch_nonce}")
+    }
+    if handle.log_writer_process.launch_nonce != 0u64 {
+        push_unique_secret(mut secrets, "${handle.log_writer_process.launch_nonce}")
+    }
+    secrets
+}
+
+priv fn build_unresolved_cleanup(
+    handle: bdev.runtime.SupervisedLaunch,
+    shut: bdev.runtime.ShutdownOutcome,
+    reason: str,
+) -> Option<bdev.runtime.CleanupRecord> {
+    match shut {
+        bdev.runtime.ShutdownOutcome.AlreadyExited { .. }
+        | bdev.runtime.ShutdownOutcome.GracefulExit { .. }
+        | bdev.runtime.ShutdownOutcome.KilledAfterGrace { .. } => .None,
+        bdev.runtime.ShutdownOutcome.Orphaned { reason: shut_reason } => .Some(bdev.runtime.CleanupRecord {
+            handle: handle.clone(),
+            quarantined_port: if handle.port > 0u16 { .Some(handle.port) } else { .None },
+            reason: "${reason}: ${shut_reason}",
+            last_outcome: shut.clone(),
+        }),
+    }
+}
+
+priv fn effective_runtime_event_cursor(rt: RuntimeState) -> u64 {
+    let persisted = rt.store.event_cursor()
+    if rt.events.last_cursor() > persisted { rt.events.last_cursor() } else { persisted }
+}
+
+/// Splits raw bytes into at most `limit` UTF-8 lines, returning `(lines, consumed_bytes, hit_limit)`
+/// so cursor pagination advances to the exact byte immediately after the last returned line.
+priv fn slice_lines_exact_bytes(raw: [u8], limit: u64) -> (Vec<str>, u64, bool) {
+    let lines: Vec<str> = []
+    let pos: u64 = 0u64
+    let n = raw.len
+    while pos < n && lines.len() < limit {
+        let start = pos
+        while pos < n && raw[pos] != '\n' {
+            pos += 1u64
+        }
+        let line_end = if pos > start && raw[pos - 1u64] == '\r' { pos - 1u64 } else { pos }
+        if pos < n && raw[pos] == '\n' {
+            pos += 1u64
+        }
+        let line_buf = std.bytes.Bytes.with_capacity(line_end - start)
+        if line_end > start {
+            line_buf.push_bytes(raw[start..line_end])
+        }
+        lines.push(line_buf.to_str() ?? "")
+    }
+    let hit_limit = pos < n
+    (lines, pos, hit_limit)
+}

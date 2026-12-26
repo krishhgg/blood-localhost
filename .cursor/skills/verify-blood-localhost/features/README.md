@@ -8,7 +8,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 - Set `BLOOD_LOCALHOST_HOME="${SCRATCH_DIR}/state"` so concurrent runs never share state or touch `~/.local/state/blood-localhost`.
 - Create an isolated evidence directory (`EVIDENCE_DIR`) outside `SCRATCH_DIR` so cleanup preserves every proof artifact.
 - Run the Doctor check from [SKILL.md](../SKILL.md) and confirm `bdev --version` prints `bdev 0.1.0 (blood-localhost/v1)` and `scripts/validate-contract.py --bdev "${BDEV_BIN}"` exits `0`.
-- Require real `git` and `python3` binaries on `PATH`.
+- Require real `git`, `python3`, `node`, `curl`, and `openssl` binaries on `PATH`.
 
 ## Driving conventions
 
@@ -39,3 +39,4 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Contract and worktree identity](./contract-and-identity.md) covers strict CLI version/error handling, `blood-localhost/v1` contract output and schema negotiation, Git worktree identity and live revision tracking, relocation, copy protection, nested worktree deletion tombstones, and concurrent registration.
 - [Framework adapters, own-group supervisor, and segmented logs](./adapters-supervisor-logs.md) covers Vite, Next.js 16.0/16.5+, custom, and `--raw` adapters, conservative WebSocket classification, own-group process tree supervision and 5-tuple restart adoption, and the detached `bdev __log-writer` segmented log writer.
 - [Resident daemon election, durable store, crash recovery, and peer-UID control IPC](./daemon-store-ipc.md) covers `bdev daemon start|status|stop`, `bdev status`, single-writer `daemon.lock` election (`FD_CLOEXEC`), owner-verified `0700`/`0600` layout, XDG immunity, pointer-only `discovery.json` Draft 2020-12 compliance, peer-UID-verified Unix socket HTTP/1.1 + resumable SSE control API, long-path socket fallback, single-writer CLI routing, `SIGKILL` stale-discovery recovery, and 6-boundary crash recovery.
+- [Live dual-stack proxy, authenticated HTTP control plane, explicit opt-in TLS trust, diagnostics, and live CLI lifecycle](./live-proxy-tls.md) covers live dual-stack HTTP/HTTPS/SSE/WS/WSS routing for IPv4 and IPv6 upstreams, `x-bdev-*` spoof stripping and injection, authenticated `bdev.localhost` HTTP control plane CSRF/Host/Origin/token defenses, secret-free static and runtime diagnostics, explicit opt-in `bdev tls init|status|trust|untrust` with isolated trust-store uninstall proofs, and live `bdev run|start|stop|remove|logs|inspect` commands.
