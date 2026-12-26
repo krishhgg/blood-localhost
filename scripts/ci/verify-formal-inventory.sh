@@ -197,7 +197,14 @@ required_tests = [
     "bdev.kernel.formal_mutant_25: mutant_wrong_eviction_signal_target",
     "bdev.kernel.formal_mutant_26: mutant_extra_replacement_effect",
     "bdev.kernel.formal_mutant_27: mutant_wrong_retry_port",
-    "bdev.kernel.formal_mutants_all_27: verify.assert_all_break catches all 27 pinned mutants",
+    "bdev.kernel.formal_mutant_28: mutant_descendant_bad_root_identity",
+    "bdev.kernel.formal_mutant_29: mutant_descendant_wrong_inc_or_port",
+    "bdev.kernel.formal_mutant_30: mutant_descendant_pre_root_start_time",
+    "bdev.kernel.formal_mutant_31: mutant_signal_foreign_listener_on_collision",
+    "bdev.kernel.formal_mutant_32: mutant_release_live_port_on_stale_port_reserved",
+    "bdev.kernel.formal_mutant_33: mutant_collision_retry_drops_waiters",
+    "bdev.kernel.formal_mutant_34: mutant_collision_retry_ignores_retry_bound",
+    "bdev.kernel.formal_mutants_all_34: verify.assert_all_break catches all 34 pinned mutants",
 ]
 
 for key in ("executed", "passed", "cached", "failed", "skipped", "refused", "omitted"):

@@ -18,12 +18,6 @@ priv fn alloc_lease_id(mut state: State) -> LeaseId fails { StepError } {
     id
 }
 
-priv fn alloc_launch_nonce(mut state: State) -> u64 fails { StepError } {
-    let nonce = state.next_nonce_seq
-    state.next_nonce_seq = checked_add_u64(state.next_nonce_seq, 1u64)?
-    nonce
-}
-
 priv fn next_revision_checked(rev: Revision) -> Revision fails { StepError } {
     try { rev.next()? } catch { std.Overflow {} => fail StepError.CounterOverflow }
 }
@@ -312,8 +306,11 @@ priv fn emit_release_port_if_held(
             state.services[idx].port_reservation = PortReservation.Released
             effects.push(Effect.ReleasePort { service_id: svc_id, incarnation, port })
         },
-        PortReservation.CollisionRetry { .. } => {
+        PortReservation.CollisionRetry { failed_port, incarnation, attempt: _, needs_release } => {
             state.services[idx].port_reservation = PortReservation.Released
+            if needs_release {
+                effects.push(Effect.ReleasePort { service_id: svc_id, incarnation, port: failed_port })
+            }
         },
         PortReservation.Quarantined { .. } | PortReservation.Unassigned | PortReservation.Released => (),
     }
@@ -335,11 +332,120 @@ priv fn emit_quarantine_port_if_held(
             state.services[idx].port_reservation = PortReservation.Quarantined { port, incarnation }
             effects.push(Effect.QuarantinePort { service_id: svc_id, incarnation, port, reason })
         },
-        PortReservation.CollisionRetry { .. }
-            | PortReservation.Quarantined { .. }
+        PortReservation.CollisionRetry { failed_port, incarnation, attempt: _, needs_release } => {
+            if needs_release {
+                state.services[idx].port_reservation = PortReservation.Quarantined {
+                    port: failed_port,
+                    incarnation,
+                }
+                effects.push(Effect.QuarantinePort {
+                    service_id: svc_id,
+                    incarnation,
+                    port: failed_port,
+                    reason,
+                })
+            }
+        },
+        PortReservation.Quarantined { .. }
             | PortReservation.Unassigned
             | PortReservation.Released => (),
     }
+}
+
+priv fn port_is_held_by_any_service(state: State, port: u16) -> bool {
+    for i: u64 in 0u64..state.services.len() {
+        let svc = state.services[i]
+        let held_primary = match svc.port_reservation {
+            PortReservation.Reserved { port: p, .. } => p == port,
+            PortReservation.BoundByIncarnation { port: p, .. } => p == port,
+            PortReservation.Quarantined { port: p, .. } => p == port,
+            PortReservation.CollisionRetry { failed_port: p, needs_release, .. } => needs_release && p == port,
+            PortReservation.Unassigned | PortReservation.Released => false,
+        }
+        if held_primary {
+            return true
+        }
+        for j: u64 in 0u64..svc.superseded_spawns.len() {
+            if !svc.superseded_spawns[j].port_released && svc.superseded_spawns[j].port == port {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_superseded_nonce(svc: ServiceRecord, nonce: u64) -> bool {
+    for i: u64 in 0u64..svc.superseded_spawns.len() {
+        if svc.superseded_spawns[i].launch_nonce == nonce {
+            return true
+        }
+    }
+    false
+}
+
+priv fn emit_stale_port_reserved(
+    state: State,
+    mut effects: Vec<Effect>,
+    service_id: ServiceId,
+    incarnation: Incarnation,
+    effect_id: EffectId,
+    port: u16,
+    reason: StaleReason,
+) {
+    emit_stale(mut effects, service_id, incarnation, effect_id, reason)
+    if port > 0u16 && !port_is_held_by_any_service(state, port) {
+        effects.push(Effect.ReleasePort {
+            service_id,
+            incarnation,
+            port,
+        })
+    }
+}
+
+/// Completes post-spawn foreign-listener collision cleanup once our verified owned child has
+/// exited: releases the collided port reservation, preserves waiters and the incarnation
+/// startup deadline, advances `port_attempts`, and requests a fresh port reservation.
+priv fn continue_post_spawn_collision_retry(
+    mut state: State,
+    idx: u64,
+    mut effects: Vec<Effect>,
+) fails { StepError } {
+    let svc = state.services[idx].clone()
+    let PortReservation.CollisionRetry { failed_port, incarnation, attempt: _, needs_release } = svc.port_reservation else {
+        fail StepError.InvalidStateForOperation
+    }
+    state.services[idx].process = .None
+    state.services[idx].signal_authorized = false
+    state.services[idx].termination_signaled = false
+    state.services[idx].expected_launch_nonce = .None
+    state.services[idx].metrics.rss_bytes = .None
+    state.services[idx].metrics.running_jobs = .None
+    if needs_release {
+        effects.push(Effect.ReleasePort {
+            service_id: svc.service_id,
+            incarnation,
+            port: failed_port,
+        })
+    }
+    let next_attempt = svc.port_attempts + 1u32
+    let retry_eff = alloc_effect_id(mut state)?
+    state.services[idx].port_attempts = next_attempt
+    state.services[idx].port_reservation = PortReservation.CollisionRetry {
+        failed_port,
+        incarnation,
+        attempt: svc.port_attempts,
+        needs_release: false,
+    }
+    state.services[idx].pending_op = .Some(PendingOp {
+        kind: PendingOpKind.ReservePort,
+        effect_id: retry_eff,
+    })
+    effects.push(Effect.ReservePort {
+        service_id: svc.service_id,
+        incarnation,
+        effect_id: retry_eff,
+        attempt: next_attempt,
+    })
 }
 
 priv fn transition_to_orphaned(
@@ -673,6 +779,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                 startup_deadline_id: .None,
                 drain_effect_id: .None,
                 expected_launch_nonce: .None,
+                last_launch_nonce: .None,
                 process: .None,
                 signal_authorized: false,
                 termination_signaled: false,
@@ -986,20 +1093,62 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
             })
         },
 
-        Event.PortReserved { service_id, incarnation, effect_id, port } => {
+        Event.PortReserved { service_id, incarnation, effect_id, port, launch_nonce } => {
             let .Some(idx) = next.find_service_index(service_id) else {
-                emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.UnknownService)
+                emit_stale_port_reserved(
+                    next,
+                    mut effects,
+                    service_id,
+                    incarnation,
+                    effect_id,
+                    port,
+                    StaleReason.UnknownService,
+                )
                 return StepOutput { state: next, effects }
             }
             let svc = next.services[idx].clone()
             if svc.state is InternalState.Removed {
-                emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.ServiceRemoved)
+                emit_stale_port_reserved(
+                    next,
+                    mut effects,
+                    service_id,
+                    incarnation,
+                    effect_id,
+                    port,
+                    StaleReason.ServiceRemoved,
+                )
             } else if !(svc.state is InternalState.Starting) {
-                emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.UnexpectedState)
+                emit_stale_port_reserved(
+                    next,
+                    mut effects,
+                    service_id,
+                    incarnation,
+                    effect_id,
+                    port,
+                    StaleReason.UnexpectedState,
+                )
             } else if svc.current_incarnation != incarnation {
-                emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.IncarnationMismatch)
+                emit_stale_port_reserved(
+                    next,
+                    mut effects,
+                    service_id,
+                    incarnation,
+                    effect_id,
+                    port,
+                    StaleReason.IncarnationMismatch,
+                )
             } else if match_pending_op(svc.pending_op, PendingOpKind.ReservePort, effect_id) is .Some(reason) {
-                emit_stale(mut effects, service_id, incarnation, effect_id, reason)
+                emit_stale_port_reserved(
+                    next,
+                    mut effects,
+                    service_id,
+                    incarnation,
+                    effect_id,
+                    port,
+                    reason,
+                )
+            } else if port == 0u16 {
+                fail StepError.InvalidStateForOperation
             } else if svc.superseded_spawns.len() >= next.config.max_superseded_spawns {
                 // Defensive backpressure before dispatching SpawnProcess: never launch an untrackable child.
                 emit_cancel_startup_timer_if_armed(mut next, idx, mut effects)
@@ -1015,11 +1164,16 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                     RejectCode.SpawnBackpressure,
                     mut effects,
                 )
+            } else if launch_nonce == 0u64
+                || svc.last_launch_nonce == .Some(launch_nonce)
+                || has_superseded_nonce(svc, launch_nonce)
+            {
+                fail StepError.InvalidLaunchNonce
             } else {
-                let nonce = alloc_launch_nonce(mut next)?
                 let spawn_eff = alloc_effect_id(mut next)?
                 next.services[idx].port_reservation = PortReservation.Reserved { port, incarnation }
-                next.services[idx].expected_launch_nonce = .Some(nonce)
+                next.services[idx].expected_launch_nonce = .Some(launch_nonce)
+                next.services[idx].last_launch_nonce = .Some(launch_nonce)
                 next.services[idx].pending_op = .Some(PendingOp {
                     kind: PendingOpKind.SpawnProcess,
                     effect_id: spawn_eff,
@@ -1029,7 +1183,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                     incarnation,
                     effect_id: spawn_eff,
                     port,
-                    launch_nonce: nonce,
+                    launch_nonce,
                 })
             }
         },
@@ -1056,6 +1210,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                     failed_port: port,
                     incarnation,
                     attempt: svc.port_attempts,
+                    needs_release: false,
                 }
                 next.services[idx].pending_op = .Some(PendingOp {
                     kind: PendingOpKind.ReservePort,
@@ -1236,7 +1391,13 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                 }
                 match inspection {
                     InspectionOutcome.ConfirmedExited { .. } => {
-                        finalize_confirmed_exit(mut next, idx, mut effects)?
+                        if (svc.state is InternalState.Starting)
+                            && (svc.port_reservation is PortReservation.CollisionRetry { needs_release: true, .. })
+                        {
+                            continue_post_spawn_collision_retry(mut next, idx, mut effects)?
+                        } else {
+                            finalize_confirmed_exit(mut next, idx, mut effects)?
+                        }
                     },
                     InspectionOutcome.IdentityMismatch { .. } => {
                         transition_to_orphaned(mut next, idx, OrphanReason.ProcessIdentityMismatch, mut effects)?
@@ -1253,24 +1414,53 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                             }
                             transition_to_orphaned(mut next, idx, OrphanReason.ProcessControlUnavailable, mut effects)?
                         } else if listener is ListenerOwnership.ForeignOwner { .. } {
-                            // Port bound by a foreign process: never publish route; clean up our
-                            // verified process without requiring listener ownership.
-                            reject_waiters_for_incarnation(
-                                mut next,
-                                idx,
-                                incarnation,
-                                503u16,
-                                RejectCode.ListenerForeignOwner,
-                                mut effects,
-                            )
-                            enter_stopping_from_live(
-                                mut next,
-                                idx,
-                                StopTarget.Fail,
-                                OrphanReason.ListenerHijackedUnverifiableProcess,
-                                mut effects,
-                            )?
-                        } else if listener.authorizes_route_publish(expected_port, observed_proc.pid) && probe_passed {
+                            // Port bound by a foreign process during startup handoff: NEVER
+                            // publish route and NEVER signal the foreign listener!
+                            if svc.port_attempts < next.config.max_port_retries {
+                                // Bounded post-spawn collision retry: cleanly stop ONLY our
+                                // verified owned child while preserving waiters, incarnation
+                                // startup deadline, and retry budget accounting; once our child
+                                // exits, release the collided port and reserve a fresh port +
+                                // fresh host-supplied launch identity.
+                                let sig_eff = alloc_effect_id(mut next)?
+                                next.services[idx].port_reservation = PortReservation.CollisionRetry {
+                                    failed_port: expected_port,
+                                    incarnation,
+                                    attempt: svc.port_attempts,
+                                    needs_release: true,
+                                }
+                                next.services[idx].pending_op = .Some(PendingOp {
+                                    kind: PendingOpKind.SendSignal,
+                                    effect_id: sig_eff,
+                                })
+                                next.services[idx].termination_signaled = true
+                                effects.push(Effect.SendSignal {
+                                    service_id,
+                                    incarnation,
+                                    effect_id: sig_eff,
+                                    signal: SignalKind.Terminate,
+                                    expected_process: expected_proc,
+                                })
+                            } else {
+                                // Retry budget exhausted: reject waiters and stop ONLY our
+                                // verified owned child cleanly.
+                                reject_waiters_for_incarnation(
+                                    mut next,
+                                    idx,
+                                    incarnation,
+                                    503u16,
+                                    RejectCode.ListenerForeignOwner,
+                                    mut effects,
+                                )
+                                enter_stopping_from_live(
+                                    mut next,
+                                    idx,
+                                    StopTarget.Fail,
+                                    OrphanReason.ListenerHijackedUnverifiableProcess,
+                                    mut effects,
+                                )?
+                            }
+                        } else if listener.authorizes_route_publish(expected_proc, incarnation, expected_port) && probe_passed {
                             // All three readiness proofs satisfied: verified process, verified
                             // listener ownership on reserved port, and passing readiness probe.
                             emit_cancel_startup_timer_if_armed(mut next, idx, mut effects)
@@ -1347,14 +1537,25 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                     RejectCode.StartupTimedOut,
                     mut effects,
                 )
-                record_superseded_inflight_spawn(mut next, idx, mut effects)
-                enter_stopping_from_live(
-                    mut next,
-                    idx,
-                    StopTarget.Fail,
-                    OrphanReason.ProcessControlUnavailable,
-                    mut effects,
-                )?
+                if next.services[idx].termination_signaled && (next.services[idx].process is .Some(_)) {
+                    // Collided child termination signal is already in flight or delivered; move
+                    // to Stopping(Fail) without emitting a duplicate SendSignal.
+                    next.services[idx].state = InternalState.Stopping
+                    next.services[idx].revision = next_revision_checked(next.services[idx].revision)?
+                    next.services[idx].stop_target = StopTarget.Fail
+                    if !(next.services[idx].pending_op is .Some(PendingOp { kind: PendingOpKind.SendSignal, .. })) {
+                        next.services[idx].pending_op = .None
+                    }
+                } else {
+                    record_superseded_inflight_spawn(mut next, idx, mut effects)
+                    enter_stopping_from_live(
+                        mut next,
+                        idx,
+                        StopTarget.Fail,
+                        OrphanReason.ProcessControlUnavailable,
+                        mut effects,
+                    )?
+                }
             }
         },
 
@@ -1690,7 +1891,11 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                         })
                     },
                 }
-            } else if !(svc.state is InternalState.Stopping || svc.state is InternalState.Removed) {
+            } else if !(svc.state is InternalState.Stopping
+                || svc.state is InternalState.Removed
+                || ((svc.state is InternalState.Starting)
+                    && (svc.port_reservation is PortReservation.CollisionRetry { needs_release: true, .. })))
+            {
                 emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.UnexpectedState)
             } else if svc.current_incarnation != incarnation {
                 emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.IncarnationMismatch)
@@ -1700,11 +1905,18 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                 match outcome {
                     SignalOutcome.Signaled => {
                         // Consume the signal effect token so duplicate signal confirmations are
-                        // ignored; remain in Stopping (or Removed cleanup) until ConfirmedExited.
+                        // ignored; remain in Stopping, Starting(CollisionRetry), or Removed cleanup
+                        // until ConfirmedExited.
                         next.services[idx].pending_op = .None
                     },
                     SignalOutcome.AlreadyExited => {
-                        finalize_confirmed_exit(mut next, idx, mut effects)?
+                        if (svc.state is InternalState.Starting)
+                            && (svc.port_reservation is PortReservation.CollisionRetry { needs_release: true, .. })
+                        {
+                            continue_post_spawn_collision_retry(mut next, idx, mut effects)?
+                        } else {
+                            finalize_confirmed_exit(mut next, idx, mut effects)?
+                        }
                     },
                     SignalOutcome.IdentityMismatchRefused => {
                         if svc.state is InternalState.Removed {
@@ -1880,7 +2092,13 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                 }
                 match inspection {
                     InspectionOutcome.ConfirmedExited { .. } => {
-                        finalize_confirmed_exit(mut next, idx, mut effects)?
+                        if (svc.state is InternalState.Starting)
+                            && (svc.port_reservation is PortReservation.CollisionRetry { needs_release: true, .. })
+                        {
+                            continue_post_spawn_collision_retry(mut next, idx, mut effects)?
+                        } else {
+                            finalize_confirmed_exit(mut next, idx, mut effects)?
+                        }
                     },
                     InspectionOutcome.IdentityMismatch { .. } => {
                         revoke_or_orphan_on_inspection(
@@ -1972,7 +2190,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                 let .Some(port) = svc.port_reservation.reserved_port_for(incarnation) else {
                     fail StepError.InvalidStateForOperation
                 }
-                if !listener.authorizes_route_publish(port, proc.pid) {
+                if !listener.authorizes_route_publish(proc, incarnation, port) {
                     // Route ownership lost: unpublish immediately (`ready: false`) and never
                     // signal a foreign owner PID.
                     if next.services[idx].drain_effect_id is .Some(deff) {
