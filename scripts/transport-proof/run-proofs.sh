@@ -11,12 +11,16 @@ set -euo pipefail
 SSE_GAP_MS=62000
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --ci-fast)
+      SSE_GAP_MS=2000
+      shift 1
+      ;;
     --sse-gap-ms)
       SSE_GAP_MS="$2"
       shift 2
       ;;
     *)
-      echo "usage: $0 [--sse-gap-ms <ms>]" >&2
+      echo "usage: $0 [--ci-fast] [--sse-gap-ms <ms>]" >&2
       exit 2
       ;;
   esac
@@ -119,9 +123,9 @@ if grep -qi "parent_leak" "$HDR_V4"; then
   echo "FAIL: parent-domain cookie leaked in curl response" >&2
   exit 1
 fi
-grep -qi "^x-bdev-contract: bdev.run-trace-linkage/1.0.0-rc1" "$BODY_V4"
+grep -qi "^x-bdev-contract: blood-localhost/v1" "$BODY_V4"
 grep -qi "^x-bdev-preview-id: web-4c91e0b2" "$BODY_V4"
-grep -qi "^x-bdev-request-id: " "$BODY_V4"
+grep -qiE "^x-bdev-request-id: req_[0-9a-f]{12}_[1-9][0-9]*" "$BODY_V4"
 grep -qi "^traceparent: 00-" "$BODY_V4"
 grep -qi "^tracestate: bdev=" "$BODY_V4"
 grep -qi "^x-forwarded-proto: https" "$BODY_V4"
@@ -130,7 +134,22 @@ if grep -qiE "spoofed|198\.51\.100\.77" "$BODY_V4"; then
   echo "FAIL: spoofed inbound header reached upstream" >&2
   exit 1
 fi
-echo "[curl] PASS: TLS 1.3 wildcard HTTPS over 127.0.0.1 + x-bdev-* headers + Set-Cookie policy"
+HTTPS_REQ_ID="$(grep -i "^x-bdev-request-id:" "$BODY_V4" | head -n 1 | tr -d '\r' | awk '{print $2}')"
+HTTP_ECHO_BODY="$TMPDIR_PROOF/http.body"
+curl -sS --fail --http1.1 \
+  -H "Host: web-4c91e0b2.bdev.localhost:$HTTP_PORT" \
+  -o "$HTTP_ECHO_BODY" \
+  "http://127.0.0.1:$HTTP_PORT/echo?curl=http-id-check"
+HTTP_REQ_ID="$(grep -i "^x-bdev-request-id:" "$HTTP_ECHO_BODY" | head -n 1 | tr -d '\r' | awk '{print $2}')"
+node -e '
+  const assert = require("node:assert/strict");
+  const [httpsId, httpId] = process.argv.slice(1);
+  const re = /^req_[0-9a-f]{12}_[1-9][0-9]*$/;
+  assert(re.test(httpsId), "invalid HTTPS request_id: " + httpsId);
+  assert(re.test(httpId), "invalid HTTP request_id: " + httpId);
+  assert.notEqual(httpsId.slice(0, 16), httpId.slice(0, 16), "HTTP and HTTPS engines collided on request_id nonce");
+' "$HTTPS_REQ_ID" "$HTTP_REQ_ID"
+echo "[curl] PASS: TLS 1.3 wildcard HTTPS over 127.0.0.1 + x-bdev-* headers + disjoint request_ids ($HTTPS_REQ_ID vs $HTTP_REQ_ID) + Set-Cookie policy"
 
 curl -sS --fail --cacert "$CA_PEM" --http1.1 \
   --resolve "bdev.localhost:$HTTPS_PORT:127.0.0.1" \
@@ -222,7 +241,7 @@ node -e '
   assert.equal(body.retry_blocked, true);
   assert.equal(body.preview_id, "web-4c91e0b2");
   assert.equal(body.generation, 1);
-  assert(typeof body.request_id === "number" && body.request_id > 0);
+  assert(typeof body.request_id === "string" && /^req_[0-9a-f]{12}_[1-9][0-9]*$/.test(body.request_id));
 ' "$AMB_BODY"
 
 AMB_COUNT="$(curl -sS --fail --http1.1 \
