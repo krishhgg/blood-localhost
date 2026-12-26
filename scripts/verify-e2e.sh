@@ -409,11 +409,17 @@ PY
 [[ ! -s "${LOG_WRITER_ERR}" ]] || { echo "error: bdev __log-writer wrote unexpected stderr" >&2; exit 1; }
 check_mode_0700 "${LOG_WRITER_DIR}"
 check_mode_0600 "${LOG_WRITER_DIR}/log.meta"
+check_mode_0600 "${LOG_WRITER_DIR}/log.status"
 cp "${LOG_WRITER_DIR}/log.meta" "${EVIDENCE_DIR}/19-log-writer.meta.json"
 python3 - "${LOG_WRITER_DIR}" <<'PY'
 import json, os, pathlib, stat, sys
 d = pathlib.Path(sys.argv[1])
 meta = json.loads((d / "log.meta").read_text(encoding="utf-8"))
+status_path = d / "log.status"
+assert status_path.stat().st_size == 512, f"expected 512B log.status, got {status_path.stat().st_size}"
+status = json.loads(status_path.read_text(encoding="utf-8").strip())
+assert status["schema"] == "blood-localhost/logs-status/v1", status
+assert status["writer_exited"] is True and status["dropped_bytes"] == 0, status
 assert meta["schema"] == "blood-localhost/logs-meta/v1", meta
 assert meta["writer_exited"] is True, meta
 assert meta["writer_exit_reason"] == "eof", meta
@@ -451,18 +457,25 @@ record_scenario "drive-9-adapters-probe" "bdev-adapters-probe" 0 "passed" \
 "${RUNTIME_PROBE_BIN}" --supervisor-e2e --bdev "${BDEV_BIN}" --scratch "${SUP_SCRATCH}" >"${EVIDENCE_DIR}/22-supervisor-e2e.stdout.txt" 2>"${EVIDENCE_DIR}/22-supervisor-e2e.stderr.txt"
 check_mode_0700 "${SUP_SCRATCH}/e2e-sup-logs"
 check_mode_0600 "${SUP_SCRATCH}/e2e-sup-handle.json"
-python3 - "${SUP_SCRATCH}/e2e-sup-handle.json" <<'PY'
+check_mode_0700 "${SUP_SCRATCH}/e2e-daemon-kill-logs"
+check_mode_0600 "${SUP_SCRATCH}/e2e-daemon-kill-logs/log.meta"
+check_mode_0600 "${SUP_SCRATCH}/e2e-daemon-kill-logs/log.status"
+check_mode_0600 "${SUP_SCRATCH}/e2e-daemon-kill-handle.json"
+python3 - "${SUP_SCRATCH}/e2e-sup-handle.json" "${SUP_SCRATCH}/e2e-daemon-kill-handle.json" <<'PY'
 import json, pathlib, sys
-raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-doc = json.loads(raw)
-assert doc["schema"] == "blood-localhost/launch-handle/v1", doc
-assert doc["root_pid"] == doc["root_pgid"] and doc["root_pid"] > 0, doc
-assert doc["log_writer_pid"] == doc["log_writer_pgid"] and doc["log_writer_pid"] != doc["root_pid"], doc
-assert "PATH=" not in raw, "persisted launch handle leaked raw environment"
+for path_str in sys.argv[1:]:
+    raw = pathlib.Path(path_str).read_text(encoding="utf-8")
+    doc = json.loads(raw)
+    assert doc["schema"] == "blood-localhost/launch-handle/v1", doc
+    assert doc["root_pid"] == doc["root_pgid"] and doc["root_pid"] > 0, doc
+    assert doc["log_writer_pid"] == doc["log_writer_pgid"] and doc["log_writer_pid"] != doc["root_pid"], doc
+    assert "PATH=" not in raw, f"persisted launch handle leaked raw environment: {path_str}"
 PY
 cp "${SUP_SCRATCH}/e2e-sup-logs/log.meta" "${EVIDENCE_DIR}/22-supervisor-e2e.log-meta.json"
-record_scenario "drive-9-supervisor-e2e" "bdev-runtime-probe --supervisor-e2e --bdev bdev --scratch <dir>" 0 "passed" \
-  "21-runtime-probe.stdout.txt" "21-runtime-probe.stderr.txt" "22-supervisor-e2e.stdout.txt" "22-supervisor-e2e.stderr.txt" "22-supervisor-e2e.log-meta.json"
+cp "${SUP_SCRATCH}/e2e-daemon-kill-logs/log.meta" "${EVIDENCE_DIR}/22-supervisor-e2e.daemon-kill-log-meta.json"
+(cd "${REPO_ROOT}" && BDEV_E2E_BIN="${BDEV_BIN}" BDEV_E2E_REQUIRE_COMPILED_WRITER=1 BLOOD_NO_VERDICT_CACHE=1 blood test -k "supervisor survives daemon SIGKILL") >"${EVIDENCE_DIR}/23-compiled-daemon-kill-test.stdout.txt" 2>"${EVIDENCE_DIR}/23-compiled-daemon-kill-test.stderr.txt"
+record_scenario "drive-9-supervisor-e2e" "bdev-runtime-probe --supervisor-e2e --bdev bdev --scratch <dir> + compiled bdev __log-writer daemon-kill test" 0 "passed" \
+  "21-runtime-probe.stdout.txt" "21-runtime-probe.stderr.txt" "22-supervisor-e2e.stdout.txt" "22-supervisor-e2e.stderr.txt" "22-supervisor-e2e.log-meta.json" "22-supervisor-e2e.daemon-kill-log-meta.json" "23-compiled-daemon-kill-test.stdout.txt" "23-compiled-daemon-kill-test.stderr.txt"
 
 python3 - "${EVIDENCE_DIR}" "${RUN_ID}" "${SCENARIOS_LOG}" <<'PY'
 import json, pathlib, sys

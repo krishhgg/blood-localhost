@@ -32,6 +32,8 @@ priv fn has_flag(args: Vec<str>, flag: str) -> bool {
 priv fn run_runtime_probe() -> bool needs {
     std.sys.Fs,
     std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
     std.sys.Process,
     std.sys.Random,
     std.os.Libc,
@@ -133,10 +135,21 @@ priv fn run_runtime_probe() -> bool needs {
     }
 
     // 5. Supervisor types, single-incarnation guard, readiness probe fail-closed, & adoption fail-closed.
-    let _ = bdev.runtime.probe_http_readiness(
-        bdev.kernel.LoopbackEndpoint.ipv4_loopback(p1),
-        bdev.adapters.HttpReadinessContract { path: "/", probe_timeout_ms: 100u64 },
-    )
+    let probe_ep = bdev.kernel.LoopbackEndpoint.ipv4_loopback(p1)
+    let probe_ct = bdev.adapters.HttpReadinessContract { path: "/", probe_timeout_ms: 100u64 }
+    let _ = bdev.runtime.probe_http_readiness(probe_ep, probe_ct)
+    let _ = bdev.runtime.probe_http_readiness_until(probe_ep, probe_ct, std.sys.Clock.now() + 50_000_000u64)
+    let ctok = bdev.runtime.LaunchCancelToken.new()
+    let ctok2 = ctok.share()
+    ctok2.cancel()
+    if !ctok.is_cancelled() {
+        ctok2.release()
+        ctok.release()
+        return false
+    }
+    let _ = bdev.runtime.probe_http_readiness_cancellable(probe_ep, probe_ct, std.sys.Clock.now() + 50_000_000u64, ctok)
+    ctok2.release()
+    ctok.release()
     let empty_handle = bdev.runtime.PersistedLaunchHandle {
         schema: bdev.runtime.LAUNCH_HANDLE_SCHEMA,
         service_id: 1u64,
@@ -173,6 +186,7 @@ priv fn run_runtime_probe() -> bool needs {
 priv fn run_supervisor_e2e(bdev_bin: str, scratch_dir: str) -> bool needs {
     std.sys.Fs,
     std.sys.Net,
+    std.sys.Poll,
     std.sys.Process,
     std.sys.Random,
     std.sys.Env,
@@ -366,15 +380,21 @@ priv fn run_supervisor_e2e(bdev_bin: str, scratch_dir: str) -> bool needs {
                 | bdev.adapters.AdapterError.InvalidEnvEntry { .. }
                 | bdev.adapters.AdapterError.InvalidLaunchNonce => return false,
             }
-            let fail_out = bdev.runtime.launch_and_wait_ready(
+            let fail_tok = bdev.runtime.LaunchCancelToken.new()
+            let fail_out = bdev.runtime.launch_and_wait_ready_cancellable(
                 bdev.kernel.ServiceId { value: 100u64 },
                 inc1,
                 fail_spec,
                 std.path.join(scratch_dir, "e2e-fail-logs"),
                 sup_cfg,
+                fail_tok,
             )
+            fail_tok.release()
             let fail_ok = match fail_out {
-                bdev.runtime.LaunchReadyOutcome.Failed { failure } => {
+                bdev.runtime.LaunchReadyOutcome.Failed { failure, unresolved_cleanup } => {
+                    if unresolved_cleanup is .Some(rec) {
+                        sup.retain_unresolved_cleanup(move rec)
+                    }
                     let fd = failure.to_contract_failure()
                     fd.exit_code == .Some(7i32) && fd.code == "PROCESS_EXITED_BEFORE_READY"
                 },
@@ -384,16 +404,30 @@ priv fn run_supervisor_e2e(bdev_bin: str, scratch_dir: str) -> bool needs {
                     false
                 },
             }
+            let _ = sup.pending_cleanup_count()
+            let _ = sup.pending_cleanups_snapshot()
+            let _ = sup.is_port_quarantined(port)
+            let _ = sup.reconcile_pending_cleanups()
 
-            // Also verify SegmentedLogWriter direct flush_and_sync path on a scratch directory.
+            // Also verify SegmentedLogWriter direct open + pre-segment redaction + flush_and_sync paths.
             let sync_dir_path = std.path.join(scratch_dir, "e2e-direct-sync-logs")
+            let sync_plain_path = std.path.join(scratch_dir, "e2e-direct-plain-logs")
             let sync_ok = try {
-                let sw = bdev.runtime.SegmentedLogWriter.open(
-                    sync_dir_path,
+                let sw_plain = bdev.runtime.SegmentedLogWriter.open(
+                    sync_plain_path,
                     sup_cfg.log_config,
                     bdev.runtime.LogFaultInjection {},
                 )?
-                let _ = sw.append(std.bytes.of_str("DIRECT_SYNC_OK\n").view_of())?
+                let _ = sw_plain.append(std.bytes.of_str("PLAIN_OPEN_OK\n").view_of())?
+                sw_plain.close_clean("eof")?
+
+                let sw = bdev.runtime.SegmentedLogWriter.open_with_redaction(
+                    sync_dir_path,
+                    sup_cfg.log_config,
+                    bdev.runtime.LogFaultInjection {},
+                    ["0123456789abcdef"],
+                )?
+                let _ = sw.append(std.bytes.of_str("DIRECT_SYNC_0123456789abcdef_OK\n").view_of())?
                 sw.flush_and_sync()?
                 sw.close_clean("eof")?
                 true
@@ -407,10 +441,14 @@ priv fn run_supervisor_e2e(bdev_bin: str, scratch_dir: str) -> bool needs {
                 | bdev.runtime.LogError.SimulatedCrash { .. } => false,
             }
 
-            let all_ok = own_pgid_ok && listener_ok && persist_ok && health_ok && sup_ok && meta_ok && stop_ok && exited_ok && fail_ok && sync_ok
+            // Real compiled `bdev __log-writer` daemon-SIGKILL survival + pre-segment disk redaction
+            // + 5-tuple adoption + writer death detection proof (ZERO Python log writer, ZERO nonces in argv!).
+            let daemon_kill_ok = run_compiled_daemon_kill_proof(bdev_bin, scratch_dir)
+
+            let all_ok = own_pgid_ok && listener_ok && persist_ok && health_ok && sup_ok && meta_ok && stop_ok && exited_ok && fail_ok && sync_ok && daemon_kill_ok
             if !all_ok {
                 std.sys.Stdio.eprintln(
-                    "supervisor-e2e failed: own_pgid=${own_pgid_ok} listener=${listener_ok} persist=${persist_ok} health=${health_ok} sup=${sup_ok} meta=${meta_ok} stop=${stop_ok} exited=${exited_ok} fail=${fail_ok} sync=${sync_ok}",
+                    "supervisor-e2e failed: own_pgid=${own_pgid_ok} listener=${listener_ok} persist=${persist_ok} health=${health_ok} sup=${sup_ok} meta=${meta_ok} stop=${stop_ok} exited=${exited_ok} fail=${fail_ok} sync=${sync_ok} daemon_kill=${daemon_kill_ok}",
                 )
             }
             all_ok
@@ -422,6 +460,308 @@ priv fn run_supervisor_e2e(bdev_bin: str, scratch_dir: str) -> bool needs {
     }
 }
 
+priv struct DaemonChildArgs {
+    bdev_bin: str,
+    log_dir: str,
+    handle_path: str,
+    ready_file: str,
+    port: u16,
+}
+
+/// Helper sub-mode invoked by `run_compiled_daemon_kill_proof` inside a separate child process
+/// representing the supervisor daemon: spawns REAL compiled `bdev __log-writer` + own-pgid noisy
+/// app child via `spawn_supervised_launch`, persists the `0600` handle, creates the ready marker,
+/// and sleeps until the parent kills this daemon process with `SIGKILL`!
+priv fn run_daemon_child_mode(
+    params: DaemonChildArgs,
+) -> bool needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.os.Libc,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    let sup_cfg = bdev.runtime.SupervisorConfig {
+        log_writer: bdev.runtime.LogWriterExecutable.for_bdev(params.bdev_bin),
+        log_config: bdev.runtime.LogConfig {
+            max_segment_bytes: 128u64,
+            max_segments: 3u64,
+            max_total_bytes: 384u64,
+            read_chunk_bytes: 32u64,
+        },
+        writer_ready_timeout_ms: 4_000u64,
+        graceful_shutdown_ms: 600u64,
+        kill_reap_timeout_ms: 1_500u64,
+        poll_interval_ms: 15u64,
+    }
+    // Noisy app writes numbered records + its own BDEV_LAUNCH_NONCE across 128-byte segment boundaries!
+    let app_py = "import os, signal, time\nsignal.signal(signal.SIGPIPE, signal.SIG_IGN)\nn = os.environ['BDEV_LAUNCH_NONCE']\nseq = 0\nwhile seq < 3000:\n    seq += 1\n    try:\n        print(f'DK-{seq:05d}-' + ('X' * 108) + n + '-TAIL', flush=True)\n    except BrokenPipeError:\n        time.sleep(0.05)\n    time.sleep(0.01)\n"
+    let spec = try {
+        bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+            command: ["python3", "-u", "-c", app_py],
+            cwd: "",
+            expected_port: params.port,
+            readiness: bdev.adapters.HttpReadinessContract { path: "/", startup_timeout_ms: 4_000u64 },
+        })?
+    } catch {
+        bdev.adapters.AdapterError.EmptyCommand
+        | bdev.adapters.AdapterError.InvalidPort { .. }
+        | bdev.adapters.AdapterError.MissingRequiredField { .. }
+        | bdev.adapters.AdapterError.UnsupportedOption { .. }
+        | bdev.adapters.AdapterError.InvalidReadinessConfig { .. }
+        | bdev.adapters.AdapterError.InvalidConfig { .. }
+        | bdev.adapters.AdapterError.InvalidEnvEntry { .. }
+        | bdev.adapters.AdapterError.InvalidLaunchNonce => return false,
+    }
+    let handle = try {
+        bdev.runtime.spawn_supervised_launch(
+            bdev.kernel.ServiceId { value: 201u64 },
+            bdev.kernel.Incarnation { value: 1u64 },
+            spec,
+            params.log_dir,
+            sup_cfg,
+        )?
+    } catch {
+        bdev.runtime.SupervisorError.SpawnFailed { .. }
+        | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+        | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+        | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+        | bdev.runtime.SupervisorError.UnknownService { .. }
+        | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+        | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+        | bdev.runtime.SupervisorError.RuntimeFailed { .. } => return false,
+    }
+    let saved = try {
+        bdev.runtime.save_persisted_launch_handle(params.handle_path, handle.to_persisted())?
+        std.sys.write_text(params.ready_file, "DAEMON_READY\n")?
+        true
+    } catch {
+        bdev.runtime.SupervisorError.PersistenceFailed { .. }
+        | bdev.runtime.SupervisorError.SpawnFailed { .. }
+        | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+        | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+        | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+        | bdev.runtime.SupervisorError.UnknownService { .. }
+        | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+        | bdev.runtime.SupervisorError.RuntimeFailed { .. } => false,
+        std.sys.IoError { .. } => false,
+    }
+    if !saved {
+        let _ = bdev.runtime.terminate_execution_tree(mut handle, 300u64, 1_000u64, 15u64)
+        return false
+    }
+    // Wait to be SIGKILL'd by parent `run_compiled_daemon_kill_proof`.
+    std.sys.Clock.sleep(std.time.millis(30_000i64))
+    true
+}
+
+/// Real compiled `bdev __log-writer` daemon-SIGKILL survival proof executed on both macOS and
+/// Ubuntu 24.04 CI by `scripts/verify-e2e.sh`.
+priv fn run_compiled_daemon_kill_proof(bdev_bin: str, scratch_dir: str) -> bool needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.os.Libc,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    let self_bin = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let log_dir = std.path.join(scratch_dir, "e2e-daemon-kill-logs")
+    let handle_path = std.path.join(scratch_dir, "e2e-daemon-kill-handle.json")
+    let ready_file = std.path.join(scratch_dir, "e2e-daemon-kill.ready")
+
+    let cmd = std.sys.command(self_bin)
+    std.sys.arg(mut cmd, "--daemon-child")
+    std.sys.arg(mut cmd, "--bdev")
+    std.sys.arg(mut cmd, bdev_bin)
+    std.sys.arg(mut cmd, "--log-dir")
+    std.sys.arg(mut cmd, log_dir)
+    std.sys.arg(mut cmd, "--handle")
+    std.sys.arg(mut cmd, handle_path)
+    std.sys.arg(mut cmd, "--ready-file")
+    std.sys.arg(mut cmd, ready_file)
+    std.sys.arg(mut cmd, "--port")
+    std.sys.arg(mut cmd, "49301")
+
+    let daemon_child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        })?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+
+    // 1. Wait for daemon child to spawn compiled `bdev __log-writer` + app child & persist handle.
+    let wait_ready_start = std.sys.Clock.now()
+    let ready_ok = false
+    loop {
+        let ex = try { std.sys.Fs.exists(ready_file)? } catch { std.sys.IoError { .. } => false }
+        if ex {
+            ready_ok = true
+            break
+        }
+        if std.sys.Clock.now() - wait_ready_start >= 6_000_000_000u64 {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(15i64))
+    }
+    if !ready_ok {
+        daemon_child.abort()
+        return false
+    }
+
+    // 2. Kill the simulated daemon with SIGKILL and reap it completely!
+    let daemon_pid = daemon_child.pid()
+    let _ = std.sys.ProcSys.kill(daemon_pid.to_i32(), 9i32)
+    let reap_start = std.sys.Clock.now()
+    loop {
+        let exited = try {
+            daemon_child.try_wait()? is .Some(_)
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        if exited || std.sys.Clock.now() - reap_start >= 3_000_000_000u64 {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(15i64))
+    }
+    let _ = daemon_child.close_exit() ?? std.sys.Exit.Code(0u8)
+
+    // 3. Load persisted 0600 handle and wait while daemon is DEAD for compiled `bdev __log-writer`
+    //    to rotate >= 3 segments while keeping disk usage bounded!
+    let loaded = try {
+        bdev.runtime.load_persisted_launch_handle(handle_path)?
+    } catch {
+        bdev.runtime.SupervisorError.PersistenceFailed { .. }
+        | bdev.runtime.SupervisorError.SpawnFailed { .. }
+        | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+        | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+        | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+        | bdev.runtime.SupervisorError.UnknownService { .. }
+        | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+        | bdev.runtime.SupervisorError.RuntimeFailed { .. } => return false,
+    }
+    let rot_start = std.sys.Clock.now()
+    let rotated_ok = false
+    loop {
+        let meta_opt: Option<bdev.runtime.LogMeta> = try {
+            .Some(bdev.runtime.inspect_log_state(log_dir)?)
+        } catch {
+            bdev.runtime.LogError.InvalidConfig { .. }
+            | bdev.runtime.LogError.CursorExpired { .. }
+            | bdev.runtime.LogError.CursorOverflow
+            | bdev.runtime.LogError.StorageWriteError { .. }
+            | bdev.runtime.LogError.Io { .. }
+            | bdev.runtime.LogError.CorruptMeta { .. }
+            | bdev.runtime.LogError.SimulatedCrash { .. } => .None,
+        }
+        if meta_opt is .Some(m) {
+            if m.next_cursor >= 640u64 && m.next_segment_id >= 5u64 {
+                rotated_ok = true
+                break
+            }
+        }
+        if std.sys.Clock.now() - rot_start >= 5_000_000_000u64 {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+
+    // 4. Verify raw segment files on disk are bounded AND contain ZERO unredacted nonce bytes!
+    let disk_bytes: u64 = 0u64
+    let disk_clean = true
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(log_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if entries_opt is .Some(entries) {
+        for i in 0u64..entries.len() {
+            let nm = entries[i].name
+            if nm.starts_with("seg-") && nm.ends_with(".log") {
+                let full = std.path.join(log_dir, nm)
+                let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(full)?) } catch { std.sys.IoError { .. } => .None }
+                if st_opt is .Some(st) {
+                    disk_bytes += st.len
+                }
+                let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => .None,
+                }
+                if raw_opt is .Some(txt) {
+                    if txt.contains(loaded.launch_nonce_hex) {
+                        disk_clean = false
+                    }
+                }
+            }
+        }
+    } else {
+        disk_clean = false
+    }
+    let disk_bounded = disk_bytes > 0u64 && disk_bytes <= 640u64
+
+    // 5. Verify tampered-nonce adoption fails closed AND valid 5-tuple adopts cleanly!
+    let bad_rec = bdev.runtime.PersistedLaunchHandle { launch_nonce_hex: "0000000000000001", ..loaded.clone() }
+    let bad_orphaned = bdev.runtime.adopt_persisted_launch(bad_rec) is bdev.runtime.AdoptOutcome.Orphaned { .. }
+
+    let adopt_res = bdev.runtime.adopt_persisted_launch(loaded)
+    let (adopted_ok, writer_death_ok, cleanup_ok) = match adopt_res {
+        bdev.runtime.AdoptOutcome.Adopted { handle: adopted_val, log_writer_health } => {
+            let adopted = adopted_val.clone()
+            let healthy_before = log_writer_health is bdev.runtime.LogWriterHealth.Healthy { .. }
+
+            // Kill detached compiled `bdev __log-writer` while app child is running -> detect DeadWhileChildRunning!
+            let _ = bdev.runtime.send_authorized_signal(adopted.log_writer_process, bdev.kernel.SignalKind.Kill)
+            let w_start = std.sys.Clock.now()
+            let dead_seen = false
+            loop {
+                let wh = bdev.runtime.check_log_writer_health(mut adopted)
+                if wh is bdev.runtime.LogWriterHealth.DeadWhileChildRunning { .. } {
+                    dead_seen = true
+                    break
+                }
+                if std.sys.Clock.now() - w_start >= 3_000_000_000u64 {
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(20i64))
+            }
+
+            // Terminate full adopted execution tree cleanly BEFORE returning!
+            let shut = bdev.runtime.terminate_execution_tree(mut adopted, 600u64, 1_500u64, 15u64)
+            let exited = bdev.runtime.inspect_execution_tree(mut adopted) is bdev.runtime.TreeExitStatus.ConfirmedExited { .. }
+            let clean = exited && (
+                shut is bdev.runtime.ShutdownOutcome.GracefulExit { .. }
+                || shut is bdev.runtime.ShutdownOutcome.KilledAfterGrace { .. }
+            )
+            (healthy_before, dead_seen, clean)
+        },
+        bdev.runtime.AdoptOutcome.AlreadyExited | bdev.runtime.AdoptOutcome.Orphaned { .. } => {
+            let _ = std.sys.ProcSys.kill(loaded.root_pid.to_i32(), 9i32)
+            let _ = std.sys.ProcSys.kill(loaded.log_writer_pid.to_i32(), 9i32)
+            (false, false, false)
+        },
+    }
+
+    let ok = rotated_ok && disk_clean && disk_bounded && bad_orphaned && adopted_ok && writer_death_ok && cleanup_ok
+    if !ok {
+        std.sys.Stdio.eprintln(
+            "compiled-daemon-kill failed: rotated=${rotated_ok} disk_clean=${disk_clean} disk_bounded=${disk_bounded} (${disk_bytes}B) bad_orphaned=${bad_orphaned} adopted=${adopted_ok} writer_death=${writer_death_ok} cleanup=${cleanup_ok}",
+        )
+    }
+    ok
+}
+
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
@@ -430,7 +770,21 @@ pub fn main() -> u8 {
         bdev.runtime.OsProcSys,
     } {
         let args = std.os.args()
-        if has_flag(args, "--supervisor-e2e") {
+        if has_flag(args, "--daemon-child") {
+            let .Some(bdev_bin) = find_flag_value(args, "--bdev") else { return 2u8 }
+            let .Some(log_dir) = find_flag_value(args, "--log-dir") else { return 2u8 }
+            let .Some(handle_path) = find_flag_value(args, "--handle") else { return 2u8 }
+            let .Some(ready_file) = find_flag_value(args, "--ready-file") else { return 2u8 }
+            let port_str = find_flag_value(args, "--port") ?? "49301"
+            let port_u64 = try { std.num.parse_u64(port_str)? } catch { std.Malformed { .. } | std.Overflow {} => 49301u64 }
+            if run_daemon_child_mode(DaemonChildArgs {
+                bdev_bin,
+                log_dir,
+                handle_path,
+                ready_file,
+                port: port_u64.to_u16(),
+            }) { 0u8 } else { 1u8 }
+        } else if has_flag(args, "--supervisor-e2e") {
             let .Some(bdev_bin) = find_flag_value(args, "--bdev") else { return 2u8 }
             let .Some(scratch_dir) = find_flag_value(args, "--scratch") else { return 2u8 }
             if run_supervisor_e2e(bdev_bin, scratch_dir) { 0u8 } else { 1u8 }

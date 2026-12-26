@@ -21,9 +21,15 @@ namespace bdev.runtime
 
 pub const LOG_META_SCHEMA: str = "blood-localhost/logs-meta/v1"
 pub const LOG_META_FILE_NAME: str = "log.meta"
+pub const LOG_STATUS_SCHEMA: str = "blood-localhost/logs-status/v1"
+pub const LOG_STATUS_FILE_NAME: str = "log.status"
+pub const LOG_STATUS_FILE_BYTES: u64 = 512u64
+pub const LOG_REDACT_NONCE_ENV_KEY: str = "BDEV_LOG_REDACT_NONCE"
 pub const LOG_DIR_MODE: u32 = 448u32
 pub const LOG_FILE_MODE: u32 = 384u32
 pub const REDACTED_NONCE_MASK_16: str = "[REDACTED:NONCE]"
+priv const DRAIN_STATUS_SYNC_INTERVAL_NS: u64 = 100_000_000u64
+priv const DRAIN_META_RETRY_INTERVAL_NS: u64 = 250_000_000u64
 
 /// Bounded disk and chunk configuration for one per-incarnation segmented log store.
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -139,6 +145,20 @@ pub struct LogMeta {
     pub writer_exited: bool,
     pub writer_exit_reason: Option<str>,
     pub segments: Vec<LogSegmentMeta>,
+}
+
+/// Pre-allocated fixed-size (`LOG_STATUS_FILE_BYTES`) status sidecar updated in-place via
+/// `pwrite(offset = 0)` so storage degradation, drain-only drop accounting, and writer exit
+/// remain visible to live readers before EOF even when new block/file allocation fails (`ENOSPC`).
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct LogStatusRecord {
+    pub schema: str,
+    pub dropped_bytes: u64,
+    pub write_error_count: u64,
+    pub drain_only: bool,
+    pub writer_exited: bool,
+    pub last_error: Option<str>,
 }
 
 /// Result of reading a redacted cursor range from a segmented log directory.
@@ -328,16 +348,21 @@ pub fn StreamingNonceRedactor.finish(mut red: StreamingNonceRedactor) -> Vec<u8>
 // Active segmented log writer with exact 4-step atomic rotation
 // ---------------------------------------------------------------------------
 
-/// Active per-incarnation segmented log writer holding the open active segment descriptor.
+/// Active per-incarnation segmented log writer holding the open active segment descriptor,
+/// pre-allocated in-place status descriptor, and pre-segment streaming redaction state.
 pub struct SegmentedLogWriter {
     priv dir: str,
     priv config: LogConfig,
     priv faults: LogFaultInjection,
     priv meta: LogMeta,
     priv active_fd: i32,
+    priv status_fd: i32,
     priv active_bytes: u64,
     priv next_cursor: u64,
     priv bytes_attempted_since_open: u64,
+    priv redact_secrets: Vec<str>,
+    priv pending_redact: Vec<u8>,
+    priv drain_only: bool,
 }
 
 /// Opens or crash-recovers a segmented log directory (`0700`) and prepares the active segment
@@ -346,6 +371,17 @@ pub fn SegmentedLogWriter.open(
     dir: str,
     config: LogConfig,
     faults: LogFaultInjection,
+) -> SegmentedLogWriter needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { LogError } {
+    SegmentedLogWriter.open_with_redaction(dir, config, faults, [])?
+}
+
+/// Opens or crash-recovers a segmented log directory (`0700`) with length-preserving pre-segment
+/// streaming redaction enabled so protected secrets NEVER touch disk across any segment boundary.
+pub fn SegmentedLogWriter.open_with_redaction(
+    dir: str,
+    config: LogConfig,
+    faults: LogFaultInjection,
+    redact_secrets: Vec<str>,
 ) -> SegmentedLogWriter needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { LogError } {
     config.validate()?
     ensure_private_log_dir(dir)?
@@ -356,29 +392,50 @@ pub fn SegmentedLogWriter.open(
     meta.writer_exited = false
     meta.writer_exit_reason = .None
 
-    let (active_fd, active_bytes) = if meta.segments.is_empty() {
-        let seg_id = if meta.next_segment_id == 0u64 { 1u64 } else { meta.next_segment_id }
-        let file_name = format_segment_file_name(seg_id)
-        let fd = open_and_sync_new_segment(dir, file_name)?
-        let start = meta.next_cursor
-        meta.segments.push(LogSegmentMeta {
-            id: seg_id,
-            file_name,
-            start_offset: start,
-            byte_len: 0u64,
-        })
-        meta.active_segment_id = seg_id
-        meta.next_segment_id = checked_add_u64(seg_id, 1u64)?
-        meta.earliest_cursor = start
-        save_log_meta_atomic(dir, meta)?
-        (fd, 0u64)
-    } else {
-        let last_idx = meta.segments.len() - 1u64
-        let active_seg = meta.segments[last_idx].clone()
-        let seg_path = std.path.join(dir, active_seg.file_name)
-        let fd = open_existing_segment_append(seg_path)?
-        save_log_meta_atomic(dir, meta)?
-        (fd, active_seg.byte_len)
+    let status_fd = open_and_prealloc_status_file(dir, meta)?
+    let active_res: Result<(i32, u64), LogError> = try {
+        let pair = if meta.segments.is_empty() {
+            let seg_id = if meta.next_segment_id == 0u64 { 1u64 } else { meta.next_segment_id }
+            let file_name = format_segment_file_name(seg_id)
+            let fd = open_and_sync_new_segment(dir, file_name)?
+            let start = meta.next_cursor
+            meta.segments.push(LogSegmentMeta {
+                id: seg_id,
+                file_name,
+                start_offset: start,
+                byte_len: 0u64,
+            })
+            meta.active_segment_id = seg_id
+            meta.next_segment_id = checked_add_u64(seg_id, 1u64)?
+            meta.earliest_cursor = start
+            save_log_meta_atomic(dir, meta)?
+            (fd, 0u64)
+        } else {
+            let last_idx = meta.segments.len() - 1u64
+            let active_seg = meta.segments[last_idx].clone()
+            let seg_path = std.path.join(dir, active_seg.file_name)
+            let fd = open_existing_segment_append(seg_path)?
+            save_log_meta_atomic(dir, meta)?
+            (fd, active_seg.byte_len)
+        }
+        Result.Ok(pair)
+    } catch {
+        err => Result.Err(err),
+    }
+    let (active_fd, active_bytes) = match active_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            close_raw_fd_quiet(status_fd)
+            fail err
+        },
+    }
+
+    let clean_secrets: Vec<str> = []
+    for i in 0u64..redact_secrets.len() {
+        let s = redact_secrets[i]
+        if !s.is_empty() {
+            clean_secrets.push(s.clone())
+        }
     }
 
     let init_cursor = meta.next_cursor
@@ -388,9 +445,13 @@ pub fn SegmentedLogWriter.open(
         faults,
         meta,
         active_fd,
+        status_fd,
         active_bytes,
         next_cursor: init_cursor,
         bytes_attempted_since_open: 0u64,
+        redact_secrets: clean_secrets,
+        pending_redact: [],
+        drain_only: false,
     }
 }
 
@@ -399,11 +460,14 @@ pub fn SegmentedLogWriter.meta_snapshot(w: SegmentedLogWriter) -> LogMeta {
     w.meta.clone()
 }
 
-/// Appends `data` to the segmented log store, rotating atomically across segment boundaries
-/// and enforcing `max_segment_bytes`, `max_segments`, and `max_total_bytes`.
+/// Appends `data` to the segmented log store, applying length-preserving streaming redaction
+/// BEFORE committing bytes to segment files (holding back at most `max_secret_len - 1`
+/// trailing secret-prefix bytes in memory until disambiguated or EOF), rotating atomically
+/// across segment boundaries, and enforcing `max_segment_bytes`, `max_segments`, and
+/// `max_total_bytes`.
 ///
 /// Surfaces any write or storage error explicitly by updating `dropped_bytes`,
-/// `write_error_count`, and `last_error` in `log.meta` before failing.
+/// `write_error_count`, and `last_error` in both pre-allocated `log.status` and `log.meta`.
 pub fn SegmentedLogWriter.append(
     mut w: SegmentedLogWriter,
     data: [u8],
@@ -415,6 +479,40 @@ pub fn SegmentedLogWriter.append(
             detail: "cannot append to closed SegmentedLogWriter",
         }
     }
+    if data.len == 0u64 {
+        return 0u64
+    }
+    if w.redact_secrets.is_empty() {
+        return append_raw_segments(mut w, data)?
+    }
+
+    for i in 0u64..data.len {
+        w.pending_redact.push(data[i])
+    }
+    redact_bytes_in_place(mut w.pending_redact, w.redact_secrets)
+    let holdback = trailing_secret_prefix_len(w.pending_redact.view_of(), w.redact_secrets)
+    let total_pending = w.pending_redact.len()
+    let emit_len = if total_pending > holdback { total_pending - holdback } else { 0u64 }
+    if emit_len == 0u64 {
+        return 0u64
+    }
+
+    let emit_buf: Vec<u8> = Vec.with_capacity<u8>(emit_len)
+    for i in 0u64..emit_len {
+        emit_buf.push(w.pending_redact[i])
+    }
+    let next_tail: Vec<u8> = Vec.with_capacity<u8>(total_pending - emit_len)
+    for i in emit_len..total_pending {
+        next_tail.push(w.pending_redact[i])
+    }
+    w.pending_redact = next_tail
+    append_raw_segments(mut w, emit_buf.view_of())?
+}
+
+priv fn append_raw_segments(
+    mut w: SegmentedLogWriter,
+    data: [u8],
+) -> u64 needs { std.os.Libc, std.sys.Clock } fails { LogError } {
     let total_len = data.len
     if total_len == 0u64 {
         return 0u64
@@ -433,6 +531,7 @@ pub fn SegmentedLogWriter.append(
                 .Err(LogError.Io { path, code, detail }) => {
                     let unwritten = total_len - off
                     record_dropped_error_best_effort(mut w, unwritten, detail, true)
+                    persist_status_in_place_best_effort(w, true)
                     fail LogError.Io { path, code, detail }
                 },
                 .Err(err) => fail err,
@@ -458,28 +557,8 @@ pub fn SegmentedLogWriter.append(
         }
         if write_out.error is .Some((code, detail)) {
             let unwritten = total_len - off
-            let prev_dropped = w.meta.dropped_bytes
-            let new_dropped = try {
-                prev_dropped.checked_add(unwritten)?
-            } catch {
-                std.Overflow {} => std.u64.MAX,
-            }
-            w.meta.dropped_bytes = new_dropped
-            w.meta.write_error_count += 1u64
-            w.meta.last_error = .Some(detail.clone())
-            // Best-effort persist of error/drop counters into log.meta so readers/supervisor observe it.
-            let _ = try {
-                save_log_meta_atomic(w.dir, w.meta)?
-                true
-            } catch {
-                LogError.Io { .. }
-                | LogError.StorageWriteError { .. }
-                | LogError.InvalidConfig { .. }
-                | LogError.CursorExpired { .. }
-                | LogError.CursorOverflow
-                | LogError.CorruptMeta { .. }
-                | LogError.SimulatedCrash { .. } => false,
-            }
+            record_dropped_error_best_effort(mut w, unwritten, detail, true)
+            persist_status_in_place_best_effort(w, true)
             fail LogError.StorageWriteError {
                 errno: code,
                 dropped_bytes: unwritten,
@@ -491,46 +570,108 @@ pub fn SegmentedLogWriter.append(
 }
 
 /// Flushes and `fsync`s the active segment and persists `log.meta` atomically.
+/// Does NOT flush held-back incomplete secret prefixes in `pending_redact` before EOF.
 pub fn SegmentedLogWriter.flush_and_sync(
     mut w: SegmentedLogWriter,
 ) needs { std.os.Libc } fails { LogError } {
     if w.active_fd >= 0i32 {
         sync_raw_fd(w.active_fd, w.dir)?
     }
+    persist_status_in_place_best_effort(w, true)
     save_log_meta_atomic(w.dir, w.meta)?
 }
 
-/// Flushes, syncs, closes the active segment descriptor, marks `writer_exited = true`,
+/// Flushes any trailing non-secret buffered bytes at EOF, syncs and closes the active segment
+/// descriptor, marks `writer_exited = true`, updates `log.status` in-place, closes `status_fd`,
 /// and atomically persists final `log.meta`.
 pub fn SegmentedLogWriter.close_clean(
     mut w: SegmentedLogWriter,
     reason: str,
-) needs { std.os.Libc } fails { LogError } {
-    if w.active_fd >= 0i32 {
-        let sync_res: Result<(), LogError> = try {
+) needs { std.os.Libc, std.sys.Clock } fails { LogError } {
+    let flush_err: Option<LogError> = if !w.pending_redact.is_empty() {
+        if !w.redact_secrets.is_empty() {
+            redact_bytes_in_place(mut w.pending_redact, w.redact_secrets)
+        }
+        let rem = std.mem.take(mut w.pending_redact)
+        if w.active_fd >= 0i32 && !w.drain_only {
+            try {
+                let _ = append_raw_segments(mut w, rem.view_of())?
+                .None
+            } catch {
+                err => .Some(err),
+            }
+        } else {
+            let err_msg = w.meta.last_error.clone() ?? "buffered trailing bytes dropped in drain-only mode"
+            record_dropped_error_best_effort(mut w, rem.len(), err_msg, false)
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let sync_err: Option<LogError> = if w.active_fd >= 0i32 {
+        let res: Option<LogError> = try {
             sync_raw_fd(w.active_fd, w.dir)?
-            Result.Ok(())
+            .None
         } catch {
-            err => Result.Err(err),
+            err => .Some(err),
         }
         close_raw_fd_quiet(w.active_fd)
         w.active_fd = -1i32
-        if sync_res is .Err(err) {
-            fail err
-        }
+        res
+    } else {
+        .None
     }
+
     w.meta.writer_exited = true
     w.meta.writer_exit_reason = .Some(reason.clone())
+    persist_status_in_place_best_effort(w, true)
+    close_raw_fd_quiet(w.status_fd)
+    w.status_fd = -1i32
+
+    if flush_err is .Some(err) {
+        let _ = try { save_log_meta_atomic(w.dir, w.meta)?; true } catch {
+            LogError.Io { .. }
+            | LogError.StorageWriteError { .. }
+            | LogError.InvalidConfig { .. }
+            | LogError.CursorExpired { .. }
+            | LogError.CursorOverflow
+            | LogError.CorruptMeta { .. }
+            | LogError.SimulatedCrash { .. } => false,
+        }
+        fail err
+    }
+    if sync_err is .Some(err) {
+        fail err
+    }
     save_log_meta_atomic(w.dir, w.meta)?
 }
 
-/// Closes the writer's active descriptor immediately without syncing `log.meta` (used after a
+/// Closes all writer file descriptors immediately without syncing `log.meta` (used after a
 /// simulated crash fault so tests leak zero file descriptors).
 pub fn SegmentedLogWriter.abort_unclean(mut w: SegmentedLogWriter) needs { std.os.Libc } {
     if w.active_fd >= 0i32 {
         close_raw_fd_quiet(w.active_fd)
         w.active_fd = -1i32
     }
+    if w.status_fd >= 0i32 {
+        close_raw_fd_quiet(w.status_fd)
+        w.status_fd = -1i32
+    }
+}
+
+priv fn enter_drain_only_mode(mut w: SegmentedLogWriter) needs { std.os.Libc } {
+    if w.active_fd >= 0i32 {
+        close_raw_fd_quiet(w.active_fd)
+        w.active_fd = -1i32
+    }
+    w.drain_only = true
+    if !w.pending_redact.is_empty() {
+        let dropped_pending = std.mem.take(mut w.pending_redact).len()
+        let err_msg = w.meta.last_error.clone() ?? "storage degraded (drain-and-drop mode)"
+        record_dropped_error_best_effort(mut w, dropped_pending, err_msg, false)
+    }
+    persist_status_in_place_best_effort(w, true)
 }
 
 /// Executes the exact 4-step atomic rotation sequence:
@@ -786,6 +927,7 @@ pub fn recover_log_dir(
     meta.max_segment_bytes = config.max_segment_bytes
     meta.max_segments = config.max_segments
     meta.max_total_bytes = config.max_total_bytes
+    merge_status_into_meta(dir, mut meta)
 
     let high_cursor = meta.next_cursor
     let high_seg_id = if meta.next_segment_id == 0u64 { 1u64 } else { meta.next_segment_id }
@@ -929,6 +1071,7 @@ pub fn inspect_log_state(dir: str) -> LogMeta needs { std.sys.Fs } fails { LogEr
             }
         }
     }
+    merge_status_into_meta(dir, mut meta)
     meta
 }
 
@@ -1101,7 +1244,40 @@ pub fn run_log_writer_from_fd(
     config: LogConfig,
     faults: LogFaultInjection,
 ) -> LogMeta needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } fails { LogError } {
-    let writer = SegmentedLogWriter.open(dir, config, faults)?
+    run_log_writer_from_fd_with_options(stdin_fd, dir, config, faults, [], .None)?
+}
+
+/// Runs the independently surviving segmented log-writer drain loop with pre-segment streaming
+/// redaction (`redact_secrets`), optional initialization readiness handshake (`ready_fd`), and
+/// periodic in-place `log.status` + `log.meta` accounting during drain-only storage degradation.
+pub fn run_log_writer_from_fd_with_options(
+    stdin_fd: i32,
+    dir: str,
+    config: LogConfig,
+    faults: LogFaultInjection,
+    redact_secrets: Vec<str>,
+    ready_fd: Option<i32>,
+) -> LogMeta needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } fails { LogError } {
+    let open_res: Result<SegmentedLogWriter, LogError> = try {
+        Result.Ok(SegmentedLogWriter.open_with_redaction(dir, config, faults, redact_secrets)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let writer = match open_res {
+        .Ok(w) => {
+            if ready_fd is .Some(rfd) {
+                write_ready_signal_and_close(rfd, "READY\n")
+            }
+            w
+        },
+        .Err(err) => {
+            if ready_fd is .Some(rfd) {
+                write_ready_signal_and_close(rfd, "ERR:${err}\n")
+            }
+            fail err
+        },
+    }
+
     let chunk_cap = if config.read_chunk_bytes > 262_144u64 {
         262_144u64
     } else {
@@ -1110,6 +1286,8 @@ pub fn run_log_writer_from_fd(
     let buf: Vec<u8> = Vec.filled<u8>(chunk_cap, 0u8)
     let exit_reason: str = "eof"
     let drain_only = false
+    let last_status_sync_ns: u64 = 0u64
+    let last_meta_retry_ns: u64 = 0u64
 
     loop {
         let rd_res: Result<i64, i32> = try {
@@ -1124,6 +1302,27 @@ pub fn run_log_writer_from_fd(
                 if drain_only {
                     let err_msg = writer.meta.last_error.clone() ?? "storage degraded (drain-and-drop mode)"
                     record_dropped_error_best_effort(mut writer, nu, err_msg, false)
+                    let now = std.sys.Clock.now()
+                    let do_sync = now - last_status_sync_ns >= DRAIN_STATUS_SYNC_INTERVAL_NS
+                    persist_status_in_place_best_effort(writer, do_sync)
+                    if do_sync {
+                        last_status_sync_ns = now
+                    }
+                    if now - last_meta_retry_ns >= DRAIN_META_RETRY_INTERVAL_NS {
+                        let _ = try {
+                            save_log_meta_atomic(writer.dir, writer.meta)?
+                            true
+                        } catch {
+                            LogError.Io { .. }
+                            | LogError.StorageWriteError { .. }
+                            | LogError.InvalidConfig { .. }
+                            | LogError.CursorExpired { .. }
+                            | LogError.CursorOverflow
+                            | LogError.CorruptMeta { .. }
+                            | LogError.SimulatedCrash { .. } => false,
+                        }
+                        last_meta_retry_ns = now
+                    }
                     continue
                 }
                 let app_res: Result<u64, LogError> = try {
@@ -1135,16 +1334,22 @@ pub fn run_log_writer_from_fd(
                     .Ok(_) => (),
                     .Err(LogError.StorageWriteError { .. }) => {
                         // Continue draining stdin so the supervised child NEVER gets SIGPIPE,
-                        // while every subsequent failed chunk increments dropped_bytes & last_error!
+                        // while every subsequent failed chunk increments dropped_bytes & last_error
+                        // and persists in-place to `log.status` immediately!
                         exit_reason = "storage_write_error"
+                        last_status_sync_ns = std.sys.Clock.now()
                     },
                     .Err(LogError.Io { .. }) => {
                         // Rotation/metadata storage failure (e.g. ENOSPC creating next segment or
-                        // saving log.meta): enter drain-and-drop mode so the child's stdout/stderr
-                        // pipe NEVER breaks with SIGPIPE while error accounting stays preserved!
-                        writer.abort_unclean()
+                        // saving log.meta): enter drain-and-drop mode while keeping pre-allocated
+                        // `status_fd` open so the child's pipe NEVER breaks with SIGPIPE and live
+                        // readers observe incrementing drop/error accounting before EOF!
+                        enter_drain_only_mode(mut writer)
                         drain_only = true
                         exit_reason = "storage_write_error"
+                        let now = std.sys.Clock.now()
+                        last_status_sync_ns = now
+                        last_meta_retry_ns = now
                     },
                     .Err(err) => {
                         writer.abort_unclean()
@@ -1177,6 +1382,8 @@ pub fn run_log_writer_from_fd(
             | LogError.SimulatedCrash { .. } => {
                 writer.meta.writer_exited = true
                 writer.meta.writer_exit_reason = .Some(exit_reason)
+                persist_status_in_place_best_effort(writer, true)
+                writer.abort_unclean()
                 false
             },
         }
@@ -1184,6 +1391,28 @@ pub fn run_log_writer_from_fd(
         writer.close_clean(exit_reason)?
     }
     writer.meta_snapshot()
+}
+
+priv fn write_ready_signal_and_close(raw_fd: i32, msg: str) needs { std.os.Libc } {
+    if raw_fd < 0i32 {
+        return
+    }
+    let bytes = std.bytes.of_str(msg)
+    let slice = bytes.view_of()
+    let off: u64 = 0u64
+    while off < slice.len {
+        let w_res: Result<i64, i32> = try {
+            Result.Ok(std.os.Libc.write(raw_fd, slice[off..slice.len])?)
+        } catch {
+            std.os.Errno { code } => Result.Err(code),
+        }
+        match w_res {
+            .Ok(n) if n > 0i64 => off += n.to_u64(),
+            .Err(code) if code == std.os.EINTR => continue,
+            _ => break,
+        }
+    }
+    close_raw_fd_quiet(raw_fd)
 }
 
 /// Returns the length of the longest non-empty suffix of `buf` that is a proper prefix of any
@@ -1479,6 +1708,161 @@ priv fn save_log_meta_atomic(dir: str, meta: LogMeta) needs { std.os.Libc } fail
         },
     }
     sync_dir_logged(dir)?
+}
+
+priv fn truncate_status_error(raw: Option<str>) -> Option<str> {
+    let .Some(s) = raw else { return .None }
+    if s.len() <= 160u64 {
+        return .Some(s.clone())
+    }
+    // Truncate strictly on ASCII boundary <= 160 bytes so encoded JSON always fits 512 bytes.
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    for i in 0u64..160u64 {
+        let b = s.byte(i)
+        if b >= 0x20u8 && b < 0x7fu8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte('?')
+        }
+    }
+    .Some(out.to_str() ?? "storage error")
+}
+
+priv fn encode_padded_status_record(meta: LogMeta, drain_only: bool) -> Vec<u8> {
+    let rec = LogStatusRecord {
+        schema: LOG_STATUS_SCHEMA,
+        dropped_bytes: meta.dropped_bytes,
+        write_error_count: meta.write_error_count,
+        drain_only,
+        writer_exited: meta.writer_exited,
+        last_error: truncate_status_error(meta.last_error),
+    }
+    let raw = std.json.encode(rec)
+    let raw_bytes = std.bytes.of_str(raw)
+    let out: Vec<u8> = Vec.filled<u8>(LOG_STATUS_FILE_BYTES, ' ')
+    let copy_len = if raw_bytes.len() < LOG_STATUS_FILE_BYTES - 1u64 {
+        raw_bytes.len()
+    } else {
+        // Fallback minimal record without last_error if escaping ever exceeded 511 bytes.
+        let minimal = std.bytes.of_str(std.json.encode(LogStatusRecord {
+            schema: LOG_STATUS_SCHEMA,
+            dropped_bytes: meta.dropped_bytes,
+            write_error_count: meta.write_error_count,
+            drain_only,
+            writer_exited: meta.writer_exited,
+            last_error: .None,
+        }))
+        let mlen = if minimal.len() < LOG_STATUS_FILE_BYTES - 1u64 {
+            minimal.len()
+        } else {
+            LOG_STATUS_FILE_BYTES - 1u64
+        }
+        for i in 0u64..mlen {
+            out[i] = minimal[i]
+        }
+        out[LOG_STATUS_FILE_BYTES - 1u64] = '\n'
+        return out
+    }
+    for i in 0u64..copy_len {
+        out[i] = raw_bytes[i]
+    }
+    out[LOG_STATUS_FILE_BYTES - 1u64] = '\n'
+    out
+}
+
+priv fn open_and_prealloc_status_file(dir: str, meta: LogMeta) -> i32 needs { std.os.Libc } fails { LogError } {
+    let path = std.path.join(dir, LOG_STATUS_FILE_NAME)
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_CLOEXEC
+    let fd = try {
+        std.os.open(path, flags, LOG_FILE_MODE)?
+    } catch {
+        std.os.Errno { code } => fail LogError.Io {
+            path: path.clone(),
+            code,
+            detail: "failed opening pre-allocated log.status file",
+        },
+    }
+    errdefer std.os.close_quiet(move fd)
+    let padded = encode_padded_status_record(meta, false)
+    try {
+        std.os.fchmod(fd.borrow().raw_fd(), LOG_FILE_MODE)?
+        let wrote = fd.borrow().pwrite(padded.view_of(), 0u64)?
+        if wrote != LOG_STATUS_FILE_BYTES {
+            fail std.os.Errno { code: std.os.EIO }
+        }
+        std.os.ftruncate(mut fd, LOG_STATUS_FILE_BYTES)?
+        std.os.sync(fd)?
+    } catch {
+        std.os.Errno { code } => fail LogError.Io {
+            path: path.clone(),
+            code,
+            detail: "failed pre-allocating/syncing log.status",
+        },
+    }
+    sync_dir_logged(dir)?
+    std.os.into_raw(move fd)
+}
+
+priv fn persist_status_in_place_best_effort(
+    w: SegmentedLogWriter,
+    do_sync: bool,
+) needs { std.os.Libc } {
+    if w.status_fd < 0i32 {
+        return
+    }
+    let padded = encode_padded_status_record(w.meta, w.drain_only)
+    let fd = std.os.from_raw(w.status_fd)
+    let _ = try {
+        let _ = fd.borrow().pwrite(padded.view_of(), 0u64)?
+        if do_sync {
+            std.os.sync(fd)?
+        }
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn read_log_status_optional(status_path: str) -> Option<LogStatusRecord> needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(status_path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = raw_opt else { return .None }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed: Option<LogStatusRecord> = try {
+        .Some(std.json.decode<LogStatusRecord>(trimmed)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(st) if st.schema == LOG_STATUS_SCHEMA => .Some(st),
+        _ => .None,
+    }
+}
+
+priv fn merge_status_into_meta(dir: str, mut meta: LogMeta) needs { std.sys.Fs } {
+    let status_path = std.path.join(dir, LOG_STATUS_FILE_NAME)
+    let .Some(st) = read_log_status_optional(status_path) else { return }
+    if st.dropped_bytes > meta.dropped_bytes {
+        meta.dropped_bytes = st.dropped_bytes
+    }
+    if st.write_error_count > meta.write_error_count {
+        meta.write_error_count = st.write_error_count
+    }
+    if st.last_error is .Some(err) {
+        if meta.last_error is .None || st.write_error_count >= meta.write_error_count {
+            meta.last_error = .Some(err)
+        }
+    }
+    if st.writer_exited {
+        meta.writer_exited = true
+    }
 }
 
 priv fn read_log_meta_optional(meta_path: str) -> Option<LogMeta> needs { std.sys.Fs } fails { LogError } {
