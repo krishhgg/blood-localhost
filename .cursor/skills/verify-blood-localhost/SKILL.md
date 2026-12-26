@@ -20,6 +20,7 @@ mkdir -p "${SCRATCH_DIR}/state" "${SCRATCH_DIR}/repos" "${EVIDENCE_DIR}"
 
 export BLOOD_LOCALHOST_HOME="${SCRATCH_DIR}/state"
 BDEV_BIN="${SCRATCH_DIR}/bdev"
+blood pkg fetch
 blood build -o "${BDEV_BIN}"
 ```
 

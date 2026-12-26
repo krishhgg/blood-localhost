@@ -38,6 +38,11 @@ command -v python3 >/dev/null 2>&1 || { echo "error: python3 not found on PATH" 
 export BLOOD_LOCALHOST_HOME="${SCRATCH_DIR}/state"
 BDEV_BIN="${SCRATCH_DIR}/bdev"
 
+if [[ -f "${REPO_ROOT}/package.lock" ]]; then
+  echo "==> [launch] Fetching locked Blood dependencies"
+  (cd "${REPO_ROOT}" && blood pkg fetch)
+fi
+
 echo "==> [launch] Building bdev into ${BDEV_BIN}"
 (cd "${REPO_ROOT}" && blood build -o "${BDEV_BIN}")
 
@@ -110,10 +115,14 @@ a = json.load(open(sys.argv[1], encoding="utf-8"))
 b = json.load(open(sys.argv[2], encoding="utf-8"))
 raw_a = open(sys.argv[1], encoding="utf-8").read()
 raw_state = open(sys.argv[3], encoding="utf-8").read()
-assert a["repo_id"] != b["repo_id"], "two clones must get distinct repo_id"
+assert a["project_id"] != b["project_id"], "two clones must get distinct project_id"
+assert a["project_id"].startswith("prj_"), f"unexpected project_id prefix: {a['project_id']}"
+assert a["worktree_id"].startswith("wt_"), f"unexpected worktree_id prefix: {a['worktree_id']}"
+assert a["preview_id"].startswith("prv_"), f"unexpected preview_id prefix: {a['preview_id']}"
 assert a["worktree_id"] != b["worktree_id"], "two clones must get distinct worktree_id"
 assert a["preview_id"] != b["preview_id"], "two clones must get distinct preview_id"
 assert a["host"] != b["host"], "two clones must get distinct hosts"
+assert a["process_run_id"] is None and b["process_run_id"] is None
 assert a["revision"]["head_sha"] == b["revision"]["head_sha"]
 assert "launch_nonce" not in raw_a, "launch_nonce leaked into public JSON"
 assert "launch_nonce" in raw_state, "internal launch_nonce missing from state.json"
@@ -152,10 +161,10 @@ main_s = json.load(open(sys.argv[1], encoding="utf-8"))
 before = json.load(open(sys.argv[2], encoding="utf-8"))
 after = json.load(open(sys.argv[3], encoding="utf-8"))
 canon_b = str(pathlib.Path(sys.argv[4]).resolve())
-assert before["repo_id"] == main_s["repo_id"], "linked worktree must share repo_id"
+assert before["project_id"] == main_s["project_id"], "linked worktree must share project_id"
 assert before["worktree_id"] != main_s["worktree_id"]
 assert before["host"].startswith("api-")
-assert after["repo_id"] == before["repo_id"]
+assert after["project_id"] == before["project_id"]
 assert after["worktree_id"] == before["worktree_id"]
 assert after["preview_id"] == before["preview_id"]
 assert after["host"] == before["host"]
@@ -211,7 +220,7 @@ python3 - "${EVIDENCE_DIR}/04-register-clone-b.json" "${EVIDENCE_DIR}/11-cp-copy
 import json, sys
 orig = json.load(open(sys.argv[1], encoding="utf-8"))
 copy = json.load(open(sys.argv[2], encoding="utf-8"))
-assert copy["repo_id"] != orig["repo_id"]
+assert copy["project_id"] != orig["project_id"]
 assert copy["worktree_id"] != orig["worktree_id"]
 assert copy["preview_id"] != orig["preview_id"]
 PY
