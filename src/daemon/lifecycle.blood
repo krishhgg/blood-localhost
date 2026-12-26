@@ -387,6 +387,10 @@ priv fn phase1_prepare_and_spawn_for_run(
 
     ensure_service_not_currently_live(rt, reg_snap.service_id, reg_snap.preview_id)?
 
+    // Compute and validate the normalized relative working directory strictly inside the
+    // registered worktree root (rejecting `..` or symlink escapes outside the worktree).
+    let (canonical_cwd, cwd_rel) = compute_validated_cwd_rel(reg_snap.worktree_path, req.cwd)?
+
     let numeric_id = rt.store.allocate_numeric_service_id(reg_snap.service_id)
     let min_inc = next_strict_incarnation(rt, reg_snap.service_id, numeric_id)
     let sid = bdev.kernel.ServiceId { value: numeric_id }
@@ -415,7 +419,7 @@ priv fn phase1_prepare_and_spawn_for_run(
         Result.Ok(build_launch_spec_for_request(
             adapter_in,
             req.command,
-            req.cwd,
+            canonical_cwd,
             allocated_port,
             req.ready_path,
             req.ready_timeout_ms,
@@ -432,7 +436,8 @@ priv fn phase1_prepare_and_spawn_for_run(
         },
     }
 
-    // Persist the pre-adapter command spec so `bdev start <target>` can restart cleanly later!
+    // Persist the pre-adapter command spec + validated relative `cwd_rel` so `bdev start`
+    // resolves the relocated subdirectory cleanly even after `git worktree move`!
     let orig_args: Vec<str> = []
     for i in 1u64..req.command.len() {
         orig_args.push(req.command[i].clone())
@@ -450,7 +455,8 @@ priv fn phase1_prepare_and_spawn_for_run(
             adapter: resolved_adapter,
             program: req.command[0u64].clone(),
             args: orig_args,
-            cwd: req.cwd.clone(),
+            cwd: canonical_cwd,
+            cwd_rel,
             readiness_path: launch_spec.readiness.path.clone(),
             startup_timeout_ms: launch_spec.readiness.startup_timeout_ms,
             preferred_port: req.port,
@@ -550,7 +556,20 @@ priv fn phase1_prepare_and_spawn_for_start(
         .Some(u) => u,
         .None => format_preview_http_url(current.host, rt.http_port),
     }
-    let cwd = if saved_spec.cwd.is_empty() { current.worktree_path.clone() } else { saved_spec.cwd.clone() }
+    // Resolve the service working directory from the CURRENT (possibly relocated) worktree
+    // root + validated relative `cwd_rel`, failing closed on any `..` or symlink escape!
+    let cwd_res: Result<str, Error> = try {
+        Result.Ok(resolve_validated_service_cwd(current.worktree_path, saved_spec.cwd_rel, saved_spec.cwd)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let cwd = match cwd_res {
+        Result.Ok(c) => c,
+        Result.Err(err) => {
+            let _ = rt.ports.release(sid, inc, allocated_port)
+            fail err
+        },
+    }
     let spec_build: Result<(str, bdev.adapters.LaunchSpec), Error> = try {
         Result.Ok(build_launch_spec_for_request(
             saved_spec.adapter,
@@ -684,6 +703,7 @@ priv fn phase2_wait_for_readiness(
     let start_ns = std.sys.Clock.now()
     let startup_deadline_ns = start_ns + spec.readiness.startup_timeout_ms * 1_000_000u64
     let poll_ms = if spec.readiness.probe_interval_ms == 0u64 { 25u64 } else { spec.readiness.probe_interval_ms }
+    let consecutive_unavailable: u64 = 0u64
 
     loop {
         // Check under brief lock whether service was stopped/removed/superseded or daemon shutting down.
@@ -746,7 +766,42 @@ priv fn phase2_wait_for_readiness(
                     unresolved_cleanup: .None,
                 }
             },
-            bdev.runtime.TreeExitStatus.IdentityMismatch { .. } | bdev.runtime.TreeExitStatus.Unavailable => {
+            bdev.runtime.TreeExitStatus.Unavailable => {
+                // Retry bounded transient OS inspection glitches (e.g. macOS KERN_PROCARGS2
+                // mid-execve or brief zombie window before waitpid reaps) before failing closed!
+                consecutive_unavailable += 1u64
+                if consecutive_unavailable >= 8u64 {
+                    let shut = bdev.runtime.terminate_execution_tree(
+                        mut handle,
+                        cfg.graceful_shutdown_ms,
+                        cfg.kill_reap_timeout_ms,
+                        cfg.poll_interval_ms,
+                    )
+                    let secrets = collect_secrets_for_handle(shared_rt, handle)
+                    let (cursor, tail) = bdev.runtime.read_redacted_log_tail(
+                        handle.log_dir,
+                        cfg.failure_tail_bytes,
+                        cfg.failure_tail_lines,
+                        secrets,
+                    )
+                    let unresolved = build_unresolved_cleanup(handle, shut, "process identity became unverifiable during startup")
+                    return WaitReadyPhaseOutcome.Failed {
+                        handle: handle.clone(),
+                        failure: bdev.contract.FailureDetail {
+                            code: "PROCESS_UNVERIFIABLE",
+                            stage: "verify_process",
+                            message: "process identity became unverifiable during startup",
+                            redacted_command: .Some(handle.redacted_command.clone()),
+                            exit_code: handle.root_exit_code,
+                            signal: handle.root_signal,
+                            log_cursor: cursor,
+                            log_tail: tail,
+                        },
+                        unresolved_cleanup: unresolved,
+                    }
+                }
+            },
+            bdev.runtime.TreeExitStatus.IdentityMismatch { .. } => {
                 let shut = bdev.runtime.terminate_execution_tree(
                     mut handle,
                     cfg.graceful_shutdown_ms,
@@ -777,6 +832,7 @@ priv fn phase2_wait_for_readiness(
                 }
             },
             bdev.runtime.TreeExitStatus.Running { root_alive, .. } => {
+                consecutive_unavailable = 0u64
                 if root_alive {
                     let known_pids = collect_known_desc_pids(handle.known_descendants)
                     let ownership = bdev.runtime.inspect_listener_ownership_with_known(
@@ -1304,6 +1360,10 @@ pub fn stop_all_live_services_on_shutdown(
     let snap = rt.store.snapshot()
     for i in 0u64..snap.launch_records.len() {
         let rec = snap.launch_records[i].clone()
+        // Never overwrite or clear fail-closed Orphaned records & their quarantined ports on shutdown!
+        if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned {
+            continue
+        }
         let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
         let inc = bdev.kernel.Incarnation { value: rec.incarnation }
         let h_opt: Option<bdev.runtime.SupervisedLaunch> = try {
@@ -1397,6 +1457,150 @@ pub fn stop_all_live_services_on_shutdown(
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/// Validates that `cwd_rel` is either empty (`""` for worktree root) or a normalized
+/// relative path containing zero leading/trailing slashes, zero `..` / `.` segments,
+/// zero backslashes, and zero NUL bytes.
+pub fn validate_normalized_cwd_rel(cwd_rel: str) fails { Error } {
+    if cwd_rel.is_empty() {
+        return
+    }
+    if cwd_rel.starts_with("/") || cwd_rel.ends_with("/") || cwd_rel.contains("\\") || cwd_rel.contains("//") {
+        fail Error.BadRequest {
+            code: "INVALID_SERVICE_CWD",
+            message: "Relative service working directory '${cwd_rel}' must be a normalized path strictly inside the worktree root.",
+        }
+    }
+    for i in 0u64..cwd_rel.len() {
+        if cwd_rel.byte(i) == 0u8 {
+            fail Error.BadRequest {
+                code: "INVALID_SERVICE_CWD",
+                message: "Relative service working directory contains a forbidden NUL byte.",
+            }
+        }
+    }
+    let segs = cwd_rel.split("/")
+    for i in 0u64..segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail Error.BadRequest {
+                code: "INVALID_SERVICE_CWD",
+                message: "Relative service working directory '${cwd_rel}' must not contain '.', '..', or empty segments.",
+            }
+        }
+    }
+}
+
+/// Computes `(canonical_cwd, cwd_rel)` for `requested_cwd` strictly contained inside
+/// `worktree_path`, rejecting missing directories, `..` traversal, and symlinks resolving
+/// outside the worktree root.
+pub fn compute_validated_cwd_rel(
+    worktree_path: str,
+    requested_cwd: str,
+) -> (str, str) needs { std.sys.Fs } fails { Error } {
+    let wt_canon = resolve_canonical_dir(worktree_path, "worktree root")?
+    let cwd_canon = resolve_canonical_dir(requested_cwd, "service working directory")?
+    if cwd_canon == wt_canon {
+        return (cwd_canon, "")
+    }
+    let prefix = if wt_canon == "/" { "/" } else { "${wt_canon}/" }
+    if !cwd_canon.starts_with(prefix) {
+        fail Error.BadRequest {
+            code: "INVALID_SERVICE_CWD",
+            message: "Service working directory '${requested_cwd}' resolves outside worktree root '${wt_canon}'.",
+        }
+    }
+    let rel = cwd_canon[prefix.len()..cwd_canon.len()].clone()
+    validate_normalized_cwd_rel(rel)?
+    (cwd_canon, rel)
+}
+
+/// Resolves the live service working directory from the current (possibly relocated via
+/// `git worktree move`) `worktree_path` and persisted `cwd_rel`, failing closed on any
+/// `..` escape, missing target subdirectory, or symlink resolving outside `worktree_path`.
+pub fn resolve_validated_service_cwd(
+    worktree_path: str,
+    cwd_rel: str,
+    legacy_cwd: str,
+) -> str needs { std.sys.Fs } fails { Error } {
+    validate_normalized_cwd_rel(cwd_rel)?
+    let wt_canon = resolve_canonical_dir(worktree_path, "worktree root")?
+    let prefix = if wt_canon == "/" { "/" } else { "${wt_canon}/" }
+
+    if !cwd_rel.is_empty() {
+        let joined = std.path.join(wt_canon, cwd_rel)
+        let cand_canon = resolve_canonical_dir(joined, "service working directory")?
+        if cand_canon != wt_canon && !cand_canon.starts_with(prefix) {
+            fail Error.BadRequest {
+                code: "INVALID_SERVICE_CWD",
+                message: "Service working directory '${cwd_rel}' resolves via symlink outside worktree root '${wt_canon}'.",
+            }
+        }
+        return cand_canon
+    }
+
+    // Backward-compatible fallback for pre-cwd_rel specs only when legacy_cwd still resolves
+    // strictly inside the current worktree root; otherwise launch at the current worktree root.
+    if !legacy_cwd.is_empty() {
+        let leg_opt: Option<str> = try {
+            .Some(resolve_canonical_dir(legacy_cwd, "service working directory")?)
+        } catch {
+            Error.BadRequest { .. }
+            | Error.AlreadyRunning { .. }
+            | Error.NotRunning { .. }
+            | Error.Busy { .. }
+            | Error.InvalidStateDir { .. }
+            | Error.InsecureLayout { .. }
+            | Error.PeerAuthRejected { .. }
+            | Error.StoreCorrupt { .. }
+            | Error.StoreIo { .. }
+            | Error.IpcError { .. }
+            | Error.IdentityFailed { .. }
+            | Error.Conflict { .. }
+            | Error.SupervisorFailed { .. }
+            | Error.ContractViolation { .. }
+            | Error.HttpRejected { .. } => .None,
+        }
+        if leg_opt is .Some(leg_canon) {
+            if leg_canon == wt_canon || leg_canon.starts_with(prefix) {
+                return leg_canon
+            }
+        }
+    }
+    wt_canon
+}
+
+priv fn resolve_canonical_dir(path: str, label: str) -> str needs { std.sys.Fs } fails { Error } {
+    if path.trim().is_empty() {
+        fail Error.BadRequest {
+            code: "INVALID_SERVICE_CWD",
+            message: "Missing ${label} path.",
+        }
+    }
+    let canon = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.BadRequest {
+            code: "INVALID_SERVICE_CWD",
+            message: "Failed resolving ${label} '${path}'.",
+        },
+    }
+    let st = try {
+        std.sys.Fs.stat(canon)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.BadRequest {
+            code: "INVALID_SERVICE_CWD",
+            message: "Failed stating ${label} '${canon}'.",
+        },
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        fail Error.BadRequest {
+            code: "INVALID_SERVICE_CWD",
+            message: "Resolved ${label} '${canon}' is not a directory.",
+        }
+    }
+    canon
+}
 
 priv fn ensure_service_not_currently_live(
     rt: RuntimeState,

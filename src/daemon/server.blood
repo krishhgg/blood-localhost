@@ -1024,6 +1024,7 @@ priv struct AdoptedRevalidation {
 @derive(Copy, std.Eq)
 priv enum ClientConnMode {
     ReadingRequest,
+    AwaitingWorker,
     WritingResponse,
     SseStreaming,
 }
@@ -1508,12 +1509,35 @@ pub fn Server.bind(
 }
 
 /// Runs the resident daemon event loop alongside dual-stack HTTP (+ optional HTTPS)
-/// `BoundProxy` workers inside structured `scope` until graceful shutdown, then cleanly
-/// stops proxies and live services, removes `control.token` & `discovery.json`, unlinks
-/// `ctl.sock`, compacts `state.json`, and releases `daemon.lock`.
+/// `BoundProxy` workers and a bounded pool of asynchronous control workers inside structured
+/// `scope` until graceful shutdown, then cleanly stops proxies and live services, removes
+/// `control.token` & `discovery.json`, unlinks `ctl.sock`, compacts `state.json`, and
+/// releases `daemon.lock`.
 pub fn Server.run(
     move srv: Server,
     ready_fd: Option<i32>,
+) needs {
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.tasks.Tasks,
+    bdev.runtime.OsProcSys,
+    PeerAuth,
+} {
+    run_server_with_barrier(move srv, ready_fd, .None)
+}
+
+priv fn run_server_with_barrier(
+    move srv: Server,
+    ready_fd: Option<i32>,
+    move test_barrier: Option<ControlTestBarrier>,
 ) needs {
     std.sys.Fs,
     std.sys.FsSys,
@@ -1553,23 +1577,24 @@ pub fn Server.run(
         std.sys.Clock.now(),
     )
     let shared_rt = std.sync.Shared.new_mutex<RuntimeState>(move runtime)
-    let bridge = std.sync.Shared.new_mutex<ControlBridgeState>(ControlBridgeState.new())
-
-    let http_waker_opt: Option<std.sys.Waker> = if http_proxy is .Some(_) {
-        try { .Some(poller.waker(std.sys.Token { raw: TOKEN_WAKE })?) } catch { std.sys.IoError { .. } => .None }
-    } else {
-        .None
-    }
-    let https_waker_opt: Option<std.sys.Waker> = if https_proxy is .Some(_) {
-        try { .Some(poller.waker(std.sys.Token { raw: TOKEN_WAKE })?) } catch { std.sys.IoError { .. } => .None }
-    } else {
-        .None
+    let bridge_closed = std.sync.Shared.new_atomic<bool>(false)
+    let http_shutdown_triggered = std.sync.Shared.new_atomic<bool>(false)
+    let work_ch = std.sync.Shared.new<std.sync.Channel<ControlWorkItem>>(
+        std.sync.Channel.new<ControlWorkItem>(CONTROL_BRIDGE_MAX_PENDING),
+    )
+    let unix_reply_sink = std.sync.Shared.new_mutex<Vec<UnixControlCompletion>>([])
+    let main_waker_opt: Option<std.sync.Shared<std.sys.Waker>> = try {
+        let w = poller.waker(std.sys.Token { raw: TOKEN_WAKE })?
+        .Some(std.sync.Shared.new<std.sys.Waker>(move w))
+    } catch {
+        std.sys.IoError { .. } => .None,
     }
 
     let conns: Vec<ClientConn> = []
     let next_token: u64 = TOKEN_CONN_BASE
     let ready_events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64u64)
     let shutdown_draining = false
+    let shutdown_grace_until_ns: u64 = 0u64
     let http_shutdown_grace_until_ns: u64 = 0u64
     let last_fanned_cursor: u64 = init_fanned_cursor
 
@@ -1579,7 +1604,6 @@ pub fn Server.run(
         http_start_ch,
         ProxyWorkerBundle {
             proxy_opt: move http_proxy,
-            waker_opt: move http_waker_opt,
             bound_port: http_port,
             is_tls: false,
         },
@@ -1588,7 +1612,6 @@ pub fn Server.run(
         https_start_ch,
         ProxyWorkerBundle {
             proxy_opt: move https_proxy,
-            waker_opt: move https_waker_opt,
             bound_port: https_port_opt ?? 0u16,
             is_tls: true,
         },
@@ -1603,7 +1626,8 @@ pub fn Server.run(
                     shared_rt.share(),
                     shared_rt.share(),
                     shared_rt.share(),
-                    bridge.share(),
+                    work_ch.share(),
+                    bridge_closed.share(),
                 )
             }
         }
@@ -1615,9 +1639,54 @@ pub fn Server.run(
                     shared_rt.share(),
                     shared_rt.share(),
                     shared_rt.share(),
-                    bridge.share(),
+                    work_ch.share(),
+                    bridge_closed.share(),
                 )
             }
+        }
+        let worker_0 = fork {
+            run_control_worker(
+                shared_rt.share(),
+                work_ch.share(),
+                bridge_closed.share(),
+                http_shutdown_triggered.share(),
+                unix_reply_sink.share(),
+                share_opt_waker(main_waker_opt),
+                share_opt_barrier(test_barrier),
+            )
+        }
+        let worker_1 = fork {
+            run_control_worker(
+                shared_rt.share(),
+                work_ch.share(),
+                bridge_closed.share(),
+                http_shutdown_triggered.share(),
+                unix_reply_sink.share(),
+                share_opt_waker(main_waker_opt),
+                share_opt_barrier(test_barrier),
+            )
+        }
+        let worker_2 = fork {
+            run_control_worker(
+                shared_rt.share(),
+                work_ch.share(),
+                bridge_closed.share(),
+                http_shutdown_triggered.share(),
+                unix_reply_sink.share(),
+                share_opt_waker(main_waker_opt),
+                share_opt_barrier(test_barrier),
+            )
+        }
+        let worker_3 = fork {
+            run_control_worker(
+                shared_rt.share(),
+                work_ch.share(),
+                bridge_closed.share(),
+                http_shutdown_triggered.share(),
+                unix_reply_sink.share(),
+                share_opt_waker(main_waker_opt),
+                share_opt_barrier(test_barrier),
+            )
         }
 
         if ready_fd is .Some(rfd) {
@@ -1625,14 +1694,54 @@ pub fn Server.run(
         }
 
         loop {
+            // Drain asynchronous Unix IPC control replies first so an in-flight shutdown
+            // response is written to its client before checking loop exit conditions.
+            let unix_triggered_shut = drain_unix_control_completions(
+                unix_reply_sink,
+                mut poller,
+                mut conns,
+            )
+            if unix_triggered_shut {
+                shutdown_draining = true
+                if shutdown_grace_until_ns == 0u64 {
+                    shutdown_grace_until_ns = std.sys.Clock.now() + 500_000_000u64
+                }
+            }
+
+            let http_shut_flag = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(
+                http_shutdown_triggered,
+                |f: std.sync.Atomic<bool>| -> bool { f.load(std.sync.Ordering.Acquire) },
+            )
+            if http_shut_flag {
+                shutdown_draining = true
+                let now = std.sys.Clock.now()
+                if shutdown_grace_until_ns == 0u64 {
+                    shutdown_grace_until_ns = now + 500_000_000u64
+                }
+                if http_shutdown_grace_until_ns == 0u64 {
+                    http_shutdown_grace_until_ns = now + 120_000_000u64
+                }
+            }
+
             if is_stop_flag_set(stop_flag) {
                 std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
                     rt.shutdown_requested = true
                 })
                 shutdown_draining = true
+                if shutdown_grace_until_ns == 0u64 {
+                    shutdown_grace_until_ns = std.sys.Clock.now() + 500_000_000u64
+                }
             }
+
+            // Fan out any newly pushed SSE events produced by workers or revalidations.
+            fanout_new_events_from_shared(shared_rt, mut poller, mut conns, mut last_fanned_cursor)
+
             if shutdown_draining && !has_pending_shutdown_write(conns) {
-                if http_shutdown_grace_until_ns == 0u64 || std.sys.Clock.now() >= http_shutdown_grace_until_ns {
+                let now = std.sys.Clock.now()
+                let workers_clear = !has_awaiting_worker_conn(conns)
+                    || (shutdown_grace_until_ns > 0u64 && now >= shutdown_grace_until_ns)
+                let http_grace_clear = http_shutdown_grace_until_ns == 0u64 || now >= http_shutdown_grace_until_ns
+                if workers_clear && http_grace_clear {
                     break
                 }
             }
@@ -1682,6 +1791,9 @@ pub fn Server.run(
                                 rt.shutdown_requested = true
                             })
                             shutdown_draining = true
+                            if shutdown_grace_until_ns == 0u64 {
+                                shutdown_grace_until_ns = std.sys.Clock.now() + 500_000_000u64
+                            }
                         }
                     }
                     continue
@@ -1722,42 +1834,18 @@ pub fn Server.run(
                     let ev_ready = ready_events[ev_i]
                     let remove_conn = drive_client_conn(
                         shared_rt,
+                        work_ch,
+                        shutdown_draining,
                         mut poller,
                         mut conns,
                         c_idx,
                         ev_ready,
-                        mut last_fanned_cursor,
                     )
-                    let req_shut = std.sync.Shared.with_mutex<RuntimeState, bool>(
-                        shared_rt,
-                        |mut rt: RuntimeState| -> bool { rt.shutdown_requested },
-                    )
-                    if req_shut {
-                        shutdown_draining = true
-                    }
                     if remove_conn {
                         close_and_remove_conn(mut poller, mut conns, c_idx)
                     }
                 }
             }
-
-            // Drain any authorized HTTP/HTTPS control plane jobs from `bdev.localhost`!
-            let http_triggered_shut = drain_http_control_bridge(
-                shared_rt,
-                bridge,
-                mut poller,
-                mut conns,
-                mut last_fanned_cursor,
-            )
-            if http_triggered_shut {
-                shutdown_draining = true
-                if http_shutdown_grace_until_ns == 0u64 {
-                    http_shutdown_grace_until_ns = std.sys.Clock.now() + 120_000_000u64
-                }
-            }
-
-            // Fan out any newly pushed SSE events to connected Unix SSE clients.
-            fanout_new_events_from_shared(shared_rt, mut poller, mut conns, mut last_fanned_cursor)
 
             // Periodic maintenance tick when active: advance adopted revalidations, reconcile
             // pending cleanups, and ensure fallback socket exists.
@@ -1835,12 +1923,22 @@ pub fn Server.run(
             }
         }
 
-        // Reject any newly arriving bridge jobs and wake blocked HTTP workers cleanly before stopping proxies.
-        close_control_bridge_and_reject_pending(bridge)
+        // Ordered teardown:
+        // 1. Mark bridge closed and close work_ch so idle workers exit and new submits fail fast.
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(bridge_closed, |f: std.sync.Atomic<bool>| {
+            f.store(true, std.sync.Ordering.Release)
+        })
+        close_control_work_channel_and_reject_pending(work_ch)
+        // 2. Stop & join dual-stack HTTP/HTTPS proxies first so no new proxy work arrives.
         stop_and_release_opt_proxy_ctrl(move http_proxy_ctrl)
         stop_and_release_opt_proxy_ctrl(move https_proxy_ctrl)
         let _ = std.tasks.Task.join(move http_task)
         let _ = std.tasks.Task.join(move https_task)
+        // 3. Join all bounded control worker tasks before touching daemon store/runtime shutdown!
+        let _ = std.tasks.Task.join(move worker_0)
+        let _ = std.tasks.Task.join(move worker_1)
+        let _ = std.tasks.Task.join(move worker_2)
+        let _ = std.tasks.Task.join(move worker_3)
     }
 
     // Graceful shutdown cleanup sequence (ordered!):
@@ -1892,11 +1990,16 @@ pub fn Server.run(
     std.os.close_quiet(move listener)
     unlink_control_socket_quiet(sock_spec.socket_path, my_euid)
     remove_fallback_socket_dir_quiet(sock_spec, my_euid)
-    // 6. Release exclusive daemon.lock, bridge, start channels, shared runtime, and stop flag last!
+    // 6. Release exclusive daemon.lock, control workers/channels, shared runtime, and stop flag last!
     close_proxy_worker_ch(move http_start_ch)
     close_proxy_worker_ch(move https_start_ch)
     lock.release()
-    release_control_bridge(move bridge)
+    release_opt_barrier(move test_barrier)
+    release_opt_waker(move main_waker_opt)
+    std.sync.Shared.release_mutex<Vec<UnixControlCompletion>>(move unix_reply_sink)
+    release_shared_control_channel(move work_ch)
+    std.sync.Shared.release_atomic<bool>(move http_shutdown_triggered)
+    std.sync.Shared.release_atomic<bool>(move bridge_closed)
     std.sync.Shared.release_mutex<RuntimeState>(move shared_rt)
     std.sync.Shared.release_atomic<bool>(move stop_flag)
 }
@@ -2846,17 +2949,13 @@ priv fn parse_adopted_http_status_code(raw: [u8]) -> Option<u16> {
 
 priv linear struct ProxyWorkerBundle {
     pub proxy_opt: Option<bdev.transport.BoundProxy>,
-    pub waker_opt: Option<std.sys.Waker>,
     pub bound_port: u16,
     pub is_tls: bool,
 }
 
 priv fn close_proxy_worker_bundle(move bundle: ProxyWorkerBundle) needs { std.sys.Net, std.sys.Poll } {
-    let ProxyWorkerBundle { proxy_opt, waker_opt, bound_port: _, is_tls: _ } = move bundle
+    let ProxyWorkerBundle { proxy_opt, bound_port: _, is_tls: _ } = move bundle
     close_opt_proxy(move proxy_opt)
-    if move waker_opt is .Some(w) {
-        std.sys.Waker.release(move w)
-    }
 }
 
 priv fn close_proxy_worker_ch(move ch: std.sync.Channel<ProxyWorkerBundle>) needs { std.sys.Net, std.sys.Poll } {
@@ -2885,85 +2984,178 @@ priv fn recv_proxy_worker_bundle(
     }
 }
 
+priv fn share_opt_waker(opt: Option<std.sync.Shared<std.sys.Waker>>) -> Option<std.sync.Shared<std.sys.Waker>> {
+    match opt {
+        .Some(w) => .Some(w.share()),
+        .None => .None,
+    }
+}
+
+priv fn release_opt_waker(move opt: Option<std.sync.Shared<std.sys.Waker>>) {
+    match move opt {
+        .Some(w) => release_shared_waker(move w),
+        .None => (),
+    }
+}
+
+priv fn wake_opt_waker(opt: Option<std.sync.Shared<std.sys.Waker>>) {
+    if opt is .Some(w) {
+        std.sync.Shared.with<std.sys.Waker, ()>(w, |wk: std.sys.Waker| {
+            wk.wake()
+        })
+    }
+}
+
 priv fn run_optional_proxy_worker(
     move bundle: ProxyWorkerBundle,
     move rt_resolver: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
     move rt_local: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
     move rt_obs: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
-    move bridge: std.sync.Shared<std.sync.Mutex<ControlBridgeState>>,
+    move work_ch: std.sync.Shared<std.sync.Channel<ControlWorkItem>>,
+    move bridge_closed: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let ProxyWorkerBundle { proxy_opt, waker_opt, bound_port, is_tls } = move bundle
-    match (move proxy_opt, move waker_opt) {
-        (.Some(proxy), .Some(waker)) => {
-            let resolver = RouteResolver {
-                shared_rt: move rt_resolver,
-                bound_port,
-                is_tls,
-            }
-            let local_handler = LocalControlHandler {
-                shared_rt: move rt_local,
-                bridge: move bridge,
-                main_waker: move waker,
-                bound_port,
-                is_tls,
-            }
-            let observer = ProxyObserver {
-                shared_rt: move rt_obs,
-            }
-            let _ = try {
-                proxy.run_with_local<RouteResolver, LocalControlHandler, ProxyObserver>(
-                    mut resolver,
-                    mut local_handler,
-                    mut observer,
-                )?
-                true
+    let ProxyWorkerBundle { proxy_opt, bound_port, is_tls } = move bundle
+    match move proxy_opt {
+        .Some(proxy) => {
+            let pw_res: Result<std.sys.Waker, std.sys.IoError> = try {
+                Result.Ok(proxy.waker()?)
             } catch {
-                std.sys.IoError { .. } => false,
+                err => Result.Err(err),
             }
-            resolver.release()
-            local_handler.release()
-            observer.release()
+            match move pw_res {
+                .Ok(pw) => {
+                    let resolver = RouteResolver {
+                        shared_rt: move rt_resolver,
+                        bound_port,
+                        is_tls,
+                    }
+                    let local_handler = LocalControlHandler {
+                        shared_rt: move rt_local,
+                        work_ch: move work_ch,
+                        bridge_closed: move bridge_closed,
+                        completion_sink: std.sync.Shared.new_mutex<Vec<bdev.transport.LocalHttpCompletion>>([]),
+                        proxy_waker: std.sync.Shared.new<std.sys.Waker>(move pw),
+                        bound_port,
+                        is_tls,
+                    }
+                    let observer = ProxyObserver {
+                        shared_rt: move rt_obs,
+                    }
+                    let _ = try {
+                        proxy.run_with_local<RouteResolver, LocalControlHandler, ProxyObserver>(
+                            mut resolver,
+                            mut local_handler,
+                            mut observer,
+                        )?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    resolver.release()
+                    local_handler.release()
+                    observer.release()
+                },
+                .Err(_) => {
+                    proxy.close()
+                    std.sync.Shared.release_mutex<RuntimeState>(move rt_resolver)
+                    std.sync.Shared.release_mutex<RuntimeState>(move rt_local)
+                    std.sync.Shared.release_mutex<RuntimeState>(move rt_obs)
+                    release_shared_control_channel(move work_ch)
+                    std.sync.Shared.release_atomic<bool>(move bridge_closed)
+                },
+            }
         },
-        (p_opt, w_opt) => {
-            close_opt_proxy(move p_opt)
-            if move w_opt is .Some(w) {
-                std.sys.Waker.release(move w)
-            }
+        .None => {
             std.sync.Shared.release_mutex<RuntimeState>(move rt_resolver)
             std.sync.Shared.release_mutex<RuntimeState>(move rt_local)
             std.sync.Shared.release_mutex<RuntimeState>(move rt_obs)
-            release_control_bridge(move bridge)
+            release_shared_control_channel(move work_ch)
+            std.sync.Shared.release_atomic<bool>(move bridge_closed)
         },
     }
 }
 
-priv fn close_control_bridge_and_reject_pending(
-    bridge: std.sync.Shared<std.sync.Mutex<ControlBridgeState>>,
+priv fn close_control_work_channel_and_reject_pending(
+    work_ch: std.sync.Shared<std.sync.Channel<ControlWorkItem>>,
 ) {
-    let leftover = std.sync.Shared.with_mutex<ControlBridgeState, Vec<PendingControlJob>>(
-        bridge,
-        |mut st: ControlBridgeState| -> Vec<PendingControlJob> {
-            st.closed = true
-            std.mem.replace<Vec<PendingControlJob>>(mut st.jobs, Vec.new_linear<PendingControlJob>())
+    std.sync.Shared.with<std.sync.Channel<ControlWorkItem>, ()>(
+        work_ch,
+        |ch: std.sync.Channel<ControlWorkItem>| {
+            ch.close()
+            loop {
+                match ch.try_recv() {
+                    .Ok(item) => {
+                        deliver_http_control_completion(
+                            move item,
+                            bridge_error_local_response(Error.Busy {
+                                state_dir: "",
+                                reason: "daemon is shutting down",
+                            }),
+                        )
+                    },
+                    .Err(_) => break,
+                }
+            }
         },
     )
-    std.Vec.drain_with<PendingControlJob>(move leftover) { move job =>
-        job.complete(bdev.transport.LocalHttpResponse {
-            status: 503u16,
-            content_type: "application/json",
-            extra_headers: [],
-            body: "${std.json.encode_pretty(Error.Busy { state_dir: "", reason: "daemon is shutting down" }.to_error_response())}\n",
+}
+
+priv fn maybe_wait_on_control_test_barrier(
+    barrier_opt: Option<ControlTestBarrier>,
+    req: ControlRequest,
+    bridge_closed: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Clock } {
+    let .Some(b) = barrier_opt else { return }
+    if req.path != b.target_path {
+        return
+    }
+    let is_http_hold = req.query == "hold=http"
+    let is_https_hold = req.query == "hold=https"
+    if !is_http_hold && !is_https_hold {
+        return
+    }
+    if is_http_hold {
+        std.sync.Shared.with<std.sync.WaitFlag, ()>(b.http_entered, |wf: std.sync.WaitFlag| {
+            wf.notify_all()
         })
+    } else {
+        std.sync.Shared.with<std.sync.WaitFlag, ()>(b.https_entered, |wf: std.sync.WaitFlag| {
+            wf.notify_all()
+        })
+    }
+    let deadline = std.sys.Clock.now() + b.timeout_ns
+    loop {
+        let closed = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(
+            bridge_closed,
+            |f: std.sync.Atomic<bool>| -> bool { f.load(std.sync.Ordering.Acquire) },
+        )
+        if closed || std.sys.Clock.now() >= deadline {
+            return
+        }
+        let woke = if is_http_hold {
+            std.sync.Shared.with<std.sync.WaitFlag, bool>(b.http_release, |wf: std.sync.WaitFlag| -> bool {
+                wf.wait_timeout(25_000_000u64)
+            })
+        } else {
+            std.sync.Shared.with<std.sync.WaitFlag, bool>(b.https_release, |wf: std.sync.WaitFlag| -> bool {
+                wf.wait_timeout(25_000_000u64)
+            })
+        }
+        if woke {
+            return
+        }
     }
 }
 
-priv fn drain_http_control_bridge(
-    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
-    bridge: std.sync.Shared<std.sync.Mutex<ControlBridgeState>>,
-    mut poller: std.sys.Poller,
-    mut conns: Vec<ClientConn>,
-    mut last_fanned_cursor: u64,
-) -> bool needs {
+priv fn run_control_worker(
+    move shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    move work_ch: std.sync.Shared<std.sync.Channel<ControlWorkItem>>,
+    move bridge_closed: std.sync.Shared<std.sync.Atomic<bool>>,
+    move http_shutdown_triggered: std.sync.Shared<std.sync.Atomic<bool>>,
+    move unix_reply_sink: std.sync.Shared<std.sync.Mutex<Vec<UnixControlCompletion>>>,
+    move main_waker_opt: Option<std.sync.Shared<std.sys.Waker>>,
+    move test_barrier: Option<ControlTestBarrier>,
+) needs {
     std.sys.Fs,
     std.os.Libc,
     std.sys.Clock,
@@ -2974,52 +3166,145 @@ priv fn drain_http_control_bridge(
     std.sys.ProcSys,
     bdev.runtime.OsProcSys,
 } {
-    let batch = std.sync.Shared.with_mutex<ControlBridgeState, Vec<PendingControlJob>>(
-        bridge,
-        |mut st: ControlBridgeState| -> Vec<PendingControlJob> {
-            if st.jobs.len_linear() == 0u64 {
-                Vec.new_linear<PendingControlJob>()
+    loop {
+        let next_opt: Option<ControlWorkItem> = std.sync.Shared.with<std.sync.Channel<ControlWorkItem>, Option<ControlWorkItem>>(
+            work_ch,
+            |ch: std.sync.Channel<ControlWorkItem>| -> Option<ControlWorkItem> {
+                try {
+                    .Some(ch.recv()?)
+                } catch {
+                    std.sync.ChannelClosed {} => .None,
+                }
+            },
+        )
+        let .Some(item) = move next_opt else { break }
+
+        let is_unix = item.is_unix
+        let unix_tok = item.unix_conn_token
+        let req = item.req.clone()
+        let transport = item.transport
+
+        maybe_wait_on_control_test_barrier(test_barrier, req, bridge_closed)
+
+        let resp = execute_control_request_shared(shared_rt, req, transport)
+        if is_unix {
+            release_control_work_item(move item)
+            std.sync.Shared.with_mutex<Vec<UnixControlCompletion>, ()>(
+                unix_reply_sink,
+                |mut out: Vec<UnixControlCompletion>| {
+                    out.push(UnixControlCompletion {
+                        conn_token: unix_tok,
+                        response: resp.clone(),
+                    })
+                },
+            )
+            wake_opt_waker(main_waker_opt)
+        } else {
+            let local_reply = match resp {
+                ControlResponse.Json { status, reason: _, body, triggers_shutdown } => {
+                    if triggers_shutdown {
+                        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(
+                            http_shutdown_triggered,
+                            |f: std.sync.Atomic<bool>| { f.store(true, std.sync.Ordering.Release) },
+                        )
+                    }
+                    bdev.transport.LocalHttpResponse {
+                        status,
+                        content_type: "application/json",
+                        extra_headers: [],
+                        body,
+                    }
+                },
+                ControlResponse.SseStream { since_cursor, follow: _ } => {
+                    let sse_body = build_sse_backlog_body_shared(shared_rt, since_cursor)
+                    bdev.transport.LocalHttpResponse {
+                        status: 200u16,
+                        content_type: "text/event-stream; charset=utf-8",
+                        extra_headers: [],
+                        body: sse_body,
+                    }
+                },
+            }
+            deliver_http_control_completion(move item, local_reply)
+            wake_opt_waker(main_waker_opt)
+        }
+    }
+
+    release_opt_barrier(move test_barrier)
+    release_opt_waker(move main_waker_opt)
+    std.sync.Shared.release_mutex<Vec<UnixControlCompletion>>(move unix_reply_sink)
+    std.sync.Shared.release_atomic<bool>(move http_shutdown_triggered)
+    std.sync.Shared.release_atomic<bool>(move bridge_closed)
+    release_shared_control_channel(move work_ch)
+    std.sync.Shared.release_mutex<RuntimeState>(move shared_rt)
+}
+
+priv fn drain_unix_control_completions(
+    unix_reply_sink: std.sync.Shared<std.sync.Mutex<Vec<UnixControlCompletion>>>,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ClientConn>,
+) -> bool needs { std.os.Libc, std.sys.Poll } {
+    let batch = std.sync.Shared.with_mutex<Vec<UnixControlCompletion>, Vec<UnixControlCompletion>>(
+        unix_reply_sink,
+        |mut q: Vec<UnixControlCompletion>| -> Vec<UnixControlCompletion> {
+            if q.is_empty() {
+                []
             } else {
-                std.mem.replace<Vec<PendingControlJob>>(mut st.jobs, Vec.new_linear<PendingControlJob>())
+                std.mem.replace<Vec<UnixControlCompletion>>(mut q, [])
             }
         },
     )
     let triggered_shutdown = false
-    std.Vec.drain_with<PendingControlJob>(move batch) { move job =>
-        let req = job.req.clone()
-        let transport = job.transport
-        let resp = execute_control_request_shared(shared_rt, req, transport)
-        let local_reply = match resp {
-            ControlResponse.Json { status, reason: _, body, triggers_shutdown } => {
+    for i in 0u64..batch.len() {
+        let comp = batch[i]
+        let .Some(c_idx) = find_conn_index(conns, comp.conn_token) else { continue }
+        if !(conns[c_idx].mode is ClientConnMode.AwaitingWorker) {
+            continue
+        }
+        let reg_ok = try {
+            std.sys.Poll.register(
+                mut poller,
+                conns[c_idx].raw_fd,
+                std.sys.Token { raw: conns[c_idx].token },
+                std.sys.Interest.of(std.sys.InterestFlag.Readable),
+            )?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !reg_ok {
+            close_and_remove_conn(mut poller, mut conns, c_idx)
+            continue
+        }
+        match comp.response {
+            ControlResponse.Json { status, reason, body, triggers_shutdown } => {
                 if triggers_shutdown {
                     triggered_shutdown = true
                 }
-                bdev.transport.LocalHttpResponse {
-                    status,
-                    content_type: "application/json",
-                    extra_headers: [],
-                    body,
+                let formatted = format_http1_json_response(status, reason, body)
+                conns[c_idx].tx.clear()
+                conns[c_idx].tx.push_str(formatted)
+                conns[c_idx].tx_off = 0u64
+                conns[c_idx].mode = ClientConnMode.WritingResponse
+                conns[c_idx].close_after_tx = true
+                conns[c_idx].triggers_shutdown = triggers_shutdown
+                let remove_now = flush_client_tx(mut poller, mut conns, c_idx)
+                if remove_now {
+                    close_and_remove_conn(mut poller, mut conns, c_idx)
                 }
             },
-            ControlResponse.SseStream { since_cursor, follow: _ } => {
-                let sse_body = build_sse_backlog_body_shared(shared_rt, since_cursor)
-                bdev.transport.LocalHttpResponse {
-                    status: 200u16,
-                    content_type: "text/event-stream; charset=utf-8",
-                    extra_headers: [],
-                    body: sse_body,
-                }
+            ControlResponse.SseStream { .. } => {
+                close_and_remove_conn(mut poller, mut conns, c_idx)
             },
         }
-        job.complete(local_reply)
-        fanout_new_events_from_shared(shared_rt, mut poller, mut conns, mut last_fanned_cursor)
     }
     triggered_shutdown
 }
 
-/// Shared control-API executor handling both 3-phase non-blocking service launches
-/// (`POST /v1/services/run` and `POST /v1/services/start`, running readiness waits outside
-/// `Mutex<RuntimeState>`) and all quick single-writer control endpoints.
+/// Shared control-API executor handling 3-phase non-blocking service lifecycle operations
+/// (`POST /v1/services/run`, `POST /v1/services/start`, `POST /v1/services/stop`, and
+/// `POST /v1/worktrees/remove` — running readiness and process-teardown waits OUTSIDE
+/// `Mutex<RuntimeState>`) alongside all quick single-writer control endpoints.
 pub fn execute_control_request_shared(
     shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
     req: ControlRequest,
@@ -3075,11 +3360,337 @@ pub fn execute_control_request_shared(
         }
     }
 
+    if req.path == "/v1/services/stop" {
+        if req.method != "POST" {
+            return method_not_allowed_response("POST")
+        }
+        let parsed = try {
+            std.json.decode<StopServiceRequest>(req.body)?
+        } catch {
+            std.json.Bad { expected, .. } => {
+                return error_json_response(Error.BadRequest {
+                    code: "INVALID_JSON",
+                    message: "Invalid service stop request JSON (expected ${expected}).",
+                })
+            },
+        }
+        return match execute_stop_service_shared(shared_rt, parsed) {
+            Result.Ok(snap) => json_ok_response("${std.json.encode_pretty(snap)}\n", false),
+            Result.Err(err) => error_json_response(err),
+        }
+    }
+
+    if req.path == "/v1/worktrees/remove" {
+        if req.method != "POST" {
+            return method_not_allowed_response("POST")
+        }
+        let parsed = try {
+            std.json.decode<RemoveWorktreeRequest>(req.body)?
+        } catch {
+            std.json.Bad { expected, .. } => {
+                return error_json_response(Error.BadRequest {
+                    code: "INVALID_JSON",
+                    message: "Invalid remove request JSON (expected ${expected}).",
+                })
+            },
+        }
+        return match execute_remove_worktree_shared(shared_rt, parsed) {
+            Result.Ok(snap) => json_ok_response("${std.json.encode_pretty(snap)}\n", false),
+            Result.Err(err) => error_json_response(err),
+        }
+    }
+
     std.sync.Shared.with_mutex<RuntimeState, ControlResponse>(
         shared_rt,
         |mut rt: RuntimeState| -> ControlResponse {
             let (resp, _ev) = dispatch_control_request_with_transport(mut rt, req, transport)
             resp
+        },
+    )
+}
+
+priv struct PreparedStopWork {
+    current: bdev.contract.ServiceSnapshot,
+    handle: Option<bdev.runtime.SupervisedLaunch>,
+    next_gen: u64,
+    sup_cfg: bdev.runtime.SupervisorConfig,
+}
+
+priv fn prepare_stop_phase1_locked(
+    mut rt: RuntimeState,
+    target: str,
+    expected_generation: Option<u64>,
+    expected_process_identity: Option<bdev.contract.ProcessIdentity>,
+    expected_process_id: Option<u32>,
+) -> PreparedStopWork needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let current = resolve_live_target(mut rt, target)?
+    check_service_mutation_guard(
+        current,
+        expected_generation,
+        expected_process_identity,
+        expected_process_id,
+    )?
+    let rec_opt = rt.store.find_launch_record(current.service_id)
+    let .Some(rec) = rec_opt else {
+        return PreparedStopWork {
+            current,
+            handle: .None,
+            next_gen: 0u64,
+            sup_cfg: rt.sup_cfg.clone(),
+        }
+    }
+    let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
+    let inc = bdev.kernel.Incarnation { value: rec.incarnation }
+    let handle_opt: Option<bdev.runtime.SupervisedLaunch> = try {
+        .Some(rt.supervisor.get_launch(sid, inc)?)
+    } catch {
+        bdev.runtime.SupervisorError.UnknownService { .. }
+        | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+        | bdev.runtime.SupervisorError.SpawnFailed { .. }
+        | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+        | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+        | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+        | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+        | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
+    }
+    let .Some(handle) = handle_opt else {
+        if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned {
+            fail Error.Conflict {
+                code: "SERVICE_ORPHANED",
+                message: "Service '${current.preview_id}' has an unresolved orphaned execution tree; port ${rec.port} remains quarantined.",
+                hint: .None,
+            }
+        }
+        return PreparedStopWork {
+            current,
+            handle: .None,
+            next_gen: 0u64,
+            sup_cfg: rt.sup_cfg.clone(),
+        }
+    }
+
+    // Immediately unpublish route before releasing Mutex<RuntimeState> for process teardown!
+    let unpub = handle.clone()
+    unpub.ready_published = false
+    unpub.published_endpoint = .None
+    update_supervisor_launch_quiet(mut rt.supervisor, unpub)
+
+    let next_gen = current.generation + 1u64
+    persist_shutdown_phase(
+        mut rt.store,
+        current.service_id,
+        unpub,
+        bdev.identity.PersistedLaunchPhase.Stopping,
+        next_gen,
+    )?
+    PreparedStopWork {
+        current,
+        handle: .Some(unpub),
+        next_gen,
+        sup_cfg: rt.sup_cfg.clone(),
+    }
+}
+
+priv fn finalize_stop_phase3_locked(
+    mut rt: RuntimeState,
+    service_id: str,
+    handle: bdev.runtime.SupervisedLaunch,
+    shut_out: bdev.runtime.ShutdownOutcome,
+    next_gen: u64,
+    final_state: bdev.contract.LifecycleState,
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let h = handle.clone()
+    match shut_out {
+        bdev.runtime.ShutdownOutcome.AlreadyExited { .. }
+        | bdev.runtime.ShutdownOutcome.GracefulExit { .. }
+        | bdev.runtime.ShutdownOutcome.KilledAfterGrace { .. } => {
+            h.confirmed_exited = true
+            h.ready_published = false
+            h.published_endpoint = .None
+            update_supervisor_launch_quiet(mut rt.supervisor, h)
+        },
+        bdev.runtime.ShutdownOutcome.Orphaned { reason } => {
+            h.confirmed_exited = false
+            h.ready_published = false
+            h.published_endpoint = .None
+            update_supervisor_launch_quiet(mut rt.supervisor, h)
+            let qport: Option<u16> = if h.port > 0u16 { .Some(h.port) } else { .None }
+            rt.supervisor.retain_unresolved_cleanup(bdev.runtime.CleanupRecord {
+                handle: h.clone(),
+                quarantined_port: qport,
+                reason: "stop_service failed closed: ${reason}",
+                last_outcome: shut_out.clone(),
+            })
+        },
+    }
+    let still_present = match rt.store.find_launch_record(service_id) {
+        .Some(rec) => rec.incarnation == h.incarnation.value,
+        .None => false,
+    }
+    if still_present {
+        finalize_shutdown_in_store(
+            mut rt.store,
+            mut rt.ports,
+            service_id,
+            h,
+            shut_out,
+            next_gen,
+            final_state,
+        )?
+    }
+}
+
+priv fn execute_stop_service_shared(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    req: StopServiceRequest,
+) -> Result<bdev.contract.ServiceSnapshot, Error> needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    let phase1 = std.sync.Shared.with_mutex<RuntimeState, Result<PreparedStopWork, Error>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Result<PreparedStopWork, Error> {
+            try {
+                Result.Ok(prepare_stop_phase1_locked(
+                    mut rt,
+                    req.target,
+                    req.expected_generation,
+                    req.expected_process_identity,
+                    req.expected_process_id,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+        },
+    )
+    let prep = match phase1 {
+        Result.Ok(p) => p,
+        Result.Err(err) => return Result.Err(err),
+    }
+
+    let shut_pair: Option<(bdev.runtime.SupervisedLaunch, bdev.runtime.ShutdownOutcome)> = match prep.handle {
+        .Some(h) => {
+            let h_mut = h.clone()
+            let out = bdev.runtime.terminate_execution_tree(
+                mut h_mut,
+                prep.sup_cfg.graceful_shutdown_ms,
+                prep.sup_cfg.kill_reap_timeout_ms,
+                prep.sup_cfg.poll_interval_ms,
+            )
+            .Some((h_mut, out))
+        },
+        .None => .None,
+    }
+
+    std.sync.Shared.with_mutex<RuntimeState, Result<bdev.contract.ServiceSnapshot, Error>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Result<bdev.contract.ServiceSnapshot, Error> {
+            try {
+                if shut_pair is .Some((h_done, shut_out)) {
+                    finalize_stop_phase3_locked(
+                        mut rt,
+                        prep.current.service_id,
+                        h_done,
+                        shut_out,
+                        prep.next_gen,
+                        bdev.contract.LifecycleState.Stopped,
+                    )?
+                }
+                let updated = resolve_live_target(mut rt, prep.current.preview_id)?
+                let _ = rt.events.push(rt.store.event_cursor(), "service.stopped", std.json.encode(updated))
+                Result.Ok(updated)
+            } catch {
+                err => Result.Err(err),
+            }
+        },
+    )
+}
+
+priv fn execute_remove_worktree_shared(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    req: RemoveWorktreeRequest,
+) -> Result<bdev.contract.ServiceSnapshot, Error> needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    let phase1 = std.sync.Shared.with_mutex<RuntimeState, Result<PreparedStopWork, Error>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Result<PreparedStopWork, Error> {
+            try {
+                Result.Ok(prepare_stop_phase1_locked(
+                    mut rt,
+                    req.target,
+                    req.expected_generation,
+                    req.expected_process_identity,
+                    req.expected_process_id,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+        },
+    )
+    let prep = match phase1 {
+        Result.Ok(p) => p,
+        Result.Err(err) => return Result.Err(err),
+    }
+
+    let shut_pair: Option<(bdev.runtime.SupervisedLaunch, bdev.runtime.ShutdownOutcome)> = match prep.handle {
+        .Some(h) => {
+            let h_mut = h.clone()
+            let out = bdev.runtime.terminate_execution_tree(
+                mut h_mut,
+                prep.sup_cfg.graceful_shutdown_ms,
+                prep.sup_cfg.kill_reap_timeout_ms,
+                prep.sup_cfg.poll_interval_ms,
+            )
+            .Some((h_mut, out))
+        },
+        .None => .None,
+    }
+
+    let reason = req.reason ?? "Removed via blood-localhost control API."
+    std.sync.Shared.with_mutex<RuntimeState, Result<bdev.contract.ServiceSnapshot, Error>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Result<bdev.contract.ServiceSnapshot, Error> {
+            try {
+                if shut_pair is .Some((h_done, shut_out)) {
+                    finalize_stop_phase3_locked(
+                        mut rt,
+                        prep.current.service_id,
+                        h_done,
+                        shut_out,
+                        prep.next_gen,
+                        bdev.contract.LifecycleState.Stopped,
+                    )?
+                }
+                let tombstoned = provide { bdev.identity.Store.AlreadyLocked } {
+                    try {
+                        bdev.identity.remove(rt.store.state_dir(), prep.current.preview_id, reason)?
+                    } catch {
+                        err => fail map_identity_error(err),
+                    }
+                }
+                rt.store.reload_from_disk()?
+                let _ = rt.events.push(rt.store.event_cursor(), "worktree.removed", std.json.encode(tombstoned))
+                Result.Ok(tombstoned)
+            } catch {
+                err => Result.Err(err),
+            }
         },
     )
 }
@@ -3271,24 +3882,25 @@ priv fn register_accepted_client(
 
 priv fn drive_client_conn(
     shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    work_ch: std.sync.Shared<std.sync.Channel<ControlWorkItem>>,
+    shutdown_draining: bool,
     mut poller: std.sys.Poller,
     mut conns: Vec<ClientConn>,
     idx: u64,
     ev: std.sys.PollEvent,
-    mut last_fanned_cursor: u64,
 ) -> bool needs {
     std.sys.Fs,
     std.os.Libc,
     std.sys.Clock,
     std.sys.Random,
-    std.sys.Net,
-    std.sys.Process,
-    std.sys.ProcSys,
     std.sys.Poll,
-    bdev.runtime.OsProcSys,
 } {
     let raw_fd = conns[idx].raw_fd
     let mode = conns[idx].mode
+
+    if mode is ClientConnMode.AwaitingWorker {
+        return ev.error || ev.hangup
+    }
 
     if mode is ClientConnMode.ReadingRequest {
         let scratch: Vec<u8> = Vec.filled<u8>(4_096u64, 0u8)
@@ -3345,30 +3957,107 @@ priv fn drive_client_conn(
                 return flush_client_tx(mut poller, mut conns, idx)
             },
             HttpRequestParse.Complete { req } => {
-                let resp = execute_control_request_shared(shared_rt, req, ControlTransport.UnixSocket)
-                fanout_new_events_from_shared(shared_rt, mut poller, mut conns, mut last_fanned_cursor)
-                match resp {
-                    ControlResponse.Json { status, reason, body, triggers_shutdown } => {
-                        let formatted = format_http1_json_response(status, reason, body)
+                // SSE subscriptions are non-blocking in-memory reads that attach directly
+                // to the main event loop's fanout list.
+                if req.path == "/v1/events" {
+                    if req.method != "GET" {
+                        let resp = method_not_allowed_response("GET")
+                        if resp is ControlResponse.Json { status, reason, body, .. } {
+                            conns[idx].tx.clear()
+                            conns[idx].tx.push_str(format_http1_json_response(status, reason, body))
+                            conns[idx].tx_off = 0u64
+                            conns[idx].mode = ClientConnMode.WritingResponse
+                            conns[idx].close_after_tx = true
+                            return flush_client_tx(mut poller, mut conns, idx)
+                        }
+                        return true
+                    }
+                    let since_raw = req.header_value("last-event-id") ?? (req.query_param("since") ?? "0")
+                    let since_opt: Option<u64> = if since_raw.is_empty() {
+                        .Some(0u64)
+                    } else {
+                        bdev.runtime.parse_decimal_u64(since_raw)
+                    }
+                    let .Some(since_cursor) = since_opt else {
+                        let resp = error_json_response(Error.BadRequest {
+                            code: "INVALID_EVENT_CURSOR",
+                            message: "Event cursor '${since_raw}' must be a canonical DecimalU64.",
+                        })
+                        if resp is ControlResponse.Json { status, reason, body, .. } {
+                            conns[idx].tx.clear()
+                            conns[idx].tx.push_str(format_http1_json_response(status, reason, body))
+                            conns[idx].tx_off = 0u64
+                            conns[idx].mode = ClientConnMode.WritingResponse
+                            conns[idx].close_after_tx = true
+                            return flush_client_tx(mut poller, mut conns, idx)
+                        }
+                        return true
+                    }
+                    let follow = match req.query_param("follow") {
+                        .Some("false") | .Some("0") => false,
+                        _ => match req.query_param("once") {
+                            .Some("1") | .Some("true") => false,
+                            _ => true,
+                        },
+                    }
+                    conns[idx].tx.clear()
+                    conns[idx].tx.push_str(format_http1_sse_head(follow))
+                    let backlog_body = build_sse_backlog_body_shared(shared_rt, since_cursor)
+                    conns[idx].tx.push_str(backlog_body)
+                    conns[idx].tx_off = 0u64
+                    conns[idx].mode = if follow { ClientConnMode.SseStreaming } else { ClientConnMode.WritingResponse }
+                    conns[idx].close_after_tx = !follow
+                    return flush_client_tx(mut poller, mut conns, idx)
+                }
+
+                // Dispatch all other Unix IPC control requests asynchronously to the
+                // bounded daemon control worker pool so long lifecycle waits never stall
+                // the main event loop or sibling IPC clients.
+                let conn_tok = conns[idx].token
+                let queued = if shutdown_draining {
+                    false
+                } else {
+                    std.sync.Shared.with<std.sync.Channel<ControlWorkItem>, bool>(
+                        work_ch,
+                        |ch: std.sync.Channel<ControlWorkItem>| -> bool {
+                            let item = ControlWorkItem {
+                                is_unix: true,
+                                req: req.clone(),
+                                transport: ControlTransport.UnixSocket,
+                                unix_conn_token: conn_tok,
+                                http_conn_idx: 0u32,
+                                http_conn_gen: 0u32,
+                                http_sink: .None,
+                                proxy_waker: .None,
+                            }
+                            match ch.try_send(move item) {
+                                .Ok(_) => true,
+                                .Err(.Full { item: dropped }) | .Err(.Closed { item: dropped }) => {
+                                    release_control_work_item(move dropped)
+                                    false
+                                },
+                            }
+                        },
+                    )
+                }
+                if !queued {
+                    let busy = error_json_response(Error.Busy {
+                        state_dir: "",
+                        reason: "daemon control queue is full or shutting down",
+                    })
+                    if busy is ControlResponse.Json { status, reason, body, .. } {
                         conns[idx].tx.clear()
-                        conns[idx].tx.push_str(formatted)
+                        conns[idx].tx.push_str(format_http1_json_response(status, reason, body))
                         conns[idx].tx_off = 0u64
                         conns[idx].mode = ClientConnMode.WritingResponse
                         conns[idx].close_after_tx = true
-                        conns[idx].triggers_shutdown = triggers_shutdown
                         return flush_client_tx(mut poller, mut conns, idx)
-                    },
-                    ControlResponse.SseStream { since_cursor, follow } => {
-                        conns[idx].tx.clear()
-                        conns[idx].tx.push_str(format_http1_sse_head(follow))
-                        let backlog_body = build_sse_backlog_body_shared(shared_rt, since_cursor)
-                        conns[idx].tx.push_str(backlog_body)
-                        conns[idx].tx_off = 0u64
-                        conns[idx].mode = if follow { ClientConnMode.SseStreaming } else { ClientConnMode.WritingResponse }
-                        conns[idx].close_after_tx = !follow
-                        return flush_client_tx(mut poller, mut conns, idx)
-                    },
+                    }
+                    return true
                 }
+                conns[idx].mode = ClientConnMode.AwaitingWorker
+                std.sys.Poll.deregister(mut poller, raw_fd) ?? ()
+                return false
             },
         }
     }
@@ -3475,6 +4164,15 @@ priv fn find_conn_index(conns: Vec<ClientConn>, tok: u64) -> Option<u64> {
 priv fn has_pending_shutdown_write(conns: Vec<ClientConn>) -> bool {
     for i in 0u64..conns.len() {
         if conns[i].triggers_shutdown && conns[i].tx_off < conns[i].tx.len() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_awaiting_worker_conn(conns: Vec<ClientConn>) -> bool {
+    for i in 0u64..conns.len() {
+        if conns[i].mode is ClientConnMode.AwaitingWorker {
             return true
         }
     }

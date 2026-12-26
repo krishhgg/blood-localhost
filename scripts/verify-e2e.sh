@@ -25,8 +25,10 @@ mkdir -p "${SCRATCH_DIR}/state" "${SCRATCH_DIR}/repos" "${EVIDENCE_DIR}"
 
 DAEMON_STATE_DIR="${SCRATCH_DIR}/daemon-state"
 LIVE_PROXY_STATE_DIR="${SCRATCH_DIR}/live-proxy-state"
+ADOPT_STATE_DIR="${SCRATCH_DIR}/adopt-restart-state"
 DAEMON_FALLBACK_SOCKET_DIR=""
 LIVE_PROXY_FALLBACK_SOCKET_DIR=""
+ADOPT_FALLBACK_SOCKET_DIR=""
 
 cleanup_scratch() {
   if [[ -n "${BDEV_BIN:-}" && -x "${BDEV_BIN}" && -d "${DAEMON_STATE_DIR}" ]]; then
@@ -35,11 +37,17 @@ cleanup_scratch() {
   if [[ -n "${BDEV_BIN:-}" && -x "${BDEV_BIN}" && -d "${LIVE_PROXY_STATE_DIR}" ]]; then
     "${BDEV_BIN}" daemon stop --state-dir "${LIVE_PROXY_STATE_DIR}" >/dev/null 2>&1 || true
   fi
+  if [[ -n "${BDEV_BIN:-}" && -x "${BDEV_BIN}" && -d "${ADOPT_STATE_DIR}" ]]; then
+    "${BDEV_BIN}" daemon stop --state-dir "${ADOPT_STATE_DIR}" >/dev/null 2>&1 || true
+  fi
   if [[ -n "${DAEMON_FALLBACK_SOCKET_DIR}" && -d "${DAEMON_FALLBACK_SOCKET_DIR}" ]]; then
     rm -rf -- "${DAEMON_FALLBACK_SOCKET_DIR}" 2>/dev/null || true
   fi
   if [[ -n "${LIVE_PROXY_FALLBACK_SOCKET_DIR}" && -d "${LIVE_PROXY_FALLBACK_SOCKET_DIR}" ]]; then
     rm -rf -- "${LIVE_PROXY_FALLBACK_SOCKET_DIR}" 2>/dev/null || true
+  fi
+  if [[ -n "${ADOPT_FALLBACK_SOCKET_DIR}" && -d "${ADOPT_FALLBACK_SOCKET_DIR}" ]]; then
+    rm -rf -- "${ADOPT_FALLBACK_SOCKET_DIR}" 2>/dev/null || true
   fi
   if [[ -d "${SCRATCH_DIR}/repos" ]]; then
     chmod -R u+rwx "${SCRATCH_DIR}/repos" 2>/dev/null || true
@@ -1128,10 +1136,58 @@ DUMMY_CA_SHA256_AFTER="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.s
 set +e
 curl -sS --fail --cacert "${TRUST_BUNDLE_PATH}" \
   --resolve "${V4_HOST}:${LIVE_HTTPS_PORT}:127.0.0.1" \
-  "https://${V4_HOST}:${LIVE_HTTPS_PORT}/after-untrust" >/dev/null 2>&1
+  "https://${V4_HOST}:${LIVE_HTTPS_PORT}/after-untrust" \
+  >"${EVIDENCE_DIR}/49-curl-after-untrust.stdout.txt" \
+  2>"${EVIDENCE_DIR}/49-curl-after-untrust.stderr.txt"
 curl_after_untrust_rc=$?
 set -e
-[[ "${curl_after_untrust_rc}" -ne 0 ]] || { echo "error: strict curl unexpectedly verified cert after tls untrust!" >&2; exit 1; }
+# Exit code 60 == CURLE_PEER_FAILED_VERIFICATION (proves strict cert verification failure, never ECONNREFUSED/generic!).
+[[ "${curl_after_untrust_rc}" -eq 60 ]] || {
+  echo "error: expected curl exit code 60 (CURLE_PEER_FAILED_VERIFICATION) after tls untrust, got ${curl_after_untrust_rc}: $(cat "${EVIDENCE_DIR}/49-curl-after-untrust.stderr.txt")" >&2
+  exit 1
+}
+
+# Also verify exact Node.js TLS 1.3 certificate-verification error code against the untrusted bundle!
+node - "${V4_HOST}" "${LIVE_HTTPS_PORT}" "${TRUST_BUNDLE_PATH}" >"${EVIDENCE_DIR}/49-node-after-untrust.txt" <<'NODE'
+const fs = require("fs");
+const tls = require("tls");
+const [host, port, caFile] = process.argv.slice(2);
+const allowedCodes = new Set([
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "CERT_UNTRUSTED",
+]);
+const sock = tls.connect(
+  { host: "127.0.0.1", port: Number(port), servername: host, ca: fs.readFileSync(caFile), minVersion: "TLSv1.3", rejectUnauthorized: true },
+  () => {
+    console.error("error: strict Node TLS 1.3 unexpectedly succeeded after tls untrust");
+    sock.destroy();
+    process.exit(1);
+  }
+);
+sock.on("error", (err) => {
+  const code = err.code || "";
+  if (!allowedCodes.has(code)) {
+    console.error(`error: expected TLS cert-verification error code, got ${code}: ${err}`);
+    process.exit(1);
+  }
+  console.log(`NODE_TLS_UNTRUST_CERT_REJECTED=${code}`);
+  process.exit(0);
+});
+NODE
+
+# Positive control right after untrust failure: hit the EXACT SAME live HTTPS listener trusting
+# <state_dir>/tls/ca.pem directly -> MUST return 200 OK!
+curl -sS --fail --cacert "${LIVE_PROXY_STATE_DIR}/tls/ca.pem" \
+  --resolve "${V4_HOST}:${LIVE_HTTPS_PORT}:127.0.0.1" \
+  "https://${V4_HOST}:${LIVE_HTTPS_PORT}/after-untrust-positive-control" \
+  >"${EVIDENCE_DIR}/49-curl-positive-control.json"
+python3 - "${EVIDENCE_DIR}/49-curl-positive-control.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data["path"] == "/after-untrust-positive-control", data
+PY
 
 # Live `bdev stop` -> `bdev start` -> `bdev stop` -> `bdev remove` -> 410 WORKTREE_REMOVED -> `bdev daemon stop` -> zero orphans!
 "${BDEV_BIN}" stop "${V4_PREVIEW_ID}" --state-dir "${LIVE_PROXY_STATE_DIR}" --json >"${EVIDENCE_DIR}/50-live-stop.json" 2>"${EVIDENCE_DIR}/50-live-stop.stderr.txt"
@@ -1182,8 +1238,152 @@ print(f"error: orphan processes survived daemon stop: {alive}", file=sys.stderr)
 sys.exit(1)
 PY
 
-record_scenario "drive-12-live-proxy-tls-diag-cli" "bdev tls init/renew/trust/untrust + daemon start --tls + bdev run/logs/inspect/stop/start/remove + HTTP/SSE/WS/HTTPS/WSS + IPv4/IPv6 + CSRF negative/positive + zero orphans" 0 "passed" \
-  "37-tls-before-init.stderr.json" "38-tls-init.json" "39-tls-renew.json" "40-tls-trust-1.json" "41-tls-status.json" "42-live-daemon-start.json" "42-live-discovery.json" "43-live-run-v4.json" "44-live-run-v6.json" "45-curl-https-strict.json" "46-live-proxy-matrix.txt" "47-live-logs.json" "48-live-inspect.json" "49-tls-untrust-1.json" "50-live-stop.json" "51-live-start.json" "53-live-remove.json" "54-live-daemon-stop.json"
+record_scenario "drive-12-live-proxy-tls-diag-cli" "bdev tls init/renew/trust/untrust (curl 60 + Node cert code + direct ca.pem positive control) + daemon start --tls + bdev run/logs/inspect/stop/start/remove + HTTP/SSE/WS/HTTPS/WSS + IPv4/IPv6 + CSRF negative/positive + zero orphans" 0 "passed" \
+  "37-tls-before-init.stderr.json" "38-tls-init.json" "39-tls-renew.json" "40-tls-trust-1.json" "41-tls-status.json" "42-live-daemon-start.json" "42-live-discovery.json" "43-live-run-v4.json" "44-live-run-v6.json" "45-curl-https-strict.json" "46-live-proxy-matrix.txt" "47-live-logs.json" "48-live-inspect.json" "49-tls-untrust-1.json" "49-node-after-untrust.txt" "49-curl-positive-control.json" "50-live-stop.json" "51-live-start.json" "53-live-remove.json" "54-live-daemon-stop.json"
+
+echo "==> [drive 13/13] Live daemon SIGKILL restart -> automatic adopted-process proxy traffic restoration with exact surviving PID & process_run_id"
+ADOPT_REPO="${SCRATCH_DIR}/repo-adopt-restart"
+mkdir -p "${ADOPT_REPO}"
+git -C "${ADOPT_REPO}" init -q -b feat/adopt-live
+git -C "${ADOPT_REPO}" config user.name "Blood Test"
+git -C "${ADOPT_REPO}" config user.email "test@example.invalid"
+printf 'adopt live\n' > "${ADOPT_REPO}/README.md"
+git -C "${ADOPT_REPO}" add README.md
+git -C "${ADOPT_REPO}" commit -q -m "initial"
+
+cat > "${SCRATCH_DIR}/adopt_pid_server.py" <<'PY'
+import http.server, json, os, socketserver
+port = int(os.environ["PORT"])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({
+            "pid": os.getpid(),
+            "prun": self.headers.get("x-bdev-process-run-id", ""),
+            "path": self.path,
+        }).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+class S(socketserver.TCPServer):
+    allow_reuse_address = True
+with S(("127.0.0.1", port), H) as srv:
+    srv.serve_forever()
+PY
+
+"${BDEV_BIN}" daemon start --state-dir "${ADOPT_STATE_DIR}" --json >"${EVIDENCE_DIR}/55-adopt-daemon1-start.json" 2>"${EVIDENCE_DIR}/55-adopt-daemon1-start.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/55-adopt-daemon1-start.stderr.txt" ]] || { echo "error: unexpected stderr starting adopt daemon1" >&2; exit 1; }
+ADOPT_CTL_SOCK="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["control_socket"])' "${ADOPT_STATE_DIR}/discovery.json")"
+case "${ADOPT_CTL_SOCK}" in
+  "${ADOPT_STATE_DIR}/"*) ;;
+  /tmp/bdev-*) ADOPT_FALLBACK_SOCKET_DIR="$(dirname "${ADOPT_CTL_SOCK}")" ;;
+esac
+ADOPT_DAEMON1_PID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' "${ADOPT_STATE_DIR}/daemon.lock")"
+
+"${BDEV_BIN}" run --cwd "${ADOPT_REPO}" --adapter custom --ready-path / --ready-timeout-ms 10000 --state-dir "${ADOPT_STATE_DIR}" --json -- \
+  python3 -u "${SCRATCH_DIR}/adopt_pid_server.py" >"${EVIDENCE_DIR}/56-adopt-run.json" 2>"${EVIDENCE_DIR}/56-adopt-run.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/56-adopt-run.stderr.txt" ]] || { echo "error: unexpected stderr on adopt bdev run" >&2; exit 1; }
+ADOPT_PREVIEW_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["preview_id"])' "${EVIDENCE_DIR}/56-adopt-run.json")"
+ADOPT_HOST="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["host"])' "${EVIDENCE_DIR}/56-adopt-run.json")"
+ADOPT_CHILD_PID="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["ready"]; print(d["process"]["pid"])' "${EVIDENCE_DIR}/56-adopt-run.json")"
+ADOPT_PRUN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["process_run_id"])' "${EVIDENCE_DIR}/56-adopt-run.json")"
+
+# Forcefully kill Daemon #1 (SIGKILL) leaving the supervised child running untouched!
+kill -9 "${ADOPT_DAEMON1_PID}"
+python3 - "${ADOPT_DAEMON1_PID}" "${ADOPT_CHILD_PID}" <<'PY'
+import os, sys, time
+d1, child = int(sys.argv[1]), int(sys.argv[2])
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    try:
+        os.kill(d1, 0)
+        time.sleep(0.02)
+    except ProcessLookupError:
+        break
+else:
+    raise SystemExit("daemon1 did not exit after SIGKILL")
+os.kill(child, 0)  # surviving child MUST still be alive!
+PY
+
+# Boot fresh Daemon #2 on the EXACT SAME --state-dir!
+"${BDEV_BIN}" daemon start --state-dir "${ADOPT_STATE_DIR}" --json >"${EVIDENCE_DIR}/57-adopt-daemon2-start.json" 2>"${EVIDENCE_DIR}/57-adopt-daemon2-start.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/57-adopt-daemon2-start.stderr.txt" ]] || { echo "error: unexpected stderr starting adopt daemon2" >&2; exit 1; }
+ADOPT_DAEMON2_PID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' "${ADOPT_STATE_DIR}/daemon.lock")"
+ADOPT_DAEMON2_CTL_SOCK="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["control_socket"])' "${ADOPT_STATE_DIR}/discovery.json")"
+ADOPT_DAEMON2_HTTP_PORT="$(python3 - "${ADOPT_DAEMON2_CTL_SOCK}" <<'PY'
+import json, socket, sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(5.0)
+    s.connect(sys.argv[1])
+    s.sendall(b"GET /v1/health HTTP/1.1\r\nHost: bdev.localhost\r\nConnection: close\r\n\r\n")
+    chunks = []
+    while True:
+        d = s.recv(65536)
+        if not d: break
+        chunks.append(d)
+h = json.loads(b"".join(chunks).partition(b"\r\n\r\n")[2].decode("utf-8"))
+assert h["ready"] and h["http_port"] > 0, h
+print(h["http_port"])
+PY
+)"
+
+# Wait for automatic adoption verification WITHOUT calling any manual helper!
+python3 - "${BDEV_BIN}" "${ADOPT_STATE_DIR}" "${ADOPT_PREVIEW_ID}" "${ADOPT_CHILD_PID}" "${ADOPT_PRUN}" "${EVIDENCE_DIR}/58-adopt-daemon2-status.json" <<'PY'
+import json, subprocess, sys, time
+bdev_bin, state_dir, preview_id, exp_pid, exp_prun, out_path = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5], sys.argv[6]
+deadline = time.monotonic() + 10.0
+last = None
+while time.monotonic() < deadline:
+    proc = subprocess.run([bdev_bin, "status", "--state-dir", state_dir, "--json"], capture_output=True, text=True, check=True)
+    data = json.loads(proc.stdout)
+    last = data
+    for svc in data.get("services", []):
+        if svc["preview_id"] == preview_id and svc["ready"] and svc["state"] == "ready":
+            assert svc["process"]["pid"] == exp_pid, f"PID changed! expected {exp_pid}, got {svc}"
+            assert svc["process_run_id"] == exp_prun, f"process_run_id changed! expected {exp_prun}, got {svc}"
+            open(out_path, "w", encoding="utf-8").write(proc.stdout)
+            sys.exit(0)
+    time.sleep(0.05)
+raise SystemExit(f"adopted service never became automatically ready: {last}")
+PY
+
+# Send live HTTP request through Daemon #2's proxy -> assert 200 OK from EXACT SAME surviving PID & process_run_id!
+curl -sS --fail --resolve "${ADOPT_HOST}:${ADOPT_DAEMON2_HTTP_PORT}:127.0.0.1" \
+  "http://${ADOPT_HOST}:${ADOPT_DAEMON2_HTTP_PORT}/after-sigkill-adopt" \
+  >"${EVIDENCE_DIR}/59-adopt-proxy-response.json"
+python3 - "${EVIDENCE_DIR}/59-adopt-proxy-response.json" "${ADOPT_CHILD_PID}" "${ADOPT_PRUN}" <<'PY'
+import json, sys
+resp = json.load(open(sys.argv[1], encoding="utf-8"))
+assert resp["pid"] == int(sys.argv[2]), f"expected surviving PID {sys.argv[2]}, got {resp}"
+assert resp["prun"] == sys.argv[3], f"expected surviving process_run_id {sys.argv[3]}, got {resp}"
+assert resp["path"] == "/after-sigkill-adopt", resp
+PY
+
+"${BDEV_BIN}" daemon stop --state-dir "${ADOPT_STATE_DIR}" --json >"${EVIDENCE_DIR}/60-adopt-daemon2-stop.json" 2>"${EVIDENCE_DIR}/60-adopt-daemon2-stop.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/60-adopt-daemon2-stop.stderr.txt" ]] || { echo "error: unexpected stderr stopping adopt daemon2" >&2; exit 1; }
+python3 - "${ADOPT_DAEMON2_PID}" "${ADOPT_CHILD_PID}" <<'PY'
+import os, sys, time
+pids = [int(p) for p in sys.argv[1:]]
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    alive = []
+    for p in pids:
+        try:
+            os.kill(p, 0)
+            alive.append(p)
+        except ProcessLookupError:
+            pass
+    if not alive:
+        sys.exit(0)
+    time.sleep(0.05)
+raise SystemExit(f"orphan processes survived adopt daemon2 stop: {alive}")
+PY
+
+record_scenario "drive-13-live-adopted-restart-proxy" "SIGKILL daemon #1 leaving supervised child alive -> start daemon #2 -> automatic adoption verification -> live proxy 200 OK from exact surviving PID and process_run_id -> zero orphans" 0 "passed" \
+  "55-adopt-daemon1-start.json" "56-adopt-run.json" "57-adopt-daemon2-start.json" "58-adopt-daemon2-status.json" "59-adopt-proxy-response.json" "60-adopt-daemon2-stop.json"
 
 python3 - "${EVIDENCE_DIR}" "${RUN_ID}" "${SCENARIOS_LOG}" <<'PY'
 import json, pathlib, sys

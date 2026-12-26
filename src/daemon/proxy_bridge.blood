@@ -9,8 +9,8 @@ pub const CONTROL_HOST_NAME: str = "bdev.localhost"
 priv const CONTROL_TOKEN_BYTES: u64 = 32u64
 priv const CONTROL_TOKEN_MODE_0600: u32 = 384u32
 priv const CONTROL_HTTP_MAX_BODY_BYTES: u64 = 1_048_576u64
-priv const CONTROL_BRIDGE_TIMEOUT_NS: u64 = 60_000_000_000u64
-priv const CONTROL_BRIDGE_MAX_PENDING: u64 = 64u64
+priv const CONTROL_BRIDGE_TIMEOUT_MS: u64 = 60_000u64
+pub const CONTROL_BRIDGE_MAX_PENDING: u64 = 64u64
 
 /// Transport provenance of an incoming control-plane request.
 @derive(Copy, std.Eq)
@@ -387,46 +387,73 @@ priv fn split_target_path_query(target: str) -> (str, str) {
 }
 
 // ---------------------------------------------------------------------------
-// Thread-safe Bridge for Loopback HTTP Control Requests -> Daemon Main Thread
+// Non-blocking Async Control Worker Queue (HTTP/HTTPS & Unix IPC)
 // ---------------------------------------------------------------------------
 
-/// One authorized HTTP/HTTPS control request queued from a proxy worker thread onto the
-/// daemon's single-writer main loop.
-pub struct PendingControlJob {
+/// One queued asynchronous HTTP/HTTPS or Unix IPC control-plane request executed off the
+/// proxy poller and daemon main loop on a bounded daemon control worker pool.
+pub struct ControlWorkItem {
+    pub is_unix: bool,
     pub req: ControlRequest,
     pub transport: ControlTransport,
-    pub reply_slot: std.sync.Shared<std.sync.Mutex<Option<bdev.transport.LocalHttpResponse>>>,
-    pub reply_flag: std.sync.Shared<std.sync.WaitFlag>,
+    pub unix_conn_token: u64,
+    pub http_conn_idx: u32,
+    pub http_conn_gen: u32,
+    pub http_sink: Option<std.sync.Shared<std.sync.Mutex<Vec<bdev.transport.LocalHttpCompletion>>>>,
+    pub proxy_waker: Option<std.sync.Shared<std.sys.Waker>>,
 }
 
-pub fn PendingControlJob.complete(
-    move job: PendingControlJob,
-    resp: bdev.transport.LocalHttpResponse,
-) {
-    let PendingControlJob { req: _, transport: _, reply_slot, reply_flag } = move job
-    std.sync.Shared.with_mutex<Option<bdev.transport.LocalHttpResponse>, ()>(
-        reply_slot,
-        |mut slot: Option<bdev.transport.LocalHttpResponse>| {
-            slot = .Some(resp.clone())
+/// Asynchronous reply pushed by a control worker back to the daemon main loop for a
+/// parked Unix IPC client connection.
+pub struct UnixControlCompletion {
+    pub conn_token: u64,
+    pub response: ControlResponse,
+}
+
+/// Deterministic test synchronization barrier used by concurrency regression tests to hold
+/// matching HTTP (`?hold=http`) and HTTPS (`?hold=https`) control requests in flight on a
+/// daemon control worker outside `Mutex<RuntimeState>` while verifying sibling preview
+/// traffic on the exact same listener completes before the barrier releases.
+priv struct ControlTestBarrier {
+    target_path: str,
+    http_entered: std.sync.Shared<std.sync.WaitFlag>,
+    http_release: std.sync.Shared<std.sync.WaitFlag>,
+    https_entered: std.sync.Shared<std.sync.WaitFlag>,
+    https_release: std.sync.Shared<std.sync.WaitFlag>,
+    timeout_ns: u64,
+}
+
+priv fn share_opt_barrier(opt: Option<ControlTestBarrier>) -> Option<ControlTestBarrier> {
+    match opt {
+        .Some(b) => .Some(ControlTestBarrier {
+            target_path: b.target_path.clone(),
+            http_entered: b.http_entered.share(),
+            http_release: b.http_release.share(),
+            https_entered: b.https_entered.share(),
+            https_release: b.https_release.share(),
+            timeout_ns: b.timeout_ns,
+        }),
+        .None => .None,
+    }
+}
+
+priv fn release_opt_barrier(move opt: Option<ControlTestBarrier>) {
+    match move opt {
+        .Some(b) => {
+            let ControlTestBarrier {
+                target_path: _,
+                http_entered,
+                http_release,
+                https_entered,
+                https_release,
+                timeout_ns: _,
+            } = move b
+            release_shared_waitflag(move http_entered)
+            release_shared_waitflag(move http_release)
+            release_shared_waitflag(move https_entered)
+            release_shared_waitflag(move https_release)
         },
-    )
-    std.sync.Shared.with<std.sync.WaitFlag, ()>(reply_flag, |wf: std.sync.WaitFlag| {
-        wf.notify_all()
-    })
-    std.sync.Shared.release_mutex<Option<bdev.transport.LocalHttpResponse>>(move reply_slot)
-    release_shared_waitflag(move reply_flag)
-}
-
-/// Shared queue of pending HTTP/HTTPS control requests awaiting execution on the daemon main thread.
-pub struct ControlBridgeState {
-    pub jobs: Vec<PendingControlJob>,
-    pub closed: bool,
-}
-
-pub fn ControlBridgeState.new() -> ControlBridgeState {
-    ControlBridgeState {
-        jobs: Vec.new_linear<PendingControlJob>(),
-        closed: false,
+        .None => (),
     }
 }
 
@@ -436,23 +463,75 @@ pub fn release_shared_waitflag(move flag: std.sync.Shared<std.sync.WaitFlag>) {
     })
 }
 
-pub fn release_control_bridge(move bridge: std.sync.Shared<std.sync.Mutex<ControlBridgeState>>) {
-    std.sync.Shared.release_with<std.sync.Mutex<ControlBridgeState>>(
-        move bridge,
-        |move m: std.sync.Mutex<ControlBridgeState>| {
-            let st = std.sync.Mutex.into_inner<ControlBridgeState>(move m)
-            let ControlBridgeState { jobs, closed: _ } = move st
-            std.Vec.drain_with<PendingControlJob>(move jobs) { move job =>
-                job.complete(bridge_error_local_response(Error.Busy {
-                    state_dir: "",
-                    reason: "daemon is shutting down",
-                }))
+pub fn release_shared_waker(move waker: std.sync.Shared<std.sys.Waker>) {
+    std.sync.Shared.release_with<std.sys.Waker>(move waker, |move w: std.sys.Waker| {
+        std.sys.Waker.release(move w)
+    })
+}
+
+pub fn release_control_work_item(move item: ControlWorkItem) {
+    let ControlWorkItem { http_sink, proxy_waker, .. } = move item
+    if move http_sink is .Some(sink) {
+        std.sync.Shared.release_mutex<Vec<bdev.transport.LocalHttpCompletion>>(move sink)
+    }
+    if move proxy_waker is .Some(w) {
+        release_shared_waker(move w)
+    }
+}
+
+pub fn deliver_http_control_completion(
+    move item: ControlWorkItem,
+    resp: bdev.transport.LocalHttpResponse,
+) {
+    let ControlWorkItem {
+        is_unix: _,
+        req: _,
+        transport: _,
+        unix_conn_token: _,
+        http_conn_idx,
+        http_conn_gen,
+        http_sink,
+        proxy_waker,
+    } = move item
+    if move http_sink is .Some(sink) {
+        std.sync.Shared.with_mutex<Vec<bdev.transport.LocalHttpCompletion>, ()>(
+            sink,
+            |mut out: Vec<bdev.transport.LocalHttpCompletion>| {
+                out.push(bdev.transport.LocalHttpCompletion {
+                    conn_idx: http_conn_idx,
+                    conn_gen: http_conn_gen,
+                    response: resp.clone(),
+                })
+            },
+        )
+        std.sync.Shared.release_mutex<Vec<bdev.transport.LocalHttpCompletion>>(move sink)
+    }
+    if move proxy_waker is .Some(w) {
+        std.sync.Shared.with<std.sys.Waker, ()>(w, |wk: std.sys.Waker| {
+            wk.wake()
+        })
+        release_shared_waker(move w)
+    }
+}
+
+pub fn release_shared_control_channel(move ch: std.sync.Shared<std.sync.Channel<ControlWorkItem>>) {
+    std.sync.Shared.release_with<std.sync.Channel<ControlWorkItem>>(
+        move ch,
+        |move raw_ch: std.sync.Channel<ControlWorkItem>| {
+            std.sync.Channel.close_drain<ControlWorkItem>(move raw_ch) { move item =>
+                deliver_http_control_completion(
+                    move item,
+                    bridge_error_local_response(Error.Busy {
+                        state_dir: "",
+                        reason: "daemon is shutting down",
+                    }),
+                )
             }
         },
     )
 }
 
-priv fn bridge_error_local_response(err: Error) -> bdev.transport.LocalHttpResponse {
+pub fn bridge_error_local_response(err: Error) -> bdev.transport.LocalHttpResponse {
     let status = err.http_status()
     let resp = err.to_error_response()
     bdev.transport.LocalHttpResponse {
@@ -754,27 +833,43 @@ priv fn redact_text_for_public_error(raw: str, rt: RuntimeState) -> str {
     out
 }
 
-/// Authenticated `bdev.localhost` HTTP/HTTPS control handler plugged into `BoundProxy`.
+/// Authenticated non-blocking `bdev.localhost` HTTP/HTTPS control handler plugged into
+/// `BoundProxy`. Validates Host/Origin/CSRF synchronously and dispatches authorized work
+/// to the daemon's bounded control worker pool without ever blocking the proxy event loop.
 pub struct LocalControlHandler {
     pub shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
-    pub bridge: std.sync.Shared<std.sync.Mutex<ControlBridgeState>>,
-    pub main_waker: std.sys.Waker,
+    pub work_ch: std.sync.Shared<std.sync.Channel<ControlWorkItem>>,
+    pub bridge_closed: std.sync.Shared<std.sync.Atomic<bool>>,
+    pub completion_sink: std.sync.Shared<std.sync.Mutex<Vec<bdev.transport.LocalHttpCompletion>>>,
+    pub proxy_waker: std.sync.Shared<std.sys.Waker>,
     pub bound_port: u16,
     pub is_tls: bool,
 }
 
 pub fn LocalControlHandler.release(move h: LocalControlHandler) {
-    let LocalControlHandler { shared_rt, bridge, main_waker, bound_port: _, is_tls: _ } = move h
-    std.sys.Waker.release(move main_waker)
+    let LocalControlHandler {
+        shared_rt,
+        work_ch,
+        bridge_closed,
+        completion_sink,
+        proxy_waker,
+        bound_port: _,
+        is_tls: _,
+    } = move h
+    release_shared_waker(move proxy_waker)
+    std.sync.Shared.release_mutex<Vec<bdev.transport.LocalHttpCompletion>>(move completion_sink)
+    std.sync.Shared.release_atomic<bool>(move bridge_closed)
+    release_shared_control_channel(move work_ch)
     std.sync.Shared.release_mutex<RuntimeState>(move shared_rt)
-    release_control_bridge(move bridge)
 }
 
 impl bdev.transport.LocalHttpHandler for LocalControlHandler {
-    fn handle_local(
+    fn submit_local(
         mut h: LocalControlHandler,
+        conn_idx: u32,
+        conn_gen: u32,
         req: bdev.transport.LocalHttpRequest,
-    ) -> bdev.transport.LocalHttpResponse {
+    ) -> bdev.transport.LocalDispatchOutcome {
         let port = if req.public_port > 0u16 { req.public_port } else { h.bound_port }
         let expected_token = std.sync.Shared.with_mutex<RuntimeState, str>(
             h.shared_rt,
@@ -788,7 +883,18 @@ impl bdev.transport.LocalHttpHandler for LocalControlHandler {
             err => Result.Err(err),
         }
         if auth_res is Result.Err(err) {
-            return bridge_error_local_response(err)
+            return bdev.transport.LocalDispatchOutcome.Immediate(bridge_error_local_response(err))
+        }
+
+        let is_closed = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(
+            h.bridge_closed,
+            |f: std.sync.Atomic<bool>| -> bool { f.load(std.sync.Ordering.Acquire) },
+        )
+        if is_closed {
+            return bdev.transport.LocalDispatchOutcome.Immediate(bridge_error_local_response(Error.Busy {
+                state_dir: "",
+                reason: "daemon is shutting down",
+            }))
         }
 
         let (path, query) = split_target_path_query(req.target)
@@ -799,56 +905,52 @@ impl bdev.transport.LocalHttpHandler for LocalControlHandler {
             headers: req.headers.clone(),
             body: req.body.clone(),
         }
-        let reply_slot = std.sync.Shared.new_mutex<Option<bdev.transport.LocalHttpResponse>>(.None)
-        let reply_flag = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
 
-        let queued = std.sync.Shared.with_mutex<ControlBridgeState, bool>(
-            h.bridge,
-            |mut st: ControlBridgeState| -> bool {
-                if st.closed || st.jobs.len_linear() >= CONTROL_BRIDGE_MAX_PENDING {
-                    false
-                } else {
-                    st.jobs.push_linear(PendingControlJob {
-                        req: ctrl_req.clone(),
-                        transport: ControlTransport.LoopbackHttp { is_tls: h.is_tls, bound_port: port },
-                        reply_slot: reply_slot.share(),
-                        reply_flag: reply_flag.share(),
-                    })
-                    true
+        let sent = std.sync.Shared.with<std.sync.Channel<ControlWorkItem>, bool>(
+            h.work_ch,
+            |ch: std.sync.Channel<ControlWorkItem>| -> bool {
+                let item = ControlWorkItem {
+                    is_unix: false,
+                    req: ctrl_req.clone(),
+                    transport: ControlTransport.LoopbackHttp { is_tls: h.is_tls, bound_port: port },
+                    unix_conn_token: 0u64,
+                    http_conn_idx: conn_idx,
+                    http_conn_gen: conn_gen,
+                    http_sink: .Some(h.completion_sink.share()),
+                    proxy_waker: .Some(h.proxy_waker.share()),
+                }
+                match ch.try_send(move item) {
+                    .Ok(_) => true,
+                    .Err(.Full { item: dropped }) | .Err(.Closed { item: dropped }) => {
+                        release_control_work_item(move dropped)
+                        false
+                    },
                 }
             },
         )
-        if !queued {
-            std.sync.Shared.release_mutex<Option<bdev.transport.LocalHttpResponse>>(move reply_slot)
-            release_shared_waitflag(move reply_flag)
-            return bridge_error_local_response(Error.Busy {
+        if !sent {
+            return bdev.transport.LocalDispatchOutcome.Immediate(bridge_error_local_response(Error.Busy {
                 state_dir: "",
                 reason: "daemon control queue is full or shutting down",
-            })
+            }))
         }
 
-        h.main_waker.wake()
-        let _woke = std.sync.Shared.with<std.sync.WaitFlag, bool>(
-            reply_flag,
-            |wf: std.sync.WaitFlag| -> bool { wf.wait_timeout(CONTROL_BRIDGE_TIMEOUT_NS) },
-        )
+        bdev.transport.LocalDispatchOutcome.Pending {
+            timeout_ms: CONTROL_BRIDGE_TIMEOUT_MS,
+        }
+    }
 
-        let resp_opt = std.sync.Shared.with_mutex<Option<bdev.transport.LocalHttpResponse>, Option<bdev.transport.LocalHttpResponse>>(
-            reply_slot,
-            |mut slot: Option<bdev.transport.LocalHttpResponse>| -> Option<bdev.transport.LocalHttpResponse> {
-                slot.clone()
+    fn drain_local_completions(mut h: LocalControlHandler) -> Vec<bdev.transport.LocalHttpCompletion> {
+        std.sync.Shared.with_mutex<Vec<bdev.transport.LocalHttpCompletion>, Vec<bdev.transport.LocalHttpCompletion>>(
+            h.completion_sink,
+            |mut q: Vec<bdev.transport.LocalHttpCompletion>| -> Vec<bdev.transport.LocalHttpCompletion> {
+                if q.is_empty() {
+                    []
+                } else {
+                    std.mem.replace<Vec<bdev.transport.LocalHttpCompletion>>(mut q, [])
+                }
             },
         )
-        std.sync.Shared.release_mutex<Option<bdev.transport.LocalHttpResponse>>(move reply_slot)
-        release_shared_waitflag(move reply_flag)
-
-        match resp_opt {
-            .Some(resp) => resp,
-            .None => bridge_error_local_response(Error.Busy {
-                state_dir: "",
-                reason: "timed out awaiting daemon control response",
-            }),
-        }
     }
 }
 
