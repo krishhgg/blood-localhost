@@ -16,34 +16,47 @@ fi
 
 output_file=""
 stderr_file=""
+pkg_info_file=""
+pkg_info_err_file=""
 cleanup() {
-  if [[ -n "$output_file" && -f "$output_file" ]]; then
-    rm -f -- "$output_file"
-  fi
-  if [[ -n "$stderr_file" && -f "$stderr_file" ]]; then
-    rm -f -- "$stderr_file"
-  fi
+  for f in "$output_file" "$stderr_file" "$pkg_info_file" "$pkg_info_err_file"; do
+    if [[ -n "$f" && -f "$f" ]]; then
+      rm -f -- "$f"
+    fi
+  done
 }
 trap cleanup EXIT
 
 output_file="$(mktemp)"
 stderr_file="$(mktemp)"
+pkg_info_file="$(mktemp)"
+pkg_info_err_file="$(mktemp)"
 
 set +e
+blood pkg info verify --json >"$pkg_info_file" 2>"$pkg_info_err_file"
+pkg_rc=$?
 BLOOD_NO_VERDICT_CACHE=1 blood test --json --tag formal >"$output_file" 2>"$stderr_file"
 rc=$?
 set -e
 
-python3 - "$rc" "$output_file" "$stderr_file" "package.blood" <<'PY'
+python3 - "$pkg_rc" "$pkg_info_file" "$pkg_info_err_file" "$rc" "$output_file" "$stderr_file" "package.blood" <<'PY'
 import json
 import re
 import sys
+from typing import Optional
 
-rc = int(sys.argv[1])
-stdout_path = sys.argv[2]
-stderr_path = sys.argv[3]
-manifest_path = sys.argv[4]
+pkg_rc = int(sys.argv[1])
+pkg_stdout_path = sys.argv[2]
+pkg_stderr_path = sys.argv[3]
+rc = int(sys.argv[4])
+stdout_path = sys.argv[5]
+stderr_path = sys.argv[6]
+manifest_path = sys.argv[7]
 
+with open(pkg_stdout_path, "r", encoding="utf-8", errors="replace") as f:
+    pkg_raw_out = f.read().strip()
+with open(pkg_stderr_path, "r", encoding="utf-8", errors="replace") as f:
+    pkg_raw_err = f.read().strip()
 with open(stdout_path, "r", encoding="utf-8", errors="replace") as f:
     raw_out = f.read().strip()
 with open(stderr_path, "r", encoding="utf-8", errors="replace") as f:
@@ -51,6 +64,10 @@ with open(stderr_path, "r", encoding="utf-8", errors="replace") as f:
 
 def fail(msg: str) -> None:
     print(f"error: {msg}", file=sys.stderr)
+    if pkg_raw_out:
+        print(f"pkg_info stdout:\n{pkg_raw_out}", file=sys.stderr)
+    if pkg_raw_err:
+        print(f"pkg_info stderr:\n{pkg_raw_err}", file=sys.stderr)
     if raw_out:
         print(f"stdout:\n{raw_out}", file=sys.stderr)
     if raw_err:
@@ -60,15 +77,72 @@ def fail(msg: str) -> None:
 def is_int(val: object) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
-# Verify package.blood places `verify` strictly in test_deps and not in runtime deps.
+def extract_bracket_field(text: str, field_name: str) -> Optional[str]:
+    """Extract the full balanced `[...]` body for `field_name:`, handling nested brackets and strings."""
+    match = re.search(rf'(?<![A-Za-z0-9_]){re.escape(field_name)}\s*:\s*\[', text)
+    if not match:
+        return None
+    start = match.end() - 1
+    depth = 0
+    in_str = False
+    esc = False
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == '\\':
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '/' and i + 1 < n and text[i + 1] == '/':
+                nl = text.find('\n', i)
+                i = n if nl == -1 else nl
+                continue
+            elif ch == '"':
+                in_str = True
+            elif ch == '[':
+                depth += 1
+            elif ch == ']':
+                depth -= 1
+                if depth == 0:
+                    return text[start + 1:i]
+        i += 1
+    fail(f"unterminated bracket array for '{field_name}' in {manifest_path}")
+    return None
+
+# 1. Verify via Blood's package metadata (`blood pkg info verify --json`) that `verify`
+#    is strictly test_only with empty caps and FFI disabled.
+if pkg_rc != 0:
+    fail(f"blood pkg info verify --json exited {pkg_rc}")
+try:
+    pkg_info = json.loads(pkg_raw_out)
+except Exception as exc:
+    fail(f"blood pkg info verify --json produced non-JSON output: {exc}")
+if not isinstance(pkg_info, dict) or pkg_info.get("ok") is not True:
+    fail("blood pkg info verify --json did not return ok=true")
+if pkg_info.get("name") != "verify":
+    fail(f"expected package name 'verify', got {pkg_info.get('name')!r}")
+if pkg_info.get("test_only") is not True:
+    fail(f"verify must be test_only=true, got {pkg_info.get('test_only')!r}")
+if pkg_info.get("caps") != []:
+    fail(f"verify must require empty caps [], got {pkg_info.get('caps')!r}")
+if pkg_info.get("allow_ffi") is not False:
+    fail(f"verify must have allow_ffi=false, got {pkg_info.get('allow_ffi')!r}")
+
+# 2. Verify package.blood places `verify` strictly in test_deps and never in runtime deps
+#    using balanced-bracket scanning (safe against nested arrays like `caps: [...]`).
 with open(manifest_path, "r", encoding="utf-8") as f:
     manifest = f.read()
 
-deps_match = re.search(r'\bdeps\s*:\s*\[(.*?)\]', manifest, flags=re.S)
-test_deps_match = re.search(r'\btest_deps\s*:\s*\[(.*?)\]', manifest, flags=re.S)
-if deps_match and re.search(r'name\s*:\s*"verify"', deps_match.group(1)):
+deps_body = extract_bracket_field(manifest, "deps")
+test_deps_body = extract_bracket_field(manifest, "test_deps")
+if deps_body is not None and re.search(r'name\s*:\s*"verify"', deps_body):
     fail("package.blood lists verify under runtime deps; it must live only in test_deps")
-if not test_deps_match or not re.search(r'name\s*:\s*"verify"', test_deps_match.group(1)):
+if test_deps_body is None or not re.search(r'name\s*:\s*"verify"', test_deps_body):
     fail("package.blood must declare verify inside test_deps")
 
 if rc != 0:
@@ -88,9 +162,11 @@ if data.get("ok") is not True or data.get("exit_code") != 0 or data.get("listing
 required_tests = [
     "bdev.kernel.formal_routing: exact explore and production refine_out",
     "bdev.kernel.formal_wake: exact explore, production refine_out, and Temporal liveness",
+    "bdev.kernel.formal_liveness_negative_control: stranded waiter yields Witness.Lasso counterexample",
     "bdev.kernel.formal_write_safety: exact explore and production refine_out",
     "bdev.kernel.formal_process_identity: exact explore and production refine_out",
     "bdev.kernel.formal_eviction: exact explore, production refine_out, and Temporal liveness",
+    "bdev.kernel.formal_worker_incarnation_metrics: exact explore and production refine_out",
     "bdev.kernel.formal_composed_lifecycle: exact explore and production refine_out",
     "bdev.kernel.formal_linearizability: concurrent wake, cancel, indeterminate, and coupled cross-service budget LRU",
     "bdev.kernel.formal_reachability: predeclared positive and negative guard sites all reached",
@@ -106,7 +182,15 @@ required_tests = [
     "bdev.kernel.formal_mutant_10: mutant_stale_readiness_after_removal_or_replacement",
     "bdev.kernel.formal_mutant_11: mutant_mark_sleeping_before_confirmed_exit",
     "bdev.kernel.formal_mutant_12: mutant_count_pending_reclaim_as_freed",
-    "bdev.kernel.formal_mutants_all_12: verify.assert_all_break catches all 12 pinned mutants",
+    "bdev.kernel.formal_mutant_13: mutant_duplicate_forward_on_readiness",
+    "bdev.kernel.formal_mutant_14: mutant_swapped_crash_outcomes",
+    "bdev.kernel.formal_mutant_15: mutant_omitted_release_effect",
+    "bdev.kernel.formal_mutant_16: mutant_wrong_blocked_service_identity",
+    "bdev.kernel.formal_mutant_17: mutant_signal_orphaned_on_remove",
+    "bdev.kernel.formal_mutant_18: mutant_stale_worker_zero_survives_replacement",
+    "bdev.kernel.formal_mutant_19: mutant_wrong_kind_completion_accepted",
+    "bdev.kernel.formal_mutant_20: mutant_reprobe_invalidates_startup_deadline",
+    "bdev.kernel.formal_mutants_all_20: verify.assert_all_break catches all 20 pinned mutants",
 ]
 
 for key in ("executed", "passed", "cached", "failed", "skipped", "refused", "omitted"):
