@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+output_file="$(mktemp)"
+stderr_file="$(mktemp)"
+trap 'rm -f -- "$output_file" "$stderr_file"' EXIT
+
+set +e
+blood test --json --list --tag formal >"$output_file" 2>"$stderr_file"
+rc=$?
+set -e
+
+set +e
+result="$(python3 - "$rc" "$output_file" "$stderr_file" <<'PY'
+import json
+import sys
+
+rc = int(sys.argv[1])
+stdout_path = sys.argv[2]
+stderr_path = sys.argv[3]
+
+with open(stdout_path, "r", encoding="utf-8", errors="replace") as f:
+    raw_out = f.read().strip()
+with open(stderr_path, "r", encoding="utf-8", errors="replace") as f:
+    raw_err = f.read().strip()
+
+def fail(msg: str) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    if raw_out:
+        print(f"stdout:\n{raw_out}", file=sys.stderr)
+    if raw_err:
+        print(f"stderr:\n{raw_err}", file=sys.stderr)
+    sys.exit(1)
+
+try:
+    data = json.loads(raw_out)
+except Exception as exc:
+    fail(f"blood test --json --list --tag formal exited {rc} with non-JSON output: {exc}")
+
+if not isinstance(data, dict):
+    fail(f"expected JSON object from blood test --json --list --tag formal, got {type(data).__name__}")
+
+if data.get("listing") is not True:
+    fail(f"unexpected listing flag in blood test output (rc={rc})")
+
+refusals = data.get("refusals")
+choices = data.get("choices")
+exclusions = data.get("exclusions")
+
+if rc == 0:
+    if data.get("ok") is not True or data.get("failed", 0) != 0 or data.get("refused", 0) != 0:
+        fail("blood test --list --tag formal returned rc=0 with unexpected error state")
+    matched = data.get("listed", 0) + data.get("skipped", 0)
+    if matched <= 0 and not choices and not exclusions:
+        fail("blood test --list --tag formal returned rc=0 but reported zero matched or excluded tests")
+    print(f"true {data.get('listed', 0)} {data.get('skipped', 0)}")
+    sys.exit(0)
+
+is_empty_formal_tag = (
+    rc == 2
+    and data.get("ok") is False
+    and data.get("exit_code") == 2
+    and data.get("listed") == 0
+    and data.get("picked") == 0
+    and data.get("executed") == 0
+    and data.get("failed") == 0
+    and data.get("skipped") == 0
+    and data.get("refused") == 1
+    and choices == []
+    and exclusions == []
+    and refusals == [{"name": "--tag formal", "why": "no matching tests"}]
+)
+
+if is_empty_formal_tag:
+    print("false 0 0")
+    sys.exit(0)
+
+fail(f"blood test --list --tag formal failed (rc={rc}); refusing to mask error as missing formal tests")
+PY
+)"
+py_rc=$?
+set -e
+
+if (( py_rc != 0 )); then
+  exit "$py_rc"
+fi
+
+read -r has_formal listed_count skipped_count <<< "$result"
+
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  echo "has_formal=${has_formal}" >> "$GITHUB_OUTPUT"
+fi
+
+if [[ "$has_formal" == "true" ]]; then
+  echo "ok: detected formal-tagged tests (listed=${listed_count}, skipped=${skipped_count})"
+else
+  echo "ok: no formal-tagged tests found yet; formal verification step will be skipped"
+fi
