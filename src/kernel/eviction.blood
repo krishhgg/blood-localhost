@@ -1,0 +1,205 @@
+/// Eviction eligibility predicates, deterministic LRU victim selection, checked memory
+/// accounting, and pending-reclamation tracking for the Blood Localhost lifecycle kernel.
+namespace bdev.kernel
+
+/// Summary of live physical memory, pending reclamation, unknown-RSS tracking, and
+/// remaining budget deficit computed with checked arithmetic.
+@derive(Eq)
+pub struct MemoryAccounting {
+    pub physical_rss_bytes: u64,
+    pub pending_reclaim_bytes: u64,
+    pub projected_rss_bytes: u64,
+    pub unknown_rss_services: Vec<ServiceId>,
+    pub pending_reclaim_services: Vec<ServiceId>,
+}
+
+/// Checked addition returning `StepError.CounterOverflow` on overflow.
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { StepError } {
+    try { a.checked_add(b)? } catch { std.Overflow {} => fail StepError.CounterOverflow }
+}
+
+/// Checked subtraction returning `StepError.CounterOverflow` on underflow.
+pub fn checked_sub_u64(a: u64, b: u64) -> u64 fails { StepError } {
+    try { a.checked_sub(b)? } catch { std.Overflow {} => fail StepError.CounterOverflow }
+}
+
+/// Computes all eviction blockers for `svc` in deterministic order.
+///
+/// A service is eligible for eviction if and only if the returned list is empty:
+/// - `state == InternalState.Ready`
+/// - `restartable == true`
+/// - `pinned == false`
+/// - `active_http == 0`
+/// - `active_sse == 0`
+/// - `stateful_ws == 0`
+/// - `running_jobs` is zero with trustworthy job observation (missing visibility blocks workers
+///   and any service with untrustworthy job observation)
+///
+/// Allowlisted `hmr_ws` never blocks eviction.
+pub fn eviction_blockers(svc: ServiceRecord) -> Vec<EvictionBlocker> {
+    let blockers: Vec<EvictionBlocker> = []
+    if !(svc.state is InternalState.Ready) {
+        blockers.push(EvictionBlocker.NotReady)
+    }
+    if !svc.restartable {
+        blockers.push(EvictionBlocker.NotRestartable)
+    }
+    if svc.pinned {
+        blockers.push(EvictionBlocker.Pinned)
+    }
+    if svc.metrics.active_http > 0u64 {
+        blockers.push(EvictionBlocker.ActiveHttp)
+    }
+    if svc.metrics.active_sse > 0u64 {
+        blockers.push(EvictionBlocker.ActiveSse)
+    }
+    if svc.metrics.stateful_ws > 0u64 {
+        blockers.push(EvictionBlocker.StatefulWebSocket)
+    }
+    if !svc.job_observation_trusted {
+        blockers.push(EvictionBlocker.JobVisibilityUnavailable)
+    } else {
+        match svc.metrics.running_jobs {
+            .Some(n) => {
+                if n > 0u64 {
+                    blockers.push(EvictionBlocker.RunningJobs)
+                }
+            },
+            .None => {
+                if svc.is_worker {
+                    blockers.push(EvictionBlocker.JobVisibilityUnavailable)
+                }
+            },
+        }
+    }
+    blockers
+}
+
+/// Returns `true` if and only if `svc` has zero eviction blockers.
+pub fn is_eviction_eligible(svc: ServiceRecord) -> bool {
+    eviction_blockers(svc).len() == 0u64
+}
+
+/// Whether `svc` currently occupies physical memory in the host OS.
+///
+/// Services in `Draining` and `Stopping` still occupy physical memory until `ConfirmedExited`
+/// clears `svc.process` and transitions them out of live execution.
+pub fn occupies_physical_memory(svc: ServiceRecord) -> bool {
+    svc.process is .Some(_)
+        || svc.state is InternalState.Starting
+        || svc.state is InternalState.Ready
+        || svc.state is InternalState.Draining
+        || svc.state is InternalState.Stopping
+        || svc.state is InternalState.Orphaned
+}
+
+/// Computes physical RSS, pending-reclaim RSS, projected post-reclamation RSS, unknown-RSS
+/// services, and pending-reclamation services across `services` using checked arithmetic.
+pub fn compute_memory_accounting(services: Vec<ServiceRecord>) -> MemoryAccounting fails { StepError } {
+    let physical_rss: u64 = 0u64
+    let pending_reclaim: u64 = 0u64
+    let unknown_rss: Vec<ServiceId> = []
+    let pending_services: Vec<ServiceId> = []
+
+    for i: u64 in 0u64..services.len() {
+        let svc = services[i]
+        if !occupies_physical_memory(svc) {
+            continue
+        }
+        let reclaiming = svc.state.is_reclaiming()
+        if reclaiming {
+            pending_services.push(svc.service_id)
+        }
+        match svc.metrics.rss_bytes {
+            .Some(bytes) => {
+                physical_rss = checked_add_u64(physical_rss, bytes)?
+                if reclaiming {
+                    pending_reclaim = checked_add_u64(pending_reclaim, bytes)?
+                }
+            },
+            .None => {
+                unknown_rss.push(svc.service_id)
+            },
+        }
+    }
+
+    let projected_rss = checked_sub_u64(physical_rss, pending_reclaim)?
+    MemoryAccounting {
+        physical_rss_bytes: physical_rss,
+        pending_reclaim_bytes: pending_reclaim,
+        projected_rss_bytes: projected_rss,
+        unknown_rss_services: unknown_rss,
+        pending_reclaim_services: pending_services,
+    }
+}
+
+/// Selects the index of the next deterministic LRU eviction victim from `services`.
+///
+/// Picks the strictly oldest `last_active_at` among eligible services, breaking ties by
+/// smallest `service_id.value`.
+pub fn select_lru_victim_index(services: Vec<ServiceRecord>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i: u64 in 0u64..services.len() {
+        let candidate = services[i]
+        if !is_eviction_eligible(candidate) {
+            continue
+        }
+        best = match best {
+            .None => .Some(i),
+            .Some(cur_idx) => {
+                let current = services[cur_idx]
+                let older = candidate.last_active_at < current.last_active_at
+                let tied_smaller_id = candidate.last_active_at == current.last_active_at
+                    && candidate.service_id.value < current.service_id.value
+                if older || tied_smaller_id {
+                    .Some(i)
+                } else {
+                    .Some(cur_idx)
+                }
+            },
+        }
+    }
+    best
+}
+
+/// Builds a `BudgetUnmetReport` from the current service list and memory accounting.
+///
+/// Explicitly separates blocked non-reclaiming live services (with exact blocker lists),
+/// unknown-RSS services, and services already pending reclamation.
+pub fn build_budget_unmet_report(
+    services: Vec<ServiceRecord>,
+    accounting: MemoryAccounting,
+    budget_bytes: u64,
+) -> BudgetUnmetReport fails { StepError } {
+    let blocked: Vec<BlockedService> = []
+    for i: u64 in 0u64..services.len() {
+        let svc = services[i]
+        if !occupies_physical_memory(svc) || svc.state.is_reclaiming() {
+            continue
+        }
+        let reasons = eviction_blockers(svc)
+        if reasons.len() > 0u64 {
+            blocked.push(BlockedService {
+                service_id: svc.service_id,
+                blockers: reasons,
+            })
+        }
+    }
+
+    let remaining_deficit = if accounting.projected_rss_bytes > budget_bytes {
+        checked_sub_u64(accounting.projected_rss_bytes, budget_bytes)?
+    } else {
+        0u64
+    }
+
+    BudgetUnmetReport {
+        budget_bytes,
+        physical_rss_bytes: accounting.physical_rss_bytes,
+        pending_reclaim_bytes: accounting.pending_reclaim_bytes,
+        projected_rss_bytes: accounting.projected_rss_bytes,
+        remaining_deficit_bytes: remaining_deficit,
+        blocked_services: blocked,
+        unknown_rss_services: accounting.unknown_rss_services.clone(),
+        pending_reclaim_services: accounting.pending_reclaim_services.clone(),
+    }
+}
