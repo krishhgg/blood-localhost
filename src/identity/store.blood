@@ -107,13 +107,14 @@ pub struct LoadedState {
     pub valid_journal_prefix: str,
     pub last_journal_seq: u64,
     pub dropped_tail: bool,
+    pub needs_journal_repair: bool,
 }
 
 pub shareable service Store {
     fn ensure_dir(dir: str) fails { Error };
     fn read_state(dir: str) -> Option<str> fails { Error };
     fn write_state_atomic(dir: str, content: str) fails { Error };
-    fn read_journal(dir: str) -> Option<str> fails { Error };
+    fn read_journal(dir: str) -> Option<Vec<u8>> fails { Error };
     fn append_journal_line(dir: str, line: str) fails { Error };
     fn replace_journal_atomic(dir: str, content: str) fails { Error };
     fn write_discovery_atomic(dir: str, content: str) fails { Error };
@@ -143,8 +144,8 @@ pub layer Store.Live: Store needs { std.sys.Fs, std.os.Libc } {
         }
     }
 
-    fn read_journal(dir: str) -> Option<str> fails { Error } {
-        read_optional_file(std.path.join(dir, JOURNAL_FILE_NAME))?
+    fn read_journal(dir: str) -> Option<Vec<u8>> fails { Error } {
+        read_optional_bytes(std.path.join(dir, JOURNAL_FILE_NAME))?
     }
 
     fn append_journal_line(dir: str, line: str) fails { Error } {
@@ -272,19 +273,39 @@ pub fn load_state(dir: str) -> LoadedState needs { Store } fails { Error } {
 
     if Store.read_journal(dir)? is .Some(raw_journal) {
         if !raw_journal.is_empty() {
-            let lines = split_raw_lines(raw_journal)
-            let ends_with_nl = raw_journal.ends_with("\n")
+            let raw_lines = split_raw_byte_lines(raw_journal.view_of())
+            let ends_with_nl = raw_journal[raw_journal.len() - 1u64] == 10u8
             let prev_seq: Option<u64> = .None
-            for i in 0u64..lines.len() {
+            for i in 0u64..raw_lines.len() {
                 let line_num = i + 1u64
-                let is_last = line_num == lines.len()
+                let is_last = line_num == raw_lines.len()
                 let has_nl = !is_last || ends_with_nl
-                let line = lines[i].clone()
 
                 if !has_nl {
-                    // Torn final line without terminating newline: drop cleanly.
+                    // Torn final line without terminating newline (including partial UTF-8 bytes): drop cleanly.
                     dropped_tail = true
                     break
+                }
+
+                let decoded_line: Result<str, str> = try {
+                    .Ok(std.text.from_utf8(raw_lines[i].clone())?)
+                } catch {
+                    std.Malformed { at } => .Err("invalid UTF-8 at byte ${at}"),
+                }
+                let line = match decoded_line {
+                    .Ok(text) => text,
+                    .Err(reason) => {
+                        if is_last {
+                            // Corrupt or partially written UTF-8 in final journal frame: drop cleanly.
+                            dropped_tail = true
+                            break
+                        }
+                        fail Error.StoreCorrupt {
+                            path: journal_path,
+                            line: .Some(line_num),
+                            reason: reason,
+                        }
+                    },
                 }
 
                 match parse_framed_line(line) {
@@ -335,12 +356,14 @@ pub fn load_state(dir: str) -> LoadedState needs { Store } fails { Error } {
         }
     }
 
+    let needs_journal_repair = dropped_tail || (last_journal_seq > 0u64 && last_journal_seq < state.last_seq)
     let prefix_text = valid_prefix.to_str() ?? ""
     LoadedState {
         state: state,
         valid_journal_prefix: prefix_text,
         last_journal_seq: last_journal_seq,
         dropped_tail: dropped_tail,
+        needs_journal_repair: needs_journal_repair,
     }
 }
 
@@ -350,13 +373,13 @@ pub fn commit_ops(
     ops: Vec<JournalOp>,
     valid_journal_prefix: str,
     last_journal_seq: u64,
-    dropped_tail: bool,
+    needs_journal_repair: bool,
 ) needs { Store } fails { Error } {
     Store.ensure_dir(dir)?
-    if dropped_tail {
-        // If the dropped tail record was already covered by state.json (last_journal_seq < state.last_seq),
-        // compact snapshot-covered journal lines so the next seq (state.last_seq + 1) leaves no sequence hole!
-        let repaired_journal = if last_journal_seq == state.last_seq {
+    if needs_journal_repair {
+        // If journal records lag behind state.json (complete-record truncation or snapshot-covered tail drop),
+        // compact journal.jsonl to empty so the next append (state.last_seq + 1) creates no sequence hole.
+        let repaired_journal = if last_journal_seq == state.last_seq && last_journal_seq > 0u64 {
             valid_journal_prefix
         } else {
             ""
@@ -614,6 +637,18 @@ priv fn read_optional_file(path: str) -> Option<str> needs { std.sys.Fs } fails 
     }
 }
 
+priv fn read_optional_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        std.sys.IoError { path: p, kind } => fail Error.StoreIo {
+            path: p,
+            message: io_kind_label_store(kind),
+        },
+    }
+}
+
 priv fn write_all_fd(fd: std.os.Fd, text: str) needs { std.os.Libc } fails { std.os.Errno } {
     let raw = std.bytes.of_str(text)
     let slice = raw.view_of()
@@ -627,19 +662,23 @@ priv fn write_all_fd(fd: std.os.Fd, text: str) needs { std.os.Libc } fails { std
     }
 }
 
-priv fn split_raw_lines(raw: str) -> Vec<str> {
-    let out: Vec<str> = []
+priv fn split_raw_byte_lines(raw: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
     let start = 0u64
     let i = 0u64
-    while i < raw.len() {
-        if raw.byte(i) == 10u8 {
-            out.push(raw[start..i].clone())
+    while i < raw.len {
+        if raw[i] == 10u8 {
+            let line = std.bytes.Bytes.with_capacity(i - start)
+            line.push_bytes(raw[start..i])
+            out.push(line.into_vec())
             start = i + 1u64
         }
         i = i + 1u64
     }
-    if start < raw.len() {
-        out.push(raw[start..raw.len()].clone())
+    if start < raw.len {
+        let tail = std.bytes.Bytes.with_capacity(raw.len - start)
+        tail.push_bytes(raw[start..raw.len])
+        out.push(tail.into_vec())
     }
     out
 }

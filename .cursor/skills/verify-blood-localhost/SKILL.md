@@ -85,8 +85,9 @@ Rules:
 
 ## Helpers
 
-- `scripts/verify-e2e.sh` — executable end-to-end runner implementing Launch, Doctor, Drive for [features/contract-and-identity.md](./features/contract-and-identity.md), Evidence capture, Cleanup, and post-cleanup evidence survival verification.
+- `scripts/verify-e2e.sh`: executable end-to-end runner implementing Launch, Doctor, Drive for [features/contract-and-identity.md](./features/contract-and-identity.md), Evidence capture (recording per-scenario commands, exit codes, and artifacts in `summary.json`), Cleanup, and post-cleanup evidence survival verification.
   - Default run: `./scripts/verify-e2e.sh`
   - Custom evidence path: `BDEV_E2E_EVIDENCE_DIR=/tmp/bdev-proof ./scripts/verify-e2e.sh`
-- `scripts/validate-contract.py` — stdlib-only Python 3 validator checking `contracts/localhost-v1.schema.json`, positive and negative examples, individual JSON snapshots (`--payload FILE`), and live binary parity (`--bdev PATH`).
-  - Invocation: `python3 scripts/validate-contract.py --bdev "${BDEV_BIN}"`
+  - Require Draft 2020-12 `jsonschema` evaluation: `BDEV_E2E_REQUIRE_JSONSCHEMA=1 ./scripts/verify-e2e.sh`
+- `scripts/validate-contract.py`: Python 3 validator running Draft 2020-12 JSON Schema validation (mandatory with `--require-jsonschema`, automatic when `jsonschema` is installed) plus stdlib semantic checks over `contracts/localhost-v1.schema.json`, positive and negative examples, the DevTools companion fixture (`devtools-localhost-event.json`), individual JSON snapshots (`--payload FILE`), and live binary parity (`--bdev PATH`).
+  - Invocation: `python3 scripts/validate-contract.py --require-jsonschema --bdev "${BDEV_BIN}"`

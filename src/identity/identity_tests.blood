@@ -33,7 +33,7 @@ priv fn init_repo_with_commit(dir: str, branch: str) needs { std.sys.Fs, std.sys
 
 priv fn restore_writable(dir: str) needs { std.sys.Process } {
     let _ = try {
-        let _ = run_cmd(["chmod", "-R", "u+w", dir.clone()], .None)?
+        let _ = run_cmd(["chmod", "-R", "u+rwx", dir.clone()], .None)?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -577,11 +577,58 @@ priv layer FailingJournalStore: Store {
     fn write_state_atomic(dir: str, _content: str) fails { Error } {
         fail Error.StoreIo { path: dir.clone(), message: "injected state write failure" }
     }
-    fn read_journal(_dir: str) -> Option<str> fails { Error } { .None }
+    fn read_journal(_dir: str) -> Option<Vec<u8>> fails { Error } { .None }
     fn append_journal_line(dir: str, _line: str) fails { Error } {
         fail Error.StoreIo { path: dir.clone(), message: "injected journal append failure" }
     }
     fn replace_journal_atomic(_dir: str, _content: str) fails { Error } {}
+    fn write_discovery_atomic(_dir: str, _content: str) fails { Error } {}
+    fn lock_exclusive(_dir: str) -> LockToken fails { Error } { noop_lock_token() }
+    fn unlock(_token: LockToken) {}
+}
+
+priv layer FailingSnapshotStore: Store needs { std.sys.Fs, std.os.Libc } {
+    fn ensure_dir(dir: str) fails { Error } {
+        ensure_owner_dir(dir)?
+    }
+    fn read_state(dir: str) -> Option<str> fails { Error } {
+        read_optional_file(std.path.join(dir, STATE_FILE_NAME))?
+    }
+    fn write_state_atomic(dir: str, _content: str) fails { Error } {
+        fail Error.StoreIo { path: std.path.join(dir, STATE_FILE_NAME), message: "injected snapshot write failure" }
+    }
+    fn read_journal(dir: str) -> Option<Vec<u8>> fails { Error } {
+        read_optional_bytes(std.path.join(dir, JOURNAL_FILE_NAME))?
+    }
+    fn append_journal_line(dir: str, line: str) fails { Error } {
+        ensure_owner_dir(dir)?
+        let path = std.path.join(dir, JOURNAL_FILE_NAME)
+        let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND | std.os.O_CLOEXEC
+        try {
+            let fd = std.os.open(path, flags, MODE_OWNER_FILE)?
+            defer std.os.close_quiet(move fd)
+            std.os.fchmod(fd.borrow().raw_fd(), MODE_OWNER_FILE)?
+            write_all_fd(fd, line)?
+            std.os.sync(fd)?
+        } catch {
+            std.os.Errno { code } => fail Error.StoreIo {
+                path: path,
+                message: "journal append failed (errno ${code})",
+            },
+        }
+    }
+    fn replace_journal_atomic(dir: str, content: str) fails { Error } {
+        ensure_owner_dir(dir)?
+        let path = std.path.join(dir, JOURNAL_FILE_NAME)
+        try {
+            save_atomic_mode_0600(path, content)?
+        } catch {
+            std.os.Errno { code } => fail Error.StoreIo {
+                path: path,
+                message: "atomic journal rewrite failed (errno ${code})",
+            },
+        }
+    }
     fn write_discovery_atomic(_dir: str, _content: str) fails { Error } {}
     fn lock_exclusive(_dir: str) -> LockToken fails { Error } { noop_lock_token() }
     fn unlock(_token: LockToken) {}
@@ -900,6 +947,403 @@ test "18. registering same writable checkout across two state dirs preserves bot
         let check_2 = resolve(state_2, s2.preview_id)?
         assert check_1.worktree_id == s1.worktree_id
         assert check_2.worktree_id == s2.worktree_id
+    }
+}
+
+test "19. copied linked worktree does not overwrite original anchor or invalidate original registration" {
+    provide { std.os.Libc, std.sys.Host, Store.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-t19-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let main_wt = std.path.join(root, "main")
+        init_repo_with_commit(main_wt, "main")?
+
+        let wt_a = std.path.join(root, "wt-a")
+        let _ = git_cmd(main_wt, ["worktree", "add", "-q", "-b", "feat/linked-a", wt_a.clone()])?
+        let state_dir = std.path.join(root, "state")
+
+        let snap_a = register(state_dir, wt_a, "default")?
+        let shared_git_dir = std.sys.Fs.resolve(git_cmd(wt_a, ["rev-parse", "--git-dir"])?)?
+        let anchor_path = std.path.join(shared_git_dir, WORKTREE_ID_FILENAME)
+        let anchor_before = std.sys.Fs.read_text(anchor_path)?
+        assert anchor_before.contains(snap_a.worktree_id)
+
+        // Copy linked worktree A -> B (`cp -R`) so B's `.git` pointer targets A's admin dir.
+        let wt_b = std.path.join(root, "wt-b")
+        let _ = run_cmd(["cp", "-R", wt_a.clone(), wt_b.clone()], .None)?
+
+        let snap_b = register(state_dir, wt_b, "default")?
+        assert snap_b.worktree_id != snap_a.worktree_id
+        assert snap_b.preview_id != snap_a.preview_id
+        assert snap_b.host != snap_a.host
+
+        // A's admin dir anchor MUST remain untouched!
+        let anchor_after = std.sys.Fs.read_text(anchor_path)?
+        assert anchor_after == anchor_before
+
+        // Original linked worktree A resolves intact by both preview_id and host!
+        let resolved_a_by_id = resolve(state_dir, snap_a.preview_id)?
+        assert resolved_a_by_id.worktree_id == snap_a.worktree_id
+        assert resolved_a_by_id.worktree_path == snap_a.worktree_path
+        assert resolved_a_by_id.state == bdev.contract.LifecycleState.Stopped
+
+        let resolved_a_by_host = resolve(state_dir, snap_a.host)?
+        assert resolved_a_by_host.preview_id == snap_a.preview_id
+        assert resolved_a_by_host.worktree_id == snap_a.worktree_id
+
+        // Re-registering B is idempotent and still does not modify A's anchor!
+        let snap_b_again = register(state_dir, wt_b, "default")?
+        assert snap_b_again.preview_id == snap_b.preview_id
+        assert snap_b_again.worktree_id == snap_b.worktree_id
+        assert std.sys.Fs.read_text(anchor_path)? == anchor_before
+
+        let resolved_b = resolve(state_dir, snap_b.preview_id)?
+        assert resolved_b.worktree_id == snap_b.worktree_id
+    }
+}
+
+test "20. reused linked git admin dir path after git worktree remove tombstones old route and mints fresh identity" {
+    provide { std.os.Libc, std.sys.Host, Store.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-t20-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let main_wt = std.path.join(root, "main")
+        init_repo_with_commit(main_wt, "main")?
+        let state_dir = std.path.join(root, "state")
+
+        // Variant A: remove A, create C with same basename at different root, register C WITHOUT intervening list/resolve.
+        let slot1 = std.path.join(root, "slot-1")
+        let slot2 = std.path.join(root, "slot-2")
+        std.sys.Fs.make_dir_all(slot1)?
+        std.sys.Fs.make_dir_all(slot2)?
+        let wt_a = std.path.join(slot1, "feat")
+        let wt_c = std.path.join(slot2, "feat")
+
+        let _ = git_cmd(main_wt, ["worktree", "add", "-q", "-b", "feat/old", wt_a.clone()])?
+        let snap_a = register(state_dir, wt_a, "default")?
+        let git_dir_a = std.sys.Fs.resolve(git_cmd(wt_a, ["rev-parse", "--git-dir"])?)?
+
+        let _ = git_cmd(main_wt, ["worktree", "remove", wt_a])?
+        let _ = git_cmd(main_wt, ["worktree", "add", "-q", "-b", "feat/new", wt_c.clone()])?
+        let git_dir_c = std.sys.Fs.resolve(git_cmd(wt_c, ["rev-parse", "--git-dir"])?)?
+        assert git_dir_c == git_dir_a
+
+        let snap_c = register(state_dir, wt_c, "default")?
+        assert snap_c.project_id == snap_a.project_id
+        assert snap_c.worktree_id != snap_a.worktree_id
+        assert snap_c.preview_id != snap_a.preview_id
+        assert snap_c.host != snap_a.host
+
+        // Old worktree A MUST be permanently tombstoned!
+        let a_removed = try {
+            let _ = resolve(state_dir, snap_a.preview_id)?
+            false
+        } catch {
+            Error.WorktreeRemoved { preview_id, .. } => preview_id == snap_a.preview_id,
+            Error.InvalidPath { .. }
+            | Error.NotAGitWorktree { .. }
+            | Error.BareRepository { .. }
+            | Error.InvalidServiceName { .. }
+            | Error.TargetNotFound { .. }
+            | Error.AmbiguousTarget { .. }
+            | Error.StoreCorrupt { .. }
+            | Error.StoreIo { .. }
+            | Error.RandomFailed { .. }
+            | Error.ContractViolation { .. } => false,
+        }
+        assert a_removed
+
+        let resolved_c = resolve(state_dir, snap_c.preview_id)?
+        assert resolved_c.worktree_id == snap_c.worktree_id
+        assert resolved_c.revision.branch == .Some("feat/new")
+
+        // Variant B: remove C, create D with same basename, then resolve C BEFORE registering D -> C MUST NOT relocate to D!
+        let slot3 = std.path.join(root, "slot-3")
+        std.sys.Fs.make_dir_all(slot3)?
+        let wt_d = std.path.join(slot3, "feat")
+        let _ = git_cmd(main_wt, ["worktree", "remove", wt_c])?
+        let _ = git_cmd(main_wt, ["worktree", "add", "-q", "-b", "feat/third", wt_d.clone()])?
+
+        let c_removed = try {
+            let _ = resolve(state_dir, snap_c.preview_id)?
+            false
+        } catch {
+            Error.WorktreeRemoved { preview_id, .. } => preview_id == snap_c.preview_id,
+            Error.InvalidPath { .. }
+            | Error.NotAGitWorktree { .. }
+            | Error.BareRepository { .. }
+            | Error.InvalidServiceName { .. }
+            | Error.TargetNotFound { .. }
+            | Error.AmbiguousTarget { .. }
+            | Error.StoreCorrupt { .. }
+            | Error.StoreIo { .. }
+            | Error.RandomFailed { .. }
+            | Error.ContractViolation { .. } => false,
+        }
+        assert c_removed
+    }
+}
+
+test "21. transient chmod 000 permission errors preserve registration and recover cleanly" {
+    provide { std.os.Libc, std.sys.Host, Store.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-t21-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let parent_dir = std.path.join(root, "perm-parent")
+        let repo = std.path.join(parent_dir, "wt-a")
+        init_repo_with_commit(repo, "main")?
+        defer restore_writable(parent_dir)
+
+        let state_dir = std.path.join(root, "state")
+        let before = register(state_dir, repo, "default")?
+
+        // Subcase A: chmod 000 on the checkout root directory itself.
+        let _ = run_cmd(["chmod", "000", repo.clone()], .None)?
+        let list_a = list(state_dir)?
+        assert list_a.services.len() == 1u64
+        assert list_a.services[0].state == bdev.contract.LifecycleState.Stopped
+        assert list_a.services[0].preview_id == before.preview_id
+        assert list_a.services[0].worktree_id == before.worktree_id
+        let diag_a = match list_a.services[0].failure {
+            .Some(f) => f.code == "WORKTREE_METADATA_UNAVAILABLE",
+            .None => false,
+        }
+        assert diag_a
+        let res_a = resolve(state_dir, before.preview_id)?
+        assert res_a.worktree_id == before.worktree_id
+        let _ = run_cmd(["chmod", "u+rwx", repo.clone()], .None)?
+        let rec_a = resolve(state_dir, before.preview_id)?
+        assert rec_a.preview_id == before.preview_id
+        assert rec_a.worktree_id == before.worktree_id
+        assert rec_a.failure.is_none()
+
+        // Subcase B: chmod 000 on `.git` metadata directory.
+        let dot_git = std.path.join(repo, ".git")
+        let _ = run_cmd(["chmod", "000", dot_git.clone()], .None)?
+        let list_b = list(state_dir)?
+        assert list_b.services[0].state == bdev.contract.LifecycleState.Stopped
+        let diag_b = match list_b.services[0].failure {
+            .Some(f) => f.code == "WORKTREE_METADATA_UNAVAILABLE",
+            .None => false,
+        }
+        assert diag_b
+        let _ = run_cmd(["chmod", "u+rwx", dot_git], .None)?
+        let rec_b = resolve(state_dir, before.preview_id)?
+        assert rec_b.worktree_id == before.worktree_id
+        assert rec_b.failure.is_none()
+
+        // Subcase C: chmod 000 on parent directory containing the checkout.
+        let _ = run_cmd(["chmod", "000", parent_dir.clone()], .None)?
+        let list_c = list(state_dir)?
+        assert list_c.services[0].state == bdev.contract.LifecycleState.Stopped
+        let diag_c = match list_c.services[0].failure {
+            .Some(f) => f.code == "WORKTREE_METADATA_UNAVAILABLE",
+            .None => false,
+        }
+        assert diag_c
+        let res_c = resolve(state_dir, before.preview_id)?
+        assert res_c.preview_id == before.preview_id
+        let _ = run_cmd(["chmod", "u+rwx", parent_dir.clone()], .None)?
+
+        let after_restore = resolve(state_dir, before.preview_id)?
+        assert after_restore.preview_id == before.preview_id
+        assert after_restore.worktree_id == before.worktree_id
+        assert after_restore.failure.is_none()
+        assert after_restore.revision.branch == .Some("main")
+    }
+}
+
+test "22. simultaneous first-time registration across distinct state dirs converges on one worktree_id" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, Store.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-t22-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let repo = std.path.join(root, "raced-checkout")
+        init_repo_with_commit(repo, "main")?
+
+        let state_1 = std.path.join(root, "state-1")
+        let state_2 = std.path.join(root, "state-2")
+        let state_3 = std.path.join(root, "state-3")
+        let state_4 = std.path.join(root, "state-4")
+
+        let (r1, r2, r3, r4) = scope {
+            let t1 = fork { register(state_1.clone(), repo.clone(), "default")? }
+            let t2 = fork { register(state_2.clone(), repo.clone(), "default")? }
+            let t3 = fork { register(state_3.clone(), repo.clone(), "default")? }
+            let t4 = fork { register(state_4.clone(), repo.clone(), "default")? }
+            (t1.join(), t2.join(), t3.join(), t4.join())
+        }
+        let s1 = r1?
+        let s2 = r2?
+        let s3 = r3?
+        let s4 = r4?
+
+        // All four registries MUST converge on the exact winning checkout worktree_id!
+        assert s1.worktree_id == s2.worktree_id
+        assert s1.worktree_id == s3.worktree_id
+        assert s1.worktree_id == s4.worktree_id
+
+        let anchor = std.sys.Fs.read_text(std.path.join(std.path.join(repo, ".git"), WORKTREE_ID_FILENAME))?
+        assert anchor.contains(s1.worktree_id)
+
+        // Subsequent resolves across every state directory succeed cleanly with zero tombstoning!
+        assert resolve(state_1, s1.preview_id)?.worktree_id == s1.worktree_id
+        assert resolve(state_2, s2.preview_id)?.worktree_id == s1.worktree_id
+        assert resolve(state_3, s3.preview_id)?.worktree_id == s1.worktree_id
+        assert resolve(state_4, s4.preview_id)?.worktree_id == s1.worktree_id
+    }
+}
+
+test "23. journal recovery handles complete-record truncation, partial UTF-8 tail, snapshot failure, and repeated recovery" {
+    provide { std.os.Libc, std.sys.Host, Store.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-t23-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let r1 = std.path.join(root, "r1")
+        let r2 = std.path.join(root, "r2")
+        let r3 = std.path.join(root, "r3")
+        let r4 = std.path.join(root, "r4")
+        let r5 = std.path.join(root, "r5")
+        init_repo_with_commit(r1, "b1")?
+        init_repo_with_commit(r2, "b2")?
+        init_repo_with_commit(r3, "b3")?
+        init_repo_with_commit(r4, "b4")?
+        init_repo_with_commit(r5, "b5")?
+
+        let state_dir = std.path.join(root, "state")
+        let journal_path = std.path.join(state_dir, JOURNAL_FILE_NAME)
+
+        // Case A: Complete-record truncation (`snapshot.last_seq == 3`, `journal == [1, 2]`, valid newline-terminated).
+        let s1 = register(state_dir, r1, "default")?
+        let initial_loaded = load_state(state_dir)?
+        assert initial_loaded.state.last_seq == 3u64
+        let raw_j = std.sys.Fs.read_text(journal_path)?
+        let lines = raw_j.lines()
+        assert lines.len() == 3u64
+        let truncated_complete = "${lines[0]}\n${lines[1]}\n"
+        std.sys.write_text(journal_path, truncated_complete)?
+
+        let loaded_trunc = load_state(state_dir)?
+        assert !loaded_trunc.dropped_tail
+        assert loaded_trunc.needs_journal_repair
+        assert loaded_trunc.last_journal_seq == 2u64
+        assert loaded_trunc.state.last_seq == 3u64
+
+        // Next mutation MUST compact the stale journal before appending seq 4, leaving zero discontinuity on reload!
+        let s2 = register(state_dir, r2, "default")?
+        let after_mut = list(state_dir)?
+        assert after_mut.services.len() == 2u64
+        assert resolve(state_dir, s1.preview_id)?.worktree_id == s1.worktree_id
+        assert resolve(state_dir, s2.preview_id)?.worktree_id == s2.worktree_id
+
+        // Case B: Partial multi-byte UTF-8 sequence at final frame boundary (both without and with trailing newline).
+        let clean_bytes = std.sys.Fs.read(journal_path)?
+        let bad_tail_no_nl = std.bytes.Bytes.new()
+        bad_tail_no_nl.push_bytes(clean_bytes.view_of())
+        bad_tail_no_nl.push_str("{\"seq\":99,\"len\":5,\"crc32c\":\"00000000\",\"op\":\"")
+        bad_tail_no_nl.push_byte(226u8)
+        bad_tail_no_nl.push_byte(156u8)
+        std.sys.Fs.write(journal_path, bad_tail_no_nl.into_vec())?
+
+        let utf8_rec_1 = load_state(state_dir)?
+        assert utf8_rec_1.dropped_tail
+        assert utf8_rec_1.needs_journal_repair
+        assert utf8_rec_1.state.entries.len() == 2u64
+
+        // Same partial UTF-8 bytes WITH trailing newline on final line -> still dropped cleanly!
+        let bad_tail_with_nl = std.bytes.Bytes.new()
+        bad_tail_with_nl.push_bytes(clean_bytes.view_of())
+        bad_tail_with_nl.push_str("{\"seq\":99,\"op\":\"")
+        bad_tail_with_nl.push_byte(226u8)
+        bad_tail_with_nl.push_byte(156u8)
+        bad_tail_with_nl.push_byte(10u8)
+        std.sys.Fs.write(journal_path, bad_tail_with_nl.into_vec())?
+
+        let utf8_rec_2 = load_state(state_dir)?
+        assert utf8_rec_2.dropped_tail
+        assert utf8_rec_2.needs_journal_repair
+
+        // Mutate after partial-UTF-8 recovery -> succeeds and reloads cleanly!
+        let s3 = register(state_dir, r3, "default")?
+        assert resolve(state_dir, s3.preview_id)?.worktree_id == s3.worktree_id
+
+        // Case C: Mid-file invalid UTF-8 MUST fail loudly and preserve the journal untouched!
+        let good_after_s3 = std.sys.Fs.read(journal_path)?
+        let mid_utf8_buf = std.bytes.Bytes.new()
+        mid_utf8_buf.push_byte(255u8)
+        mid_utf8_buf.push_byte(254u8)
+        mid_utf8_buf.push_byte(10u8)
+        mid_utf8_buf.push_bytes(good_after_s3.view_of())
+        let mid_utf8_vec = mid_utf8_buf.into_vec()
+        std.sys.Fs.write(journal_path, mid_utf8_vec)?
+
+        let mid_utf8_failed = try {
+            let _ = load_state(state_dir)?
+            false
+        } catch {
+            Error.StoreCorrupt { line, .. } => line == .Some(1u64),
+            Error.InvalidPath { .. }
+            | Error.NotAGitWorktree { .. }
+            | Error.BareRepository { .. }
+            | Error.InvalidServiceName { .. }
+            | Error.WorktreeRemoved { .. }
+            | Error.TargetNotFound { .. }
+            | Error.AmbiguousTarget { .. }
+            | Error.StoreIo { .. }
+            | Error.RandomFailed { .. }
+            | Error.ContractViolation { .. } => false,
+        }
+        assert mid_utf8_failed
+        assert std.sys.Fs.read(journal_path)? == mid_utf8_vec
+
+        // Restore clean journal and test Case D: snapshot-write failure followed by replay + repeated recovery + mutation!
+        std.sys.Fs.write(journal_path, good_after_s3)?
+        let snap_write_failed = provide { FailingSnapshotStore } {
+            try {
+                let _ = register(state_dir, r4, "default")?
+                false
+            } catch {
+                Error.StoreIo { message, .. } => message.contains("injected snapshot write failure"),
+                Error.InvalidPath { .. }
+                | Error.NotAGitWorktree { .. }
+                | Error.BareRepository { .. }
+                | Error.InvalidServiceName { .. }
+                | Error.WorktreeRemoved { .. }
+                | Error.TargetNotFound { .. }
+                | Error.AmbiguousTarget { .. }
+                | Error.StoreCorrupt { .. }
+                | Error.RandomFailed { .. }
+                | Error.ContractViolation { .. } => false,
+            }
+        }
+        assert snap_write_failed
+
+        // Replay under Store.Live MUST recover r4 from the durably appended journal even though state.json lagged!
+        let replayed = list(state_dir)?
+        assert replayed.services.len() == 4u64
+        let r4_resolved = resolve(state_dir, "b4")?
+        assert r4_resolved.revision.branch == .Some("b4")
+
+        // Append another torn tail on top of the replayed journal, recover, then mutate r5 and reload!
+        let pre_torn = std.sys.Fs.read(journal_path)?
+        let second_torn = std.bytes.Bytes.new()
+        second_torn.push_bytes(pre_torn.view_of())
+        second_torn.push_str("{\"seq\":999,\"truncated")
+        std.sys.Fs.write(journal_path, second_torn.into_vec())?
+
+        let s5 = register(state_dir, r5, "default")?
+        let final_list = list(state_dir)?
+        assert final_list.services.len() == 5u64
+        assert resolve(state_dir, s1.preview_id)?.worktree_id == s1.worktree_id
+        assert resolve(state_dir, s2.preview_id)?.worktree_id == s2.worktree_id
+        assert resolve(state_dir, s3.preview_id)?.worktree_id == s3.worktree_id
+        assert resolve(state_dir, r4_resolved.preview_id)?.worktree_id == r4_resolved.worktree_id
+        assert resolve(state_dir, s5.preview_id)?.worktree_id == s5.worktree_id
     }
 }
 

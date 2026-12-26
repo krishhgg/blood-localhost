@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
-"""Validate contracts/localhost-v1.schema.json, example payloads, and bdev contract parity.
+"""Validate contracts/localhost-v1.schema.json, example payloads, companion interop, and CLI parity.
 
-Uses only the Python 3 standard library so it runs on stock macOS and ubuntu-24.04 without pip.
+Runs two explicitly separated validation stages:
+1. Draft 2020-12 JSON Schema validation via `jsonschema.Draft202012Validator` (mandatory when
+   `--require-jsonschema` is passed, automatic whenever `jsonschema` is installed).
+2. Python stdlib semantic invariant checks (host/URL authority matching, port 1..65535,
+   u64::MAX bounds, strict no-trailing-newline anchors, disjoint isolation sets, forbidden
+   `launch_nonce`, DevTools companion interop fixture, and live `bdev contract --json` parity).
 """
 
 from __future__ import annotations
@@ -15,20 +20,31 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "blood-localhost/v1"
+DEVTOOLS_LINKAGE_SCHEMA = "bdev.run-trace-linkage/1.0.0-rc1"
 EXPECTED_SCHEMA_DRAFT = "https://json-schema.org/draft/2020-12/schema"
 FORBIDDEN_KEY_NAMES = {"launch_nonce"}
+U32_MAX = 4294967295
+I64_MAX = 9223372036854775807
 U64_MAX = 18446744073709551615
 
-DECIMAL_U64_RE = re.compile(r"^(0|[1-9][0-9]{0,19})$")
+PORT_PATTERN = r"(?:6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[1-9][0-9]{0,3})"
+
+DECIMAL_U64_RE = re.compile(r"\A(0|[1-9][0-9]{0,19})\Z")
 RFC3339_RE = re.compile(
-    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+    r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})\Z"
 )
-OPAQUE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$")
-SHA_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
-HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.bdev\.localhost$")
-HTTP_URL_RE = re.compile(r"^http://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.bdev\.localhost(:[0-9]+)?$")
-HTTPS_URL_RE = re.compile(r"^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.bdev\.localhost(:[0-9]+)?$")
-UI_URL_RE = re.compile(r"^https?://bdev\.localhost(:[0-9]+)?(/.*)?$")
+OPAQUE_TOKEN_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._~-]{0,127}\Z")
+SHA_RE = re.compile(r"\A[0-9a-f]{40}([0-9a-f]{24})?\Z")
+HOST_RE = re.compile(r"\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.bdev\.localhost\Z")
+HTTP_URL_RE = re.compile(
+    r"\Ahttp://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.bdev\.localhost(:" + PORT_PATTERN + r")?\Z"
+)
+HTTPS_URL_RE = re.compile(
+    r"\Ahttps://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.bdev\.localhost(:" + PORT_PATTERN + r")?\Z"
+)
+UI_URL_RE = re.compile(r"\Ahttps?://bdev\.localhost(:" + PORT_PATTERN + r")?(/[^\r\n]*)?\Z")
+TARGET_HOST_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,62}\.bdev\.localhost(:" + PORT_PATTERN + r")?\Z")
+TRACEPARENT_RE = re.compile(r"\A[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}\Z")
 
 LIFECYCLE_STATES = {
     "stopped",
@@ -77,8 +93,37 @@ REQUIRED_JOIN_KEYS = {
 }
 
 
+def load_draft202012_validator(schema_path: Path, require_jsonschema: bool) -> Any | None:
+    try:
+        from jsonschema import Draft202012Validator  # type: ignore[import-not-found]
+    except ImportError as exc:
+        if require_jsonschema:
+            raise RuntimeError(
+                "jsonschema package is required (--require-jsonschema) for independent Draft 2020-12 evaluation"
+            ) from exc
+        return None
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    Draft202012Validator.check_schema(schema)
+    return Draft202012Validator(schema)
+
+
+def run_draft202012_validation(validator: Any | None, doc: Any, label: str) -> list[str]:
+    if validator is None:
+        return []
+    errors: list[str] = []
+    for err in validator.iter_errors(doc):
+        path = ".".join(str(part) for part in err.absolute_path)
+        loc = f"{label}.{path}" if path else label
+        errors.append(f"[draft-2020-12] {loc}: {err.message}")
+    return errors
+
+
 def is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def is_u64_int(value: Any) -> bool:
+    return is_int(value) and 0 <= value <= U64_MAX
 
 
 def is_number(value: Any) -> bool:
@@ -89,6 +134,10 @@ def is_decimal_u64(value: Any) -> bool:
     if not isinstance(value, str) or not DECIMAL_U64_RE.match(value):
         return False
     return int(value) <= U64_MAX
+
+
+def is_devtools_interop_doc(doc: Any) -> bool:
+    return isinstance(doc, dict) and doc.get("schema") == DEVTOOLS_LINKAGE_SCHEMA
 
 
 def find_forbidden_keys(value: Any, path: str = "$") -> list[str]:
@@ -176,12 +225,12 @@ def validate_process(proc: Any, label: str) -> list[str]:
     errors = check_exact_keys(proc, req, label)
     if not isinstance(proc, dict):
         return errors
-    if not is_int(proc.get("pid")) or proc["pid"] < 1:
-        errors.append(f"{label}.pid: expected integer >= 1")
-    if not is_int(proc.get("pgid")) or proc["pgid"] < 1:
-        errors.append(f"{label}.pgid: expected integer >= 1")
-    if not is_int(proc.get("start_unix")) or proc["start_unix"] < 0:
-        errors.append(f"{label}.start_unix: expected integer >= 0")
+    if not is_int(proc.get("pid")) or not (1 <= proc["pid"] <= U32_MAX):
+        errors.append(f"{label}.pid: expected integer in 1..{U32_MAX}")
+    if not is_int(proc.get("pgid")) or not (1 <= proc["pgid"] <= U32_MAX):
+        errors.append(f"{label}.pgid: expected integer in 1..{U32_MAX}")
+    if not is_int(proc.get("start_unix")) or not (0 <= proc["start_unix"] <= I64_MAX):
+        errors.append(f"{label}.start_unix: expected integer in 0..{I64_MAX}")
     if not is_int(proc.get("start_usec")) or not (0 <= proc["start_usec"] <= 999999):
         errors.append(f"{label}.start_usec: expected integer in 0..999999")
     return errors
@@ -275,8 +324,8 @@ def validate_metrics(metrics: Any, label: str) -> list[str]:
         return errors
     for k in ("rss_bytes", "cpu_ns", "active_http", "active_sse", "hmr_ws", "stateful_ws", "running_jobs"):
         v = metrics.get(k)
-        if v is not None and (not is_int(v) or v < 0):
-            errors.append(f"{label}.{k}: expected non-negative integer or null")
+        if v is not None and not is_u64_int(v):
+            errors.append(f"{label}.{k}: expected integer in 0..{U64_MAX} or null")
     cp = metrics.get("cpu_percent")
     if cp is not None and (not is_number(cp) or cp < 0):
         errors.append(f"{label}.cpu_percent: expected non-negative number or null")
@@ -392,8 +441,8 @@ def validate_service_snapshot(snap: Any, label: str = "$") -> list[str]:
         errors.append(f"{label}.event_cursor: expected canonical DecimalU64 string")
     if not is_decimal_u64(snap.get("log_cursor")):
         errors.append(f"{label}.log_cursor: expected canonical DecimalU64 string")
-    if not is_int(snap.get("generation")) or snap["generation"] < 0:
-        errors.append(f"{label}.generation: expected non-negative integer")
+    if not is_u64_int(snap.get("generation")):
+        errors.append(f"{label}.generation: expected integer in 0..{U64_MAX}")
 
     errors.extend(validate_revision(snap.get("revision"), f"{label}.revision"))
     errors.extend(check_preview_host(snap.get("host"), f"{label}.host"))
@@ -434,8 +483,8 @@ def validate_service_snapshot(snap: Any, label: str = "$") -> list[str]:
     if lca is not None and (not isinstance(lca, str) or not RFC3339_RE.match(lca)):
         errors.append(f"{label}.last_capture_at: expected RFC3339 timestamp or null")
     lwm = snap.get("last_wake_ms")
-    if lwm is not None and (not is_int(lwm) or lwm < 0):
-        errors.append(f"{label}.last_wake_ms: expected non-negative integer or null")
+    if lwm is not None and not is_u64_int(lwm):
+        errors.append(f"{label}.last_wake_ms: expected integer in 0..{U64_MAX} or null")
     fail = snap.get("failure")
     if fail is not None:
         errors.extend(validate_failure(fail, f"{label}.failure"))
@@ -479,8 +528,8 @@ def validate_wait_result(doc: Any, label: str = "$") -> list[str]:
     status = doc.get("status")
     if status not in WAIT_STATUSES:
         errors.append(f"{label}.status: invalid wait status {status!r}")
-    if not is_int(doc.get("waited_ms")) or doc["waited_ms"] < 0:
-        errors.append(f"{label}.waited_ms: expected non-negative integer")
+    if not is_u64_int(doc.get("waited_ms")):
+        errors.append(f"{label}.waited_ms: expected integer in 0..{U64_MAX}")
     if not is_decimal_u64(doc.get("event_cursor")):
         errors.append(f"{label}.event_cursor: expected canonical DecimalU64 string")
     errors.extend(validate_service_snapshot(doc.get("service"), f"{label}.service"))
@@ -503,8 +552,8 @@ def validate_mutation_guard(doc: Any, label: str = "$") -> list[str]:
     errors.extend(check_exact_keys(doc, req, label))
     if not isinstance(doc, dict):
         return errors
-    if not is_int(doc.get("expected_generation")) or doc["expected_generation"] < 0:
-        errors.append(f"{label}.expected_generation: expected non-negative integer")
+    if not is_u64_int(doc.get("expected_generation")):
+        errors.append(f"{label}.expected_generation: expected integer in 0..{U64_MAX}")
     epi = doc.get("expected_process_identity")
     if epi is not None:
         errors.extend(validate_process(epi, f"{label}.expected_process_identity"))
@@ -599,8 +648,8 @@ def validate_contract_descriptor(doc: Any, label: str = "$") -> list[str]:
             errors.append(f"{label}.interop.blood_localhost_schema: expected {SCHEMA_VERSION!r}")
         if interop.get("devtools_contract_version") != "1.0.0":
             errors.append(f"{label}.interop.devtools_contract_version: expected '1.0.0'")
-        if interop.get("run_trace_linkage_schema") != "bdev.run-trace-linkage/1.0.0-rc1":
-            errors.append(f"{label}.interop.run_trace_linkage_schema: expected 'bdev.run-trace-linkage/1.0.0-rc1'")
+        if interop.get("run_trace_linkage_schema") != DEVTOOLS_LINKAGE_SCHEMA:
+            errors.append(f"{label}.interop.run_trace_linkage_schema: expected {DEVTOOLS_LINKAGE_SCHEMA!r}")
         if interop.get("evidence_source") != "localhost_request":
             errors.append(f"{label}.interop.evidence_source: expected 'localhost_request'")
         if interop.get("localhost_binary") != "bdev":
@@ -611,6 +660,117 @@ def validate_contract_descriptor(doc: Any, label: str = "$") -> list[str]:
             errors.append(f"{label}.interop.state_namespace: expected 'blood-localhost'")
         if set(interop.get("join_keys", [])) != REQUIRED_JOIN_KEYS:
             errors.append(f"{label}.interop.join_keys: mismatch against canonical join keys")
+    return errors
+
+
+def validate_devtools_interop_event(doc: Any, label: str = "$") -> list[str]:
+    errors = find_forbidden_keys(doc, label)
+    req = {
+        "schema",
+        "event_type",
+        "evidence_source",
+        "observed_at",
+        "event_cursor",
+        "request_id",
+        "traceparent",
+        "tracestate",
+        "project_id",
+        "worktree_id",
+        "preview_id",
+        "group_id",
+        "service_id",
+        "service_name",
+        "run_id",
+        "process_run_id",
+        "generation",
+        "scenario_id",
+        "checkpoint_id",
+        "fork_id",
+        "verification_id",
+        "target_host",
+        "method",
+        "path",
+        "status_code",
+        "headers",
+    }
+    errors.extend(check_exact_keys(doc, req, label))
+    if not isinstance(doc, dict):
+        return errors
+
+    if doc.get("schema") != DEVTOOLS_LINKAGE_SCHEMA:
+        errors.append(f"{label}.schema: expected {DEVTOOLS_LINKAGE_SCHEMA!r}")
+    if doc.get("event_type") != "http.request":
+        errors.append(f"{label}.event_type: expected 'http.request'")
+    if doc.get("evidence_source") != "localhost_request":
+        errors.append(f"{label}.evidence_source: expected 'localhost_request'")
+    if not isinstance(doc.get("observed_at"), str) or not RFC3339_RE.match(doc["observed_at"]):
+        errors.append(f"{label}.observed_at: expected RFC3339 timestamp")
+    if not is_decimal_u64(doc.get("event_cursor")):
+        errors.append(f"{label}.event_cursor: expected canonical DecimalU64 string")
+    if not isinstance(doc.get("request_id"), str):
+        errors.append(f"{label}.request_id: expected string")
+    errors.extend(check_opaque_token(doc.get("request_id"), f"{label}.request_id"))
+    if not isinstance(doc.get("traceparent"), str) or not TRACEPARENT_RE.match(doc["traceparent"]):
+        errors.append(f"{label}.traceparent: expected W3C traceparent string")
+    ts = doc.get("tracestate")
+    if ts is not None and (not isinstance(ts, str) or "\n" in ts or "\r" in ts):
+        errors.append(f"{label}.tracestate: expected single-line string or null")
+
+    for k in ("project_id", "worktree_id", "preview_id", "group_id", "service_id", "run_id", "process_run_id"):
+        errors.extend(check_opaque_token(doc.get(k), f"{label}.{k}"))
+    for k in ("scenario_id", "checkpoint_id", "fork_id", "verification_id"):
+        errors.extend(check_opaque_token(doc.get(k), f"{label}.{k}", nullable=True))
+
+    if not isinstance(doc.get("service_name"), str) or not doc["service_name"]:
+        errors.append(f"{label}.service_name: expected non-empty string")
+    if not is_u64_int(doc.get("generation")):
+        errors.append(f"{label}.generation: expected integer in 0..{U64_MAX}")
+    if not isinstance(doc.get("target_host"), str) or not TARGET_HOST_RE.match(doc["target_host"]):
+        errors.append(f"{label}.target_host: invalid .bdev.localhost authority {doc.get('target_host')!r}")
+    if not isinstance(doc.get("method"), str) or not doc["method"]:
+        errors.append(f"{label}.method: expected non-empty string")
+    if not isinstance(doc.get("path"), str) or not doc["path"].startswith("/"):
+        errors.append(f"{label}.path: expected request path starting with '/'")
+    if not is_int(doc.get("status_code")) or not (100 <= doc["status_code"] <= 599):
+        errors.append(f"{label}.status_code: expected HTTP status 100..599")
+
+    headers = doc.get("headers")
+    if not isinstance(headers, dict):
+        errors.append(f"{label}.headers: expected object")
+        return errors
+    if headers.get("x-bdev-contract") != SCHEMA_VERSION:
+        errors.append(f"{label}.headers.x-bdev-contract: expected {SCHEMA_VERSION!r}")
+    if "x-bdev-launch-nonce" in headers:
+        errors.append(f"{label}.headers: forbidden header 'x-bdev-launch-nonce'")
+
+    header_field_map = {
+        "x-bdev-project-id": "project_id",
+        "x-bdev-worktree-id": "worktree_id",
+        "x-bdev-preview-id": "preview_id",
+        "x-bdev-group-id": "group_id",
+        "x-bdev-service-id": "service_id",
+        "x-bdev-run-id": "run_id",
+        "x-bdev-process-run-id": "process_run_id",
+        "x-bdev-request-id": "request_id",
+    }
+    for hdr, fld in header_field_map.items():
+        if headers.get(hdr) != doc.get(fld):
+            errors.append(f"{label}.headers.{hdr}: must match {fld} ({doc.get(fld)!r})")
+    if headers.get("x-bdev-generation") != str(doc.get("generation")):
+        errors.append(f"{label}.headers.x-bdev-generation: must match generation string")
+
+    companion_map = {
+        "x-bdev-scenario-id": "scenario_id",
+        "x-bdev-checkpoint-id": "checkpoint_id",
+        "x-bdev-fork-id": "fork_id",
+        "x-bdev-verification-id": "verification_id",
+    }
+    for hdr, fld in companion_map.items():
+        if doc.get(fld) is None:
+            if hdr in headers:
+                errors.append(f"{label}.headers.{hdr}: must be omitted when {fld} is null")
+        elif headers.get(hdr) != doc.get(fld):
+            errors.append(f"{label}.headers.{hdr}: must match {fld} ({doc.get(fld)!r})")
     return errors
 
 
@@ -659,9 +819,11 @@ def validate_error_response(doc: Any, label: str = "$") -> list[str]:
     return errors
 
 
-def classify_and_validate(doc: Any, filename: str) -> list[str]:
+def classify_and_validate_semantics(doc: Any, filename: str) -> list[str]:
     if not isinstance(doc, dict):
         return [f"{filename}: top-level document must be a JSON object"]
+    if is_devtools_interop_doc(doc):
+        return validate_devtools_interop_event(doc, filename)
     if "control_socket" in doc:
         return validate_discovery(doc, filename)
     if "expected_generation" in doc:
@@ -714,30 +876,49 @@ def validate_schema_file(schema_path: Path) -> list[str]:
     return errors
 
 
+def validate_document(validator: Any | None, doc: Any, label: str) -> tuple[list[str], list[str]]:
+    schema_errs = [] if is_devtools_interop_doc(doc) else run_draft202012_validation(validator, doc, label)
+    semantic_errs = classify_and_validate_semantics(doc, label)
+    return schema_errs, semantic_errs
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate blood-localhost/v1 schema, examples, and CLI parity.")
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--bdev", type=Path, default=None, help="Optional compiled bdev binary to verify contract parity.")
     parser.add_argument("--payload", type=Path, action="append", default=[], help="Validate an additional JSON payload file.")
     parser.add_argument("--payload-only", action="store_true", help="Skip re-validating schema/examples and only validate --payload files.")
+    parser.add_argument(
+        "--require-jsonschema",
+        action="store_true",
+        help="Fail if python3 `jsonschema` (Draft 2020-12) is not installed.",
+    )
     args = parser.parse_args()
 
     repo = args.repo_root
     failures = 0
+    schema_path = repo / "contracts" / "localhost-v1.schema.json"
     valid_dir = repo / "contracts" / "examples" / "valid"
 
-    if not args.payload_only:
-        schema_path = repo / "contracts" / "localhost-v1.schema.json"
-        if not schema_path.is_file():
-            print(f"error: schema file missing: {schema_path}", file=sys.stderr)
-            return 1
+    if not schema_path.is_file():
+        print(f"error: schema file missing: {schema_path}", file=sys.stderr)
+        return 1
 
+    try:
+        draft_validator = load_draft202012_validator(schema_path, args.require_jsonschema)
+    except Exception as exc:  # noqa: BLE001
+        print(f"error: Draft 2020-12 schema evaluation failed: {exc}", file=sys.stderr)
+        return 1
+
+    mode_label = "draft-2020-12+semantic" if draft_validator is not None else "semantic-stdlib"
+
+    if not args.payload_only:
         schema_errors = validate_schema_file(schema_path)
         if schema_errors:
             for err in schema_errors:
                 print(f"error: {err}", file=sys.stderr)
             return 1
-        print(f"ok: validated schema {schema_path.relative_to(repo)}")
+        print(f"ok: validated schema {schema_path.relative_to(repo)} ({mode_label})")
 
         invalid_dir = repo / "contracts" / "examples" / "invalid"
         valid_files = sorted(valid_dir.glob("*.json"))
@@ -749,36 +930,52 @@ def main() -> int:
             print(f"error: no invalid examples found under {invalid_dir}", file=sys.stderr)
             return 1
 
+        interop_fixture = valid_dir / "devtools-localhost-event.json"
+        if not interop_fixture.is_file():
+            print(f"error: missing companion interop fixture: {interop_fixture}", file=sys.stderr)
+            return 1
+
         for path in valid_files:
             doc = json.loads(path.read_text(encoding="utf-8"))
-            errs = classify_and_validate(doc, path.name)
-            if errs:
+            schema_errs, semantic_errs = validate_document(draft_validator, doc, path.name)
+            all_errs = schema_errs + semantic_errs
+            if all_errs:
                 failures += 1
                 print(f"error: valid example failed validation: {path.name}", file=sys.stderr)
-                for err in errs:
+                for err in all_errs:
                     print(f"  - {err}", file=sys.stderr)
             else:
-                print(f"ok: valid example passed: {path.name}")
+                tag = "interop" if is_devtools_interop_doc(doc) else mode_label
+                print(f"ok: valid example passed ({tag}): {path.name}")
 
         for path in invalid_files:
             doc = json.loads(path.read_text(encoding="utf-8"))
-            errs = classify_and_validate(doc, path.name)
-            if not errs:
+            schema_errs, semantic_errs = validate_document(draft_validator, doc, path.name)
+            if not semantic_errs:
                 failures += 1
-                print(f"error: invalid example unexpectedly passed validation: {path.name}", file=sys.stderr)
+                print(f"error: invalid example unexpectedly passed semantic validation: {path.name}", file=sys.stderr)
+            elif draft_validator is not None and not is_devtools_interop_doc(doc) and not schema_errs:
+                failures += 1
+                print(
+                    f"error: invalid example bypassed Draft 2020-12 JSON Schema validation: {path.name}",
+                    file=sys.stderr,
+                )
             else:
-                print(f"ok: invalid example rejected ({len(errs)} error(s)): {path.name}")
+                print(
+                    f"ok: invalid example rejected ({len(schema_errs)} schema, {len(semantic_errs)} semantic): {path.name}"
+                )
 
     for extra_path in args.payload:
         doc = json.loads(extra_path.read_text(encoding="utf-8"))
-        errs = classify_and_validate(doc, str(extra_path))
-        if errs:
+        schema_errs, semantic_errs = validate_document(draft_validator, doc, str(extra_path))
+        all_errs = schema_errs + semantic_errs
+        if all_errs:
             failures += 1
             print(f"error: payload failed validation: {extra_path}", file=sys.stderr)
-            for err in errs:
+            for err in all_errs:
                 print(f"  - {err}", file=sys.stderr)
         else:
-            print(f"ok: payload passed: {extra_path}")
+            print(f"ok: payload passed ({mode_label}): {extra_path}")
 
     if args.bdev is not None:
         bdev_bin = args.bdev.resolve()
@@ -798,11 +995,12 @@ def main() -> int:
             print(f"error: '{bdev_bin} contract --json' wrote unexpected stderr: {proc.stderr}", file=sys.stderr)
             return 1
         cli_doc = json.loads(proc.stdout)
-        errs = validate_contract_descriptor(cli_doc, "bdev contract --json")
-        if errs:
+        schema_errs, semantic_errs = validate_document(draft_validator, cli_doc, "bdev contract --json")
+        all_errs = schema_errs + semantic_errs
+        if all_errs:
             failures += 1
             print("error: bdev contract --json failed validation:", file=sys.stderr)
-            for err in errs:
+            for err in all_errs:
                 print(f"  - {err}", file=sys.stderr)
         else:
             ref_doc = json.loads((valid_dir / "contract-descriptor-valid.json").read_text(encoding="utf-8"))
@@ -810,7 +1008,7 @@ def main() -> int:
                 failures += 1
                 print("error: bdev contract --json drifted from contracts/examples/valid/contract-descriptor-valid.json", file=sys.stderr)
             else:
-                print("ok: bdev contract --json matches contract-descriptor-valid.json")
+                print(f"ok: bdev contract --json matches contract-descriptor-valid.json ({mode_label})")
 
         bad_proc = subprocess.run(
             [str(bdev_bin), "contract", "--schema-version", "blood-localhost/v99", "--json"],
@@ -826,12 +1024,14 @@ def main() -> int:
             print(f"error: unknown --schema-version polluted stdout: {bad_proc.stdout!r}", file=sys.stderr)
         else:
             err_doc = json.loads(bad_proc.stderr)
-            err_errs = validate_error_response(err_doc, "bdev contract --schema-version error")
-            if err_errs or err_doc.get("error", {}).get("code") != "UNSUPPORTED_SCHEMA_VERSION":
+            err_schema_errs, err_semantic_errs = validate_document(
+                draft_validator, err_doc, "bdev contract --schema-version error"
+            )
+            if err_schema_errs or err_semantic_errs or err_doc.get("error", {}).get("code") != "UNSUPPORTED_SCHEMA_VERSION":
                 failures += 1
                 print(f"error: unexpected unknown schema version error payload: {bad_proc.stderr}", file=sys.stderr)
             else:
-                print("ok: unknown --schema-version rejected with UNSUPPORTED_SCHEMA_VERSION")
+                print(f"ok: unknown --schema-version rejected with UNSUPPORTED_SCHEMA_VERSION ({mode_label})")
 
     if failures > 0:
         return 1
