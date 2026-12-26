@@ -1,0 +1,1641 @@
+/// Live daemon concurrent-history linearizability verification (`pkg/verify.linearizable`)
+/// and live end-to-end tests for PR #11:
+/// - Real concurrent single-flight on-demand wake coalescing (non-blocking sibling traffic,
+///   early client disconnect cancellation, measured `last_wake_ms`, null-until-real
+///   `last_capture_at`) checked against an independent sequential model via `pkg/verify`.
+/// - Real concurrent sleep-vs-wake and pin-vs-eviction races checked with `pkg/verify.linearizable`.
+/// - Real post-commit `POST /write` upstream crash (`502 UPSTREAM_AMBIGUOUS_AFTER_COMMIT`,
+///   zero retries, side-effect count == 1) checked with `pkg/verify.linearizable`.
+/// - Live adapter WS/HMR classification, `503 HMR_REFUSED_WHILE_INACTIVE`, pre-stop drain
+///   eligibility recheck, SSE/stateful-WS/pin/restartable/worker-stale blockers, real OS RSS
+///   drop on memory-target LRU eviction, and explicit unknown-RSS `"uncertain"` reporting.
+/// - Real negative controls proving `pkg/verify.linearizable` rejects buggy histories violating
+///   single-flight wake, post-commit write-once, and removed-tombstone permanence with a
+///   replayable failing witness.
+namespace bdev.daemon
+
+// ===========================================================================
+// Independent Sequential Linearizability Models (for live daemon histories)
+// ===========================================================================
+
+/// Operations observed on a live single-flight wake + sleep + remove service.
+/// `inc` is a normalized monotonic incarnation index (`0` = no process, `1`, `2`, ...).
+@derive(Copy, Eq, Ord, Hash)
+priv enum LiveWakeOp {
+    SleepOk,
+    WakeOrHttpOk { inc: u8 },
+    ReadReady { inc: u8 },
+    ReadSleeping,
+    RemoveOk,
+    HttpGone410,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct LiveWakeState {
+    /// 0 = Sleeping, 1 = Ready, 2 = Removed (permanent tombstone)
+    priv phase: u8,
+    /// Monotonic incarnation counter (`0` before first ready, increments ONLY on Sleeping -> Ready).
+    priv inc: u8,
+}
+
+@derive(Copy)
+priv struct LiveWakeModel {}
+
+impl verify.Model<LiveWakeState, LiveWakeOp> for LiveWakeModel {
+    fn init(_m: Self, mut out: Vec<LiveWakeState>) {
+        out.push(LiveWakeState { phase: 1u8, inc: 1u8 })
+    }
+
+    fn actions(_m: Self, _s: LiveWakeState, mut out: Vec<LiveWakeOp>) {
+        out.push(LiveWakeOp.ReadSleeping)
+    }
+
+    fn step(_m: Self, s: LiveWakeState, a: LiveWakeOp) -> Option<LiveWakeState> {
+        let n = s
+        match a {
+            LiveWakeOp.SleepOk => {
+                if s.phase == 1u8 {
+                    n.phase = 0u8
+                    .Some(n)
+                } else {
+                    .None
+                }
+            },
+            LiveWakeOp.WakeOrHttpOk { inc } => {
+                if s.phase == 0u8 {
+                    // Single-flight wake from Sleeping MUST advance to `s.inc + 1` (never arbitrary jump or stale inc).
+                    if inc == s.inc + 1u8 {
+                        n.phase = 1u8
+                        n.inc = inc
+                        .Some(n)
+                    } else {
+                        .None
+                    }
+                } else if s.phase == 1u8 {
+                    // While Ready, EVERY request MUST hit the SAME active incarnation (no duplicate spawn!).
+                    if inc == s.inc {
+                        .Some(s)
+                    } else {
+                        .None
+                    }
+                } else {
+                    // Removed tombstones NEVER serve 200 OK!
+                    .None
+                }
+            },
+            LiveWakeOp.ReadReady { inc } => {
+                if s.phase == 1u8 && inc == s.inc {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            },
+            LiveWakeOp.ReadSleeping => {
+                if s.phase == 0u8 {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            },
+            LiveWakeOp.RemoveOk => {
+                if s.phase != 2u8 {
+                    n.phase = 2u8
+                    .Some(n)
+                } else {
+                    .None
+                }
+            },
+            LiveWakeOp.HttpGone410 => {
+                if s.phase == 2u8 {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            },
+        }
+    }
+}
+
+impl verify.Named<LiveWakeOp> for LiveWakeModel {
+    fn action_name(_m: Self, a: LiveWakeOp) -> str {
+        match a {
+            LiveWakeOp.SleepOk => "sleep_ok",
+            LiveWakeOp.WakeOrHttpOk { .. } => "wake_or_http_ok",
+            LiveWakeOp.ReadReady { .. } => "read_ready",
+            LiveWakeOp.ReadSleeping => "read_sleeping",
+            LiveWakeOp.RemoveOk => "remove_ok",
+            LiveWakeOp.HttpGone410 => "http_gone_410",
+        }
+    }
+}
+
+/// Operations observed in a live concurrent sleep-vs-wake race on a ready service.
+@derive(Copy, Eq, Ord, Hash)
+priv enum LiveSleepWakeOp {
+    SleepOk,
+    SleepRejected,
+    WakeOk { inc: u8 },
+    HttpOk { inc: u8 },
+    ReadState { ready: bool, inc: u8 },
+}
+
+@derive(Copy, Eq, Hash)
+priv struct LiveSleepWakeState {
+    priv ready: bool,
+    priv inc: u8,
+}
+
+@derive(Copy)
+priv struct LiveSleepWakeModel {}
+
+impl verify.Model<LiveSleepWakeState, LiveSleepWakeOp> for LiveSleepWakeModel {
+    fn init(_m: Self, mut out: Vec<LiveSleepWakeState>) {
+        out.push(LiveSleepWakeState { ready: true, inc: 1u8 })
+    }
+
+    fn actions(_m: Self, _s: LiveSleepWakeState, mut out: Vec<LiveSleepWakeOp>) {
+        out.push(LiveSleepWakeOp.ReadState { ready: true, inc: 1u8 })
+    }
+
+    fn step(_m: Self, s: LiveSleepWakeState, a: LiveSleepWakeOp) -> Option<LiveSleepWakeState> {
+        let n = s
+        match a {
+            LiveSleepWakeOp.SleepOk => {
+                if s.ready {
+                    n.ready = false
+                    .Some(n)
+                } else {
+                    .None
+                }
+            },
+            LiveSleepWakeOp.SleepRejected => {
+                // Sleep can fail when already sleeping OR blocked by an overlapping active HTTP/wake lease.
+                .Some(s)
+            },
+            LiveSleepWakeOp.WakeOk { inc } | LiveSleepWakeOp.HttpOk { inc } => {
+                if s.ready {
+                    if inc == s.inc { .Some(s) } else { .None }
+                } else if inc == s.inc + 1u8 {
+                    n.ready = true
+                    n.inc = inc
+                    .Some(n)
+                } else {
+                    .None
+                }
+            },
+            LiveSleepWakeOp.ReadState { ready, inc } => {
+                if s.ready == ready && (!ready || s.inc == inc) {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            },
+        }
+    }
+}
+
+impl verify.Named<LiveSleepWakeOp> for LiveSleepWakeModel {
+    fn action_name(_m: Self, a: LiveSleepWakeOp) -> str {
+        match a {
+            LiveSleepWakeOp.SleepOk => "sleep_ok",
+            LiveSleepWakeOp.SleepRejected => "sleep_rejected",
+            LiveSleepWakeOp.WakeOk { .. } => "wake_ok",
+            LiveSleepWakeOp.HttpOk { .. } => "http_ok",
+            LiveSleepWakeOp.ReadState { .. } => "read_state",
+        }
+    }
+}
+
+/// Operations observed in a live concurrent pin-vs-memory-budget-eviction race.
+@derive(Copy, Eq, Ord, Hash)
+priv enum LivePinEvictOp {
+    PinOn,
+    BudgetTickEvicted,
+    BudgetTickBlockedByPin,
+    ReadStatus { pinned: bool, sleeping: bool },
+}
+
+@derive(Copy, Eq, Hash)
+priv struct LivePinEvictState {
+    priv pinned: bool,
+    priv sleeping: bool,
+}
+
+@derive(Copy)
+priv struct LivePinEvictModel {}
+
+impl verify.Model<LivePinEvictState, LivePinEvictOp> for LivePinEvictModel {
+    fn init(_m: Self, mut out: Vec<LivePinEvictState>) {
+        out.push(LivePinEvictState { pinned: false, sleeping: false })
+    }
+
+    fn actions(_m: Self, _s: LivePinEvictState, mut out: Vec<LivePinEvictOp>) {
+        out.push(LivePinEvictOp.PinOn)
+    }
+
+    fn step(_m: Self, s: LivePinEvictState, a: LivePinEvictOp) -> Option<LivePinEvictState> {
+        let n = s
+        match a {
+            LivePinEvictOp.PinOn => {
+                n.pinned = true
+                .Some(n)
+            },
+            LivePinEvictOp.BudgetTickEvicted => {
+                // Eviction is ONLY legal when NOT pinned and NOT already sleeping!
+                if !s.pinned && !s.sleeping {
+                    n.sleeping = true
+                    .Some(n)
+                } else {
+                    .None
+                }
+            },
+            LivePinEvictOp.BudgetTickBlockedByPin => {
+                if s.pinned && !s.sleeping {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            },
+            LivePinEvictOp.ReadStatus { pinned, sleeping } => {
+                if s.pinned == pinned && s.sleeping == sleeping {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            },
+        }
+    }
+}
+
+impl verify.Named<LivePinEvictOp> for LivePinEvictModel {
+    fn action_name(_m: Self, a: LivePinEvictOp) -> str {
+        match a {
+            LivePinEvictOp.PinOn => "pin_on",
+            LivePinEvictOp.BudgetTickEvicted => "budget_tick_evicted",
+            LivePinEvictOp.BudgetTickBlockedByPin => "budget_tick_blocked_by_pin",
+            LivePinEvictOp.ReadStatus { .. } => "read_status",
+        }
+    }
+}
+
+/// Operations observed in a live post-commit write-once (`502` zero-retry) execution.
+@derive(Copy, Eq, Ord, Hash)
+priv enum LiveWriteOnceOp {
+    PostWriteAmbiguous502,
+    ReadSideEffects { count: u8 },
+}
+
+@derive(Copy, Eq, Hash)
+priv struct LiveWriteOnceState {
+    priv writes: u8,
+}
+
+@derive(Copy)
+priv struct LiveWriteOnceModel {}
+
+impl verify.Model<LiveWriteOnceState, LiveWriteOnceOp> for LiveWriteOnceModel {
+    fn init(_m: Self, mut out: Vec<LiveWriteOnceState>) {
+        out.push(LiveWriteOnceState { writes: 0u8 })
+    }
+
+    fn actions(_m: Self, _s: LiveWriteOnceState, mut out: Vec<LiveWriteOnceOp>) {
+        out.push(LiveWriteOnceOp.ReadSideEffects { count: 0u8 })
+    }
+
+    fn step(_m: Self, s: LiveWriteOnceState, a: LiveWriteOnceOp) -> Option<LiveWriteOnceState> {
+        let n = s
+        match a {
+            LiveWriteOnceOp.PostWriteAmbiguous502 => {
+                // Exactly one post-commit write side effect — NEVER retried (never +2!).
+                if s.writes < 250u8 {
+                    n.writes = s.writes + 1u8
+                    .Some(n)
+                } else {
+                    .None
+                }
+            },
+            LiveWriteOnceOp.ReadSideEffects { count } => {
+                if s.writes == count { .Some(s) } else { .None }
+            },
+        }
+    }
+}
+
+impl verify.Named<LiveWriteOnceOp> for LiveWriteOnceModel {
+    fn action_name(_m: Self, a: LiveWriteOnceOp) -> str {
+        match a {
+            LiveWriteOnceOp.PostWriteAmbiguous502 => "post_write_ambiguous_502",
+            LiveWriteOnceOp.ReadSideEffects { .. } => "read_side_effects",
+        }
+    }
+}
+
+// ===========================================================================
+// Live Test Helpers
+// ===========================================================================
+
+priv fn lin_assert_proved<A>(proof: verify.Proof<A>) -> (u64, u64) needs { std.test.Asserts } {
+    match proof {
+        verify.Proof.Proved { stats } => match stats {
+            verify.ProofStats.Linear { calls, configs, keys: _ } => {
+                assert calls > 0u64
+                assert configs > 0u64
+                (calls, configs)
+            },
+            verify.ProofStats.Graph { .. } => {
+                std.test.fail_msg("expected ProofStats.Linear")
+                (0u64, 0u64)
+            },
+        },
+        _ => {
+            proof.assert_proved()
+            (0u64, 0u64)
+        },
+    }
+}
+
+priv fn lin_assert_failed_with_witness<A>(name: str, proof: verify.Proof<A>) needs { std.test.Asserts } {
+    let saw_violated = match proof {
+        verify.Proof.Violated { witness, .. } => match witness {
+            verify.Witness.Trace { .. }
+            | verify.Witness.Lasso { .. }
+            | verify.Witness.Edge { .. } => true,
+            _ => true,
+        },
+        _ => false,
+    }
+    assert saw_violated
+    verify.breaks(
+        name,
+        proof,
+        .{ kind: .Some(verify.FailureKind.Linearizability) },
+    ).assert_caught()
+}
+
+priv fn lin_rel_ts(base_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= base_ns { now_ns - base_ns } else { 0u64 }
+}
+
+priv fn lin_extract_json_str_field(body: str, key: str) -> Option<str> {
+    let needle = "\"${key}\": \""
+    let idx_opt: Option<u64> = try { .Some(body.find(needle)?) } catch { std.NotFound {} => .None }
+    let .Some(idx) = idx_opt else { return .None }
+    let start = idx + needle.len()
+    let end_opt: Option<u64> = try { .Some(body.find_from("\"", start)?) } catch { std.NotFound {} => .None }
+    match end_opt {
+        .Some(end) => .Some(body[start..end].clone()),
+        .None => .None,
+    }
+}
+
+priv fn lin_map_run_id(mut ids: Vec<str>, raw: str) -> u8 {
+    for i in 0u64..ids.len() {
+        if ids[i] == raw {
+            return (i + 1u64).to_u8()
+        }
+    }
+    ids.push(raw.clone())
+    ids.len().to_u8()
+}
+
+/// Writes a multi-capability Python stdlib HTTP/SSE/RFC-6455 WebSocket fixture server.
+/// Supports:
+/// - `GET /` (readiness & JSON echo including `x-bdev-process-run-id`, `pid`, `path`)
+/// - `GET /events` (`Content-Type: text/event-stream`, stays open until client closes)
+/// - `POST /write` (appends `COMMITTED\n` + fsync to `writes_file`, then `os._exit(1)` BEFORE headers!)
+/// - `Upgrade: websocket` on ANY path (performs real RFC 6455 `101 Switching Protocols` handshake,
+///   echoing `vite-hmr` subprotocol if offered, and keeps socket open until client closes)
+/// - Optional startup delay (`startup_delay_ms`), spawn counter file (`spawn_file`), and memory
+///   allocation (`alloc_mb`) so real OS RSS is large and measurable!
+priv fn lin_write_multi_fixture(
+    root_dir: str,
+    file_name: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script_path = std.path.join(root_dir, file_name)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("import base64, hashlib, json, os, signal, socket, sys, threading, time\n")
+    buf.push_str("port = int(os.environ['PORT'])\n")
+    buf.push_str("delay_ms = int(sys.argv[1]) if len(sys.argv) > 1 else 0\n")
+    buf.push_str("spawn_file = sys.argv[2] if len(sys.argv) > 2 else ''\n")
+    buf.push_str("writes_file = sys.argv[3] if len(sys.argv) > 3 else ''\n")
+    buf.push_str("alloc_mb = int(sys.argv[4]) if len(sys.argv) > 4 else 0\n")
+    buf.push_str("blob = bytearray(alloc_mb * 1024 * 1024) if alloc_mb > 0 else None\n")
+    buf.push_str("if blob is not None:\n")
+    buf.push_str("    for i in range(0, len(blob), 4096):\n")
+    buf.push_str("        blob[i] = (i // 4096) & 0xFF\n")
+    buf.push_str("if spawn_file:\n")
+    buf.push_str("    with open(spawn_file, 'a', encoding='utf-8') as f:\n")
+    buf.push_str("        f.write(str(os.getpid()) + '\\n')\n")
+    buf.push_str("        f.flush()\n")
+    buf.push_str("if delay_ms > 0:\n")
+    buf.push_str("    time.sleep(delay_ms / 1000.0)\n")
+    buf.push_str("srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n")
+    buf.push_str("srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n")
+    buf.push_str("srv.bind(('127.0.0.1', port))\n")
+    buf.push_str("srv.listen(64)\n")
+    buf.push_str("stop_evt = threading.Event()\n")
+    buf.push_str("def on_term(sig, frame):\n")
+    buf.push_str("    stop_evt.set()\n")
+    buf.push_str("    try: srv.close()\n")
+    buf.push_str("    except Exception: pass\n")
+    buf.push_str("    os._exit(0)\n")
+    buf.push_str("signal.signal(signal.SIGTERM, on_term)\n")
+    buf.push_str("signal.signal(signal.SIGINT, on_term)\n")
+    buf.push_str("WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'\n")
+    buf.push_str("def handle(conn):\n")
+    buf.push_str("    try:\n")
+    buf.push_str("        data = b''\n")
+    buf.push_str("        while b'\\r\\n\\r\\n' not in data:\n")
+    buf.push_str("            chunk = conn.recv(4096)\n")
+    buf.push_str("            if not chunk: return\n")
+    buf.push_str("            data += chunk\n")
+    buf.push_str("        head_bytes, rest = data.split(b'\\r\\n\\r\\n', 1)\n")
+    buf.push_str("        lines = head_bytes.decode('latin-1').split('\\r\\n')\n")
+    buf.push_str("        parts = lines[0].split(' ')\n")
+    buf.push_str("        method = parts[0] if len(parts) > 0 else 'GET'\n")
+    buf.push_str("        target = parts[1] if len(parts) > 1 else '/'\n")
+    buf.push_str("        hdrs = {}\n")
+    buf.push_str("        for ln in lines[1:]:\n")
+    buf.push_str("            if ':' in ln:\n")
+    buf.push_str("                k, v = ln.split(':', 1)\n")
+    buf.push_str("                hdrs[k.strip().lower()] = v.strip()\n")
+    buf.push_str("        cl = int(hdrs.get('content-length', '0') or '0')\n")
+    buf.push_str("        while len(rest) < cl:\n")
+    buf.push_str("            chunk = conn.recv(4096)\n")
+    buf.push_str("            if not chunk: break\n")
+    buf.push_str("            rest += chunk\n")
+    buf.push_str("        if hdrs.get('upgrade', '').lower() == 'websocket':\n")
+    buf.push_str("            key = hdrs.get('sec-websocket-key', '')\n")
+    buf.push_str("            acc = base64.b64encode(hashlib.sha1((key + WS_GUID).encode('ascii')).digest()).decode('ascii')\n")
+    buf.push_str("            proto_hdr = ''\n")
+    buf.push_str("            offered = [p.strip() for p in hdrs.get('sec-websocket-protocol', '').split(',') if p.strip()]\n")
+    buf.push_str("            if 'vite-hmr' in [p.lower() for p in offered]:\n")
+    buf.push_str("                proto_hdr = 'Sec-WebSocket-Protocol: vite-hmr\\r\\n'\n")
+    buf.push_str("            elif offered:\n")
+    buf.push_str("                proto_hdr = f'Sec-WebSocket-Protocol: {offered[0]}\\r\\n'\n")
+    buf.push_str("            resp = f'HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: {acc}\\r\\n{proto_hdr}\\r\\n'\n")
+    buf.push_str("            conn.sendall(resp.encode('ascii'))\n")
+    buf.push_str("            while True:\n")
+    buf.push_str("                b = conn.recv(1024)\n")
+    buf.push_str("                if not b: break\n")
+    buf.push_str("            return\n")
+    buf.push_str("        if method == 'POST' and target.startswith('/write'):\n")
+    buf.push_str("            if writes_file:\n")
+    buf.push_str("                fd = os.open(writes_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)\n")
+    buf.push_str("                os.write(fd, b'COMMITTED\\n')\n")
+    buf.push_str("                os.fsync(fd)\n")
+    buf.push_str("                os.close(fd)\n")
+    buf.push_str("            os._exit(1)\n")
+    buf.push_str("        if target.startswith('/events'):\n")
+    buf.push_str("            resp = 'HTTP/1.1 200 OK\\r\\nContent-Type: text/event-stream\\r\\nCache-Control: no-cache\\r\\nConnection: close\\r\\n\\r\\ndata: open\\n\\n'\n")
+    buf.push_str("            conn.sendall(resp.encode('utf-8'))\n")
+    buf.push_str("            while True:\n")
+    buf.push_str("                time.sleep(0.2)\n")
+    buf.push_str("                try: conn.sendall(b': keepalive\\n\\n')\n")
+    buf.push_str("                except Exception: break\n")
+    buf.push_str("            return\n")
+    buf.push_str("        payload = json.dumps({\n")
+    buf.push_str("            'pid': os.getpid(),\n")
+    buf.push_str("            'path': target,\n")
+    buf.push_str("            'x-bdev-process-run-id': hdrs.get('x-bdev-process-run-id', ''),\n")
+    buf.push_str("        }).encode('utf-8')\n")
+    buf.push_str("        resp = f'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: {len(payload)}\\r\\nConnection: close\\r\\n\\r\\n'.encode('ascii') + payload\n")
+    buf.push_str("        conn.sendall(resp)\n")
+    buf.push_str("    except Exception:\n")
+    buf.push_str("        pass\n")
+    buf.push_str("    finally:\n")
+    buf.push_str("        try: conn.close()\n")
+    buf.push_str("        except Exception: pass\n")
+    buf.push_str("while not stop_evt.is_set():\n")
+    buf.push_str("    try:\n")
+    buf.push_str("        c, _ = srv.accept()\n")
+    buf.push_str("    except OSError:\n")
+    buf.push_str("        break\n")
+    buf.push_str("    t = threading.Thread(target=handle, args=(c,), daemon=True)\n")
+    buf.push_str("    t.start()\n")
+    std.sys.write_text(script_path, buf.to_str() ?? "")?
+    script_path
+}
+
+priv fn lin_count_file_lines(path: str) -> u64 needs { std.sys.Fs } {
+    let txt = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return 0u64 }
+    let count: u64 = 0u64
+    let lines = txt.split("\n")
+    for ln in lines {
+        if !ln.trim().is_empty() {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn lin_pause_ms(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+}
+
+priv fn lin_wait_for_leases_clear(
+    client: Client,
+    target: str,
+    timeout_ms: u64,
+) -> bool needs { std.os.Libc, std.sys.Poll, std.sys.Clock, PeerAuth } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let res: Result<bdev.contract.ServiceSnapshot, Error> = try {
+            Result.Ok(client.resolve_worktree(target)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if res is Result.Ok(snap)
+            && snap.metrics.active_http == .Some(0u64)
+            && snap.metrics.active_sse == .Some(0u64)
+            && snap.metrics.stateful_ws == .Some(0u64)
+        {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    false
+}
+
+priv fn lin_wait_for_worker_jobs_none(
+    client: Client,
+    target: str,
+    timeout_ms: u64,
+) -> bool needs { std.os.Libc, std.sys.Poll, std.sys.Clock, PeerAuth } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let res: Result<bdev.contract.ServiceSnapshot, Error> = try {
+            Result.Ok(client.resolve_worktree(target)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if res is Result.Ok(snap) && snap.metrics.running_jobs.is_none() {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(15i64))
+    }
+    false
+}
+
+priv fn lin_send_http_result(
+    port: u16,
+    raw_req: str,
+) -> Result<str, std.sys.IoError> needs { std.sys.Net } {
+    try {
+        Result.Ok(send_tcp_http_raw(port, raw_req)?)
+    } catch {
+        err => Result.Err(err),
+    }
+}
+
+priv fn lin_control_post_snapshot(
+    http_port: u16,
+    control_token: str,
+    path: str,
+    json_body: str,
+) -> bdev.contract.ServiceSnapshot needs { std.sys.Net } fails { TestFail } {
+    let raw_req = "POST ${path} HTTP/1.1\r\nHost: bdev.localhost:${http_port}\r\nOrigin: http://bdev.localhost:${http_port}\r\nX-Bdev-Control-Token: ${control_token}\r\nContent-Type: application/json\r\nContent-Length: ${json_body.len()}\r\nConnection: close\r\n\r\n${json_body}"
+    let raw_resp = try {
+        send_tcp_http_raw(http_port, raw_req)?
+    } catch {
+        err => fail TestFail { msg: "POST ${path} io error: ${err}" },
+    }
+    if !raw_resp.starts_with("HTTP/1.1 200 OK\r\n") {
+        fail TestFail { msg: "POST ${path} returned non-200: ${raw_resp}" }
+    }
+    let sep_opt: Option<u64> = try { .Some(raw_resp.find("\r\n\r\n")?) } catch { std.NotFound {} => .None }
+    let .Some(sep) = sep_opt else {
+        fail TestFail { msg: "POST ${path} missing HTTP body separator" }
+    }
+    let body = raw_resp[sep + 4u64..raw_resp.len()].clone()
+    try {
+        std.json.decode<bdev.contract.ServiceSnapshot>(body)?
+    } catch {
+        err => fail TestFail { msg: "POST ${path} decode ServiceSnapshot failed: ${err}" },
+    }
+}
+
+priv fn lin_open_tcp_and_read_headers(
+    port: u16,
+    raw_req: str,
+) -> (std.os.Fd, str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let req_bytes = std.bytes.of_str(raw_req)
+    let acc = std.bytes.Bytes.new()
+    let io_res: Result<str, std.sys.IoError> = try {
+        std.sys.Net.send(sock, req_bytes.view_of())?
+        loop {
+            let n = std.sys.Net.recv_upto(sock, mut acc, 4_096u64)?
+            if n == 0u64 {
+                break
+            }
+            let s = acc.to_str() ?? ""
+            if s.contains("\r\n\r\n") {
+                break
+            }
+        }
+        Result.Ok(acc.to_str() ?? "")
+    } catch {
+        err => Result.Err(err),
+    }
+    match io_res {
+        Result.Ok(head) => (move sock, head),
+        Result.Err(err) => {
+            std.sys.Net.close_quiet(move sock)
+            fail err
+        },
+    }
+}
+
+// ===========================================================================
+// TEST 1: Live Single-Flight Wake Coalescing + Sibling Non-Blocking +
+//         Client Cancel + `last_wake_ms` + `last_capture_at` + Linearizability
+// ===========================================================================
+
+test "PR11 live single-flight wake coalescing, non-blocking sibling, client disconnect cancel, real metrics, and pkg/verify linearizability" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let host_env = bdev.runtime.snapshot_host_environ()
+        let tmp = std.r#test.TempDir.with_prefix("bdev-pr11-wake-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo_a = std.path.join(root, "alpha")
+        let repo_b = std.path.join(root, "beta")
+        init_test_git_repo(repo_a, "alpha")?
+        init_test_git_repo(repo_b, "beta")?
+
+        let fixture = lin_write_multi_fixture(root, "fixture.py")?
+        let spawn_file_a = std.path.join(root, "spawns_a.log")
+        let log_writer = prepare_daemon_test_log_writer(root)?
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        let test_res: Result<bool, TestFail> = Result.Err(TestFail { msg: "daemon did not start" })
+
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    inherited_env: host_env.clone(),
+                    log_writer: log_writer.clone(),
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let http_port = ctrl.http_port()
+                    let control_token = ctrl.control_token()
+
+                    test_res = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: "discover: ${e.message()}" } }
+                        // Launch alpha (200ms startup delay) and beta (0ms startup delay).
+                        let snap_a = try {
+                            client.run_service(RunServiceRequest {
+                                cwd: repo_a.clone(),
+                                service: .Some("web"),
+                                adapter: .Some("custom"),
+                                command: ["python3", "-u", fixture.clone(), "200", spawn_file_a.clone(), "", "0"],
+                            })?
+                        } catch { e => fail TestFail { msg: "run alpha: ${e.message()}" } }
+                        assert snap_a.ready && snap_a.state == bdev.contract.LifecycleState.Ready
+                        assert snap_a.last_wake_ms.is_none()
+                        assert snap_a.last_capture_at.is_none()
+                        let init_run_id = snap_a.process_run_id ?? ""
+                        assert !init_run_id.is_empty()
+                        assert lin_count_file_lines(spawn_file_a) == 1u64
+
+                        let snap_b = try {
+                            client.run_service(RunServiceRequest {
+                                cwd: repo_b.clone(),
+                                service: .Some("api"),
+                                adapter: .Some("custom"),
+                                command: ["python3", "-u", fixture.clone(), "0", "", "", "0"],
+                            })?
+                        } catch { e => fail TestFail { msg: "run beta: ${e.message()}" } }
+                        assert snap_b.ready
+
+                        let base_ns = std.sys.Clock.now()
+                        let run_ids: Vec<str> = [init_run_id.clone()]
+                        let calls: Vec<verify.Call<LiveWakeOp>> = []
+
+                        // Put alpha to sleep (`drain_ms: 0`), verify state + null last_capture_at.
+                        let t_slp0 = lin_rel_ts(base_ns, std.sys.Clock.now())
+                        let slept_a = try {
+                            client.sleep_service(SleepServiceRequest {
+                                target: snap_a.preview_id.clone(),
+                                drain_ms: .Some(0u64),
+                            })?
+                        } catch { e => fail TestFail { msg: "sleep alpha: ${e.message()}" } }
+                        let t_slp1 = lin_rel_ts(base_ns, std.sys.Clock.now())
+                        assert slept_a.state == bdev.contract.LifecycleState.Sleeping
+                        assert !slept_a.ready
+                        assert slept_a.process.is_none()
+                        assert slept_a.process_run_id.is_none()
+                        assert slept_a.readiness.is_none()
+                        assert slept_a.last_capture_at.is_none()
+                        calls.push(verify.Call.completed<LiveWakeOp>(0u16, t_slp0, t_slp1, 0u64, LiveWakeOp.SleepOk))
+
+                        // Fire 4 concurrent proxy requests to sleeping alpha + 1 to ready beta + 1 early disconnect!
+                        let host_a = snap_a.host.clone()
+                        let host_b = snap_b.host.clone()
+                        let r1 = (0u64, 0u64, "")
+                        let r2 = (0u64, 0u64, "")
+                        let r3 = (0u64, 0u64, "")
+                        let r4 = (0u64, 0u64, "")
+                        let rb_ok = false
+
+                        scope {
+                            let f1 = fork {
+                                let t0 = lin_rel_ts(base_ns, std.sys.Clock.now())
+                                let body = match lin_send_http_result(http_port, "GET /w1 HTTP/1.1\r\nHost: ${host_a}:${http_port}\r\nConnection: close\r\n\r\n") {
+                                    Result.Ok(b) => b,
+                                    Result.Err(e) => "IO_ERR:${e}",
+                                }
+                                let t1 = lin_rel_ts(base_ns, std.sys.Clock.now())
+                                (t0, t1, body)
+                            }
+                            let f2 = fork {
+                                let t0 = lin_rel_ts(base_ns, std.sys.Clock.now())
+                                let body = match lin_send_http_result(http_port, "GET /w2 HTTP/1.1\r\nHost: ${host_a}:${http_port}\r\nConnection: close\r\n\r\n") {
+                                    Result.Ok(b) => b,
+                                    Result.Err(e) => "IO_ERR:${e}",
+                                }
+                                let t1 = lin_rel_ts(base_ns, std.sys.Clock.now())
+                                (t0, t1, body)
+                            }
+                            let f3 = fork {
+                                let t0 = lin_rel_ts(base_ns, std.sys.Clock.now())
+                                let body = match lin_send_http_result(http_port, "GET /w3 HTTP/1.1\r\nHost: ${host_a}:${http_port}\r\nConnection: close\r\n\r\n") {
+                                    Result.Ok(b) => b,
+                                    Result.Err(e) => "IO_ERR:${e}",
+                                }
+                                let t1 = lin_rel_ts(base_ns, std.sys.Clock.now())
+                                (t0, t1, body)
+                            }
+                            let f4 = fork {
+                                let t0 = lin_rel_ts(base_ns, std.sys.Clock.now())
+                                let body = match lin_send_http_result(http_port, "GET /w4 HTTP/1.1\r\nHost: ${host_a}:${http_port}\r\nConnection: close\r\n\r\n") {
+                                    Result.Ok(b) => b,
+                                    Result.Err(e) => "IO_ERR:${e}",
+                                }
+                                let t1 = lin_rel_ts(base_ns, std.sys.Clock.now())
+                                (t0, t1, body)
+                            }
+                            let fb = fork {
+                                match lin_send_http_result(http_port, "GET /sibling HTTP/1.1\r\nHost: ${host_b}:${http_port}\r\nConnection: close\r\n\r\n") {
+                                    Result.Ok(body) => body.starts_with("HTTP/1.1 200 OK\r\n") && body.contains("/sibling"),
+                                    Result.Err(_) => false,
+                                }
+                            }
+                            let f_cancel = fork {
+                                let sock_res: Result<std.os.Fd, std.sys.IoError> = try {
+                                    Result.Ok(std.sys.Net.connect(std.sys.SocketAddr.localhost(http_port), .None)?)
+                                } catch {
+                                    e => Result.Err(e),
+                                }
+                                if move sock_res is Result.Ok(s) {
+                                    let req = std.bytes.of_str("GET /early-cancel HTTP/1.1\r\nHost: ${host_a}:${http_port}\r\nConnection: close\r\n\r\n")
+                                    let _ = try { std.sys.Net.send(s, req.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                                    lin_pause_ms(35i64)
+                                    std.sys.Net.close_quiet(move s)
+                                }
+                            }
+                            r1 = match f1.join() { Result.Ok(v) => v, Result.Err(_) => (0u64, 0u64, "TASK_ERR") }
+                            r2 = match f2.join() { Result.Ok(v) => v, Result.Err(_) => (0u64, 0u64, "TASK_ERR") }
+                            r3 = match f3.join() { Result.Ok(v) => v, Result.Err(_) => (0u64, 0u64, "TASK_ERR") }
+                            r4 = match f4.join() { Result.Ok(v) => v, Result.Err(_) => (0u64, 0u64, "TASK_ERR") }
+                            rb_ok = match fb.join() { Result.Ok(v) => v, Result.Err(_) => false }
+                            let _ = f_cancel.join()
+                        }
+
+                        assert rb_ok
+                        assert r1.2.starts_with("HTTP/1.1 200 OK\r\n")
+                        assert r2.2.starts_with("HTTP/1.1 200 OK\r\n")
+                        assert r3.2.starts_with("HTTP/1.1 200 OK\r\n")
+                        assert r4.2.starts_with("HTTP/1.1 200 OK\r\n")
+
+                        let pr1 = lin_extract_json_str_field(r1.2, "x-bdev-process-run-id") ?? ""
+                        let pr2 = lin_extract_json_str_field(r2.2, "x-bdev-process-run-id") ?? ""
+                        let pr3 = lin_extract_json_str_field(r3.2, "x-bdev-process-run-id") ?? ""
+                        let pr4 = lin_extract_json_str_field(r4.2, "x-bdev-process-run-id") ?? ""
+                        assert !pr1.is_empty() && pr1 != init_run_id
+                        assert pr1 == pr2 && pr2 == pr3 && pr3 == pr4
+                        // Strictly ONE new spawn (total spawns = 1 initial + 1 single-flight wake = 2)!
+                        assert lin_count_file_lines(spawn_file_a) == 2u64
+
+                        let inc1 = lin_map_run_id(mut run_ids, pr1)
+                        let inc2 = lin_map_run_id(mut run_ids, pr2)
+                        let inc3 = lin_map_run_id(mut run_ids, pr3)
+                        let inc4 = lin_map_run_id(mut run_ids, pr4)
+                        calls.push(verify.Call.completed<LiveWakeOp>(1u16, r1.0, r1.1, 0u64, LiveWakeOp.WakeOrHttpOk { inc: inc1 }))
+                        calls.push(verify.Call.completed<LiveWakeOp>(2u16, r2.0, r2.1, 0u64, LiveWakeOp.WakeOrHttpOk { inc: inc2 }))
+                        calls.push(verify.Call.completed<LiveWakeOp>(3u16, r3.0, r3.1, 0u64, LiveWakeOp.WakeOrHttpOk { inc: inc3 }))
+                        calls.push(verify.Call.completed<LiveWakeOp>(4u16, r4.0, r4.1, 0u64, LiveWakeOp.WakeOrHttpOk { inc: inc4 }))
+
+                        // Wait deterministically for proxy ExchangeClosed lease release, then verify snapshot!
+                        assert lin_wait_for_leases_clear(client, snap_a.preview_id, 1_500u64)
+                        let t_rd0 = lin_rel_ts(base_ns, std.sys.Clock.now())
+                        let woke_snap = try { client.resolve_worktree(snap_a.preview_id)? } catch { e => fail TestFail { msg: "resolve woke: ${e.message()}" } }
+                        let t_rd1 = lin_rel_ts(base_ns, std.sys.Clock.now())
+                        assert woke_snap.state == bdev.contract.LifecycleState.Ready && woke_snap.ready
+                        assert woke_snap.metrics.active_http == .Some(0u64)
+                        assert woke_snap.last_wake_ms is .Some(wms) && wms > 0u64
+                        assert woke_snap.last_capture_at.is_none()
+                        let woke_inc = lin_map_run_id(mut run_ids, woke_snap.process_run_id ?? "")
+                        calls.push(verify.Call.completed<LiveWakeOp>(5u16, t_rd0, t_rd1, 0u64, LiveWakeOp.ReadReady { inc: woke_inc }))
+
+                        // Explicit capture persists real `last_capture_at`!
+                        let cap_snap = lin_control_post_snapshot(
+                            http_port,
+                            control_token,
+                            "/v1/services/capture",
+                            std.json.encode(RecordCaptureRequest {
+                                target: snap_a.preview_id.clone(),
+                                captured_at: .Some("2026-04-01T12:00:00Z"),
+                            }),
+                        )?
+                        assert cap_snap.last_capture_at == .Some("2026-04-01T12:00:00Z")
+
+                        // Remove alpha -> tombstone permanent 410!
+                        let t_rm0 = lin_rel_ts(base_ns, std.sys.Clock.now())
+                        let rm_snap = try {
+                            client.remove_worktree(RemoveWorktreeRequest { target: snap_a.preview_id.clone() })?
+                        } catch { e => fail TestFail { msg: "remove alpha: ${e.message()}" } }
+                        let t_rm1 = lin_rel_ts(base_ns, std.sys.Clock.now())
+                        assert rm_snap.state == bdev.contract.LifecycleState.Removed
+                        calls.push(verify.Call.completed<LiveWakeOp>(0u16, t_rm0, t_rm1, 0u64, LiveWakeOp.RemoveOk))
+
+                        let t_g0 = lin_rel_ts(base_ns, std.sys.Clock.now())
+                        let r_gone = try { send_tcp_http_raw(http_port, "GET /after-rm HTTP/1.1\r\nHost: ${host_a}:${http_port}\r\nConnection: close\r\n\r\n")? } catch { e => fail TestFail { msg: "410: ${e}" } }
+                        let t_g1 = lin_rel_ts(base_ns, std.sys.Clock.now())
+                        assert r_gone.starts_with("HTTP/1.1 410 Gone\r\n") && r_gone.contains("WORKTREE_REMOVED")
+                        calls.push(verify.Call.completed<LiveWakeOp>(1u16, t_g0, t_g1, 0u64, LiveWakeOp.HttpGone410))
+
+                        // Check REAL concurrent execution history via `pkg/verify.linearizable`!
+                        let proof = verify.spec<LiveWakeModel, LiveWakeState, LiveWakeOp>(LiveWakeModel {})
+                            .try_linearizable(move calls, .{ name: "live_daemon_single_flight_wake" })
+                        let (n_calls, _) = lin_assert_proved(proof)
+                        assert n_calls == 8u64
+
+                        Result.Ok(true)
+                    } catch {
+                        tf => Result.Err(tf),
+                    }
+                },
+            }
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        if test_res is Result.Err(tf) {
+            std.test.fail_msg(tf.msg)
+        }
+        assert test_res is Result.Ok(true)
+    }
+}
+
+// ===========================================================================
+// TEST 2: Live Concurrent Sleep-vs-Wake & Pin-vs-Eviction Races (`pkg/verify`)
+// ===========================================================================
+
+test "PR11 live concurrent sleep-vs-wake and pin-vs-budget-eviction histories verify linearizable" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let host_env = bdev.runtime.snapshot_host_environ()
+        let tmp = std.r#test.TempDir.with_prefix("bdev-pr11-races-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo_sw = std.path.join(root, "sw")
+        let repo_pe = std.path.join(root, "pe")
+        init_test_git_repo(repo_sw, "sw")?
+        init_test_git_repo(repo_pe, "pe")?
+
+        let fixture = lin_write_multi_fixture(root, "race_fixture.py")?
+        let log_writer = prepare_daemon_test_log_writer(root)?
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        let test_res: Result<bool, TestFail> = Result.Err(TestFail { msg: "daemon did not start" })
+
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    inherited_env: host_env.clone(),
+                    log_writer: log_writer.clone(),
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let http_port = ctrl.http_port()
+
+                    test_res = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: "discover: ${e.message()}" } }
+                        // Part A: Sleep vs Wake + Proxy HTTP concurrent race on `svc_sw`.
+                        let snap_sw = try {
+                            client.run_service(RunServiceRequest {
+                                cwd: repo_sw.clone(),
+                                service: .Some("sw"),
+                                adapter: .Some("custom"),
+                                command: ["python3", "-u", fixture.clone(), "20", "", "", "0"],
+                            })?
+                        } catch { e => fail TestFail { msg: "run sw: ${e.message()}" } }
+                        assert snap_sw.ready
+
+                        let base_sw = std.sys.Clock.now()
+                        let sw_ids: Vec<str> = [snap_sw.process_run_id ?? ""]
+                        let sw_calls: Vec<verify.Call<LiveSleepWakeOp>> = []
+                        let pid_sw = snap_sw.preview_id.clone()
+                        let host_sw = snap_sw.host.clone()
+
+                        let slp_out = (0u64, 0u64, false)
+                        let wake_out = (0u64, 0u64, "")
+                        let http_out = (0u64, 0u64, "")
+
+                        scope {
+                            let f_slp = fork {
+                                let c = client.clone()
+                                let t0 = lin_rel_ts(base_sw, std.sys.Clock.now())
+                                let slp_res: Result<bdev.contract.ServiceSnapshot, Error> = try {
+                                    Result.Ok(c.sleep_service(SleepServiceRequest {
+                                        target: pid_sw.clone(),
+                                        drain_ms: .Some(0u64),
+                                    })?)
+                                } catch {
+                                    err => Result.Err(err),
+                                }
+                                let ok = match slp_res {
+                                    Result.Ok(s) => s.state == bdev.contract.LifecycleState.Sleeping,
+                                    Result.Err(_) => false,
+                                }
+                                let t1 = lin_rel_ts(base_sw, std.sys.Clock.now())
+                                (t0, t1, ok)
+                            }
+                            let f_wk = fork {
+                                let c = client.clone()
+                                lin_pause_ms(10i64)
+                                let t0 = lin_rel_ts(base_sw, std.sys.Clock.now())
+                                let wk_res: Result<bdev.contract.ServiceSnapshot, Error> = try {
+                                    Result.Ok(c.wake_service(WakeServiceRequest { target: pid_sw.clone() })?)
+                                } catch {
+                                    err => Result.Err(err),
+                                }
+                                let pr = match wk_res {
+                                    Result.Ok(s) => s.process_run_id ?? "",
+                                    Result.Err(_) => "",
+                                }
+                                let t1 = lin_rel_ts(base_sw, std.sys.Clock.now())
+                                (t0, t1, pr)
+                            }
+                            let f_http = fork {
+                                lin_pause_ms(15i64)
+                                let t0 = lin_rel_ts(base_sw, std.sys.Clock.now())
+                                let resp_res = lin_send_http_result(http_port, "GET /race HTTP/1.1\r\nHost: ${host_sw}:${http_port}\r\nConnection: close\r\n\r\n")
+                                let t1 = lin_rel_ts(base_sw, std.sys.Clock.now())
+                                let pr = match resp_res {
+                                    Result.Ok(body) if body.starts_with("HTTP/1.1 200 OK\r\n") => lin_extract_json_str_field(body, "x-bdev-process-run-id") ?? "",
+                                    _ => "",
+                                }
+                                (t0, t1, pr)
+                            }
+                            slp_out = match f_slp.join() { Result.Ok(v) => v, Result.Err(_) => (0u64, 0u64, false) }
+                            wake_out = match f_wk.join() { Result.Ok(v) => v, Result.Err(_) => (0u64, 0u64, "") }
+                            http_out = match f_http.join() { Result.Ok(v) => v, Result.Err(_) => (0u64, 0u64, "") }
+                        }
+
+                        let slp_op = if slp_out.2 { LiveSleepWakeOp.SleepOk } else { LiveSleepWakeOp.SleepRejected }
+                        sw_calls.push(verify.Call.completed<LiveSleepWakeOp>(0u16, slp_out.0, slp_out.1, 0u64, slp_op))
+                        assert !wake_out.2.is_empty()
+                        let w_inc = lin_map_run_id(mut sw_ids, wake_out.2)
+                        sw_calls.push(verify.Call.completed<LiveSleepWakeOp>(1u16, wake_out.0, wake_out.1, 0u64, LiveSleepWakeOp.WakeOk { inc: w_inc }))
+                        assert !http_out.2.is_empty()
+                        let h_inc = lin_map_run_id(mut sw_ids, http_out.2)
+                        sw_calls.push(verify.Call.completed<LiveSleepWakeOp>(2u16, http_out.0, http_out.1, 0u64, LiveSleepWakeOp.HttpOk { inc: h_inc }))
+
+                        let t_sw_rd0 = lin_rel_ts(base_sw, std.sys.Clock.now())
+                        let final_sw = try { client.resolve_worktree(pid_sw)? } catch { e => fail TestFail { msg: "resolve sw: ${e.message()}" } }
+                        let t_sw_rd1 = lin_rel_ts(base_sw, std.sys.Clock.now())
+                        let final_sw_inc: u8 = match final_sw.process_run_id {
+                            .Some(pr) => lin_map_run_id(mut sw_ids, pr),
+                            .None => 0u8,
+                        }
+                        sw_calls.push(verify.Call.completed<LiveSleepWakeOp>(3u16, t_sw_rd0, t_sw_rd1, 0u64, LiveSleepWakeOp.ReadState {
+                            ready: final_sw.ready,
+                            inc: final_sw_inc,
+                        }))
+                        let p_sw = verify.spec<LiveSleepWakeModel, LiveSleepWakeState, LiveSleepWakeOp>(LiveSleepWakeModel {})
+                            .try_linearizable(move sw_calls, .{ name: "live_daemon_sleep_vs_wake_race" })
+                        let _ = lin_assert_proved(p_sw)
+
+                        // Stop svc_sw cleanly before Part B so svc_pe is the sole live candidate.
+                        let _ = try { client.stop_service(StopServiceRequest { target: pid_sw.clone() })? } catch { e => fail TestFail { msg: "stop sw: ${e.message()}" } }
+
+                        // Part B: Concurrent Pin vs Memory-Budget LRU Eviction tick on `svc_pe`!
+                        let snap_pe = try {
+                            client.run_service(RunServiceRequest {
+                                cwd: repo_pe.clone(),
+                                service: .Some("pe"),
+                                adapter: .Some("custom"),
+                                command: ["python3", "-u", fixture.clone(), "0", "", "", "12"],
+                            })?
+                        } catch { e => fail TestFail { msg: "run pe: ${e.message()}" } }
+                        assert snap_pe.ready
+                        let base_pe = std.sys.Clock.now()
+                        let pid_pe = snap_pe.preview_id.clone()
+                        let sid_pe = snap_pe.service_id.clone()
+                        let pin_res = (0u64, 0u64, false)
+                        let tick_res = (0u64, 0u64, false, false)
+
+                        scope {
+                            let f_pin = fork {
+                                let c = client.clone()
+                                let t0 = lin_rel_ts(base_pe, std.sys.Clock.now())
+                                let pin_call: Result<bdev.contract.ServiceSnapshot, Error> = try {
+                                    Result.Ok(c.set_service_policy(ServicePolicyRequest {
+                                        target: pid_pe.clone(),
+                                        pinned: .Some(true),
+                                        restartable: .None,
+                                    })?)
+                                } catch {
+                                    err => Result.Err(err),
+                                }
+                                let ok = match pin_call {
+                                    Result.Ok(s) => s.eviction.pinned,
+                                    Result.Err(_) => false,
+                                }
+                                let t1 = lin_rel_ts(base_pe, std.sys.Clock.now())
+                                (t0, t1, ok)
+                            }
+                            let f_tick = fork {
+                                let c = client.clone()
+                                let t0 = lin_rel_ts(base_pe, std.sys.Clock.now())
+                                let tick_call: Result<BudgetReportResponse, Error> = try {
+                                    Result.Ok(c.budget_apply(BudgetRequest {
+                                        memory_budget_bytes: .Some(1_048_576u64),
+                                        drain_window_ms: .Some(0u64),
+                                        tick: true,
+                                    })?)
+                                } catch {
+                                    err => Result.Err(err),
+                                }
+                                let (evicted, blocked_pin) = match tick_call {
+                                    Result.Ok(rep) => {
+                                        let ev = for k in 0u64..rep.evicted_services.len() {
+                                            if rep.evicted_services[k] == sid_pe { break true }
+                                        } else { false }
+                                        let bp = for k in 0u64..rep.blocked_services.len() {
+                                            if rep.blocked_services[k].service_id == sid_pe {
+                                                let has_p = for m in 0u64..rep.blocked_services[k].blockers.len() {
+                                                    if rep.blocked_services[k].blockers[m] == "pinned" { break true }
+                                                } else { false }
+                                                if has_p { break true }
+                                            }
+                                        } else { false }
+                                        (ev, bp)
+                                    },
+                                    Result.Err(_) => (false, false),
+                                }
+                                let t1 = lin_rel_ts(base_pe, std.sys.Clock.now())
+                                (t0, t1, evicted, blocked_pin)
+                            }
+                            pin_res = match f_pin.join() { Result.Ok(v) => v, Result.Err(_) => (0u64, 0u64, false) }
+                            tick_res = match f_tick.join() { Result.Ok(v) => v, Result.Err(_) => (0u64, 0u64, false, false) }
+                        }
+
+                        assert pin_res.2
+                        assert tick_res.2 || tick_res.3
+                        assert !(tick_res.2 && tick_res.3)
+
+                        let t_pe_rd0 = lin_rel_ts(base_pe, std.sys.Clock.now())
+                        let final_pe = try { client.resolve_worktree(pid_pe)? } catch { e => fail TestFail { msg: "resolve pe: ${e.message()}" } }
+                        let t_pe_rd1 = lin_rel_ts(base_pe, std.sys.Clock.now())
+
+                        let pe_calls: Vec<verify.Call<LivePinEvictOp>> = [
+                            verify.Call.completed<LivePinEvictOp>(0u16, pin_res.0, pin_res.1, 0u64, LivePinEvictOp.PinOn),
+                            verify.Call.completed<LivePinEvictOp>(
+                                1u16,
+                                tick_res.0,
+                                tick_res.1,
+                                0u64,
+                                if tick_res.2 { LivePinEvictOp.BudgetTickEvicted } else { LivePinEvictOp.BudgetTickBlockedByPin },
+                            ),
+                            verify.Call.completed<LivePinEvictOp>(2u16, t_pe_rd0, t_pe_rd1, 0u64, LivePinEvictOp.ReadStatus {
+                                pinned: final_pe.eviction.pinned,
+                                sleeping: final_pe.state == bdev.contract.LifecycleState.Sleeping,
+                            }),
+                        ]
+                        let p_pe = verify.spec<LivePinEvictModel, LivePinEvictState, LivePinEvictOp>(LivePinEvictModel {})
+                            .try_linearizable(move pe_calls, .{ name: "live_daemon_pin_vs_eviction_race" })
+                        let _ = lin_assert_proved(p_pe)
+
+                        Result.Ok(true)
+                    } catch {
+                        tf => Result.Err(tf),
+                    }
+                },
+            }
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        if test_res is Result.Err(tf) {
+            std.test.fail_msg(tf.msg)
+        }
+        assert test_res is Result.Ok(true)
+    }
+}
+
+// ===========================================================================
+// TEST 3: Live Post-Commit Write-Once `502 UPSTREAM_AMBIGUOUS_AFTER_COMMIT`
+// ===========================================================================
+
+test "PR11 live post-commit POST /write upstream crash returns 502 UPSTREAM_AMBIGUOUS_AFTER_COMMIT with zero retries and verifies linearizable" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let host_env = bdev.runtime.snapshot_host_environ()
+        let tmp = std.r#test.TempDir.with_prefix("bdev-pr11-write-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "writer")
+        init_test_git_repo(repo, "main")?
+
+        let fixture = lin_write_multi_fixture(root, "write_fixture.py")?
+        let writes_file = std.path.join(root, "side_effects.log")
+        let log_writer = prepare_daemon_test_log_writer(root)?
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        let test_res: Result<bool, TestFail> = Result.Err(TestFail { msg: "daemon did not start" })
+
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    inherited_env: host_env.clone(),
+                    log_writer: log_writer.clone(),
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let http_port = ctrl.http_port()
+
+                    test_res = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: "discover: ${e.message()}" } }
+                        let snap = try {
+                            client.run_service(RunServiceRequest {
+                                cwd: repo.clone(),
+                                service: .Some("writer"),
+                                adapter: .Some("custom"),
+                                command: ["python3", "-u", fixture.clone(), "0", "", writes_file.clone(), "0"],
+                            })?
+                        } catch { e => fail TestFail { msg: "run writer: ${e.message()}" } }
+                        assert snap.ready
+
+                        let base_ns = std.sys.Clock.now()
+                        let post_body = "{\"amount\":100}"
+                        let post_req = "POST /write HTTP/1.1\r\nHost: ${snap.host}:${http_port}\r\nContent-Type: application/json\r\nContent-Length: ${post_body.len()}\r\nConnection: close\r\n\r\n${post_body}"
+
+                        let t_w0 = lin_rel_ts(base_ns, std.sys.Clock.now())
+                        let resp = try { send_tcp_http_raw(http_port, post_req)? } catch { e => fail TestFail { msg: "post write: ${e}" } }
+                        let t_w1 = lin_rel_ts(base_ns, std.sys.Clock.now())
+
+                        assert resp.starts_with("HTTP/1.1 502 Bad Gateway\r\n")
+                        assert resp.contains("UPSTREAM_AMBIGUOUS_AFTER_COMMIT")
+
+                        let t_r0 = lin_rel_ts(base_ns, std.sys.Clock.now())
+                        let effect_count = lin_count_file_lines(writes_file)
+                        let t_r1 = lin_rel_ts(base_ns, std.sys.Clock.now())
+                        assert effect_count == 1u64
+
+                        let calls: Vec<verify.Call<LiveWriteOnceOp>> = [
+                            verify.Call.completed<LiveWriteOnceOp>(0u16, t_w0, t_w1, 0u64, LiveWriteOnceOp.PostWriteAmbiguous502),
+                            verify.Call.completed<LiveWriteOnceOp>(1u16, t_r0, t_r1, 0u64, LiveWriteOnceOp.ReadSideEffects { count: effect_count.to_u8() }),
+                        ]
+                        let proof = verify.spec<LiveWriteOnceModel, LiveWriteOnceState, LiveWriteOnceOp>(LiveWriteOnceModel {})
+                            .try_linearizable(move calls, .{ name: "live_daemon_post_commit_write_once" })
+                        let _ = lin_assert_proved(proof)
+
+                        Result.Ok(true)
+                    } catch {
+                        tf => Result.Err(tf),
+                    }
+                },
+            }
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        if test_res is Result.Err(tf) {
+            std.test.fail_msg(tf.msg)
+        }
+        assert test_res is Result.Ok(true)
+    }
+}
+
+// ===========================================================================
+// TEST 4: Live Adapter WS/HMR Policy, Drain Recheck, All Blockers, Real OS
+//         RSS Drop, and Explicit Unknown-RSS `"uncertain"` Budget Reporting
+// ===========================================================================
+
+test "PR11 live HMR WS non-blocking and 503 refusal, drain pre-stop recheck, SSE/stateful/worker blockers, real OS RSS drop, and unknown-RSS uncertainty" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let host_env = bdev.runtime.snapshot_host_environ()
+        let tmp = std.r#test.TempDir.with_prefix("bdev-pr11-policy-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "viteapp")
+        init_test_git_repo(repo, "main")?
+
+        let fixture = lin_write_multi_fixture(root, "ws_fixture.py")?
+        let log_writer = prepare_daemon_test_log_writer(root)?
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        let test_res: Result<bool, TestFail> = Result.Err(TestFail { msg: "daemon did not start" })
+
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    inherited_env: host_env.clone(),
+                    log_writer: log_writer.clone(),
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let http_port = ctrl.http_port()
+                    let control_token = ctrl.control_token()
+
+                    test_res = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: "discover: ${e.message()}" } }
+                        // Launch a Vite-adapter service backed by our real WS+SSE+16MB Python fixture.
+                        let snap = try {
+                            client.run_service(RunServiceRequest {
+                                cwd: repo.clone(),
+                                service: .Some("web"),
+                                adapter: .Some("vite"),
+                                command: ["python3", "-u", fixture.clone(), "0", "", "", "16"],
+                            })?
+                        } catch { e => fail TestFail { msg: "run vite fixture: ${e.message()}" } }
+                        assert snap.ready
+                        let pid = snap.preview_id.clone()
+                        let sid = snap.service_id.clone()
+                        let host = snap.host.clone()
+
+                        // 1. Open allowlisted Vite HMR WS (`Sec-WebSocket-Protocol: vite-hmr`) -> hmr_ws == 1, STILL eviction-eligible!
+                        let hmr_req = "GET / HTTP/1.1\r\nHost: ${host}:${http_port}\r\nOrigin: http://${host}:${http_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: vite-hmr\r\n\r\n"
+                        {
+                            let (hmr_sock, hmr_head) = try { lin_open_tcp_and_read_headers(http_port, hmr_req)? } catch { e => fail TestFail { msg: "open hmr ws: ${e}" } }
+                            defer std.sys.Net.close_quiet(move hmr_sock)
+                            assert hmr_head.starts_with("HTTP/1.1 101 ")
+                            let s_hmr = try { client.resolve_worktree(pid)? } catch { e => fail TestFail { msg: "resolve hmr: ${e.message()}" } }
+                            assert s_hmr.metrics.hmr_ws == .Some(1u64)
+                            assert s_hmr.metrics.stateful_ws == .Some(0u64)
+                            assert s_hmr.eviction.eligible && s_hmr.eviction.blockers.is_empty()
+
+                            // 2. Sleep with a 350ms drain window while HMR WS is open; during Draining, HMR WS
+                            //    reconnect AND Vite `text/x-vite-ping` probe MUST return 503 HMR_REFUSED_WHILE_INACTIVE
+                            //    and MUST NOT cancel the drain!
+                            let slp_done_state = bdev.contract.LifecycleState.Ready
+                            let drain_hmr_refused = false
+                            let drain_ping_refused = false
+                            scope {
+                                let f_slp = fork {
+                                    let c = client.clone()
+                                    let res: Result<bdev.contract.ServiceSnapshot, Error> = try {
+                                        Result.Ok(c.sleep_service(SleepServiceRequest {
+                                            target: pid.clone(),
+                                            drain_ms: .Some(350u64),
+                                        })?)
+                                    } catch {
+                                        err => Result.Err(err),
+                                    }
+                                    match res {
+                                        Result.Ok(s) => s.state,
+                                        Result.Err(_) => bdev.contract.LifecycleState.Ready,
+                                    }
+                                }
+                                let f_probes = fork {
+                                    lin_pause_ms(90i64)
+                                    let r_ws = match lin_send_http_result(http_port, hmr_req) {
+                                        Result.Ok(b) => b,
+                                        Result.Err(e) => "IO_ERR:${e}",
+                                    }
+                                    let r_ping = match lin_send_http_result(
+                                        http_port,
+                                        "GET / HTTP/1.1\r\nHost: ${host}:${http_port}\r\nAccept: text/x-vite-ping\r\nConnection: close\r\n\r\n",
+                                    ) {
+                                        Result.Ok(b) => b,
+                                        Result.Err(e) => "IO_ERR:${e}",
+                                    }
+                                    (
+                                        r_ws.starts_with("HTTP/1.1 503 ") && r_ws.contains("HMR_REFUSED_WHILE_INACTIVE"),
+                                        r_ping.starts_with("HTTP/1.1 503 ") && r_ping.contains("HMR_REFUSED_WHILE_INACTIVE"),
+                                    )
+                                }
+                                slp_done_state = match f_slp.join() { Result.Ok(v) => v, Result.Err(_) => bdev.contract.LifecycleState.Ready }
+                                let pr = match f_probes.join() { Result.Ok(v) => v, Result.Err(_) => (false, false) }
+                                drain_hmr_refused = pr.0
+                                drain_ping_refused = pr.1
+                            }
+                            assert drain_hmr_refused && drain_ping_refused
+                            assert slp_done_state == bdev.contract.LifecycleState.Sleeping
+                        }
+
+                        // While Sleeping, HMR WS reconnect & Vite ping STILL return 503 and cause 0 unintended wakes!
+                        let sleep_ws = try { send_tcp_http_raw(http_port, hmr_req)? } catch { e => fail TestFail { msg: "sleep hmr ws: ${e}" } }
+                        assert sleep_ws.starts_with("HTTP/1.1 503 ") && sleep_ws.contains("HMR_REFUSED_WHILE_INACTIVE")
+                        let sleep_ping = try {
+                            send_tcp_http_raw(http_port, "GET / HTTP/1.1\r\nHost: ${host}:${http_port}\r\nAccept: text/x-vite-ping\r\nConnection: close\r\n\r\n")?
+                        } catch { e => fail TestFail { msg: "sleep ping: ${e}" } }
+                        assert sleep_ping.starts_with("HTTP/1.1 503 ") && sleep_ping.contains("HMR_REFUSED_WHILE_INACTIVE")
+                        let still_asleep = try { client.resolve_worktree(pid)? } catch { e => fail TestFail { msg: "still asleep: ${e.message()}" } }
+                        assert still_asleep.state == bdev.contract.LifecycleState.Sleeping && still_asleep.process.is_none()
+
+                        // 3. Explicit `wake` -> Ready on new incarnation; then start a 500ms drain and send a
+                        //    normal HTTP request during Draining -> MUST cancel drain back to Ready on SAME incarnation!
+                        let woke = try { client.wake_service(WakeServiceRequest { target: pid.clone() })? } catch { e => fail TestFail { msg: "wake: ${e.message()}" } }
+                        assert woke.ready && woke.state == bdev.contract.LifecycleState.Ready
+                        let woke_run_id = woke.process_run_id ?? ""
+                        assert !woke_run_id.is_empty()
+
+                        let drain_cancel_code = ""
+                        let http_during_drain_ok = false
+                        scope {
+                            let f_slp2 = fork {
+                                let c = client.clone()
+                                try {
+                                    let _ = c.sleep_service(SleepServiceRequest {
+                                        target: pid.clone(),
+                                        drain_ms: .Some(500u64),
+                                    })?
+                                    "SLEPT"
+                                } catch {
+                                    err => err.code(),
+                                }
+                            }
+                            let f_hit = fork {
+                                lin_pause_ms(110i64)
+                                match lin_send_http_result(
+                                    http_port,
+                                    "GET /cancel-drain HTTP/1.1\r\nHost: ${host}:${http_port}\r\nConnection: close\r\n\r\n",
+                                ) {
+                                    Result.Ok(r) => r.starts_with("HTTP/1.1 200 OK\r\n") && r.contains(woke_run_id),
+                                    Result.Err(_) => false,
+                                }
+                            }
+                            drain_cancel_code = match f_slp2.join() { Result.Ok(v) => v, Result.Err(_) => "TASK_ERR" }
+                            http_during_drain_ok = match f_hit.join() { Result.Ok(v) => v, Result.Err(_) => false }
+                        }
+                        assert http_during_drain_ok
+                        assert drain_cancel_code == "DRAIN_CANCELLED"
+                        let after_cancel = try { client.resolve_worktree(pid)? } catch { e => fail TestFail { msg: "after cancel: ${e.message()}" } }
+                        assert after_cancel.state == bdev.contract.LifecycleState.Ready && after_cancel.ready
+                        assert after_cancel.process_run_id == .Some(woke_run_id.clone())
+
+                        // 4. Non-HMR stateful WS (`Sec-WebSocket-Protocol: app-chat`) fails closed to stateful_ws & blocks sleep!
+                        let chat_req = "GET /app-chat HTTP/1.1\r\nHost: ${host}:${http_port}\r\nOrigin: http://${host}:${http_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: app-chat\r\n\r\n"
+                        {
+                            let (chat_sock, chat_head) = try { lin_open_tcp_and_read_headers(http_port, chat_req)? } catch { e => fail TestFail { msg: "open chat ws: ${e}" } }
+                            defer std.sys.Net.close_quiet(move chat_sock)
+                            assert chat_head.starts_with("HTTP/1.1 101 ")
+                            let s_chat = try { client.resolve_worktree(pid)? } catch { e => fail TestFail { msg: "resolve chat: ${e.message()}" } }
+                            assert s_chat.metrics.stateful_ws == .Some(1u64)
+                            assert !s_chat.eviction.eligible
+                            let chat_slp_err: Result<bdev.contract.ServiceSnapshot, Error> = try {
+                                Result.Ok(client.sleep_service(SleepServiceRequest { target: pid.clone(), drain_ms: .Some(0u64) })?)
+                            } catch { err => Result.Err(err) }
+                            assert chat_slp_err is Result.Err(Error.Conflict { code: "EVICTION_BLOCKED", .. })
+                        }
+                        assert lin_wait_for_leases_clear(client, pid, 1_500u64)
+
+                        // 5. Active SSE (`text/event-stream`) promotes lease to active_sse & blocks sleep!
+                        let sse_req = "GET /events HTTP/1.1\r\nHost: ${host}:${http_port}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
+                        {
+                            let (sse_sock, sse_head) = try { lin_open_tcp_and_read_headers(http_port, sse_req)? } catch { e => fail TestFail { msg: "open sse: ${e}" } }
+                            defer std.sys.Net.close_quiet(move sse_sock)
+                            assert sse_head.starts_with("HTTP/1.1 200 OK\r\n") && sse_head.contains("text/event-stream")
+                            let s_sse = try { client.resolve_worktree(pid)? } catch { e => fail TestFail { msg: "resolve sse: ${e.message()}" } }
+                            assert s_sse.metrics.active_sse == .Some(1u64) && !s_sse.eviction.eligible
+                        }
+                        assert lin_wait_for_leases_clear(client, pid, 1_500u64)
+
+                        // 6. Pin & non-restartable blockers!
+                        let s_pin = try { client.set_service_policy(ServicePolicyRequest { target: pid.clone(), pinned: .Some(true), restartable: .Some(false) })? } catch { e => fail TestFail { msg: "pin+nonrest: ${e.message()}" } }
+                        assert s_pin.eviction.pinned && !s_pin.eviction.restartable && !s_pin.eviction.eligible
+                        let _ = try { client.set_service_policy(ServicePolicyRequest { target: pid.clone(), pinned: .Some(false), restartable: .Some(true) })? } catch { e => fail TestFail { msg: "unpin+rest: ${e.message()}" } }
+
+                        // 7. Worker job visibility & stale decay to `job_visibility_unavailable`!
+                        let s_wk0 = lin_control_post_snapshot(
+                            http_port,
+                            control_token,
+                            "/v1/services/metrics",
+                            std.json.encode(UpdateServiceMetricsRequest {
+                                target: pid.clone(),
+                                is_worker: .Some(true),
+                                clear_running_jobs: true,
+                                worker_job_stale_ms: .Some(60u64),
+                            }),
+                        )?
+                        assert !s_wk0.eviction.eligible && s_wk0.metrics.running_jobs.is_none()
+                        let s_wk1 = lin_control_post_snapshot(
+                            http_port,
+                            control_token,
+                            "/v1/services/metrics",
+                            std.json.encode(UpdateServiceMetricsRequest {
+                                target: pid.clone(),
+                                running_jobs: .Some(0u64),
+                                job_observation_trusted: .Some(true),
+                            }),
+                        )?
+                        assert s_wk1.eviction.eligible && s_wk1.metrics.running_jobs == .Some(0u64)
+                        assert lin_wait_for_worker_jobs_none(client, pid, 1_000u64)
+                        let s_wk_stale = try { client.resolve_worktree(pid)? } catch { e => fail TestFail { msg: "worker stale: ${e.message()}" } }
+                        assert s_wk_stale.metrics.running_jobs.is_none() && !s_wk_stale.eviction.eligible
+                        // Clear worker mode so we can test RSS budget uncertainty & eviction cleanly.
+                        let _ = lin_control_post_snapshot(
+                            http_port,
+                            control_token,
+                            "/v1/services/metrics",
+                            std.json.encode(UpdateServiceMetricsRequest {
+                                target: pid.clone(),
+                                is_worker: .Some(false),
+                                running_jobs: .Some(0u64),
+                            }),
+                        )?
+
+                        // 8. Unknown-RSS budget uncertainty when known physical RSS <= budget, then real OS RSS drop!
+                        let _ = lin_control_post_snapshot(
+                            http_port,
+                            control_token,
+                            "/v1/services/metrics",
+                            std.json.encode(UpdateServiceMetricsRequest {
+                                target: pid.clone(),
+                                force_rss_unknown: .Some(true),
+                            }),
+                        )?
+                        let rep_uncertain = try {
+                            client.budget_apply(BudgetRequest {
+                                memory_budget_bytes: .Some(10_000_000_000u64),
+                                tick: false,
+                            })?
+                        } catch { e => fail TestFail { msg: "budget uncertain: ${e.message()}" } }
+                        assert rep_uncertain.budget_status == "uncertain"
+                        assert rep_uncertain.remaining_deficit_bytes == 0u64
+                        assert rep_uncertain.unknown_rss_services.len() == 1u64
+                        assert rep_uncertain.unknown_rss_services[0u64] == sid
+
+                        // Restore real OS RSS measurement -> confirm > 12 MiB physical RSS -> trigger 1 MiB LRU eviction -> RSS drops to 0!
+                        let _ = lin_control_post_snapshot(
+                            http_port,
+                            control_token,
+                            "/v1/services/metrics",
+                            std.json.encode(UpdateServiceMetricsRequest {
+                                target: pid.clone(),
+                                force_rss_unknown: .Some(false),
+                            }),
+                        )?
+                        let rep_before = try { client.budget_get()? } catch { e => fail TestFail { msg: "budget before: ${e.message()}" } }
+                        assert rep_before.physical_rss_bytes > 12_000_000u64
+                        assert rep_before.unknown_rss_services.is_empty()
+
+                        let rep_evict = try {
+                            client.budget_apply(BudgetRequest {
+                                memory_budget_bytes: .Some(1_048_576u64),
+                                drain_window_ms: .Some(0u64),
+                                tick: true,
+                            })?
+                        } catch { e => fail TestFail { msg: "budget evict: ${e.message()}" } }
+                        assert rep_evict.evicted_services.len() == 1u64
+                        assert rep_evict.evicted_services[0u64] == sid
+                        assert rep_evict.physical_rss_bytes == 0u64
+                        assert rep_evict.budget_status == "met"
+                        let after_evict = try { client.resolve_worktree(pid)? } catch { e => fail TestFail { msg: "after evict: ${e.message()}" } }
+                        assert after_evict.state == bdev.contract.LifecycleState.Sleeping && after_evict.process.is_none()
+
+                        Result.Ok(true)
+                    } catch {
+                        tf => Result.Err(tf),
+                    }
+                },
+            }
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        if test_res is Result.Err(tf) {
+            std.test.fail_msg(tf.msg)
+        }
+        assert test_res is Result.Ok(true)
+    }
+}
+
+// ===========================================================================
+// TEST 5: Negative Controls (`pkg/verify.linearizable` MUST reject buggy
+//         histories and emit a replayable failing witness)
+// ===========================================================================
+
+test "PR11 live daemon linearizability negative controls reject duplicate wake spawn, post-commit double write, and tombstone resurrection" {
+    // 1. Duplicate single-flight wake spawn: two concurrent HTTP wakes from Sleeping receive
+    //    DISTINCT incarnations (`inc: 2` vs `inc: 3`) with no intervening sleep!
+    let dup_wake_calls: Vec<verify.Call<LiveWakeOp>> = [
+        verify.Call.completed<LiveWakeOp>(0u16, 0u64, 5u64, 0u64, LiveWakeOp.SleepOk),
+        verify.Call.completed<LiveWakeOp>(1u16, 6u64, 20u64, 0u64, LiveWakeOp.WakeOrHttpOk { inc: 2u8 }),
+        verify.Call.completed<LiveWakeOp>(2u16, 7u64, 21u64, 0u64, LiveWakeOp.WakeOrHttpOk { inc: 3u8 }),
+    ]
+    let p_dup_wake = verify.spec<LiveWakeModel, LiveWakeState, LiveWakeOp>(LiveWakeModel {})
+        .try_linearizable(move dup_wake_calls, .{ name: "neg_ctrl_duplicate_wake_spawn" })
+    lin_assert_failed_with_witness("neg_ctrl_duplicate_wake_spawn", p_dup_wake)
+
+    // 2. Post-commit write-once violation: one POST /write returns 502, yet disk shows 2 commits
+    //    (proving an illegal automatic retry after commit is caught!).
+    let double_write_calls: Vec<verify.Call<LiveWriteOnceOp>> = [
+        verify.Call.completed<LiveWriteOnceOp>(0u16, 0u64, 10u64, 0u64, LiveWriteOnceOp.PostWriteAmbiguous502),
+        verify.Call.completed<LiveWriteOnceOp>(1u16, 12u64, 15u64, 0u64, LiveWriteOnceOp.ReadSideEffects { count: 2u8 }),
+    ]
+    let p_double_write = verify.spec<LiveWriteOnceModel, LiveWriteOnceState, LiveWriteOnceOp>(LiveWriteOnceModel {})
+        .try_linearizable(move double_write_calls, .{ name: "neg_ctrl_post_commit_retry" })
+    lin_assert_failed_with_witness("neg_ctrl_post_commit_retry", p_double_write)
+
+    // 3. Removed-tombstone resurrection: after Remove completes, a subsequent request returns 200 OK!
+    let resurrect_calls: Vec<verify.Call<LiveWakeOp>> = [
+        verify.Call.completed<LiveWakeOp>(0u16, 0u64, 5u64, 0u64, LiveWakeOp.RemoveOk),
+        verify.Call.completed<LiveWakeOp>(1u16, 6u64, 10u64, 0u64, LiveWakeOp.WakeOrHttpOk { inc: 1u8 }),
+    ]
+    let p_resurrect = verify.spec<LiveWakeModel, LiveWakeState, LiveWakeOp>(LiveWakeModel {})
+        .try_linearizable(move resurrect_calls, .{ name: "neg_ctrl_tombstone_resurrection" })
+    lin_assert_failed_with_witness("neg_ctrl_tombstone_resurrection", p_resurrect)
+
+    // 4. Pin-vs-eviction violation: PinOn completes BEFORE BudgetTickEvicted starts, yet service is evicted!
+    let evict_pinned_calls: Vec<verify.Call<LivePinEvictOp>> = [
+        verify.Call.completed<LivePinEvictOp>(0u16, 0u64, 5u64, 0u64, LivePinEvictOp.PinOn),
+        verify.Call.completed<LivePinEvictOp>(1u16, 10u64, 15u64, 0u64, LivePinEvictOp.BudgetTickEvicted),
+    ]
+    let p_evict_pinned = verify.spec<LivePinEvictModel, LivePinEvictState, LivePinEvictOp>(LivePinEvictModel {})
+        .try_linearizable(move evict_pinned_calls, .{ name: "neg_ctrl_evict_pinned_service" })
+    lin_assert_failed_with_witness("neg_ctrl_evict_pinned_service", p_evict_pinned)
+}

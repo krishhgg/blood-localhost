@@ -59,6 +59,7 @@ Read the feature map at [features/README.md](./features/README.md) before drivin
 - [Framework adapters, own-group supervisor, and segmented logs](./features/adapters-supervisor-logs.md) covers Vite, Next.js 16.0/16.5+, custom, and `--raw` adapters, conservative WebSocket policy, own-group process tree supervision and 5-tuple restart adoption, and the detached `bdev __log-writer` segmented log writer.
 - [Resident daemon election, durable store, crash recovery, and peer-UID control IPC](./features/daemon-store-ipc.md) covers single-writer `daemon.lock` election (`FD_CLOEXEC`), `0700`/`0600` owner-verified layout, XDG immunity, pointer-only `discovery.json` Draft 2020-12 compliance, peer-UID-verified Unix socket HTTP/1.1 + resumable SSE control API, long-path fallback, single-writer CLI routing, `SIGKILL` stale-discovery recovery, and 6-boundary crash recovery.
 - [Live dual-stack proxy, authenticated HTTP control plane, explicit opt-in TLS trust, diagnostics, and live CLI lifecycle](./features/live-proxy-tls.md) covers live IPv4 and IPv6 HTTP/SSE/WS/HTTPS/WSS routing, spoof stripping and `x-bdev-*` injection, `bdev.localhost` CSRF/Host/Origin/token defenses, secret-free static and runtime diagnostics, explicit opt-in `bdev tls init|status|trust|untrust` with isolated trust-store uninstall proofs, and `bdev run|start|stop|remove|logs|inspect`.
+- [Live sleep, single-flight wake, eviction, unknown-RSS uncertainty, and HMR sleep soak](./features/sleep-wake-eviction.md) covers serialized lease tracking, adapter HMR WebSocket refusal (`503 HMR_REFUSED_WHILE_INACTIVE`), pre-stop drain rechecks, `bdev sleep|wake|pin|unpin|restartable|budget`, concurrent single-flight on-demand wake, post-commit `502` write safety, OS RSS reclamation, unknown-RSS `"uncertain"` budget reporting, live daemon `pkg/verify.linearizable` tests, and the real browser Vite, Next.js 16.0, and Next.js 16.5+ open-tab soak.
 
 Always drive the compiled `${BDEV_BIN}` binary directly with `BLOOD_LOCALHOST_HOME="${SCRATCH_DIR}/state"` (or explicit `--state-dir`). Never use internal test helpers or mock stores to claim end-to-end verification.
 
@@ -81,6 +82,7 @@ Stop any resident daemon started against a scratch state directory, restore writ
 ```sh
 "${BDEV_BIN}" daemon stop --state-dir "${SCRATCH_DIR}/daemon-state" >/dev/null 2>&1 || true
 "${BDEV_BIN}" daemon stop --state-dir "${SCRATCH_DIR}/live-proxy-state" >/dev/null 2>&1 || true
+"${BDEV_BIN}" daemon stop --state-dir "${SCRATCH_DIR}/sleep-wake-state" >/dev/null 2>&1 || true
 chmod -R u+w "${SCRATCH_DIR}/repos" 2>/dev/null || true
 rm -rf -- "${SCRATCH_DIR}"
 ```
@@ -93,9 +95,11 @@ Rules:
 
 ## Helpers
 
-- `scripts/verify-e2e.sh`: executable end-to-end runner implementing Launch, Doctor, Drive for [features/contract-and-identity.md](./features/contract-and-identity.md), [features/adapters-supervisor-logs.md](./features/adapters-supervisor-logs.md), [features/daemon-store-ipc.md](./features/daemon-store-ipc.md), and [features/live-proxy-tls.md](./features/live-proxy-tls.md), Evidence capture (recording per-scenario commands, exit codes, and artifacts in `summary.json`), Cleanup, and post-cleanup evidence survival verification.
+- `scripts/verify-e2e.sh`: executable end-to-end runner implementing Launch, Doctor, Drive for [features/contract-and-identity.md](./features/contract-and-identity.md), [features/adapters-supervisor-logs.md](./features/adapters-supervisor-logs.md), [features/daemon-store-ipc.md](./features/daemon-store-ipc.md), [features/live-proxy-tls.md](./features/live-proxy-tls.md), and [features/sleep-wake-eviction.md](./features/sleep-wake-eviction.md), Evidence capture (recording per-scenario commands, exit codes, and artifacts in `summary.json`), Cleanup, and post-cleanup evidence survival verification.
   - Default run: `./scripts/verify-e2e.sh`
   - Custom evidence path: `BDEV_E2E_EVIDENCE_DIR=/tmp/bdev-proof ./scripts/verify-e2e.sh`
   - Require Draft 2020-12 `jsonschema` evaluation: `BDEV_E2E_REQUIRE_JSONSCHEMA=1 ./scripts/verify-e2e.sh`
+- `scripts/verify-hmr-sleep-soak.mjs`: real browser open-tab HMR sleep soak runner driving compiled `bdev` and headless Chromium against real Vite, Next.js 16.0 (`/_next/webpack-hmr`), and Next.js 16.5+ (`/_next/hmr`) installed in an external temp cache directory outside Git.
+  - Invocation: `node ./scripts/verify-hmr-sleep-soak.mjs`
 - `scripts/validate-contract.py`: Python 3 validator running Draft 2020-12 JSON Schema validation (mandatory with `--require-jsonschema`, automatic when `jsonschema` is installed) plus stdlib semantic checks over `contracts/localhost-v1.schema.json`, `contracts/vendor/devtools-run-trace-linkage-1.0.0-rc1.schema.json`, positive and negative examples (including `devtools-localhost-event.json` with exact parity against `service-snapshot-ready.json` and `devtools-localhost-event-bad-envelope.json`), individual JSON snapshots (`--payload FILE`), and live binary parity (`--bdev PATH`).
   - Invocation: `python3 scripts/validate-contract.py --require-jsonschema --bdev "${BDEV_BIN}"`
