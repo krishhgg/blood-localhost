@@ -5,6 +5,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 SCRATCH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bdev-e2e-${RUN_ID}.XXXXXX")"
 EVIDENCE_DIR="${BDEV_E2E_EVIDENCE_DIR:-${REPO_ROOT}/evidence/e2e-${RUN_ID}}"
+SCENARIOS_LOG="${SCRATCH_DIR}/scenarios.jsonl"
 
 # Ensure evidence directory is never inside the scratch directory that cleanup removes.
 case "${EVIDENCE_DIR}/" in
@@ -16,10 +17,11 @@ case "${EVIDENCE_DIR}/" in
 esac
 
 mkdir -p "${SCRATCH_DIR}/state" "${SCRATCH_DIR}/repos" "${EVIDENCE_DIR}"
+: > "${SCENARIOS_LOG}"
 
 cleanup_scratch() {
   if [[ -d "${SCRATCH_DIR}/repos" ]]; then
-    chmod -R u+w "${SCRATCH_DIR}/repos" 2>/dev/null || true
+    chmod -R u+rwx "${SCRATCH_DIR}/repos" 2>/dev/null || true
   fi
   if [[ -d "${SCRATCH_DIR}" ]]; then
     rm -rf -- "${SCRATCH_DIR}"
@@ -38,6 +40,33 @@ command -v python3 >/dev/null 2>&1 || { echo "error: python3 not found on PATH" 
 export BLOOD_LOCALHOST_HOME="${SCRATCH_DIR}/state"
 BDEV_BIN="${SCRATCH_DIR}/bdev"
 
+VALIDATE_FLAGS=()
+if [[ "${BDEV_E2E_REQUIRE_JSONSCHEMA:-0}" == "1" ]]; then
+  VALIDATE_FLAGS+=(--require-jsonschema)
+fi
+
+record_scenario() {
+  local name="$1"
+  local command_desc="$2"
+  local exit_code="$3"
+  local status="$4"
+  shift 4
+  python3 - "${SCENARIOS_LOG}" "${name}" "${command_desc}" "${exit_code}" "${status}" "$@" <<'PY'
+import json, sys
+log_path, name, command_desc, exit_code, status = sys.argv[1:6]
+artifacts = sys.argv[6:]
+entry = {
+    "name": name,
+    "command": command_desc,
+    "exit_code": int(exit_code),
+    "status": status,
+    "artifacts": artifacts,
+}
+with open(log_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(entry) + "\n")
+PY
+}
+
 if [[ -f "${REPO_ROOT}/package.lock" ]]; then
   echo "==> [launch] Fetching locked Blood dependencies"
   (cd "${REPO_ROOT}" && blood pkg fetch)
@@ -45,6 +74,7 @@ fi
 
 echo "==> [launch] Building bdev into ${BDEV_BIN}"
 (cd "${REPO_ROOT}" && blood build -o "${BDEV_BIN}")
+record_scenario "launch-build" "blood build -o bdev" 0 "passed"
 
 echo "==> [doctor] Verifying compiled binary and contract parity"
 [[ -x "${BDEV_BIN}" ]] || { echo "error: compiled bdev binary is not executable" >&2; exit 1; }
@@ -61,8 +91,10 @@ if [[ -s "${VERSION_STDERR}" ]]; then
   echo "error: unexpected stderr on --version" >&2
   exit 1
 fi
+record_scenario "doctor-version" "bdev --version" 0 "passed" "01-version.stdout.txt" "01-version.stderr.txt"
 
-python3 "${REPO_ROOT}/scripts/validate-contract.py" --bdev "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/02-contract-validate.txt"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --bdev "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/02-contract-validate.txt"
+record_scenario "doctor-contract-parity" "python3 scripts/validate-contract.py --bdev bdev" 0 "passed" "02-contract-validate.txt"
 
 init_repo() {
   local dir="$1"
@@ -101,7 +133,7 @@ git clone -q "${ORIGIN_REPO}" "${CLONE_B}"
 "${BDEV_BIN}" register --path "${CLONE_B}" --json >"${EVIDENCE_DIR}/04-register-clone-b.json" 2>"${EVIDENCE_DIR}/04-register-clone-b.stderr.txt"
 [[ ! -s "${EVIDENCE_DIR}/04-register-clone-b.stderr.txt" ]] || { echo "error: unexpected stderr registering clone-b" >&2; exit 1; }
 
-python3 "${REPO_ROOT}/scripts/validate-contract.py" \
+python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" \
   --payload-only \
   --payload "${EVIDENCE_DIR}/03-register-clone-a.json" \
   --payload "${EVIDENCE_DIR}/04-register-clone-b.json"
@@ -127,6 +159,8 @@ assert a["revision"]["head_sha"] == b["revision"]["head_sha"]
 assert "launch_nonce" not in raw_a, "launch_nonce leaked into public JSON"
 assert "launch_nonce" in raw_state, "internal launch_nonce missing from state.json"
 PY
+record_scenario "drive-1-two-clones" "bdev register --path clone-a --json && bdev register --path clone-b --json" 0 "passed" \
+  "03-register-clone-a.json" "04-register-clone-b.json"
 
 set +e
 "${BDEV_BIN}" resolve main --json >"${EVIDENCE_DIR}/05-ambiguous-branch.stdout.txt" 2>"${EVIDENCE_DIR}/05-ambiguous-branch.stderr.json"
@@ -134,13 +168,15 @@ ambig_rc=$?
 set -e
 [[ "${ambig_rc}" -ne 0 ]] || { echo "error: ambiguous branch resolve unexpectedly exited 0" >&2; exit 1; }
 [[ ! -s "${EVIDENCE_DIR}/05-ambiguous-branch.stdout.txt" ]] || { echo "error: ambiguous branch resolve polluted stdout" >&2; exit 1; }
-python3 "${REPO_ROOT}/scripts/validate-contract.py" --payload-only --payload "${EVIDENCE_DIR}/05-ambiguous-branch.stderr.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/05-ambiguous-branch.stderr.json"
 python3 - "${EVIDENCE_DIR}/05-ambiguous-branch.stderr.json" <<'PY'
 import json, sys
 doc = json.load(open(sys.argv[1], encoding="utf-8"))
 assert doc["error"]["code"] == "AMBIGUOUS_TARGET", doc
 assert len(doc["error"]["candidates"]) == 2, doc
 PY
+record_scenario "drive-1-ambiguous-branch" "bdev resolve main --json" "${ambig_rc}" "passed" \
+  "05-ambiguous-branch.stdout.txt" "05-ambiguous-branch.stderr.json"
 
 echo "==> [drive 2/7] Linked worktree, named service, and git worktree move relocation"
 WT_A="${SCRATCH_DIR}/repos/wt-a"
@@ -148,13 +184,13 @@ WT_B="${SCRATCH_DIR}/repos/wt-b"
 git -C "${CLONE_A}" worktree add -q -b feat/linked "${WT_A}"
 "${BDEV_BIN}" register --path "${WT_A}" --service api --json >"${EVIDENCE_DIR}/06-register-linked.json" 2>"${EVIDENCE_DIR}/06-register-linked.stderr.txt"
 [[ ! -s "${EVIDENCE_DIR}/06-register-linked.stderr.txt" ]] || { echo "error: unexpected stderr registering linked worktree" >&2; exit 1; }
-python3 "${REPO_ROOT}/scripts/validate-contract.py" --payload-only --payload "${EVIDENCE_DIR}/06-register-linked.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/06-register-linked.json"
 
 LINKED_PREVIEW_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["preview_id"])' "${EVIDENCE_DIR}/06-register-linked.json")"
 git -C "${CLONE_A}" worktree move "${WT_A}" "${WT_B}"
 "${BDEV_BIN}" resolve "${LINKED_PREVIEW_ID}" --json >"${EVIDENCE_DIR}/07-resolved-moved.json" 2>"${EVIDENCE_DIR}/07-resolved-moved.stderr.txt"
 [[ ! -s "${EVIDENCE_DIR}/07-resolved-moved.stderr.txt" ]] || { echo "error: unexpected stderr resolving moved worktree" >&2; exit 1; }
-python3 "${REPO_ROOT}/scripts/validate-contract.py" --payload-only --payload "${EVIDENCE_DIR}/07-resolved-moved.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/07-resolved-moved.json"
 python3 - "${EVIDENCE_DIR}/03-register-clone-a.json" "${EVIDENCE_DIR}/06-register-linked.json" "${EVIDENCE_DIR}/07-resolved-moved.json" "${WT_B}" <<'PY'
 import json, pathlib, sys
 main_s = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -170,6 +206,8 @@ assert after["preview_id"] == before["preview_id"]
 assert after["host"] == before["host"]
 assert after["worktree_path"] == canon_b, f"{after['worktree_path']} != {canon_b}"
 PY
+record_scenario "drive-2-linked-and-move" "bdev register --path wt-a --service api --json && git worktree move && bdev resolve <preview_id> --json" 0 "passed" \
+  "06-register-linked.json" "07-resolved-moved.json"
 
 echo "==> [drive 3/7] Branch switch, rename, dirty state, detached HEAD, and unborn branch"
 CLONE_A_PREVIEW_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["preview_id"])' "${EVIDENCE_DIR}/03-register-clone-a.json")"
@@ -177,7 +215,7 @@ git -C "${CLONE_A}" checkout -q -b feat/live-switch
 git -C "${CLONE_A}" branch -m feat/live-renamed
 printf 'dirty\n' > "${CLONE_A}/dirty.txt"
 "${BDEV_BIN}" resolve "${CLONE_A_PREVIEW_ID}" --json >"${EVIDENCE_DIR}/08-branch-switched.json"
-python3 "${REPO_ROOT}/scripts/validate-contract.py" --payload-only --payload "${EVIDENCE_DIR}/08-branch-switched.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/08-branch-switched.json"
 python3 - "${EVIDENCE_DIR}/03-register-clone-a.json" "${EVIDENCE_DIR}/08-branch-switched.json" <<'PY'
 import json, sys
 orig = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -190,7 +228,7 @@ PY
 
 git -C "${CLONE_A}" checkout -q --detach HEAD
 "${BDEV_BIN}" resolve "${CLONE_A_PREVIEW_ID}" --json >"${EVIDENCE_DIR}/09-detached.json"
-python3 "${REPO_ROOT}/scripts/validate-contract.py" --payload-only --payload "${EVIDENCE_DIR}/09-detached.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/09-detached.json"
 python3 - "${EVIDENCE_DIR}/09-detached.json" <<'PY'
 import json, sys
 cur = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -202,7 +240,7 @@ UNBORN_REPO="${SCRATCH_DIR}/repos/unborn"
 mkdir -p "${UNBORN_REPO}"
 git init -q -b trunk "${UNBORN_REPO}"
 "${BDEV_BIN}" register --path "${UNBORN_REPO}" --json >"${EVIDENCE_DIR}/10-unborn.json"
-python3 "${REPO_ROOT}/scripts/validate-contract.py" --payload-only --payload "${EVIDENCE_DIR}/10-unborn.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/10-unborn.json"
 python3 - "${EVIDENCE_DIR}/10-unborn.json" <<'PY'
 import json, sys
 cur = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -210,12 +248,14 @@ assert cur["revision"]["unborn"] is True
 assert cur["revision"]["head_sha"] is None
 assert cur["revision"]["branch"] == "trunk"
 PY
+record_scenario "drive-3-git-revisions" "bdev resolve <preview_id> --json (switch/rename/dirty/detached) && bdev register --path unborn --json" 0 "passed" \
+  "08-branch-switched.json" "09-detached.json" "10-unborn.json"
 
 echo "==> [drive 4/7] Copy protection (cp -R) and read-only repo"
 COPY_REPO="${SCRATCH_DIR}/repos/clone-b-copy"
 cp -R "${CLONE_B}" "${COPY_REPO}"
 "${BDEV_BIN}" register --path "${COPY_REPO}" --json >"${EVIDENCE_DIR}/11-cp-copy.json"
-python3 "${REPO_ROOT}/scripts/validate-contract.py" --payload-only --payload "${EVIDENCE_DIR}/11-cp-copy.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/11-cp-copy.json"
 python3 - "${EVIDENCE_DIR}/04-register-clone-b.json" "${EVIDENCE_DIR}/11-cp-copy.json" <<'PY'
 import json, sys
 orig = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -229,8 +269,10 @@ RO_REPO="${SCRATCH_DIR}/repos/ro-repo"
 init_repo "${RO_REPO}" "ro-main"
 chmod -R a-w "${RO_REPO}"
 "${BDEV_BIN}" register --path "${RO_REPO}" --json >"${EVIDENCE_DIR}/12-readonly.json"
-python3 "${REPO_ROOT}/scripts/validate-contract.py" --payload-only --payload "${EVIDENCE_DIR}/12-readonly.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/12-readonly.json"
 chmod -R u+w "${RO_REPO}"
+record_scenario "drive-4-copy-and-readonly" "bdev register --path clone-b-copy --json && bdev register --path ro-repo --json" 0 "passed" \
+  "11-cp-copy.json" "12-readonly.json"
 
 echo "==> [drive 5/7] Deleted nested worktree inside parent repo and non-resurrection"
 PARENT_REPO="${SCRATCH_DIR}/repos/parent"
@@ -249,18 +291,20 @@ nested_rc=$?
 set -e
 [[ "${nested_rc}" -ne 0 ]] || { echo "error: deleted nested worktree unexpectedly resolved" >&2; exit 1; }
 [[ ! -s "${EVIDENCE_DIR}/14-nested-removed.stdout.txt" ]] || { echo "error: deleted nested worktree polluted stdout" >&2; exit 1; }
-python3 "${REPO_ROOT}/scripts/validate-contract.py" --payload-only --payload "${EVIDENCE_DIR}/14-nested-removed.stderr.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/14-nested-removed.stderr.json"
 python3 - "${EVIDENCE_DIR}/14-nested-removed.stderr.json" <<'PY'
 import json, sys
 doc = json.load(open(sys.argv[1], encoding="utf-8"))
 assert doc["error"]["code"] == "WORKTREE_REMOVED", doc
 assert doc["error"]["http_status"] == 410, doc
 PY
+record_scenario "drive-5-nested-tombstone" "bdev resolve <nested_preview_id> --json" "${nested_rc}" "passed" \
+  "13-nested-before.json" "14-nested-removed.stdout.txt" "14-nested-removed.stderr.json"
 
 rm -rf -- "${NESTED_REPO}"
 init_repo "${NESTED_REPO}" "nested-reborn"
 "${BDEV_BIN}" register --path "${NESTED_REPO}" --json >"${EVIDENCE_DIR}/15-nested-recreated.json"
-python3 "${REPO_ROOT}/scripts/validate-contract.py" --payload-only --payload "${EVIDENCE_DIR}/15-nested-recreated.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/15-nested-recreated.json"
 python3 - "${EVIDENCE_DIR}/13-nested-before.json" "${EVIDENCE_DIR}/15-nested-recreated.json" <<'PY'
 import json, sys
 old = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -268,6 +312,8 @@ new = json.load(open(sys.argv[2], encoding="utf-8"))
 assert new["preview_id"] != old["preview_id"], "tombstoned route was resurrected!"
 assert new["worktree_id"] != old["worktree_id"], "tombstoned worktree_id was reused!"
 PY
+record_scenario "drive-5-nested-non-resurrection" "bdev register --path parent/nested --json" 0 "passed" \
+  "15-nested-recreated.json"
 
 echo "==> [drive 6/7] Concurrent multi-process registration and list verification"
 CONC_REPO="${SCRATCH_DIR}/repos/concurrent"
@@ -288,10 +334,13 @@ pv_ids = {d["preview_id"] for d in docs}
 assert len(wt_ids) == 1, f"concurrent register diverged worktree_ids: {wt_ids}"
 assert len(pv_ids) == 1, f"concurrent register diverged preview_ids: {pv_ids}"
 PY
+record_scenario "drive-6-concurrent-register" "4x parallel bdev register --path concurrent --json" 0 "passed" \
+  "16-concurrent-1.json" "16-concurrent-2.json" "16-concurrent-3.json" "16-concurrent-4.json"
 
 "${BDEV_BIN}" list --json >"${EVIDENCE_DIR}/17-list-all.json" 2>"${EVIDENCE_DIR}/17-list-all.stderr.txt"
 [[ ! -s "${EVIDENCE_DIR}/17-list-all.stderr.txt" ]] || { echo "error: unexpected stderr on list --json" >&2; exit 1; }
-python3 "${REPO_ROOT}/scripts/validate-contract.py" --payload-only --payload "${EVIDENCE_DIR}/17-list-all.json"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/17-list-all.json"
+record_scenario "drive-6-list-all" "bdev list --json" 0 "passed" "17-list-all.json" "17-list-all.stderr.txt"
 
 echo "==> [drive 7/7] Strict CLI negative checks"
 check_cli_reject() {
@@ -315,6 +364,11 @@ check_cli_reject() {
     echo "error: CLI error case '${label}' wrote nothing to stderr" >&2
     exit 1
   fi
+  local cmd_desc="bdev"
+  if [[ $# -gt 0 ]]; then
+    cmd_desc="bdev $*"
+  fi
+  record_scenario "drive-7-cli-${label}" "${cmd_desc}" "${rc}" "passed" "18-cli-${label}.stdout.txt" "18-cli-${label}.stderr.txt"
 }
 
 check_cli_reject "bogus-flag" --bogus
@@ -322,16 +376,24 @@ check_cli_reject "version-extra" --version --invalid
 check_cli_reject "unknown-subcmd" bogus-subcommand
 check_cli_reject "bare-no-args"
 check_cli_reject "bogus-json" --bogus --json
-python3 "${REPO_ROOT}/scripts/validate-contract.py" --payload-only --payload "${EVIDENCE_DIR}/18-cli-bogus-json.stderr.txt"
+python3 "${REPO_ROOT}/scripts/validate-contract.py" "${VALIDATE_FLAGS[@]}" --payload-only --payload "${EVIDENCE_DIR}/18-cli-bogus-json.stderr.txt"
 
-python3 - "${EVIDENCE_DIR}" "${RUN_ID}" <<'PY'
+python3 - "${EVIDENCE_DIR}" "${RUN_ID}" "${SCENARIOS_LOG}" <<'PY'
 import json, pathlib, sys
 ev = pathlib.Path(sys.argv[1])
+scenarios_log = pathlib.Path(sys.argv[3])
+scenarios = [
+    json.loads(line)
+    for line in scenarios_log.read_text(encoding="utf-8").splitlines()
+    if line.strip()
+]
 files = sorted(p.name for p in ev.iterdir() if p.is_file())
 summary = {
     "run_id": sys.argv[2],
     "status": "passed",
     "evidence_dir": str(ev),
+    "scenario_count": len(scenarios),
+    "scenarios": scenarios,
     "artifact_count": len(files),
     "artifacts": files,
 }

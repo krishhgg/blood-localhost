@@ -85,9 +85,16 @@ pub fn register(
     for idx in same_root_active_indices {
         if state.entries[idx].service_name == service_name {
             let existing = state.entries[idx].clone()
-            if !existing.anchor_written {
-                let wrote = write_anchor_if_writable(checkout.git_dir, existing.worktree_id)
-                if wrote {
+            if !existing.anchor_written
+                && checkout.backlink_matches_root
+                && !other_active_owns_git_dir(state, checkout.git_dir, existing.worktree_root)
+            {
+                let promoted = match publish_or_adopt_anchor(checkout.git_dir, existing.worktree_id) {
+                    AnchorPublish.Published { .. } => true,
+                    AnchorPublish.Adopted { worktree_id } => worktree_id == existing.worktree_id,
+                    AnchorPublish.ReadOnly => false,
+                }
+                if promoted {
                     existing.anchor_written = true
                     existing.last_revision = checkout.revision.clone()
                     next_cursor = next_cursor + 1u64
@@ -97,20 +104,33 @@ pub fn register(
                     })
                 }
             }
-            if !pending_ops.is_empty() || loaded.dropped_tail {
-                commit_ops(state_dir, mut state, pending_ops, loaded.valid_journal_prefix, loaded.last_journal_seq, loaded.dropped_tail)?
+            if !pending_ops.is_empty() || loaded.needs_journal_repair {
+                commit_ops(
+                    state_dir,
+                    mut state,
+                    pending_ops,
+                    loaded.valid_journal_prefix,
+                    loaded.last_journal_seq,
+                    loaded.needs_journal_repair,
+                )?
             }
-            let snap = snapshot_from_record(daemon_id, next_cursor, existing, checkout.revision)
+            let snap = snapshot_from_record(daemon_id, next_cursor, existing, checkout.revision, .None)
             validate_contract_snapshot(snap)?
             return snap
         }
     }
 
     // Case 2: Check whether anchor_worktree_id or linked git_dir matches an existing active entry at another path.
-    // Defeat cp -R: if that other path is STILL LIVE, never alias — mint a fresh identity!
-    // Support git worktree move: if that other path is GONE, relocate the active entries cleanly!
+    // - Defeat cp -R (both standalone and linked worktrees): if the other checkout is live or unreadable,
+    //   refuse to alias and NEVER overwrite a shared admin dir's anchor!
+    // - Support legitimate git worktree move ONLY when backlink + anchor + git_dir_id (or inodes for read-only) match!
+    // - If a linked admin dir path was reused after `git worktree remove` without matching anchor/inode,
+    //   tombstone the stale entry immediately and mint a brand-new identity for the new worktree.
     let relocated_indices: Vec<u64> = []
+    let stale_git_dir_indices: Vec<u64> = []
     let alias_conflict = false
+    let shared_git_dir_live = false
+
     for i in 0u64..state.entries.len() {
         let entry = state.entries[i].clone()
         if entry.state == bdev.contract.LifecycleState.Removed || entry.worktree_root == checkout.worktree_root {
@@ -123,21 +143,61 @@ pub fn register(
         let linked_git_dir_match = checkout.git_dir != checkout.common_dir
             && entry.git_dir == checkout.git_dir
             && entry.common_dir == checkout.common_dir
-        if anchor_match || linked_git_dir_match {
-            let orig_live = is_checkout_live(registered_target_of(entry))
-            if orig_live {
-                // Original checkout still exists -> copied admin dir (cp -R)! Refuse to alias.
-                alias_conflict = true
-            } else {
-                // Original checkout is gone -> legitimate relocation (git worktree move or moved checkout).
-                let can_relocate = linked_git_dir_match
-                    || (anchor_match && entry.root_id == checkout.root_id)
-                    || (anchor_match && entry.common_dir == checkout.common_dir)
-                if can_relocate {
-                    relocated_indices.push(i)
-                }
-            }
+        if !anchor_match && !linked_git_dir_match {
+            continue
         }
+
+        match check_checkout_liveness(registered_target_of(entry)) {
+            CheckoutLiveness.Live | CheckoutLiveness.Inaccessible => {
+                if anchor_match {
+                    alias_conflict = true
+                }
+                if entry.git_dir == checkout.git_dir {
+                    shared_git_dir_live = true
+                    if !checkout.backlink_matches_root {
+                        alias_conflict = true
+                    }
+                }
+            },
+            CheckoutLiveness.ConfirmedAbsent => {
+                if checkout.git_dir != checkout.common_dir {
+                    // Linked worktree relocation requires verified backlink plus persisted anchor & git_dir inode
+                    // (or matching root + git_dir inodes for read-only checkouts).
+                    let linked_relocate_ok = linked_git_dir_match
+                        && checkout.backlink_matches_root
+                        && (if entry.anchor_written {
+                            anchor_match && entry.git_dir_id == checkout.git_dir_id
+                        } else {
+                            entry.git_dir_id == checkout.git_dir_id && entry.root_id == checkout.root_id
+                        })
+                    if linked_relocate_ok {
+                        relocated_indices.push(i)
+                    } else if linked_git_dir_match {
+                        stale_git_dir_indices.push(i)
+                    }
+                } else if entry.git_dir == entry.common_dir {
+                    // Standalone repo `mv old new` relocation.
+                    let standalone_relocate_ok = if entry.anchor_written {
+                        anchor_match && (entry.root_id == checkout.root_id || entry.git_dir_id == checkout.git_dir_id)
+                    } else {
+                        entry.root_id == checkout.root_id && entry.git_dir_id == checkout.git_dir_id
+                    }
+                    if standalone_relocate_ok {
+                        relocated_indices.push(i)
+                    }
+                }
+            },
+        }
+    }
+
+    for idx in stale_git_dir_indices {
+        next_cursor = next_cursor + 1u64
+        pending_ops.push(JournalOp.TombstoneWorktree {
+            preview_id: state.entries[idx].preview_id.clone(),
+            observed_at: now_rfc3339.clone(),
+            reason: "Registered linked worktree was removed and its admin directory path was reused by a new worktree.",
+            event_cursor: next_cursor,
+        })
     }
 
     if !alias_conflict && !relocated_indices.is_empty() {
@@ -145,6 +205,7 @@ pub fn register(
         let shared_project_id = state.entries[relocated_indices[0]].project_id.clone()
         let shared_worktree_id = state.entries[relocated_indices[0]].worktree_id.clone()
         let shared_group_id = state.entries[relocated_indices[0]].group_id.clone()
+        let shared_anchor_written = state.entries[relocated_indices[0]].anchor_written
 
         for idx in relocated_indices {
             next_cursor = next_cursor + 1u64
@@ -172,31 +233,50 @@ pub fn register(
         }
 
         if matched_service_record is .Some(rec) {
-            commit_ops(state_dir, mut state, pending_ops, loaded.valid_journal_prefix, loaded.last_journal_seq, loaded.dropped_tail)?
-            let snap = snapshot_from_record(daemon_id, next_cursor, rec, checkout.revision)
+            commit_ops(
+                state_dir,
+                mut state,
+                pending_ops,
+                loaded.valid_journal_prefix,
+                loaded.last_journal_seq,
+                loaded.needs_journal_repair,
+            )?
+            let snap = snapshot_from_record(daemon_id, next_cursor, rec, checkout.revision, .None)
             validate_contract_snapshot(snap)?
             return snap
         }
 
         // Relocated worktree now registering an additional named service in the same group.
+        let anchor_ok = shared_anchor_written || (checkout.backlink_matches_root && !shared_git_dir_live && match publish_or_adopt_anchor(checkout.git_dir, shared_worktree_id) {
+            AnchorPublish.Published { .. } => true,
+            AnchorPublish.Adopted { worktree_id } => worktree_id == shared_worktree_id,
+            AnchorPublish.ReadOnly => false,
+        })
         let new_rec = mint_service_record(
             state,
             ServiceIdentitySeed {
                 project_id: shared_project_id,
-                worktree_id: shared_worktree_id.clone(),
+                worktree_id: shared_worktree_id,
                 group_id: shared_group_id,
                 service_name: service_name,
             },
             checkout,
-            write_anchor_if_writable(checkout.git_dir, shared_worktree_id),
+            anchor_ok,
         )?
         next_cursor = next_cursor + 1u64
         pending_ops.push(JournalOp.UpsertWorktree {
             entry: new_rec.clone(),
             event_cursor: next_cursor,
         })
-        commit_ops(state_dir, mut state, pending_ops, loaded.valid_journal_prefix, loaded.last_journal_seq, loaded.dropped_tail)?
-        let snap = snapshot_from_record(daemon_id, next_cursor, new_rec, checkout.revision)
+        commit_ops(
+            state_dir,
+            mut state,
+            pending_ops,
+            loaded.valid_journal_prefix,
+            loaded.last_journal_seq,
+            loaded.needs_journal_repair,
+        )?
+        let snap = snapshot_from_record(daemon_id, next_cursor, new_rec, checkout.revision, .None)
         validate_contract_snapshot(snap)?
         return snap
     }
@@ -204,24 +284,36 @@ pub fn register(
     // Case 3: Additional named service on an already-registered worktree at the same root.
     if !same_root_active_indices.is_empty() {
         let base = state.entries[same_root_active_indices[0]].clone()
+        let anchor_ok = base.anchor_written || (checkout.backlink_matches_root && !shared_git_dir_live && match publish_or_adopt_anchor(checkout.git_dir, base.worktree_id) {
+            AnchorPublish.Published { .. } => true,
+            AnchorPublish.Adopted { worktree_id } => worktree_id == base.worktree_id,
+            AnchorPublish.ReadOnly => false,
+        })
         let new_rec = mint_service_record(
             state,
             ServiceIdentitySeed {
                 project_id: base.project_id,
-                worktree_id: base.worktree_id.clone(),
+                worktree_id: base.worktree_id,
                 group_id: base.group_id,
                 service_name: service_name,
             },
             checkout,
-            base.anchor_written || write_anchor_if_writable(checkout.git_dir, base.worktree_id),
+            anchor_ok,
         )?
         next_cursor = next_cursor + 1u64
         pending_ops.push(JournalOp.UpsertWorktree {
             entry: new_rec.clone(),
             event_cursor: next_cursor,
         })
-        commit_ops(state_dir, mut state, pending_ops, loaded.valid_journal_prefix, loaded.last_journal_seq, loaded.dropped_tail)?
-        let snap = snapshot_from_record(daemon_id, next_cursor, new_rec, checkout.revision)
+        commit_ops(
+            state_dir,
+            mut state,
+            pending_ops,
+            loaded.valid_journal_prefix,
+            loaded.last_journal_seq,
+            loaded.needs_journal_repair,
+        )?
+        let snap = snapshot_from_record(daemon_id, next_cursor, new_rec, checkout.revision, .None)
         validate_contract_snapshot(snap)?
         return snap
     }
@@ -241,24 +333,52 @@ pub fn register(
         },
     }
 
-    // Honor an existing valid anchor ID when registering the same checkout in another state dir
-    // (avoiding destructive anchor overwrites), while still minting a fresh ID on cp -R alias conflicts
-    // or when the anchor belonged to a tombstoned entry in this registry.
-    let (worktree_id, anchor_written): (str, bool) = if !alias_conflict {
+    // Determine checkout worktree_id and anchor publication safely:
+    // - Never write or adopt an anchor when `!backlink_matches_root` (copied linked worktree `cp -R`)
+    //   or when another live entry already owns `checkout.git_dir`.
+    // - On a verified standalone `cp -R` copy (own `.git/` dir with cloned anchor), overwrite the copy's
+    //   own anchor with a freshly minted ID.
+    // - On a fresh checkout, publish the anchor via atomic create-if-absent (`link(2)` + EEXIST read-back)
+    //   so simultaneous first-time registrations across different `--state-dir` registries converge on one ID.
+    let (worktree_id, anchor_written): (str, bool) = if !checkout.backlink_matches_root || shared_git_dir_live {
+        let minted_wt = generate_opaque_id("wt")?
+        (minted_wt, false)
+    } else if !alias_conflict {
         match checkout.anchor_worktree_id {
             .Some(existing_anchor) if !worktree_id_exists(state, existing_anchor) => {
                 (existing_anchor.clone(), true)
             },
-            .Some(_) | .None => {
+            .Some(_) => {
                 let minted_wt = generate_opaque_id("wt")?
-                let wrote = write_anchor_if_writable(checkout.git_dir, minted_wt)
-                (minted_wt, wrote)
+                if checkout.git_dir == checkout.common_dir {
+                    let wrote = overwrite_anchor_if_writable(checkout.git_dir, minted_wt)
+                    (minted_wt, wrote)
+                } else {
+                    (minted_wt, false)
+                }
+            },
+            .None => {
+                let candidate_wt = generate_opaque_id("wt")?
+                match publish_or_adopt_anchor(checkout.git_dir, candidate_wt) {
+                    AnchorPublish.Published { worktree_id: published_id } => (published_id, true),
+                    AnchorPublish.Adopted { worktree_id: winner_id } => {
+                        if !worktree_id_exists(state, winner_id) {
+                            (winner_id, true)
+                        } else {
+                            (candidate_wt, false)
+                        }
+                    },
+                    AnchorPublish.ReadOnly => (candidate_wt, false),
+                }
             },
         }
+    } else if checkout.git_dir == checkout.common_dir {
+        let minted_wt = generate_opaque_id("wt")?
+        let wrote = overwrite_anchor_if_writable(checkout.git_dir, minted_wt)
+        (minted_wt, wrote)
     } else {
         let minted_wt = generate_opaque_id("wt")?
-        let wrote = write_anchor_if_writable(checkout.git_dir, minted_wt)
-        (minted_wt, wrote)
+        (minted_wt, false)
     }
 
     let group_id = generate_opaque_id("grp")?
@@ -279,8 +399,15 @@ pub fn register(
         event_cursor: next_cursor,
     })
 
-    commit_ops(state_dir, mut state, pending_ops, loaded.valid_journal_prefix, loaded.last_journal_seq, loaded.dropped_tail)?
-    let snap = snapshot_from_record(daemon_id, next_cursor, new_rec, checkout.revision)
+    commit_ops(
+        state_dir,
+        mut state,
+        pending_ops,
+        loaded.valid_journal_prefix,
+        loaded.last_journal_seq,
+        loaded.needs_journal_repair,
+    )?
+    let snap = snapshot_from_record(daemon_id, next_cursor, new_rec, checkout.revision, .None)
     validate_contract_snapshot(snap)?
     snap
 }
@@ -305,6 +432,7 @@ pub fn list(state_dir: str) -> bdev.contract.ServiceList needs { std.sys.Fs, std
 
     let now_rfc3339 = std.time.format_rfc3339(std.sys.Clock.wall())
     let live_revisions: Map<str, bdev.contract.RevisionSnapshot> = Map.new()
+    let transient_diagnostics: Map<str, bdev.contract.FailureDetail> = Map.new()
 
     for i in 0u64..state.entries.len() {
         let entry = state.entries[i].clone()
@@ -329,8 +457,21 @@ pub fn list(state_dir: str) -> bdev.contract.ServiceList needs { std.sys.Fs, std
                     event_cursor: next_cursor,
                 })
             },
-            ProbeOutcome.Unreadable { .. } => {
-                // Structural checkout identity is intact; keep registration alive without tombstoning.
+            ProbeOutcome.Unreadable { reason } => {
+                // Keep registration alive without tombstoning; report transient unavailability diagnostic.
+                transient_diagnostics.insert(
+                    entry.preview_id.clone(),
+                    bdev.contract.FailureDetail {
+                        code: "WORKTREE_METADATA_UNAVAILABLE",
+                        stage: "probe",
+                        message: reason,
+                        redacted_command: .None,
+                        exit_code: .None,
+                        signal: .None,
+                        log_cursor: "0",
+                        log_tail: [],
+                    },
+                )
             },
             ProbeOutcome.Removed { reason } => {
                 next_cursor = next_cursor + 1u64
@@ -344,14 +485,22 @@ pub fn list(state_dir: str) -> bdev.contract.ServiceList needs { std.sys.Fs, std
         }
     }
 
-    if !pending_ops.is_empty() || loaded.dropped_tail {
-        commit_ops(state_dir, mut state, pending_ops, loaded.valid_journal_prefix, loaded.last_journal_seq, loaded.dropped_tail)?
+    if !pending_ops.is_empty() || loaded.needs_journal_repair {
+        commit_ops(
+            state_dir,
+            mut state,
+            pending_ops,
+            loaded.valid_journal_prefix,
+            loaded.last_journal_seq,
+            loaded.needs_journal_repair,
+        )?
     }
 
     let snapshots: Vec<bdev.contract.ServiceSnapshot> = []
     for entry in state.entries {
         let rev = live_revisions.get_cloned(entry.preview_id) ?? entry.last_revision.clone()
-        let snap = snapshot_from_record(daemon_id, state.event_cursor, entry, rev)
+        let transient_fail = transient_diagnostics.get_cloned(entry.preview_id)
+        let snap = snapshot_from_record(daemon_id, state.event_cursor, entry, rev, transient_fail)
         validate_contract_snapshot(snap)?
         snapshots.push(snap)
     }
@@ -469,6 +618,9 @@ priv fn is_same_checkout_record(entry: WorktreeRecord, checkout: ResolvedCheckou
         return false
     }
     if entry.anchor_written {
+        if !checkout.backlink_matches_root {
+            return false
+        }
         match checkout.anchor_worktree_id {
             .Some(aid) => aid == entry.worktree_id,
             .None => false,
@@ -476,6 +628,19 @@ priv fn is_same_checkout_record(entry: WorktreeRecord, checkout: ResolvedCheckou
     } else {
         entry.root_id == checkout.root_id && entry.git_dir_id == checkout.git_dir_id
     }
+}
+
+priv fn other_active_owns_git_dir(state: PersistedState, git_dir: str, self_root: str) -> bool {
+    for entry in state.entries {
+        if entry.state != bdev.contract.LifecycleState.Removed
+            && entry.worktree_root != self_root
+            && entry.git_dir == git_dir
+            && entry.anchor_written
+        {
+            return true
+        }
+    }
+    false
 }
 
 priv fn find_project_id(state: PersistedState, common_dir: str) -> Option<str> {
@@ -569,6 +734,7 @@ priv fn snapshot_from_record(
     event_cursor: u64,
     rec: WorktreeRecord,
     revision: bdev.contract.RevisionSnapshot,
+    transient_failure: Option<bdev.contract.FailureDetail>,
 ) -> bdev.contract.ServiceSnapshot {
     let is_removed = rec.state == bdev.contract.LifecycleState.Removed
     let blockers: Vec<str> = if is_removed { ["removed"] } else { ["not_running"] }
@@ -592,6 +758,10 @@ priv fn snapshot_from_record(
         }
     } else {
         bdev.contract.IsolationStatus.standard_unverified()
+    }
+    let effective_failure: Option<bdev.contract.FailureDetail> = match rec.failure {
+        .Some(f) => .Some(f.clone()),
+        .None => transient_failure,
     }
 
     bdev.contract.ServiceSnapshot {
@@ -626,7 +796,7 @@ priv fn snapshot_from_record(
         last_capture_at: .None,
         last_wake_ms: .None,
         log_cursor: "0",
-        failure: rec.failure.clone(),
+        failure: effective_failure,
     }
 }
 

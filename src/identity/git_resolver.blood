@@ -14,6 +14,7 @@ pub struct ResolvedCheckout {
     pub common_dir: str,
     pub root_id: DirIdentity,
     pub git_dir_id: DirIdentity,
+    pub backlink_matches_root: bool,
     pub anchor_worktree_id: Option<str>,
     pub revision: bdev.contract.RevisionSnapshot,
 }
@@ -33,6 +34,74 @@ pub enum ProbeOutcome {
     },
 }
 
+@derive(Copy, std.Eq)
+pub enum CheckoutLiveness {
+    Live,
+    ConfirmedAbsent,
+    Inaccessible,
+}
+
+pub enum AnchorPublish {
+    Published {
+        worktree_id: str,
+    },
+    Adopted {
+        worktree_id: str,
+    },
+    ReadOnly,
+}
+
+priv enum PathPresence {
+    Present {
+        kind: std.sys.FileKind,
+    },
+    Absent {
+        reason: str,
+    },
+    Inaccessible {
+        reason: str,
+    },
+}
+
+priv enum AnchorRead {
+    Found {
+        worktree_id: str,
+    },
+    Missing,
+    Invalid {
+        reason: str,
+    },
+    Inaccessible {
+        reason: str,
+    },
+}
+
+priv enum BacklinkRead {
+    NotLinked,
+    Resolved {
+        root: str,
+    },
+    Missing,
+    Invalid {
+        reason: str,
+    },
+    Inaccessible {
+        reason: str,
+    },
+}
+
+priv enum StructureProbe {
+    Intact {
+        structure: CheckoutStructure,
+    },
+    ConfirmedAbsent {
+        reason: str,
+    },
+    Inaccessible {
+        reason: str,
+    },
+}
+
 priv struct CheckoutStructure {
     repo: git.Repo,
     worktree_root: str,
@@ -40,7 +109,15 @@ priv struct CheckoutStructure {
     common_dir: str,
     root_id: DirIdentity,
     git_dir_id: DirIdentity,
-    anchor_worktree_id: Option<str>,
+    backlink_matches_root: bool,
+    anchor_state: AnchorRead,
+}
+
+priv fn anchor_option_from_read(state: AnchorRead) -> Option<str> {
+    match state {
+        AnchorRead.Found { worktree_id } => .Some(worktree_id.clone()),
+        AnchorRead.Missing | AnchorRead.Invalid { .. } | AnchorRead.Inaccessible { .. } => .None,
+    }
 }
 
 priv fn inspect_checkout_structure(input_path: str) -> CheckoutStructure needs { std.sys.Fs } fails { Error } {
@@ -62,16 +139,36 @@ priv fn inspect_checkout_structure(input_path: str) -> CheckoutStructure needs {
             reason: "resolved repository root '${root}' does not contain target path",
         }
     }
-    if !path_exists(std.path.join(root, ".git")) {
-        fail Error.NotAGitWorktree {
+    match check_path_presence(std.path.join(root, ".git")) {
+        PathPresence.Present { .. } => {},
+        PathPresence.Absent { .. } => fail Error.NotAGitWorktree {
             path: root,
             reason: "missing .git marker at worktree root",
-        }
+        },
+        PathPresence.Inaccessible { reason } => fail Error.InvalidPath {
+            path: std.path.join(root, ".git"),
+            reason: reason,
+        },
     }
 
     let root_id = stat_dir_identity(root)?
     let git_dir_id = stat_dir_identity(git_dir)?
-    let anchor_worktree_id = read_anchor_worktree_id(git_dir)
+    let backlink_matches_root = match read_linked_worktree_root_checked(git_dir, common_dir) {
+        BacklinkRead.NotLinked => true,
+        BacklinkRead.Resolved { root: bl_root } => bl_root == root,
+        BacklinkRead.Missing | BacklinkRead.Invalid { .. } => false,
+        BacklinkRead.Inaccessible { reason } => fail Error.InvalidPath {
+            path: std.path.join(git_dir, "gitdir"),
+            reason: reason,
+        },
+    }
+    let anchor_state = read_anchor_checked(git_dir)
+    if anchor_state is AnchorRead.Inaccessible { reason } {
+        fail Error.InvalidPath {
+            path: std.path.join(git_dir, WORKTREE_ID_FILENAME),
+            reason: reason.clone(),
+        }
+    }
 
     CheckoutStructure {
         repo: repo,
@@ -80,7 +177,8 @@ priv fn inspect_checkout_structure(input_path: str) -> CheckoutStructure needs {
         common_dir: common_dir,
         root_id: root_id,
         git_dir_id: git_dir_id,
-        anchor_worktree_id: anchor_worktree_id,
+        backlink_matches_root: backlink_matches_root,
+        anchor_state: anchor_state,
     }
 }
 
@@ -94,12 +192,70 @@ pub fn resolve_checkout(input_path: str) -> ResolvedCheckout needs { std.sys.Fs,
         common_dir: structure.common_dir,
         root_id: structure.root_id,
         git_dir_id: structure.git_dir_id,
-        anchor_worktree_id: structure.anchor_worktree_id,
+        backlink_matches_root: structure.backlink_matches_root,
+        anchor_worktree_id: anchor_option_from_read(structure.anchor_state),
         revision: revision,
     }
 }
 
-pub fn write_anchor_if_writable(git_dir: str, worktree_id: str) -> bool needs { std.os.Libc } {
+/// Atomically publish a checkout anchor ONLY IF ABSENT, adopting any winning concurrent anchor on EEXIST.
+/// Guarantees readers never observe an empty or partially written anchor file.
+pub fn publish_or_adopt_anchor(
+    git_dir: str,
+    candidate_worktree_id: str,
+) -> AnchorPublish needs { std.sys.Fs, std.os.Libc } {
+    let anchor_path = std.path.join(git_dir, WORKTREE_ID_FILENAME)
+    let content = format_anchor_file(candidate_worktree_id)
+    let tmp_path = std.path.join(git_dir, ".${WORKTREE_ID_FILENAME}.tmp.${candidate_worktree_id}")
+    let tmp_cleanup = tmp_path.clone()
+
+    let staged = try {
+        let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+        let fd = std.os.open(tmp_path, flags, MODE_OWNER_FILE)?
+        defer std.os.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), MODE_OWNER_FILE)?
+        write_all_fd(fd, content)?
+        std.os.sync(fd)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !staged {
+        std.os.unlink_quiet(tmp_cleanup)
+        return AnchorPublish.ReadOnly
+    }
+    defer std.os.unlink_quiet(tmp_cleanup)
+
+    let link_res: Result<bool, i32> = try {
+        std.os.link(tmp_path, anchor_path)?
+        .Ok(true)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    match link_res {
+        .Ok(_) => {
+            let _ = try {
+                std.os.sync_dir(git_dir)?
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            }
+            AnchorPublish.Published { worktree_id: candidate_worktree_id.clone() }
+        },
+        .Err(code) => {
+            if code == std.os.EEXIST {
+                return adopt_existing_anchor(git_dir)
+            }
+            if code == std.os.EACCES || code == std.os.EROFS {
+                return AnchorPublish.ReadOnly
+            }
+            create_anchor_exclusive_direct(git_dir, candidate_worktree_id)
+        },
+    }
+}
+
+/// Explicitly overwrite a standalone copy's own `.git/blood-localhost-worktree-id` anchor after cp -R.
+pub fn overwrite_anchor_if_writable(git_dir: str, worktree_id: str) -> bool needs { std.os.Libc } {
     let anchor_path = std.path.join(git_dir, WORKTREE_ID_FILENAME)
     let content = format_anchor_file(worktree_id)
     try {
@@ -107,6 +263,49 @@ pub fn write_anchor_if_writable(git_dir: str, worktree_id: str) -> bool needs { 
         true
     } catch {
         std.os.Errno { .. } => false,
+    }
+}
+
+priv fn adopt_existing_anchor(git_dir: str) -> AnchorPublish needs { std.sys.Fs } {
+    match read_anchor_checked(git_dir) {
+        AnchorRead.Found { worktree_id } => AnchorPublish.Adopted { worktree_id: worktree_id },
+        AnchorRead.Missing | AnchorRead.Invalid { .. } | AnchorRead.Inaccessible { .. } => AnchorPublish.ReadOnly,
+    }
+}
+
+priv fn create_anchor_exclusive_direct(
+    git_dir: str,
+    candidate_worktree_id: str,
+) -> AnchorPublish needs { std.sys.Fs, std.os.Libc } {
+    let anchor_path = std.path.join(git_dir, WORKTREE_ID_FILENAME)
+    let content = format_anchor_file(candidate_worktree_id)
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+    let open_res: Result<bool, i32> = try {
+        let fd = std.os.open(anchor_path, flags, MODE_OWNER_FILE)?
+        defer std.os.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), MODE_OWNER_FILE)?
+        write_all_fd(fd, content)?
+        std.os.sync(fd)?
+        .Ok(true)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    match open_res {
+        .Ok(_) => {
+            let _ = try {
+                std.os.sync_dir(git_dir)?
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            }
+            AnchorPublish.Published { worktree_id: candidate_worktree_id.clone() }
+        },
+        .Err(code) => {
+            if code == std.os.EEXIST {
+                return adopt_existing_anchor(git_dir)
+            }
+            AnchorPublish.ReadOnly
+        },
     }
 }
 
@@ -120,128 +319,47 @@ pub struct RegisteredTarget {
     pub git_dir_id: DirIdentity,
 }
 
-pub fn is_checkout_live(target: RegisteredTarget) -> bool needs { std.sys.Fs } {
-    let expected_root = target.worktree_root
-    let expected_git_dir = target.git_dir
-    let expected_common_dir = target.common_dir
-    let expected_worktree_id = target.worktree_id
-    let anchor_written = target.anchor_written
-    let expected_root_id = target.root_id
-    let expected_git_dir_id = target.git_dir_id
-    let resolved_root = try {
-        canonicalize_dir(expected_root)?
-    } catch {
-        Error.InvalidPath { .. }
-        | Error.NotAGitWorktree { .. }
-        | Error.BareRepository { .. }
-        | Error.InvalidServiceName { .. }
-        | Error.WorktreeRemoved { .. }
-        | Error.TargetNotFound { .. }
-        | Error.AmbiguousTarget { .. }
-        | Error.StoreCorrupt { .. }
-        | Error.StoreIo { .. }
-        | Error.RandomFailed { .. }
-        | Error.ContractViolation { .. } => return false,
-    }
-    if resolved_root != expected_root {
-        return false
-    }
-    if !path_exists(std.path.join(expected_root, ".git")) {
-        return false
-    }
-    let repo = try {
-        discover_worktree_repo(expected_root)?
-    } catch {
-        Error.InvalidPath { .. }
-        | Error.NotAGitWorktree { .. }
-        | Error.BareRepository { .. }
-        | Error.InvalidServiceName { .. }
-        | Error.WorktreeRemoved { .. }
-        | Error.TargetNotFound { .. }
-        | Error.AmbiguousTarget { .. }
-        | Error.StoreCorrupt { .. }
-        | Error.StoreIo { .. }
-        | Error.RandomFailed { .. }
-        | Error.ContractViolation { .. } => return false,
-    }
-    if repo.bare {
-        return false
-    }
-    let root = try { canonicalize_dir(repo.root)? } catch {
-        Error.InvalidPath { .. }
-        | Error.NotAGitWorktree { .. }
-        | Error.BareRepository { .. }
-        | Error.InvalidServiceName { .. }
-        | Error.WorktreeRemoved { .. }
-        | Error.TargetNotFound { .. }
-        | Error.AmbiguousTarget { .. }
-        | Error.StoreCorrupt { .. }
-        | Error.StoreIo { .. }
-        | Error.RandomFailed { .. }
-        | Error.ContractViolation { .. } => return false,
-    }
-    let git_dir = try { canonicalize_dir(repo.git_dir)? } catch {
-        Error.InvalidPath { .. }
-        | Error.NotAGitWorktree { .. }
-        | Error.BareRepository { .. }
-        | Error.InvalidServiceName { .. }
-        | Error.WorktreeRemoved { .. }
-        | Error.TargetNotFound { .. }
-        | Error.AmbiguousTarget { .. }
-        | Error.StoreCorrupt { .. }
-        | Error.StoreIo { .. }
-        | Error.RandomFailed { .. }
-        | Error.ContractViolation { .. } => return false,
-    }
-    let common_dir = try { canonicalize_dir(repo.common_dir)? } catch {
-        Error.InvalidPath { .. }
-        | Error.NotAGitWorktree { .. }
-        | Error.BareRepository { .. }
-        | Error.InvalidServiceName { .. }
-        | Error.WorktreeRemoved { .. }
-        | Error.TargetNotFound { .. }
-        | Error.AmbiguousTarget { .. }
-        | Error.StoreCorrupt { .. }
-        | Error.StoreIo { .. }
-        | Error.RandomFailed { .. }
-        | Error.ContractViolation { .. } => return false,
-    }
-    if root != expected_root || git_dir != expected_git_dir || common_dir != expected_common_dir {
-        return false
-    }
-    if anchor_written {
-        match read_anchor_worktree_id(git_dir) {
-            .Some(found_id) => found_id == expected_worktree_id,
-            .None => false,
-        }
-    } else {
-        let root_id = try { stat_dir_identity(root)? } catch {
-            Error.InvalidPath { .. }
-            | Error.NotAGitWorktree { .. }
-            | Error.BareRepository { .. }
-            | Error.InvalidServiceName { .. }
-            | Error.WorktreeRemoved { .. }
-            | Error.TargetNotFound { .. }
-            | Error.AmbiguousTarget { .. }
-            | Error.StoreCorrupt { .. }
-            | Error.StoreIo { .. }
-            | Error.RandomFailed { .. }
-            | Error.ContractViolation { .. } => return false,
-        }
-        let git_dir_id = try { stat_dir_identity(git_dir)? } catch {
-            Error.InvalidPath { .. }
-            | Error.NotAGitWorktree { .. }
-            | Error.BareRepository { .. }
-            | Error.InvalidServiceName { .. }
-            | Error.WorktreeRemoved { .. }
-            | Error.TargetNotFound { .. }
-            | Error.AmbiguousTarget { .. }
-            | Error.StoreCorrupt { .. }
-            | Error.StoreIo { .. }
-            | Error.RandomFailed { .. }
-            | Error.ContractViolation { .. } => return false,
-        }
-        root_id == expected_root_id && git_dir_id == expected_git_dir_id
+pub fn check_checkout_liveness(target: RegisteredTarget) -> CheckoutLiveness needs { std.sys.Fs } {
+    match probe_root_structure(target.worktree_root) {
+        StructureProbe.Inaccessible { .. } => CheckoutLiveness.Inaccessible,
+        StructureProbe.ConfirmedAbsent { .. } => CheckoutLiveness.ConfirmedAbsent,
+        StructureProbe.Intact { structure } => {
+            if structure.worktree_root != target.worktree_root
+                || structure.git_dir != target.git_dir
+                || structure.common_dir != target.common_dir
+            {
+                return CheckoutLiveness.ConfirmedAbsent
+            }
+            if target.anchor_written {
+                if !structure.backlink_matches_root {
+                    return CheckoutLiveness.ConfirmedAbsent
+                }
+                match structure.anchor_state {
+                    AnchorRead.Found { worktree_id } => {
+                        if worktree_id == target.worktree_id {
+                            CheckoutLiveness.Live
+                        } else {
+                            CheckoutLiveness.ConfirmedAbsent
+                        }
+                    },
+                    AnchorRead.Inaccessible { .. } => CheckoutLiveness.Inaccessible,
+                    AnchorRead.Invalid { .. } => {
+                        if structure.root_id == target.root_id && structure.git_dir_id == target.git_dir_id {
+                            CheckoutLiveness.Inaccessible
+                        } else {
+                            CheckoutLiveness.ConfirmedAbsent
+                        }
+                    },
+                    AnchorRead.Missing => CheckoutLiveness.ConfirmedAbsent,
+                }
+            } else {
+                if structure.root_id == target.root_id && structure.git_dir_id == target.git_dir_id {
+                    CheckoutLiveness.Live
+                } else {
+                    CheckoutLiveness.ConfirmedAbsent
+                }
+            }
+        },
     }
 }
 
@@ -253,153 +371,397 @@ pub fn probe_registered_checkout(target: RegisteredTarget) -> ProbeOutcome needs
     let anchor_written = target.anchor_written
     let expected_root_id = target.root_id
     let expected_git_dir_id = target.git_dir_id
-    if path_exists(expected_root) && path_exists(std.path.join(expected_root, ".git")) {
-        let maybe_struct: Option<CheckoutStructure> = try {
-            .Some(inspect_checkout_structure(expected_root)?)
-        } catch {
-            Error.InvalidPath { .. }
-            | Error.NotAGitWorktree { .. }
-            | Error.BareRepository { .. }
-            | Error.InvalidServiceName { .. }
-            | Error.WorktreeRemoved { .. }
-            | Error.TargetNotFound { .. }
-            | Error.AmbiguousTarget { .. }
-            | Error.StoreCorrupt { .. }
-            | Error.StoreIo { .. }
-            | Error.RandomFailed { .. }
-            | Error.ContractViolation { .. } => .None,
-        }
-        if maybe_struct is .Some(structure) {
+
+    match probe_root_structure(expected_root) {
+        StructureProbe.Inaccessible { reason } => {
+            // Transient permission or filesystem I/O error MUST NOT create a permanent tombstone.
+            return ProbeOutcome.Unreadable { reason: reason }
+        },
+        StructureProbe.Intact { structure } => {
             // Defeat pkg/git ancestor-walk hazard: root, git_dir, and common_dir must match verbatim.
-            if structure.worktree_root == expected_root
-                && structure.git_dir == expected_git_dir
-                && structure.common_dir == expected_common_dir
+            if structure.worktree_root != expected_root
+                || structure.git_dir != expected_git_dir
+                || structure.common_dir != expected_common_dir
             {
-                let same_identity = if anchor_written {
-                    match structure.anchor_worktree_id {
-                        .Some(found_id) => found_id == expected_worktree_id,
-                        .None => false,
-                    }
-                } else {
-                    structure.root_id == expected_root_id && structure.git_dir_id == expected_git_dir_id
+                return ProbeOutcome.Removed {
+                    reason: "Registered worktree path now resolves to a different Git repository.",
                 }
-                if !same_identity {
+            }
+
+            if anchor_written {
+                if !structure.backlink_matches_root {
+                    return ProbeOutcome.Removed {
+                        reason: "Linked worktree admin directory no longer points to registered root.",
+                    }
+                }
+                match structure.anchor_state {
+                    AnchorRead.Found { worktree_id } => {
+                        if worktree_id != expected_worktree_id {
+                            return ProbeOutcome.Removed {
+                                reason: "Registered worktree path was replaced by a different checkout.",
+                            }
+                        }
+                    },
+                    AnchorRead.Missing => {
+                        return ProbeOutcome.Removed {
+                            reason: "Registered worktree path was replaced by a different checkout.",
+                        }
+                    },
+                    AnchorRead.Inaccessible { reason } => {
+                        return ProbeOutcome.Unreadable { reason: reason.clone() }
+                    },
+                    AnchorRead.Invalid { reason } => {
+                        if structure.root_id == expected_root_id && structure.git_dir_id == expected_git_dir_id {
+                            return ProbeOutcome.Unreadable { reason: reason.clone() }
+                        }
+                        return ProbeOutcome.Removed {
+                            reason: "Registered worktree path was replaced by a different checkout.",
+                        }
+                    },
+                }
+            } else {
+                if structure.root_id != expected_root_id || structure.git_dir_id != expected_git_dir_id {
                     return ProbeOutcome.Removed {
                         reason: "Registered worktree path was replaced by a different checkout.",
                     }
                 }
-                // Structural identity is intact; a transient Git metadata read failure must NOT tombstone!
-                return try {
-                    let revision = observe_revision(structure.repo, structure.worktree_root)?
-                    ProbeOutcome.Live {
-                        checkout: ResolvedCheckout {
-                            worktree_root: structure.worktree_root,
-                            git_dir: structure.git_dir,
-                            common_dir: structure.common_dir,
-                            root_id: structure.root_id,
-                            git_dir_id: structure.git_dir_id,
-                            anchor_worktree_id: structure.anchor_worktree_id,
-                            revision: revision,
-                        },
-                    }
-                } catch {
-                    Error.InvalidPath { reason, .. } => ProbeOutcome.Unreadable { reason },
-                    Error.NotAGitWorktree { reason, .. } => ProbeOutcome.Unreadable { reason },
-                    Error.BareRepository { .. }
-                    | Error.InvalidServiceName { .. }
-                    | Error.WorktreeRemoved { .. }
-                    | Error.TargetNotFound { .. }
-                    | Error.AmbiguousTarget { .. }
-                    | Error.StoreCorrupt { .. }
-                    | Error.StoreIo { .. }
-                    | Error.RandomFailed { .. }
-                    | Error.ContractViolation { .. } => ProbeOutcome.Unreadable {
-                        reason: "Git metadata temporarily unreadable.",
+            }
+
+            // Structural identity is intact; transient Git metadata read errors must NOT tombstone.
+            return observe_live_or_unreadable(structure, false)
+        },
+        StructureProbe.ConfirmedAbsent { reason: absent_reason } => {
+            // Check for legitimate `git worktree move` relocation on linked worktrees via `<git_dir>/gitdir`.
+            if expected_git_dir != expected_common_dir {
+                match read_linked_worktree_root_checked(expected_git_dir, expected_common_dir) {
+                    BacklinkRead.Inaccessible { reason } => {
+                        return ProbeOutcome.Unreadable { reason: reason }
+                    },
+                    BacklinkRead.Resolved { root: relocated_root } => {
+                        if relocated_root != expected_root {
+                            match probe_root_structure(relocated_root) {
+                                StructureProbe.Inaccessible { reason } => {
+                                    return ProbeOutcome.Unreadable { reason: reason }
+                                },
+                                StructureProbe.Intact { structure } => {
+                                    let identity_ok = if anchor_written {
+                                        match structure.anchor_state {
+                                            AnchorRead.Found { worktree_id } => {
+                                                worktree_id == expected_worktree_id
+                                                    && structure.git_dir_id == expected_git_dir_id
+                                            },
+                                            AnchorRead.Inaccessible { reason } => {
+                                                return ProbeOutcome.Unreadable { reason: reason.clone() }
+                                            },
+                                            AnchorRead.Missing | AnchorRead.Invalid { .. } => false,
+                                        }
+                                    } else {
+                                        structure.git_dir_id == expected_git_dir_id
+                                            && structure.root_id == expected_root_id
+                                    }
+                                    if structure.worktree_root == relocated_root
+                                        && structure.git_dir == expected_git_dir
+                                        && structure.common_dir == expected_common_dir
+                                        && structure.backlink_matches_root
+                                        && identity_ok
+                                    {
+                                        return observe_live_or_unreadable(structure, true)
+                                    }
+                                },
+                                StructureProbe.ConfirmedAbsent { .. } => {},
+                            }
+                        }
+                    },
+                    BacklinkRead.NotLinked | BacklinkRead.Missing | BacklinkRead.Invalid { .. } => {},
+                }
+            }
+
+            ProbeOutcome.Removed {
+                reason: "Registered worktree no longer exists at its canonical root (${absent_reason}).",
+            }
+        },
+    }
+}
+
+priv fn observe_live_or_unreadable(
+    structure: CheckoutStructure,
+    is_relocated: bool,
+) -> ProbeOutcome needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let revision = observe_revision(structure.repo, structure.worktree_root)?
+        let checkout = ResolvedCheckout {
+            worktree_root: structure.worktree_root.clone(),
+            git_dir: structure.git_dir.clone(),
+            common_dir: structure.common_dir.clone(),
+            root_id: structure.root_id,
+            git_dir_id: structure.git_dir_id,
+            backlink_matches_root: structure.backlink_matches_root,
+            anchor_worktree_id: anchor_option_from_read(structure.anchor_state),
+            revision: revision,
+        }
+        if is_relocated {
+            ProbeOutcome.Relocated { checkout: checkout }
+        } else {
+            ProbeOutcome.Live { checkout: checkout }
+        }
+    } catch {
+        Error.InvalidPath { reason, .. } => ProbeOutcome.Unreadable { reason: reason },
+        Error.NotAGitWorktree { reason, .. } => ProbeOutcome.Unreadable { reason: reason },
+        Error.BareRepository { .. }
+        | Error.InvalidServiceName { .. }
+        | Error.WorktreeRemoved { .. }
+        | Error.TargetNotFound { .. }
+        | Error.AmbiguousTarget { .. }
+        | Error.StoreCorrupt { .. }
+        | Error.StoreIo { .. }
+        | Error.RandomFailed { .. }
+        | Error.ContractViolation { .. } => ProbeOutcome.Unreadable {
+            reason: "Git metadata temporarily unreadable.",
+        },
+    }
+}
+
+/// Inspect a registered canonical worktree root while preserving the distinction between
+/// confirmed absence (ENOENT/ENOTDIR) and transient inaccessibility (EACCES/EPERM/etc.).
+priv fn probe_root_structure(expected_root: str) -> StructureProbe needs { std.sys.Fs } {
+    let canon_root = try {
+        std.sys.Fs.resolve(expected_root)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if is_absent_io_kind(kind) {
+                return StructureProbe.ConfirmedAbsent { reason: io_kind_label(kind) }
+            }
+            return StructureProbe.Inaccessible { reason: io_kind_label(kind) }
+        },
+    }
+
+    let root_st = try {
+        std.sys.Fs.stat(canon_root)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if is_absent_io_kind(kind) {
+                return StructureProbe.ConfirmedAbsent { reason: io_kind_label(kind) }
+            }
+            return StructureProbe.Inaccessible { reason: io_kind_label(kind) }
+        },
+    }
+    if !(root_st.kind is std.sys.FileKind.Dir) {
+        return StructureProbe.ConfirmedAbsent { reason: "worktree root is no longer a directory" }
+    }
+
+    let dot_git = std.path.join(canon_root, ".git")
+    let dot_git_kind = match check_path_presence(dot_git) {
+        PathPresence.Present { kind } => kind,
+        PathPresence.Absent { reason } => {
+            return StructureProbe.ConfirmedAbsent { reason: "missing .git marker (${reason})" }
+        },
+        PathPresence.Inaccessible { reason } => {
+            return StructureProbe.Inaccessible { reason: reason }
+        },
+    }
+
+    // Explicitly verify `.git` readability before calling `git.discover` so permission errors
+    // (chmod 000 on `.git` or linked admin dir) are never collapsed into NotARepo.
+    if dot_git_kind is std.sys.FileKind.Dir {
+        let head_path = std.path.join(dot_git, "HEAD")
+        let _ = try {
+            let _ = std.sys.Fs.stat(head_path)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !is_absent_io_kind(kind) {
+                    return StructureProbe.Inaccessible { reason: io_kind_label(kind) }
+                }
+                false
+            },
+        }
+    } else if dot_git_kind is std.sys.FileKind.File {
+        let raw_ptr = try {
+            std.sys.Fs.read_text(dot_git)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if is_absent_io_kind(kind) {
+                    return StructureProbe.ConfirmedAbsent { reason: io_kind_label(kind) }
+                }
+                return StructureProbe.Inaccessible { reason: io_kind_label(kind) }
+            },
+            std.Malformed { .. } => {
+                return StructureProbe.Inaccessible { reason: "unreadable .git pointer file" }
+            },
+        }
+        let trimmed_ptr = raw_ptr.trim()
+        if trimmed_ptr.starts_with("gitdir:") {
+            let rel_target = trimmed_ptr[7u64..trimmed_ptr.len()].trim()
+            if !rel_target.is_empty() {
+                let abs_target = if rel_target.starts_with("/") {
+                    rel_target
+                } else {
+                    std.path.normalize(std.path.join(canon_root, rel_target))
+                }
+                match check_path_presence(abs_target) {
+                    PathPresence.Present { .. } => {
+                        let _ = try {
+                            let _ = std.sys.Fs.stat(std.path.join(abs_target, "HEAD"))?
+                            true
+                        } catch {
+                            std.sys.IoError { kind, .. } => {
+                                if !is_absent_io_kind(kind) {
+                                    return StructureProbe.Inaccessible { reason: io_kind_label(kind) }
+                                }
+                                false
+                            },
+                        }
+                    },
+                    PathPresence.Absent { reason } => {
+                        return StructureProbe.ConfirmedAbsent { reason: "linked git admin directory missing (${reason})" }
+                    },
+                    PathPresence.Inaccessible { reason } => {
+                        return StructureProbe.Inaccessible { reason: reason }
                     },
                 }
             }
         }
     }
 
-    // Check for legitimate `git worktree move` relocation on linked worktrees via `<git_dir>/gitdir`.
-    if expected_git_dir != expected_common_dir {
-        if read_linked_worktree_root(expected_git_dir) is .Some(relocated_root) {
-            if relocated_root != expected_root && path_exists(std.path.join(relocated_root, ".git")) {
-                let maybe_moved_struct: Option<CheckoutStructure> = try {
-                    .Some(inspect_checkout_structure(relocated_root)?)
-                } catch {
-                    Error.InvalidPath { .. }
-                    | Error.NotAGitWorktree { .. }
-                    | Error.BareRepository { .. }
-                    | Error.InvalidServiceName { .. }
-                    | Error.WorktreeRemoved { .. }
-                    | Error.TargetNotFound { .. }
-                    | Error.AmbiguousTarget { .. }
-                    | Error.StoreCorrupt { .. }
-                    | Error.StoreIo { .. }
-                    | Error.RandomFailed { .. }
-                    | Error.ContractViolation { .. } => .None,
-                }
-                if maybe_moved_struct is .Some(structure) {
-                    let anchor_ok = !anchor_written || match structure.anchor_worktree_id {
-                        .Some(found_id) => found_id == expected_worktree_id,
-                        .None => false,
-                    }
-                    if structure.worktree_root == relocated_root
-                        && structure.git_dir == expected_git_dir
-                        && structure.common_dir == expected_common_dir
-                        && anchor_ok
-                    {
-                        return try {
-                            let revision = observe_revision(structure.repo, structure.worktree_root)?
-                            ProbeOutcome.Relocated {
-                                checkout: ResolvedCheckout {
-                                    worktree_root: structure.worktree_root,
-                                    git_dir: structure.git_dir,
-                                    common_dir: structure.common_dir,
-                                    root_id: structure.root_id,
-                                    git_dir_id: structure.git_dir_id,
-                                    anchor_worktree_id: structure.anchor_worktree_id,
-                                    revision: revision,
-                                },
-                            }
-                        } catch {
-                            Error.InvalidPath { reason, .. } => ProbeOutcome.Unreadable { reason },
-                            Error.NotAGitWorktree { reason, .. } => ProbeOutcome.Unreadable { reason },
-                            Error.BareRepository { .. }
-                            | Error.InvalidServiceName { .. }
-                            | Error.WorktreeRemoved { .. }
-                            | Error.TargetNotFound { .. }
-                            | Error.AmbiguousTarget { .. }
-                            | Error.StoreCorrupt { .. }
-                            | Error.StoreIo { .. }
-                            | Error.RandomFailed { .. }
-                            | Error.ContractViolation { .. } => ProbeOutcome.Unreadable {
-                                reason: "Relocated Git metadata temporarily unreadable.",
-                            },
-                        }
-                    }
-                }
+    let repo = try {
+        git.discover(canon_root)?
+    } catch {
+        git.Error.NotARepo => {
+            return StructureProbe.ConfirmedAbsent { reason: "no valid Git repository at worktree root" }
+        },
+        git.Error.BadGitFile
+        | git.Error.InvalidOid
+        | git.Error.ObjectNotFound
+        | git.Error.AmbiguousPrefix
+        | git.Error.BadObject { .. }
+        | git.Error.BadPack { .. }
+        | git.Error.BadPackIndex { .. }
+        | git.Error.BadDelta { .. }
+        | git.Error.DeltaDepthExceeded
+        | git.Error.DeltaCycle
+        | git.Error.ObjectTooLarge { .. }
+        | git.Error.ChecksumMismatch
+        | git.Error.DecompressFailed
+        | git.Error.RefNotFound
+        | git.Error.BadRef
+        | git.Error.RefLoop
+        | git.Error.BadRevSpec
+        | git.Error.PathNotFound
+        | git.Error.UnsupportedFormat
+        | git.Error.Index { .. } => {
+            return StructureProbe.Inaccessible { reason: "Git metadata temporarily unreadable" }
+        },
+        std.sys.IoError { kind, .. } => {
+            if is_absent_io_kind(kind) {
+                return StructureProbe.ConfirmedAbsent { reason: io_kind_label(kind) }
             }
-        }
+            return StructureProbe.Inaccessible { reason: io_kind_label(kind) }
+        },
     }
 
-    ProbeOutcome.Removed {
-        reason: "Registered worktree no longer exists at its canonical root.",
+    if repo.bare {
+        return StructureProbe.ConfirmedAbsent { reason: "path became a bare repository" }
+    }
+
+    let root = try {
+        std.sys.Fs.resolve(repo.root)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if is_absent_io_kind(kind) {
+                return StructureProbe.ConfirmedAbsent { reason: io_kind_label(kind) }
+            }
+            return StructureProbe.Inaccessible { reason: io_kind_label(kind) }
+        },
+    }
+    let git_dir = try {
+        std.sys.Fs.resolve(repo.git_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if is_absent_io_kind(kind) {
+                return StructureProbe.ConfirmedAbsent { reason: io_kind_label(kind) }
+            }
+            return StructureProbe.Inaccessible { reason: io_kind_label(kind) }
+        },
+    }
+    let common_dir = try {
+        std.sys.Fs.resolve(repo.common_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if is_absent_io_kind(kind) {
+                return StructureProbe.ConfirmedAbsent { reason: io_kind_label(kind) }
+            }
+            return StructureProbe.Inaccessible { reason: io_kind_label(kind) }
+        },
+    }
+
+    let root_id = DirIdentity {
+        dev: root_st.dev,
+        inode: root_st.inode,
+        inode_hi: root_st.inode_hi,
+    }
+    let git_dir_st = try {
+        std.sys.Fs.stat(git_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if is_absent_io_kind(kind) {
+                return StructureProbe.ConfirmedAbsent { reason: io_kind_label(kind) }
+            }
+            return StructureProbe.Inaccessible { reason: io_kind_label(kind) }
+        },
+    }
+    let git_dir_id = DirIdentity {
+        dev: git_dir_st.dev,
+        inode: git_dir_st.inode,
+        inode_hi: git_dir_st.inode_hi,
+    }
+
+    let backlink_matches_root = match read_linked_worktree_root_checked(git_dir, common_dir) {
+        BacklinkRead.NotLinked => true,
+        BacklinkRead.Resolved { root: bl_root } => bl_root == root,
+        BacklinkRead.Missing | BacklinkRead.Invalid { .. } => false,
+        BacklinkRead.Inaccessible { reason } => {
+            return StructureProbe.Inaccessible { reason: reason }
+        },
+    }
+
+    let anchor_state = read_anchor_checked(git_dir)
+    if anchor_state is AnchorRead.Inaccessible { reason } {
+        return StructureProbe.Inaccessible { reason: reason.clone() }
+    }
+
+    StructureProbe.Intact {
+        structure: CheckoutStructure {
+            repo: repo,
+            worktree_root: root,
+            git_dir: git_dir,
+            common_dir: common_dir,
+            root_id: root_id,
+            git_dir_id: git_dir_id,
+            backlink_matches_root: backlink_matches_root,
+            anchor_state: anchor_state,
+        },
     }
 }
 
-priv fn read_linked_worktree_root(git_dir: str) -> Option<str> needs { std.sys.Fs } {
+priv fn read_linked_worktree_root_checked(git_dir: str, common_dir: str) -> BacklinkRead needs { std.sys.Fs } {
+    if git_dir == common_dir {
+        return BacklinkRead.NotLinked
+    }
     let gitdir_file = std.path.join(git_dir, "gitdir")
     let raw = try {
         std.sys.Fs.read_text(gitdir_file)?
     } catch {
-        std.sys.IoError { .. } => return .None,
-        std.Malformed { .. } => return .None,
+        std.sys.IoError { kind, .. } => {
+            if is_absent_io_kind(kind) {
+                return BacklinkRead.Missing
+            }
+            return BacklinkRead.Inaccessible { reason: io_kind_label(kind) }
+        },
+        std.Malformed { .. } => return BacklinkRead.Invalid { reason: "invalid UTF-8 in gitdir file" },
     }
     let target = raw.trim()
     if target.is_empty() {
-        return .None
+        return BacklinkRead.Invalid { reason: "empty gitdir file" }
     }
     let resolved_git_file = if target.starts_with("/") {
         target
@@ -409,24 +771,69 @@ priv fn read_linked_worktree_root(git_dir: str) -> Option<str> needs { std.sys.F
     let parent = try {
         std.path.parent(resolved_git_file)?
     } catch {
-        std.NotFound => return .None,
+        std.NotFound => return BacklinkRead.Invalid { reason: "gitdir target has no parent" },
     }
     try {
-        .Some(std.sys.Fs.resolve(parent)?)
+        BacklinkRead.Resolved { root: std.sys.Fs.resolve(parent)? }
     } catch {
-        std.sys.IoError { .. } => .None,
+        std.sys.IoError { kind, .. } => {
+            if is_absent_io_kind(kind) {
+                BacklinkRead.Missing
+            } else {
+                BacklinkRead.Inaccessible { reason: io_kind_label(kind) }
+            }
+        },
     }
 }
 
-priv fn read_anchor_worktree_id(git_dir: str) -> Option<str> needs { std.sys.Fs } {
+priv fn read_anchor_checked(git_dir: str) -> AnchorRead needs { std.sys.Fs } {
     let path = std.path.join(git_dir, WORKTREE_ID_FILENAME)
     let raw = try {
         std.sys.Fs.read_text(path)?
     } catch {
-        std.sys.IoError { .. } => return .None,
-        std.Malformed { .. } => return .None,
+        std.sys.IoError { kind, .. } => {
+            if is_absent_io_kind(kind) {
+                return AnchorRead.Missing
+            }
+            return AnchorRead.Inaccessible { reason: io_kind_label(kind) }
+        },
+        std.Malformed { .. } => return AnchorRead.Invalid { reason: "anchor file contains invalid UTF-8" },
     }
-    parse_anchor_file(raw)
+    match parse_anchor_file(raw) {
+        .Some(wid) => AnchorRead.Found { worktree_id: wid },
+        .None => AnchorRead.Invalid { reason: "anchor file has invalid format" },
+    }
+}
+
+priv fn check_path_presence(path: str) -> PathPresence needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        PathPresence.Present { kind: st.kind }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if is_absent_io_kind(kind) {
+                PathPresence.Absent { reason: io_kind_label(kind) }
+            } else {
+                PathPresence.Inaccessible { reason: io_kind_label(kind) }
+            }
+        },
+    }
+}
+
+priv fn is_absent_io_kind(kind: std.sys.IoKind) -> bool {
+    match kind {
+        std.sys.IoKind.NotFound | std.sys.IoKind.NotDir => true,
+        std.sys.IoKind.Denied
+        | std.sys.IoKind.Exists
+        | std.sys.IoKind.IsDir
+        | std.sys.IoKind.Invalid
+        | std.sys.IoKind.NotEmpty
+        | std.sys.IoKind.TimedOut
+        | std.sys.IoKind.BrokenPipe
+        | std.sys.IoKind.UnexpectedEof
+        | std.sys.IoKind.WouldBlock
+        | std.sys.IoKind.Other { .. } => false,
+    }
 }
 
 priv fn canonicalize_dir(path: str) -> str needs { std.sys.Fs } fails { Error } {
@@ -636,14 +1043,6 @@ priv fn observe_revision(repo: git.Repo, root: str) -> bdev.contract.RevisionSna
         unborn: unborn,
         dirty: !entries.is_empty(),
         observed_at: observed_at,
-    }
-}
-
-priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.exists(path)?
-    } catch {
-        std.sys.IoError { .. } => false,
     }
 }
 
