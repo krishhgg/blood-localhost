@@ -1210,3 +1210,250 @@ test "logs redact BDEV_LAUNCH_NONCE across BOTH segment boundaries and arbitrary
         }
     }
 }
+
+test "logs keep draining pipe after rotation storage Io error without causing SIGPIPE in child" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bdev-logs-rotio-")? } catch {
+            err => { std.test.fail_msg("TempDir failed: ${err}"); return }
+        }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let log_dir = std.path.join(tmp.path(), "rot-io-fail")
+        let done_marker = std.path.join(tmp.path(), "child-no-sigpipe.ok")
+
+        let (r_fd, w_fd) = try { create_cloexec_pipe_above_stdio()? } catch {
+            err => { std.test.fail_msg("pipe failed: ${err}"); return }
+        }
+        // Child writes 40 lines (800 bytes >> 64-byte max_segment_bytes) with default SIGPIPE:
+        // if the writer ever closes the pipe early on rotation failure, the child dies with SIGPIPE
+        // and NEVER writes `done_marker`!
+        let child_py = "import os, sys\nfor i in range(1, 41):\n    os.write(1, f'ROT-LINE-{i:04d}-DATA!\\n'.encode())\nopen(sys.argv[1], 'w').write('NO_SIGPIPE')\n"
+        let child_pid_res: Result<u32, SupervisorError> = try {
+            Result.Ok(spawn_posix_with_pipe(
+                "python3",
+                ["-u", "-c", child_py, done_marker.clone()],
+                tmp.path(),
+                collect_host_environ(),
+                w_fd,
+                false,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        close_raw_fd_quiet(w_fd)
+        let child_pid = match child_pid_res {
+            .Ok(pid) => pid,
+            .Err(err) => {
+                close_raw_fd_quiet(r_fd)
+                std.test.fail_msg("child spawn failed: ${err}")
+                return
+            },
+        }
+
+        let cfg = LogConfig {
+            max_segment_bytes: 64u64,
+            max_segments: 4u64,
+            max_total_bytes: 256u64,
+            read_chunk_bytes: 32u64,
+        }
+        let faults = LogFaultInjection {
+            fail_rotation_io_errno: .Some(std.os.ENOSPC),
+        }
+        let meta_res: Result<LogMeta, LogError> = try {
+            Result.Ok(run_log_writer_from_fd(r_fd, log_dir, cfg, faults)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        close_raw_fd_quiet(r_fd)
+        let child_exit = reap_pid_bounded_status(child_pid, 3_000u64)
+
+        let meta = match meta_res {
+            .Ok(m) => m,
+            .Err(err) => {
+                std.test.fail_msg("expected drain-and-drop Ok(LogMeta) on rotation Io error, got Err(${err})")
+                return
+            },
+        }
+        let marker_exists = try { std.sys.Fs.exists(done_marker)? } catch { std.sys.IoError { .. } => false }
+
+        // Child completed cleanly with exit code 0 and ZERO SIGPIPE!
+        assert marker_exists
+        assert child_exit == .Some((.Some(0i32), .None))
+        // First 64 bytes landed in seg-1; remaining 736 bytes were explicitly counted as dropped!
+        assert meta.total_bytes_written == 64u64
+        assert meta.dropped_bytes == 736u64
+        assert meta.write_error_count >= 1u64
+        assert meta.last_error is .Some(_)
+        assert meta.writer_exited
+        assert meta.writer_exit_reason == .Some("storage_write_error")
+    }
+}
+
+test "logs withhold incomplete secret prefixes while writer is live and redact once completed" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bdev-logs-live-prefix-")? } catch {
+            err => { std.test.fail_msg("TempDir failed: ${err}"); return }
+        }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "live-split")
+
+        let secret_nonce = "9f8e7d6c5b4a3210"
+        let secrets: Vec<str> = [secret_nonce]
+        let cfg = LogConfig {
+            max_segment_bytes: 128u64,
+            max_segments: 4u64,
+            max_total_bytes: 512u64,
+            read_chunk_bytes: 32u64,
+        }
+        let w = try { SegmentedLogWriter.open(dir, cfg, LogFaultInjection {})? } catch {
+            err => { std.test.fail_msg("open failed: ${err}"); return }
+        }
+
+        // Write 1 (writer STILL LIVE, writer_exited == false): prefix + FIRST 8 bytes of 16-hex nonce!
+        let _ = try { w.append(std.bytes.of_str("LIVE-PRE:9f8e7d6c").view_of())? } catch {
+            err => { w.abort_unclean(); std.test.fail_msg("append 1 failed: ${err}"); return }
+        }
+
+        // Poll live logs between split writes: MUST return ONLY "LIVE-PRE:" (cursor=9), withholding
+        // the incomplete 8-byte secret prefix "9f8e7d6c"!
+        let poll1 = try { read_logs(dir, 0u64, 4_096u64, secrets)? } catch {
+            err => { w.abort_unclean(); std.test.fail_msg("poll 1 failed: ${err}"); return }
+        }
+        assert poll1.text == "LIVE-PRE:"
+        assert poll1.next_cursor == 9u64
+        assert !poll1.text.contains("9f8e")
+
+        // Polling again from cursor=9 while still incomplete returns empty and keeps cursor at 9!
+        let poll2 = try { read_logs(dir, poll1.next_cursor, 4_096u64, secrets)? } catch {
+            err => { w.abort_unclean(); std.test.fail_msg("poll 2 failed: ${err}"); return }
+        }
+        assert poll2.text.is_empty()
+        assert poll2.next_cursor == 9u64
+
+        // Write 2: remaining 8 bytes of nonce + non-secret trailer while writer is STILL LIVE!
+        let _ = try { w.append(std.bytes.of_str("5b4a3210:AFTER\n").view_of())? } catch {
+            err => { w.abort_unclean(); std.test.fail_msg("append 2 failed: ${err}"); return }
+        }
+
+        // Now polling from cursor=9 emits the full redacted mask + trailer cleanly!
+        let poll3 = try { read_logs(dir, poll2.next_cursor, 4_096u64, secrets)? } catch {
+            err => { w.abort_unclean(); std.test.fail_msg("poll 3 failed: ${err}"); return }
+        }
+        assert poll3.text == "${REDACTED_NONCE_MASK_16}:AFTER\n"
+        assert !poll3.text.contains("9f8e7d6c")
+        assert !poll3.text.contains("5b4a3210")
+        assert poll3.next_cursor == 32u64
+
+        // Write 3: a harmless partial prefix at EOF -> withheld while live, flushed once writer exits!
+        let _ = try { w.append(std.bytes.of_str("TAIL-9f8e").view_of())? } catch {
+            err => { w.abort_unclean(); std.test.fail_msg("append 3 failed: ${err}"); return }
+        }
+        let poll4 = try { read_logs(dir, poll3.next_cursor, 4_096u64, secrets)? } catch {
+            err => { w.abort_unclean(); std.test.fail_msg("poll 4 failed: ${err}"); return }
+        }
+        assert poll4.text == "TAIL-"
+        assert poll4.next_cursor == 37u64
+
+        try { w.close_clean("eof")? } catch {
+            err => { w.abort_unclean(); std.test.fail_msg("close_clean failed: ${err}"); return }
+        }
+        let poll_eof = try { read_logs(dir, poll4.next_cursor, 4_096u64, secrets)? } catch {
+            err => { std.test.fail_msg("poll eof failed: ${err}"); return }
+        }
+        assert poll_eof.text == "9f8e"
+        assert poll_eof.next_cursor == 41u64
+    }
+}
+
+test "supervisor preserves shutdown authority for ancestor-verified out-of-group env-sanitized descendants" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        let tmp = try { std.r#test.TempDir.with_prefix("bdev-sup-outgrp-")? } catch {
+            err => { std.test.fail_msg("TempDir failed: ${err}"); return }
+        }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root_dir = tmp.path()
+        let writer_exe = try { prepare_test_log_writer(root_dir)? } catch {
+            err => { std.test.fail_msg("prepare_test_log_writer failed: ${err}"); return }
+        }
+
+        // Root spawns an env-sanitized worker (BDEV_LAUNCH_NONCE removed!) in its OWN separate
+        // process group (`os.setpgid(0, 0)`), writes a marker once ready, and stays alive.
+        let worker_marker = std.path.join(root_dir, "outgrp-worker.pid")
+        let root_py = "import os, subprocess, sys, time\nenv = dict(os.environ)\nenv.pop('BDEV_LAUNCH_NONCE', None)\nw_script = \"import os, sys, time; open(sys.argv[1], 'w').write(f'{os.getpid()} {os.getpgrp()}'); time.sleep(30)\"\nw = subprocess.Popen([sys.executable, '-u', '-c', w_script, sys.argv[1]], env=env, preexec_fn=lambda: os.setpgid(0, 0))\ntime.sleep(30)\n"
+        let spec = try {
+            bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                command: ["python3", "-u", "-c", root_py, worker_marker.clone()],
+                cwd: root_dir.clone(),
+                expected_port: 49160u16,
+                readiness: bdev.adapters.HttpReadinessContract { path: "/", startup_timeout_ms: 5_000u64 },
+            })?
+        } catch {
+            err => { std.test.fail_msg("raw spec failed: ${err}"); return }
+        }
+        let handle = try {
+            spawn_supervised_launch(
+                bdev.kernel.ServiceId { value: 4u64 },
+                bdev.kernel.Incarnation { value: 1u64 },
+                spec,
+                std.path.join(root_dir, "logs"),
+                SupervisorConfig { log_writer: writer_exe },
+            )?
+        } catch {
+            err => { std.test.fail_msg("spawn failed: ${err}"); return }
+        }
+
+        let marker_ready = wait_until_file_exists(worker_marker, 3_000u64)
+        let tree_before = wait_until_tree_condition(mut handle, false, 1u64, 3_000u64)
+        let worker_info_res: Result<str, str> = try {
+            Result.Ok(std.sys.Fs.read_text(worker_marker)?)
+        } catch {
+            std.sys.IoError { .. } => Result.Err("worker marker unreadable"),
+            std.Malformed { .. } => Result.Err("worker marker invalid utf8"),
+        }
+        let worker_info = match worker_info_res {
+            .Ok(text) => text,
+            .Err(_) => "0 0",
+        }
+        let w_parts = split_ascii_ws(worker_info)
+        let worker_pid = if w_parts.len() == 2u64 { (parse_ascii_u64_strict(w_parts[0u64]) ?? 0u64).to_u32() } else { 0u32 }
+        let worker_pgid = if w_parts.len() == 2u64 { (parse_ascii_u64_strict(w_parts[1u64]) ?? 0u64).to_u32() } else { 0u32 }
+
+        // Shutdown MUST cleanly signal and terminate BOTH root and the out-of-group env-sanitized worker!
+        let shut = terminate_execution_tree(mut handle, 1_000u64, 2_000u64, 15u64)
+        let tree_after = inspect_execution_tree(mut handle)
+        let worker_probe_after: Option<bool> = if worker_pid > 0u32 { probe_signal_control(worker_pid) } else { .None }
+
+        // Fallback safety cleanup if test ever failed.
+        if worker_probe_after is .Some(_) {
+            let _ = std.sys.ProcSys.kill(worker_pid.to_i32(), SIGKILL_NUM)
+        }
+
+        assert marker_ready
+        assert worker_pid > 0u32
+        assert worker_pgid == worker_pid
+        assert worker_pgid != handle.root_process.pgid
+
+        match tree_before {
+            TreeExitStatus.Running { root_alive, surviving_descendants, .. } => {
+                assert root_alive
+                let found_outgrp = for i in 0u64..surviving_descendants.len() {
+                    let d = surviving_descendants[i]
+                    if d.pid == worker_pid && d.pgid == worker_pgid && !d.nonce_verified {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                assert found_outgrp
+            },
+            other => {
+                std.test.fail_msg("expected Running with out-of-group env-sanitized worker, got ${other}")
+                return
+            },
+        }
+
+        // MUST NOT return Orphaned; MUST cleanly stop both root and out-of-group worker!
+        assert shut is ShutdownOutcome.GracefulExit { .. } || shut is ShutdownOutcome.KilledAfterGrace { .. }
+        assert tree_after is TreeExitStatus.ConfirmedExited { .. }
+        assert worker_probe_after is .None
+    }
+}
