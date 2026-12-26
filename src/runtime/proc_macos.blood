@@ -1,0 +1,642 @@
+/// Apple Silicon / Darwin OS process and socket inspection via `libproc` and `sysctl`
+/// (`PROC_PIDTBSDINFO`, `PROC_PIDTASKINFO`, `PROC_PIDLISTFDS`, `PROC_PIDFDSOCKETINFO`,
+/// `proc_listpids`, `KERN_PROCARGS2`, and `mach_timebase_info`) with zero `std.Unsafe`.
+///
+/// Every FFI struct byte layout, returned byte count, endianness, time conversion, and
+/// integer bound is explicitly validated before decoding.
+namespace bdev.runtime
+
+// Verified Darwin ABI constants (LP64 arm64 & x86_64):
+priv const MAC_PROC_PIDLISTFDS: i32 = 1i32
+priv const MAC_PROC_PIDTBSDINFO: i32 = 3i32
+priv const MAC_PROC_PIDTASKINFO: i32 = 4i32
+priv const MAC_PROC_PIDFDSOCKETINFO: i32 = 3i32
+priv const MAC_PROC_ALL_PIDS: u32 = 1u32
+priv const MAC_CTL_KERN: i32 = 1i32
+priv const MAC_KERN_PROCARGS2: i32 = 49i32
+
+priv const MAC_SIZEOF_BSDINFO: u64 = 136u64
+priv const MAC_SIZEOF_TASKINFO: u64 = 96u64
+priv const MAC_SIZEOF_FDINFO: u64 = 8u64
+priv const MAC_SIZEOF_SOCKET_FDINFO: u64 = 792u64
+
+// Offsets inside `struct proc_bsdinfo` (136 bytes):
+priv const MAC_BSD_OFF_STATUS: u64 = 4u64
+priv const MAC_BSD_OFF_PID: u64 = 12u64
+priv const MAC_BSD_OFF_PPID: u64 = 16u64
+priv const MAC_BSD_OFF_PGID: u64 = 100u64
+priv const MAC_BSD_OFF_START_TVSEC: u64 = 120u64
+priv const MAC_BSD_OFF_START_TVUSEC: u64 = 128u64
+priv const MAC_SZOMB: u32 = 5u32
+
+// Offsets inside `struct proc_taskinfo` (96 bytes):
+priv const MAC_TASK_OFF_RSS: u64 = 8u64
+priv const MAC_TASK_OFF_USER: u64 = 16u64
+priv const MAC_TASK_OFF_SYSTEM: u64 = 24u64
+
+// Constants & offsets inside `struct proc_fdinfo` (8 bytes):
+priv const MAC_PROX_FDTYPE_SOCKET: u32 = 2u32
+
+// Constants & offsets inside `struct socket_fdinfo` (792 bytes):
+priv const MAC_SOCK_OFF_TYPE: u64 = 176u64
+priv const MAC_SOCK_OFF_PROTO: u64 = 180u64
+priv const MAC_SOCK_OFF_FAMILY: u64 = 184u64
+priv const MAC_SOCK_OFF_KIND: u64 = 256u64
+priv const MAC_SOCK_OFF_LPORT: u64 = 268u64
+priv const MAC_SOCK_OFF_VFLAG: u64 = 288u64
+priv const MAC_SOCK_OFF_LADDR6: u64 = 312u64
+priv const MAC_SOCK_OFF_LADDR4: u64 = 324u64
+priv const MAC_SOCK_OFF_TCP_STATE: u64 = 344u64
+
+priv const MAC_AF_INET: i32 = 2i32
+priv const MAC_AF_INET6: i32 = 30i32
+priv const MAC_SOCK_STREAM: i32 = 1i32
+priv const MAC_IPPROTO_TCP: i32 = 6i32
+priv const MAC_SOCKINFO_TCP: i32 = 2i32
+priv const MAC_TSI_S_LISTEN: i32 = 1i32
+priv const MAC_INI_IPV4: u8 = 1u8
+priv const MAC_INI_IPV6: u8 = 2u8
+
+priv const MAC_MAX_PROCARGS_BYTES: u64 = 2_097_152u64
+priv const MAC_MAX_FD_BUFFER_BYTES: u64 = 4_194_304u64
+priv const MAC_MAX_PID_BUFFER_BYTES: u64 = 1_048_576u64
+
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_i32_le(buf: [u8], off: u64) -> i32 {
+    read_u32_le(buf, off).to_i32()
+}
+
+priv fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    buf[off].to_u64()
+        | (buf[off + 1u64].to_u64() << 8u64)
+        | (buf[off + 2u64].to_u64() << 16u64)
+        | (buf[off + 3u64].to_u64() << 24u64)
+        | (buf[off + 4u64].to_u64() << 32u64)
+        | (buf[off + 5u64].to_u64() << 40u64)
+        | (buf[off + 6u64].to_u64() << 48u64)
+        | (buf[off + 7u64].to_u64() << 56u64)
+}
+
+/// Converts Mach absolute time ticks to nanoseconds using `(numer, denom)` without 64-bit overflow.
+priv fn mach_ticks_to_ns(ticks: u64, numer: u32, denom: u32) -> Option<u64> {
+    if denom == 0u32 {
+        return .None
+    }
+    let num = numer.to_u64()
+    let den = denom.to_u64()
+    let q = ticks / den
+    let r = ticks % den
+    try {
+        let part1 = q.checked_mul(num)?
+        let part2 = r.checked_mul(num)? / den
+        .Some(part1.checked_add(part2)?)
+    } catch {
+        std.Overflow {} => .None,
+    }
+}
+
+/// Parses a `struct proc_bsdinfo` 136-byte buffer with strict size and integer-bound validation.
+priv fn decode_macos_bsdinfo(buf: [u8], expected_pid: u32) -> Option<BasicProcInfo> {
+    if buf.len < MAC_SIZEOF_BSDINFO {
+        return .None
+    }
+    let status = read_u32_le(buf, MAC_BSD_OFF_STATUS)
+    let pid = read_u32_le(buf, MAC_BSD_OFF_PID)
+    let ppid = read_u32_le(buf, MAC_BSD_OFF_PPID)
+    let pgid = read_u32_le(buf, MAC_BSD_OFF_PGID)
+    let tv_sec_u64 = read_u64_le(buf, MAC_BSD_OFF_START_TVSEC)
+    let tv_usec_u64 = read_u64_le(buf, MAC_BSD_OFF_START_TVUSEC)
+
+    if pid == 0u32 || pid != expected_pid {
+        return .None
+    }
+    if tv_sec_u64 > 0x7fff_ffff_ffff_ffffu64 || tv_usec_u64 >= 1_000_000u64 {
+        return .None
+    }
+    .Some(BasicProcInfo {
+        pid,
+        ppid,
+        pgid,
+        start_unix: tv_sec_u64.to_i64(),
+        start_usec: tv_usec_u64.to_u32(),
+        is_zombie: status == MAC_SZOMB,
+    })
+}
+
+/// Parses a `KERN_PROCARGS2` buffer and extracts ONLY `BDEV_LAUNCH_NONCE` (discarding all
+/// other argv/envp entries). Fails closed on malformed or truncated layouts.
+priv fn parse_macos_procargs2_nonce(buf: [u8]) -> NonceReadOutcome {
+    let sz = buf.len
+    if sz < 4u64 {
+        return NonceReadOutcome.AmbiguousOrMalformed
+    }
+    let argc = read_i32_le(buf, 0u64)
+    if argc < 0i32 || argc > 65536i32 {
+        return NonceReadOutcome.AmbiguousOrMalformed
+    }
+    let pos: u64 = 4u64
+    // Skip exec_path C string.
+    while pos < sz && buf[pos] != 0u8 {
+        pos += 1u64
+    }
+    if pos >= sz {
+        return NonceReadOutcome.AmbiguousOrMalformed
+    }
+    // Skip alignment NUL padding after exec_path.
+    while pos < sz && buf[pos] == 0u8 {
+        pos += 1u64
+    }
+    // Skip exact `argc` NUL-terminated argv strings.
+    let argc_u64 = argc.to_u64()
+    for _ in 0u64..argc_u64 {
+        if pos >= sz {
+            return NonceReadOutcome.AmbiguousOrMalformed
+        }
+        while pos < sz && buf[pos] != 0u8 {
+            pos += 1u64
+        }
+        if pos >= sz {
+            return NonceReadOutcome.AmbiguousOrMalformed
+        }
+        pos += 1u64
+    }
+    // Skip any leading NULs before envp.
+    while pos < sz && buf[pos] == 0u8 {
+        pos += 1u64
+    }
+    if pos >= sz {
+        return NonceReadOutcome.NotPresent
+    }
+    extract_launch_nonce_from_nul_env(buf[pos..sz])
+}
+
+/// Decodes a 792-byte `struct socket_fdinfo` if it represents a `TSI_S_LISTEN` TCP socket.
+priv fn decode_macos_listening_tcp_socket(buf: [u8]) -> Option<bdev.kernel.LoopbackEndpoint> {
+    if buf.len < MAC_SIZEOF_SOCKET_FDINFO {
+        return .None
+    }
+    let sock_type = read_i32_le(buf, MAC_SOCK_OFF_TYPE)
+    let sock_proto = read_i32_le(buf, MAC_SOCK_OFF_PROTO)
+    let sock_family = read_i32_le(buf, MAC_SOCK_OFF_FAMILY)
+    let sock_kind = read_i32_le(buf, MAC_SOCK_OFF_KIND)
+    let tcp_state = read_i32_le(buf, MAC_SOCK_OFF_TCP_STATE)
+
+    if sock_kind != MAC_SOCKINFO_TCP
+        || sock_type != MAC_SOCK_STREAM
+        || sock_proto != MAC_IPPROTO_TCP
+        || tcp_state != MAC_TSI_S_LISTEN
+    {
+        return .None
+    }
+    // `insi_lport` stores network byte order (big-endian) in its first two bytes.
+    let port: u16 = (buf[MAC_SOCK_OFF_LPORT].to_u16() << 8u16)
+        | buf[MAC_SOCK_OFF_LPORT + 1u64].to_u16()
+    if port == 0u16 {
+        return .None
+    }
+    let vflag = buf[MAC_SOCK_OFF_VFLAG]
+    if sock_family == MAC_AF_INET6 || (vflag & MAC_INI_IPV6) != 0u8 {
+        let a = buf[MAC_SOCK_OFF_LADDR6..MAC_SOCK_OFF_LADDR6 + 16u64]
+        let all_zero = for i in 0u64..16u64 {
+            if a[i] != 0u8 {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_zero {
+            return .Some(bdev.kernel.LoopbackEndpoint {
+                family: bdev.kernel.LoopbackFamily.Ipv6,
+                address: bdev.kernel.EndpointAddress.WildcardV6,
+                port,
+            })
+        }
+        let is_v6_loopback = a[15u64] == 1u8 && (for i in 0u64..15u64 {
+            if a[i] != 0u8 {
+                break false
+            }
+        } else {
+            true
+        })
+        if is_v6_loopback {
+            return .Some(bdev.kernel.LoopbackEndpoint.ipv6_loopback(port))
+        }
+        // Check IPv4-mapped IPv6 `::ffff:a.b.c.d`.
+        let is_v4_mapped = a[10u64] == 0xffu8 && a[11u64] == 0xffu8 && (for i in 0u64..10u64 {
+            if a[i] != 0u8 {
+                break false
+            }
+        } else {
+            true
+        })
+        if is_v4_mapped {
+            if a[12u64] == 127u8 && a[13u64] == 0u8 && a[14u64] == 0u8 && a[15u64] == 1u8 {
+                return .Some(bdev.kernel.LoopbackEndpoint.ipv4_loopback(port))
+            }
+            if a[12u64] == 0u8 && a[13u64] == 0u8 && a[14u64] == 0u8 && a[15u64] == 0u8 {
+                return .Some(bdev.kernel.LoopbackEndpoint {
+                    family: bdev.kernel.LoopbackFamily.Ipv4,
+                    address: bdev.kernel.EndpointAddress.WildcardV4,
+                    port,
+                })
+            }
+        }
+        return .Some(bdev.kernel.LoopbackEndpoint {
+            family: bdev.kernel.LoopbackFamily.Ipv6,
+            address: bdev.kernel.EndpointAddress.Other,
+            port,
+        })
+    } else if sock_family == MAC_AF_INET || (vflag & MAC_INI_IPV4) != 0u8 {
+        let b0 = buf[MAC_SOCK_OFF_LADDR4]
+        let b1 = buf[MAC_SOCK_OFF_LADDR4 + 1u64]
+        let b2 = buf[MAC_SOCK_OFF_LADDR4 + 2u64]
+        let b3 = buf[MAC_SOCK_OFF_LADDR4 + 3u64]
+        if b0 == 127u8 && b1 == 0u8 && b2 == 0u8 && b3 == 1u8 {
+            return .Some(bdev.kernel.LoopbackEndpoint.ipv4_loopback(port))
+        }
+        if b0 == 0u8 && b1 == 0u8 && b2 == 0u8 && b3 == 0u8 {
+            return .Some(bdev.kernel.LoopbackEndpoint {
+                family: bdev.kernel.LoopbackFamily.Ipv4,
+                address: bdev.kernel.EndpointAddress.WildcardV4,
+                port,
+            })
+        }
+        return .Some(bdev.kernel.LoopbackEndpoint {
+            family: bdev.kernel.LoopbackFamily.Ipv4,
+            address: bdev.kernel.EndpointAddress.Other,
+            port,
+        })
+    }
+    .None
+}
+
+priv fn macos_read_basic_proc(pid: u32) -> BasicProcRead needs { std.sys.Process, OsProcSys } {
+    if std.os.target() is .MacOs {
+        if pid == 0u32 || pid > 0x7fff_ffffu32 {
+            return BasicProcRead.Unavailable
+        }
+        let buf: Vec<u8> = Vec.filled<u8>(MAC_SIZEOF_BSDINFO, 0u8)
+        let rc = OsProcSys.proc_pidinfo(
+            pid.to_i32(),
+            MAC_PROC_PIDTBSDINFO,
+            0u64,
+            mut buf.items.slice_mut(0u64, MAC_SIZEOF_BSDINFO),
+            MAC_SIZEOF_BSDINFO.to_i32(),
+        )
+        if rc == MAC_SIZEOF_BSDINFO.to_i32() {
+            match decode_macos_bsdinfo(buf.view_of(), pid) {
+                .Some(info) => BasicProcRead.Live { info },
+                .None => BasicProcRead.Unavailable,
+            }
+        } else {
+            // `proc_pidinfo` returns 0 on BOTH `ESRCH` and `EPERM`! Disambiguate via `kill(pid, 0)`
+            // so permission errors NEVER report `Exited`.
+            match probe_signal_control(pid) {
+                .None => BasicProcRead.Exited,
+                .Some(_) => BasicProcRead.Unavailable,
+            }
+        }
+    } else {
+        BasicProcRead.Unavailable
+    }
+}
+
+priv fn macos_read_candidate_launch_nonce(pid: u32) -> NonceReadOutcome needs { OsProcSys } {
+    if std.os.target() is .MacOs {
+        if pid == 0u32 || pid > 0x7fff_ffffu32 {
+            return NonceReadOutcome.AmbiguousOrMalformed
+        }
+        let mib = SysctlMib3 { a: MAC_CTL_KERN, b: MAC_KERN_PROCARGS2, c: pid.to_i32() }
+        for _ in 0u64..3u64 {
+            let out_len = CSizeOut { val: 0u64 }
+            let sz_ok = try {
+                let _ = OsProcSys.sysctl_size(mib, 3u32, .None, mut out_len, .None, 0u64)?
+                true
+            } catch {
+                std.os.Errno { code: _ } => false,
+            }
+            if !sz_ok || out_len.val < 4u64 || out_len.val > MAC_MAX_PROCARGS_BYTES {
+                return NonceReadOutcome.AmbiguousOrMalformed
+            }
+            let cap = if out_len.val + 256u64 <= MAC_MAX_PROCARGS_BYTES {
+                out_len.val + 256u64
+            } else {
+                MAC_MAX_PROCARGS_BYTES
+            }
+            let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+            let read_len = CSizeOut { val: cap }
+            let read_res: Result<u64, i32> = try {
+                let _ = OsProcSys.sysctl_read(
+                    mib,
+                    3u32,
+                    mut buf.items.slice_mut(0u64, cap),
+                    mut read_len,
+                    .None,
+                    0u64,
+                )?
+                Result.Ok(read_len.val)
+            } catch {
+                std.os.Errno { code } => Result.Err(code),
+            }
+            match read_res {
+                .Ok(actual) => {
+                    if actual < 4u64 || actual > cap {
+                        return NonceReadOutcome.AmbiguousOrMalformed
+                    }
+                    return parse_macos_procargs2_nonce(buf.view_of()[0u64..actual])
+                },
+                .Err(code) => {
+                    if code == std.os.ENOMEM {
+                        continue
+                    }
+                    return NonceReadOutcome.AmbiguousOrMalformed
+                },
+            }
+        }
+        NonceReadOutcome.AmbiguousOrMalformed
+    } else {
+        NonceReadOutcome.AmbiguousOrMalformed
+    }
+}
+
+priv fn macos_enumerate_basic_procs() -> Option<Vec<BasicProcInfo>> needs { std.sys.Process, OsProcSys } {
+    if std.os.target() is .MacOs {
+        let need_bytes = OsProcSys.proc_listpids_size(MAC_PROC_ALL_PIDS, 0u32, .None, 0i32)
+        if need_bytes <= 0i32 {
+            return .None
+        }
+        let alloc_bytes: u64 = need_bytes.to_u64() + 1024u64
+        let capped = if alloc_bytes > MAC_MAX_PID_BUFFER_BYTES { MAC_MAX_PID_BUFFER_BYTES } else { alloc_bytes }
+        let buf: Vec<u8> = Vec.filled<u8>(capped, 0u8)
+        let got = OsProcSys.proc_listpids(
+            MAC_PROC_ALL_PIDS,
+            0u32,
+            mut buf.items.slice_mut(0u64, capped),
+            capped.to_i32(),
+        )
+        if got <= 0i32 {
+            return .None
+        }
+        let got_u64 = got.to_u64()
+        if got_u64 > capped || (got_u64 % 4u64) != 0u64 {
+            return .None
+        }
+        let count = got_u64 / 4u64
+        let out: Vec<BasicProcInfo> = []
+        for i in 0u64..count {
+            let pid_i32 = read_i32_le(buf.view_of(), i * 4u64)
+            if pid_i32 <= 0i32 {
+                continue
+            }
+            if macos_read_basic_proc(pid_i32.to_u32()) is BasicProcRead.Live { info } {
+                out.push(info)
+            }
+        }
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+priv fn macos_read_proc_resources(pid: u32) -> (Option<u64>, Option<u64>) needs { OsProcSys } {
+    if std.os.target() is .MacOs {
+        if pid == 0u32 || pid > 0x7fff_ffffu32 {
+            return (.None, .None)
+        }
+        let buf: Vec<u8> = Vec.filled<u8>(MAC_SIZEOF_TASKINFO, 0u8)
+        let rc = OsProcSys.proc_pidinfo(
+            pid.to_i32(),
+            MAC_PROC_PIDTASKINFO,
+            0u64,
+            mut buf.items.slice_mut(0u64, MAC_SIZEOF_TASKINFO),
+            MAC_SIZEOF_TASKINFO.to_i32(),
+        )
+        if rc != MAC_SIZEOF_TASKINFO.to_i32() {
+            return (.None, .None)
+        }
+        let view = buf.view_of()
+        let rss = read_u64_le(view, MAC_TASK_OFF_RSS)
+        let user_ticks = read_u64_le(view, MAC_TASK_OFF_USER)
+        let sys_ticks = read_u64_le(view, MAC_TASK_OFF_SYSTEM)
+        let tb = MachTimebaseInfo { numer: 0u32, denom: 0u32 }
+        let tb_rc = OsProcSys.mach_timebase_info(mut tb)
+        let cpu_ns: Option<u64> = if tb_rc != 0i32 || tb.denom == 0u32 {
+            .None
+        } else {
+            let total_opt: Option<u64> = try {
+                .Some(user_ticks.checked_add(sys_ticks)?)
+            } catch {
+                std.Overflow {} => .None,
+            }
+            match total_opt {
+                .Some(total) => mach_ticks_to_ns(total, tb.numer, tb.denom),
+                .None => .None,
+            }
+        }
+        (.Some(rss), cpu_ns)
+    } else {
+        (.None, .None)
+    }
+}
+
+/// Scans one accessible macOS process's socket FDs for TCP listening sockets on `expected_port`.
+///
+/// Returns `.None` if `PROC_PIDLISTFDS` cannot be inspected (e.g. `EPERM` or exited).
+priv fn macos_scan_pid_listening_sockets(
+    pid: u32,
+    expected_port: u16,
+) -> Option<Vec<bdev.kernel.LoopbackEndpoint>> needs { OsProcSys } {
+    if std.os.target() is .MacOs {
+        if pid == 0u32 || pid > 0x7fff_ffffu32 {
+            return .None
+        }
+        let need_bytes = OsProcSys.proc_pidinfo_size(pid.to_i32(), MAC_PROC_PIDLISTFDS, 0u64, .None, 0i32)
+        if need_bytes < 0i32 {
+            return .None
+        }
+        if need_bytes == 0i32 {
+            return .Some([])
+        }
+        let alloc_bytes: u64 = need_bytes.to_u64() + (64u64 * MAC_SIZEOF_FDINFO)
+        let capped = if alloc_bytes > MAC_MAX_FD_BUFFER_BYTES { MAC_MAX_FD_BUFFER_BYTES } else { alloc_bytes }
+        let fd_buf: Vec<u8> = Vec.filled<u8>(capped, 0u8)
+        let got = OsProcSys.proc_pidinfo(
+            pid.to_i32(),
+            MAC_PROC_PIDLISTFDS,
+            0u64,
+            mut fd_buf.items.slice_mut(0u64, capped),
+            capped.to_i32(),
+        )
+        if got < 0i32 {
+            return .None
+        }
+        let got_u64 = got.to_u64()
+        if got_u64 > capped || (got_u64 % MAC_SIZEOF_FDINFO) != 0u64 {
+            return .None
+        }
+        let fd_count = got_u64 / MAC_SIZEOF_FDINFO
+        let sock_buf: Vec<u8> = Vec.filled<u8>(MAC_SIZEOF_SOCKET_FDINFO, 0u8)
+        let hits: Vec<bdev.kernel.LoopbackEndpoint> = []
+        let fd_view = fd_buf.view_of()
+        for i in 0u64..fd_count {
+            let off = i * MAC_SIZEOF_FDINFO
+            let fd_type = read_u32_le(fd_view, off + 4u64)
+            if fd_type != MAC_PROX_FDTYPE_SOCKET {
+                continue
+            }
+            let fd_num = read_i32_le(fd_view, off)
+            if fd_num < 0i32 {
+                continue
+            }
+            let s_rc = OsProcSys.proc_pidfdinfo(
+                pid.to_i32(),
+                fd_num,
+                MAC_PROC_PIDFDSOCKETINFO,
+                mut sock_buf.items.slice_mut(0u64, MAC_SIZEOF_SOCKET_FDINFO),
+                MAC_SIZEOF_SOCKET_FDINFO.to_i32(),
+            )
+            if s_rc == MAC_SIZEOF_SOCKET_FDINFO.to_i32() {
+                if decode_macos_listening_tcp_socket(sock_buf.view_of()) is .Some(ep) {
+                    if ep.port == expected_port {
+                        hits.push(ep)
+                    }
+                }
+            }
+        }
+        .Some(hits)
+    } else {
+        .None
+    }
+}
+
+priv fn macos_inspect_listener_on_port(
+    verified_root: bdev.kernel.ProcessEvidence,
+    expected_incarnation: bdev.kernel.Incarnation,
+    expected_port: u16,
+    tree: Vec<BasicProcInfo>,
+    all_procs: Vec<BasicProcInfo>,
+) -> bdev.kernel.ListenerOwnership needs { std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys } {
+    if !(std.os.target() is .MacOs) {
+        return bdev.kernel.ListenerOwnership.Unavailable
+    }
+    let tree_hits: Vec<ListeningSocketInfo> = []
+    let tree_scan_failed = false
+
+    // 1. Inspect every member of our verified tree first (must be readable).
+    for i in 0u64..tree.len() {
+        let member = tree[i]
+        match macos_scan_pid_listening_sockets(member.pid, expected_port) {
+            .Some(eps) => {
+                for j in 0u64..eps.len() {
+                    tree_hits.push(ListeningSocketInfo {
+                        owner_pid: member.pid,
+                        endpoint: eps[j],
+                    })
+                }
+            },
+            .None => {
+                tree_scan_failed = true
+            },
+        }
+    }
+
+    // 2. Scan all accessible non-tree processes to detect foreign or shared multi-owner sockets.
+    let foreign_pid: Option<u32> = .None
+    for i in 0u64..all_procs.len() {
+        let other = all_procs[i]
+        if other.is_zombie || tree_contains_pid(tree, other.pid) {
+            continue
+        }
+        if macos_scan_pid_listening_sockets(other.pid, expected_port) is .Some(eps) {
+            if eps.len() > 0u64 {
+                foreign_pid = .Some(other.pid)
+                break
+            }
+        }
+    }
+
+    // Fail closed if any foreign process listens on expected_port (even if our tree also does).
+    if foreign_pid is .Some(fpid) {
+        return bdev.kernel.ListenerOwnership.ForeignOwner {
+            port: expected_port,
+            foreign_pid: fpid,
+        }
+    }
+    if tree_scan_failed {
+        return bdev.kernel.ListenerOwnership.Unavailable
+    }
+    if tree_hits.len() == 0u64 {
+        return bdev.kernel.ListenerOwnership.NotListening
+    }
+
+    // Validate every socket held by our verified tree is exact loopback (reject wildcard/non-loopback!).
+    for i in 0u64..tree_hits.len() {
+        if !tree_hits[i].endpoint.matches_reserved_loopback(expected_port) {
+            return bdev.kernel.ListenerOwnership.Unavailable
+        }
+    }
+
+    // Prefer Root if root itself holds the verified loopback socket; otherwise pick verified descendant.
+    let chosen = tree_hits[0u64]
+    for i in 0u64..tree_hits.len() {
+        if tree_hits[i].owner_pid == verified_root.pid {
+            chosen = tree_hits[i]
+            break
+        }
+    }
+    let listener_node = match find_proc_in_list(tree, chosen.owner_pid) {
+        .Some(node) => node,
+        .None => return bdev.kernel.ListenerOwnership.Unavailable,
+    }
+
+    // Revalidate root 5-tuple identity AND listener start time after socket scan (defeats TOCTOU).
+    match inspect_process(verified_root) {
+        bdev.kernel.InspectionOutcome.Observed { process: rechecked_root } => {
+            if !bdev.kernel.ProcessEvidence.authorizes_signal(verified_root, rechecked_root) {
+                return bdev.kernel.ListenerOwnership.Unavailable
+            }
+        },
+        _ => return bdev.kernel.ListenerOwnership.Unavailable,
+    }
+    match macos_read_basic_proc(listener_node.pid) {
+        BasicProcRead.Live { info: rechecked_listener } => {
+            if rechecked_listener.is_zombie
+                || rechecked_listener.start_unix != listener_node.start_unix
+                || rechecked_listener.start_usec != listener_node.start_usec
+            {
+                return bdev.kernel.ListenerOwnership.Unavailable
+            }
+        },
+        _ => return bdev.kernel.ListenerOwnership.Unavailable,
+    }
+
+    let rel = if listener_node.pid == verified_root.pid {
+        bdev.kernel.ListenerRelationship.Root
+    } else {
+        if !start_time_not_before(
+            listener_node.start_unix,
+            listener_node.start_usec,
+            verified_root.start_unix,
+            verified_root.start_usec,
+        ) {
+            return bdev.kernel.ListenerOwnership.Unavailable
+        }
+        bdev.kernel.ListenerRelationship.VerifiedDescendant
+    }
+
+    bdev.kernel.ListenerOwnership.VerifiedOwned {
+        root_process: verified_root,
+        listener_pid: listener_node.pid,
+        listener_start_unix: listener_node.start_unix,
+        listener_start_usec: listener_node.start_usec,
+        incarnation: expected_incarnation,
+        endpoint: chosen.endpoint,
+        relationship: rel,
+    }
+}

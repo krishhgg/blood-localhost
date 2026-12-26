@@ -1,0 +1,712 @@
+/// Cross-platform zero-TUI OS process inspector, Option A descendant listener ownership
+/// verifier, process-tree metrics aggregator, and identity-revalidated signal dispatcher.
+///
+/// Architectural guarantees:
+/// - Zero `std.Unsafe`: uses pure Blood `0.0.23` `extern service` FFI declarations gated
+///   by `package.blood`'s `ffi.symbols` allowlist and `@target(os: ...)` pruning.
+/// - Strictly read-only on unrelated PIDs; environment reads (`KERN_PROCARGS2` on macOS,
+///   `/proc/<pid>/environ` on Linux) occur ONLY for candidate owned launches and are never
+///   persisted or logged.
+/// - Shared `pgid` alone is NEVER sufficient for descendant ownership: requires verified
+///   launch provenance (`BDEV_LAUNCH_NONCE` match OR verified live ancestor chain to the
+///   verified root launch) + start-time consistency (`listener_start >= root_start`) +
+///   unambiguous fresh loopback (`127.0.0.1` or `::1`, never wildcard) socket ownership.
+/// - Permission errors (`EACCES`/`EPERM`), truncated buffers, or ambiguous observations
+///   yield `.Unavailable` — NEVER `ConfirmedExited`.
+/// - Every signal delivery immediately revalidates the full 5-tuple process identity
+///   (and pins via `pidfd_open` + `pidfd_send_signal` on Linux).
+namespace bdev.runtime
+
+/// Flat C struct matching Darwin `mach_timebase_info_data_t`.
+@repr(C)
+@derive(Copy, Eq)
+priv struct MachTimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
+/// Flat 3-element `int mib[3]` array for Darwin `sysctl(2)`.
+@repr(C)
+@derive(Copy, Eq)
+priv struct SysctlMib3 {
+    a: i32,
+    b: i32,
+    c: i32,
+}
+
+/// Flat `size_t` out-parameter for Darwin `sysctl(2)`.
+@repr(C)
+@derive(Copy, Eq)
+priv struct CSizeOut {
+    val: u64,
+}
+
+/// Native OS process-inspection and Linux pidfd syscall FFI boundary (zero `std.Unsafe`).
+pub shareable extern service OsProcSys {
+    @target(os: "macos")
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, @ptr mut buf: [u8], bufsize: i32) -> i32 = "proc_pidinfo";
+    @target(os: "macos")
+    fn proc_pidinfo_size(pid: i32, flavor: i32, arg: u64, @ptr buf: Option<[u8]>, bufsize: i32) -> i32 = "proc_pidinfo";
+    @target(os: "macos")
+    fn proc_pidfdinfo(pid: i32, fd: i32, flavor: i32, @ptr mut buf: [u8], bufsize: i32) -> i32 = "proc_pidfdinfo";
+    @target(os: "macos")
+    fn proc_listpids(kind: u32, typeinfo: u32, @ptr mut buf: [u8], bufsize: i32) -> i32 = "proc_listpids";
+    @target(os: "macos")
+    fn proc_listpids_size(kind: u32, typeinfo: u32, @ptr buf: Option<[u8]>, bufsize: i32) -> i32 = "proc_listpids";
+    @target(os: "macos")
+    fn sysctl_size(
+        mib: SysctlMib3,
+        namelen: u32,
+        @ptr oldp: Option<[u8]>,
+        mut oldlenp: CSizeOut,
+        @ptr newp: Option<[u8]>,
+        newlen: u64,
+    ) -> i32 fails { std.os.Errno } = "sysctl";
+    @target(os: "macos")
+    fn sysctl_read(
+        mib: SysctlMib3,
+        namelen: u32,
+        @ptr mut oldp: [u8],
+        mut oldlenp: CSizeOut,
+        @ptr newp: Option<[u8]>,
+        newlen: u64,
+    ) -> i32 fails { std.os.Errno } = "sysctl";
+    @target(os: "macos")
+    fn mach_timebase_info(mut info: MachTimebaseInfo) -> i32 = "mach_timebase_info";
+    @target(os: "linux")
+    fn linux_sysconf(name: i32) -> i64 fails { std.os.Errno } = "sysconf";
+    @target(os: "linux")
+    fn linux_pidfd_open(nr: i64, ...pid: i64, flags: u64) -> i64 fails { std.os.Errno } = "syscall";
+    @target(os: "linux")
+    fn linux_pidfd_send_signal(nr: i64, ...pidfd: i64, sig: i64, info: u64, flags: u64) -> i64 fails { std.os.Errno } = "syscall";
+}
+
+priv const SIGKILL_NUM: i32 = 9i32
+priv const MAX_TREE_WALK_ITERS: u64 = 64u64
+
+/// Basic read-only process metadata returned by OS-specific snapshot helpers.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct BasicProcInfo {
+    pid: u32,
+    ppid: u32,
+    pgid: u32,
+    start_unix: i64,
+    start_usec: u32,
+    is_zombie: bool,
+}
+
+/// Outcome of reading a single process's basic OS metadata.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum BasicProcRead {
+    Live { info: BasicProcInfo },
+    Exited,
+    Unavailable,
+}
+
+/// One listening TCP socket discovered by the OS socket inspector.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct ListeningSocketInfo {
+    owner_pid: u32,
+    endpoint: bdev.kernel.LoopbackEndpoint,
+}
+
+/// Inspected metadata and resource usage for one member of a verified process tree.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ProcessMemberInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub start_unix: i64,
+    pub start_usec: u32,
+    pub rss_bytes: Option<u64>,
+    pub cpu_ns: Option<u64>,
+    pub is_root: bool,
+}
+
+/// Aggregated resource snapshot for a verified root launch and all verified descendants.
+///
+/// `total_rss_bytes` and `total_cpu_ns` are explicitly `.None` if ANY tree member's
+/// reading was unavailable (fail-closed: never silently undercount).
+@derive(Eq)
+pub struct ProcessTreeMetrics {
+    pub root: bdev.kernel.ProcessEvidence,
+    pub members: Vec<ProcessMemberInfo>,
+    pub total_rss_bytes: Option<u64>,
+    pub total_cpu_ns: Option<u64>,
+}
+
+/// Result of inspecting a verified root launch and its descendant process tree.
+@derive(Eq)
+pub enum TreeInspectionOutcome {
+    Observed { tree: ProcessTreeMetrics },
+    ConfirmedExited,
+    IdentityMismatch { observed: bdev.kernel.ProcessEvidence },
+    Unavailable,
+}
+
+priv fn signal_kind_to_posix(sig: bdev.kernel.SignalKind) -> i32 {
+    match sig {
+        bdev.kernel.SignalKind.Terminate => std.os.SIGTERM,
+        bdev.kernel.SignalKind.Kill => SIGKILL_NUM,
+    }
+}
+
+/// Compares `(a_unix, a_usec) >= (b_unix, b_usec)` with strict microsecond precision.
+priv fn start_time_not_before(a_unix: i64, a_usec: u32, b_unix: i64, b_usec: u32) -> bool {
+    a_unix > b_unix || (a_unix == b_unix && a_usec >= b_usec)
+}
+
+/// Checks whether `pid` can currently receive signals from this process using `kill(pid, 0)`.
+///
+/// Returns `.Some(true)` if signalable, `.Some(false)` on `EPERM`/`EACCES`, or `.None` on `ESRCH`.
+priv fn probe_signal_control(pid: u32) -> Option<bool> needs { std.sys.Process } {
+    if pid == 0u32 {
+        return .None
+    }
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0i32)?
+        .Some(true)
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ESRCH {
+                .None
+            } else {
+                .Some(false)
+            }
+        },
+    }
+}
+
+/// Captures full 5-tuple `ProcessEvidence` for a newly spawned candidate owned process `pid`.
+///
+/// Reads `BDEV_LAUNCH_NONCE` strictly for this candidate launch (never persisting or logging
+/// raw environments). Fails closed as `InspectionOutcome.Unavailable` on permission errors,
+/// truncation, or missing/ambiguous nonce; returns `IdentityMismatch` if the observed nonce
+/// differs from `expected_launch_nonce`; returns `ConfirmedExited` only on confirmed absence.
+pub fn capture_spawned_process(
+    pid: u32,
+    expected_launch_nonce: u64,
+) -> bdev.kernel.InspectionOutcome needs { std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys } {
+    if pid == 0u32 || expected_launch_nonce == 0u64 {
+        return bdev.kernel.InspectionOutcome.Unavailable
+    }
+    let basic = os_read_basic_proc(pid)
+    let info = match basic {
+        BasicProcRead.Live { info } => info,
+        BasicProcRead.Exited => {
+            return bdev.kernel.InspectionOutcome.ConfirmedExited { exit_code: .None, signal: .None }
+        },
+        BasicProcRead.Unavailable => return bdev.kernel.InspectionOutcome.Unavailable,
+    }
+    if info.is_zombie {
+        return bdev.kernel.InspectionOutcome.ConfirmedExited { exit_code: .None, signal: .None }
+    }
+    let ctrl_opt = probe_signal_control(pid)
+    let control_capable = match ctrl_opt {
+        .Some(c) => c,
+        .None => return bdev.kernel.InspectionOutcome.ConfirmedExited { exit_code: .None, signal: .None },
+    }
+    let nonce_outcome = os_read_candidate_launch_nonce(pid)
+    let observed_nonce = match nonce_outcome {
+        NonceReadOutcome.Found { nonce } => nonce,
+        NonceReadOutcome.NotPresent | NonceReadOutcome.AmbiguousOrMalformed => {
+            // Confirm whether the process exited concurrently vs unreadable/missing nonce.
+            if probe_signal_control(pid) is .None {
+                return bdev.kernel.InspectionOutcome.ConfirmedExited { exit_code: .None, signal: .None }
+            }
+            return bdev.kernel.InspectionOutcome.Unavailable
+        },
+    }
+    // Re-read basic process info after reading env to reject mid-read PID recycling!
+    let recheck = os_read_basic_proc(pid)
+    match recheck {
+        BasicProcRead.Live { info: after } => {
+            if after.is_zombie {
+                return bdev.kernel.InspectionOutcome.ConfirmedExited { exit_code: .None, signal: .None }
+            }
+            if after.pid != info.pid
+                || after.pgid != info.pgid
+                || after.start_unix != info.start_unix
+                || after.start_usec != info.start_usec
+            {
+                return bdev.kernel.InspectionOutcome.Unavailable
+            }
+        },
+        BasicProcRead.Exited => {
+            return bdev.kernel.InspectionOutcome.ConfirmedExited { exit_code: .None, signal: .None }
+        },
+        BasicProcRead.Unavailable => return bdev.kernel.InspectionOutcome.Unavailable,
+    }
+    let ev = bdev.kernel.ProcessEvidence {
+        pid: info.pid,
+        pgid: info.pgid,
+        start_unix: info.start_unix,
+        start_usec: info.start_usec,
+        launch_nonce: observed_nonce,
+        control_capable,
+    }
+    if observed_nonce != expected_launch_nonce {
+        bdev.kernel.InspectionOutcome.IdentityMismatch { observed: ev }
+    } else {
+        bdev.kernel.InspectionOutcome.Observed { process: ev }
+    }
+}
+
+/// Revalidates full 5-tuple process ownership `(pid, pgid, start_unix, start_usec, launch_nonce)`
+/// and `control_capable` for `expected`.
+///
+/// Permission errors (`EACCES`/`EPERM`) and ambiguous reads yield `InspectionOutcome.Unavailable`
+/// — NEVER `ConfirmedExited`.
+pub fn inspect_process(
+    expected: bdev.kernel.ProcessEvidence,
+) -> bdev.kernel.InspectionOutcome needs { std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys } {
+    if expected.pid == 0u32 || expected.launch_nonce == 0u64 {
+        return bdev.kernel.InspectionOutcome.Unavailable
+    }
+    let basic = os_read_basic_proc(expected.pid)
+    let info = match basic {
+        BasicProcRead.Live { info } => info,
+        BasicProcRead.Exited => {
+            return bdev.kernel.InspectionOutcome.ConfirmedExited { exit_code: .None, signal: .None }
+        },
+        BasicProcRead.Unavailable => return bdev.kernel.InspectionOutcome.Unavailable,
+    }
+    if info.is_zombie {
+        return bdev.kernel.InspectionOutcome.ConfirmedExited { exit_code: .None, signal: .None }
+    }
+    let ctrl_opt = probe_signal_control(expected.pid)
+    let control_capable = match ctrl_opt {
+        .Some(c) => c,
+        .None => return bdev.kernel.InspectionOutcome.ConfirmedExited { exit_code: .None, signal: .None },
+    }
+    // Check non-env identity fields FIRST before even reading candidate environment.
+    if info.pid != expected.pid
+        || info.pgid != expected.pgid
+        || info.start_unix != expected.start_unix
+        || info.start_usec != expected.start_usec
+    {
+        return bdev.kernel.InspectionOutcome.IdentityMismatch {
+            observed: bdev.kernel.ProcessEvidence {
+                pid: info.pid,
+                pgid: info.pgid,
+                start_unix: info.start_unix,
+                start_usec: info.start_usec,
+                launch_nonce: 0u64,
+                control_capable,
+            },
+        }
+    }
+    // Now read candidate environment to verify launch_nonce.
+    let nonce_outcome = os_read_candidate_launch_nonce(expected.pid)
+    let observed_nonce = match nonce_outcome {
+        NonceReadOutcome.Found { nonce } => nonce,
+        NonceReadOutcome.NotPresent => {
+            if probe_signal_control(expected.pid) is .None {
+                return bdev.kernel.InspectionOutcome.ConfirmedExited { exit_code: .None, signal: .None }
+            }
+            return bdev.kernel.InspectionOutcome.IdentityMismatch {
+                observed: bdev.kernel.ProcessEvidence {
+                    pid: info.pid,
+                    pgid: info.pgid,
+                    start_unix: info.start_unix,
+                    start_usec: info.start_usec,
+                    launch_nonce: 0u64,
+                    control_capable,
+                },
+            }
+        },
+        NonceReadOutcome.AmbiguousOrMalformed => {
+            if probe_signal_control(expected.pid) is .None {
+                return bdev.kernel.InspectionOutcome.ConfirmedExited { exit_code: .None, signal: .None }
+            }
+            return bdev.kernel.InspectionOutcome.Unavailable
+        },
+    }
+    let observed = bdev.kernel.ProcessEvidence {
+        pid: info.pid,
+        pgid: info.pgid,
+        start_unix: info.start_unix,
+        start_usec: info.start_usec,
+        launch_nonce: observed_nonce,
+        control_capable,
+    }
+    if !bdev.kernel.ProcessEvidence.matches_identity(expected, observed) {
+        bdev.kernel.InspectionOutcome.IdentityMismatch { observed }
+    } else {
+        bdev.kernel.InspectionOutcome.Observed { process: observed }
+    }
+}
+
+/// Checks if `pid` is already present in `tree`.
+priv fn tree_contains_pid(tree: Vec<BasicProcInfo>, pid: u32) -> bool {
+    for i in 0u64..tree.len() {
+        if tree[i].pid == pid {
+            return true
+        }
+    }
+    false
+}
+
+/// Finds `pid` inside `all`.
+priv fn find_proc_in_list(all: Vec<BasicProcInfo>, pid: u32) -> Option<BasicProcInfo> {
+    for i in 0u64..all.len() {
+        if all[i].pid == pid {
+            return .Some(all[i])
+        }
+    }
+    .None
+}
+
+/// Builds the verified process tree rooted at `verified_root` from a read-only snapshot `all`.
+///
+/// Includes:
+/// 1. `verified_root` itself.
+/// 2. Live ancestor-chain descendants (`child.ppid == parent.pid` with start-time consistency
+///    `child.start >= parent.start` and `child.start >= root.start`).
+/// 3. Same-`pgid` candidates (`cand.pgid == root.pgid` and `cand.start >= root.start`) ONLY
+///    when their `BDEV_LAUNCH_NONCE` matches `verified_root.launch_nonce` (shared `pgid`
+///    alone is NEVER sufficient!).
+priv fn build_verified_tree(
+    verified_root: bdev.kernel.ProcessEvidence,
+    all: Vec<BasicProcInfo>,
+) -> Vec<BasicProcInfo> needs { std.sys.Fs, OsProcSys } {
+    let root_info = match find_proc_in_list(all, verified_root.pid) {
+        .Some(info) => info,
+        .None => BasicProcInfo {
+            pid: verified_root.pid,
+            ppid: 0u32,
+            pgid: verified_root.pgid,
+            start_unix: verified_root.start_unix,
+            start_usec: verified_root.start_usec,
+            is_zombie: false,
+        },
+    }
+    let tree: Vec<BasicProcInfo> = [root_info]
+
+    // Rule A: Fixed-point live ancestor chain with start-time consistency.
+    for _ in 0u64..MAX_TREE_WALK_ITERS {
+        let added = false
+        let snap_len = tree.len()
+        for i in 0u64..all.len() {
+            let cand = all[i]
+            if cand.is_zombie || cand.pid == 0u32 || tree_contains_pid(tree, cand.pid) {
+                continue
+            }
+            if !start_time_not_before(
+                cand.start_unix,
+                cand.start_usec,
+                verified_root.start_unix,
+                verified_root.start_usec,
+            ) {
+                continue
+            }
+            let has_parent_in_tree = for j in 0u64..snap_len {
+                let par = tree[j]
+                if cand.ppid == par.pid
+                    && start_time_not_before(
+                        cand.start_unix,
+                        cand.start_usec,
+                        par.start_unix,
+                        par.start_usec,
+                    )
+                {
+                    break true
+                }
+            } else {
+                false
+            }
+            if has_parent_in_tree {
+                tree.push(cand)
+                added = true
+            }
+        }
+        if !added {
+            break
+        }
+    }
+
+    // Rule B: Reparented same-pgid descendants ONLY when BDEV_LAUNCH_NONCE matches root!
+    // Never accept shared pgid alone without verified launch provenance.
+    if verified_root.pgid > 0u32 {
+        for i in 0u64..all.len() {
+            let cand = all[i]
+            if cand.is_zombie || cand.pid == 0u32 || tree_contains_pid(tree, cand.pid) {
+                continue
+            }
+            if cand.pgid != verified_root.pgid {
+                continue
+            }
+            if !start_time_not_before(
+                cand.start_unix,
+                cand.start_usec,
+                verified_root.start_unix,
+                verified_root.start_usec,
+            ) {
+                continue
+            }
+            if os_read_candidate_launch_nonce(cand.pid) is NonceReadOutcome.Found { nonce } {
+                if nonce == verified_root.launch_nonce {
+                    tree.push(cand)
+                }
+            }
+        }
+    }
+    tree
+}
+
+/// Inspects `expected_root` and its verified descendant process tree, aggregating total
+/// physical RSS bytes (`Option<u64>`, `.None` if ANY member is unreadable) and CPU ns
+/// (`Option<u64>`, `.None` if ANY member is unreadable).
+pub fn inspect_process_tree(
+    expected_root: bdev.kernel.ProcessEvidence,
+) -> TreeInspectionOutcome needs { std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys } {
+    let root_obs = inspect_process(expected_root)
+    let verified_root = match root_obs {
+        bdev.kernel.InspectionOutcome.Observed { process } => process,
+        bdev.kernel.InspectionOutcome.ConfirmedExited { .. } => {
+            return TreeInspectionOutcome.ConfirmedExited
+        },
+        bdev.kernel.InspectionOutcome.IdentityMismatch { observed } => {
+            return TreeInspectionOutcome.IdentityMismatch { observed }
+        },
+        bdev.kernel.InspectionOutcome.Unavailable => {
+            return TreeInspectionOutcome.Unavailable
+        },
+    }
+
+    let all_opt = os_enumerate_basic_procs()
+    let all = match all_opt {
+        .Some(list) => list,
+        .None => return TreeInspectionOutcome.Unavailable,
+    }
+    let tree_nodes = build_verified_tree(verified_root, all)
+    let members: Vec<ProcessMemberInfo> = []
+    let rss_sum: u64 = 0u64
+    let rss_valid = true
+    let cpu_sum: u64 = 0u64
+    let cpu_valid = true
+
+    for i in 0u64..tree_nodes.len() {
+        let node = tree_nodes[i]
+        let (rss_opt, cpu_opt) = os_read_proc_resources(node.pid)
+        match rss_opt {
+            .Some(bytes) => {
+                if rss_valid {
+                    let add_res: Option<u64> = try {
+                        .Some(rss_sum.checked_add(bytes)?)
+                    } catch {
+                        std.Overflow {} => .None,
+                    }
+                    match add_res {
+                        .Some(v) => { rss_sum = v },
+                        .None => { rss_valid = false },
+                    }
+                }
+            },
+            .None => { rss_valid = false },
+        }
+        match cpu_opt {
+            .Some(ns) => {
+                if cpu_valid {
+                    let add_res: Option<u64> = try {
+                        .Some(cpu_sum.checked_add(ns)?)
+                    } catch {
+                        std.Overflow {} => .None,
+                    }
+                    match add_res {
+                        .Some(v) => { cpu_sum = v },
+                        .None => { cpu_valid = false },
+                    }
+                }
+            },
+            .None => { cpu_valid = false },
+        }
+        members.push(ProcessMemberInfo {
+            pid: node.pid,
+            ppid: node.ppid,
+            pgid: node.pgid,
+            start_unix: node.start_unix,
+            start_usec: node.start_usec,
+            rss_bytes: rss_opt,
+            cpu_ns: cpu_opt,
+            is_root: node.pid == verified_root.pid,
+        })
+    }
+
+    TreeInspectionOutcome.Observed {
+        tree: ProcessTreeMetrics {
+            root: verified_root,
+            members,
+            total_rss_bytes: if rss_valid { .Some(rss_sum) } else { .None },
+            total_cpu_ns: if cpu_valid { .Some(cpu_sum) } else { .None },
+        },
+    }
+}
+
+/// Verifies Option A loopback listener ownership on `expected_port` for
+/// `(expected_root, expected_incarnation)`.
+///
+/// Enforces:
+/// - `expected_root` must match full 5-tuple identity and `control_capable == true`.
+/// - Rejects wildcard (`0.0.0.0`, `::`) or non-loopback listeners fail-closed (`Unavailable`).
+/// - Rejects any foreign or shared multi-owner listener (`ForeignOwner`), including unrelated
+///   processes sharing the same `pgid` without verified launch provenance.
+/// - Accepts a descendant listener (`ListenerRelationship.VerifiedDescendant`) ONLY when it
+///   belongs to the verified launch tree (live ancestor chain OR `BDEV_LAUNCH_NONCE` match),
+///   has `(listener_start_unix, listener_start_usec) >= (root_start_unix, root_start_usec)`,
+///   and holds the loopback listening socket cleanly with fresh post-scan revalidation.
+pub fn inspect_listener_ownership(
+    expected_root: bdev.kernel.ProcessEvidence,
+    expected_incarnation: bdev.kernel.Incarnation,
+    expected_port: u16,
+) -> bdev.kernel.ListenerOwnership needs { std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys } {
+    if expected_port == 0u16
+        || expected_root.pid == 0u32
+        || expected_root.launch_nonce == 0u64
+        || !expected_root.control_capable
+    {
+        return bdev.kernel.ListenerOwnership.Unavailable
+    }
+    let root_obs = inspect_process(expected_root)
+    let verified_root = match root_obs {
+        bdev.kernel.InspectionOutcome.Observed { process } => {
+            if !bdev.kernel.ProcessEvidence.authorizes_signal(expected_root, process) {
+                return bdev.kernel.ListenerOwnership.Unavailable
+            }
+            process
+        },
+        _ => return bdev.kernel.ListenerOwnership.Unavailable,
+    }
+    let all_opt = os_enumerate_basic_procs()
+    let all = match all_opt {
+        .Some(list) => list,
+        .None => return bdev.kernel.ListenerOwnership.Unavailable,
+    }
+    let tree = build_verified_tree(verified_root, all)
+    os_inspect_listener_on_port(verified_root, expected_incarnation, expected_port, tree, all)
+}
+
+/// Sends `signal` (`Terminate` or `Kill`) ONLY after immediate full 5-tuple identity
+/// revalidation of `expected` (using `pidfd_open` + revalidation + `pidfd_send_signal` on
+/// Linux with `ENOSYS` fallback, and immediate 5-tuple revalidation + `kill` on macOS).
+///
+/// Never signals on identity mismatch, `Unavailable`, or `control_capable == false`.
+pub fn send_authorized_signal(
+    expected: bdev.kernel.ProcessEvidence,
+    signal: bdev.kernel.SignalKind,
+) -> bdev.kernel.SignalOutcome needs { std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys } {
+    if expected.pid == 0u32 || expected.launch_nonce == 0u64 || !expected.control_capable {
+        return bdev.kernel.SignalOutcome.UnverifiableOrphaned
+    }
+    match std.os.target() {
+        .Linux => linux_send_authorized_signal(expected, signal),
+        .MacOs => posix_revalidated_kill(expected, signal),
+        _ => bdev.kernel.SignalOutcome.UnverifiableOrphaned,
+    }
+}
+
+priv fn posix_revalidated_kill(
+    expected: bdev.kernel.ProcessEvidence,
+    signal: bdev.kernel.SignalKind,
+) -> bdev.kernel.SignalOutcome needs { std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys } {
+    match inspect_process(expected) {
+        bdev.kernel.InspectionOutcome.ConfirmedExited { .. } => {
+            return bdev.kernel.SignalOutcome.AlreadyExited
+        },
+        bdev.kernel.InspectionOutcome.IdentityMismatch { .. } => {
+            return bdev.kernel.SignalOutcome.IdentityMismatchRefused
+        },
+        bdev.kernel.InspectionOutcome.Unavailable => {
+            return bdev.kernel.SignalOutcome.UnverifiableOrphaned
+        },
+        bdev.kernel.InspectionOutcome.Observed { process: obs } => {
+            if !bdev.kernel.ProcessEvidence.matches_identity(expected, obs) {
+                return bdev.kernel.SignalOutcome.IdentityMismatchRefused
+            }
+            if !bdev.kernel.ProcessEvidence.authorizes_signal(expected, obs) {
+                return bdev.kernel.SignalOutcome.UnverifiableOrphaned
+            }
+        },
+    }
+    let sig_num = signal_kind_to_posix(signal)
+    try {
+        std.sys.Process.kill(expected.pid.to_u64(), sig_num)?
+        bdev.kernel.SignalOutcome.Signaled
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ESRCH {
+                bdev.kernel.SignalOutcome.AlreadyExited
+            } else {
+                bdev.kernel.SignalOutcome.UnverifiableOrphaned
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Target-dispatched OS hooks (pruned per target OS by Blood codegen)
+// ---------------------------------------------------------------------------
+
+priv fn os_read_basic_proc(
+    pid: u32,
+) -> BasicProcRead needs { std.sys.Fs, std.sys.Process, OsProcSys } {
+    match std.os.target() {
+        .MacOs => macos_read_basic_proc(pid),
+        .Linux => linux_read_basic_proc(pid),
+        _ => BasicProcRead.Unavailable,
+    }
+}
+
+priv fn os_read_candidate_launch_nonce(
+    pid: u32,
+) -> NonceReadOutcome needs { std.sys.Fs, OsProcSys } {
+    match std.os.target() {
+        .MacOs => macos_read_candidate_launch_nonce(pid),
+        .Linux => linux_read_candidate_launch_nonce(pid),
+        _ => NonceReadOutcome.AmbiguousOrMalformed,
+    }
+}
+
+priv fn os_enumerate_basic_procs() -> Option<Vec<BasicProcInfo>> needs { std.sys.Fs, std.sys.Process, OsProcSys } {
+    match std.os.target() {
+        .MacOs => macos_enumerate_basic_procs(),
+        .Linux => linux_enumerate_basic_procs(),
+        _ => .None,
+    }
+}
+
+priv fn os_read_proc_resources(
+    pid: u32,
+) -> (Option<u64>, Option<u64>) needs { std.sys.Fs, OsProcSys } {
+    match std.os.target() {
+        .MacOs => macos_read_proc_resources(pid),
+        .Linux => linux_read_proc_resources(pid),
+        _ => (.None, .None),
+    }
+}
+
+priv fn os_inspect_listener_on_port(
+    verified_root: bdev.kernel.ProcessEvidence,
+    expected_incarnation: bdev.kernel.Incarnation,
+    expected_port: u16,
+    tree: Vec<BasicProcInfo>,
+    all_procs: Vec<BasicProcInfo>,
+) -> bdev.kernel.ListenerOwnership needs { std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys } {
+    match std.os.target() {
+        .MacOs => macos_inspect_listener_on_port(
+            verified_root,
+            expected_incarnation,
+            expected_port,
+            tree,
+            all_procs,
+        ),
+        .Linux => linux_inspect_listener_on_port(
+            verified_root,
+            expected_incarnation,
+            expected_port,
+            tree,
+            all_procs,
+        ),
+        _ => bdev.kernel.ListenerOwnership.Unavailable,
+    }
+}
