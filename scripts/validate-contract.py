@@ -17,13 +17,13 @@ from typing import Any
 SCHEMA_VERSION = "blood-localhost/v1"
 EXPECTED_SCHEMA_DRAFT = "https://json-schema.org/draft/2020-12/schema"
 FORBIDDEN_KEY_NAMES = {"launch_nonce"}
+U64_MAX = 18446744073709551615
 
-DECIMAL_RE = re.compile(r"^[0-9]+$")
+DECIMAL_U64_RE = re.compile(r"^(0|[1-9][0-9]{0,19})$")
 RFC3339_RE = re.compile(
     r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
 )
-OPAQUE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
-PREVIEW_ID_RE = re.compile(r"^[a-z0-9]+$")
+OPAQUE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.bdev\.localhost$")
 HTTP_URL_RE = re.compile(r"^http://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.bdev\.localhost(:[0-9]+)?$")
@@ -44,18 +44,37 @@ WAIT_STATUSES = {"ready", "failed", "timed_out"}
 ISOLATION_MODES = {"standard", "strict"}
 
 REQUIRED_UPSTREAM_HEADERS = {
-    "X-Blood-Contract",
-    "X-Blood-Repo-Id",
-    "X-Blood-Worktree-Id",
-    "X-Blood-Preview-Id",
-    "X-Blood-Group-Id",
-    "X-Blood-Service-Id",
-    "X-Blood-Run-Id",
-    "X-Blood-Launch-Id",
-    "X-Blood-Generation",
-    "X-Blood-Request-Id",
+    "x-bdev-contract",
+    "x-bdev-project-id",
+    "x-bdev-worktree-id",
+    "x-bdev-preview-id",
+    "x-bdev-group-id",
+    "x-bdev-service-id",
+    "x-bdev-run-id",
+    "x-bdev-process-run-id",
+    "x-bdev-generation",
+    "x-bdev-request-id",
 }
-REQUIRED_COMPANION_HEADERS = {"X-Blood-Fork-Id", "X-Blood-Checkpoint-Id"}
+REQUIRED_COMPANION_HEADERS = {
+    "x-bdev-scenario-id",
+    "x-bdev-checkpoint-id",
+    "x-bdev-fork-id",
+    "x-bdev-verification-id",
+}
+REQUIRED_TRACE_HEADERS = {"traceparent", "tracestate"}
+REQUIRED_JOIN_KEYS = {
+    "project_id",
+    "worktree_id",
+    "preview_id",
+    "group_id",
+    "service_id",
+    "run_id",
+    "process_run_id",
+    "scenario_id",
+    "checkpoint_id",
+    "fork_id",
+    "verification_id",
+}
 
 
 def is_int(value: Any) -> bool:
@@ -63,7 +82,13 @@ def is_int(value: Any) -> bool:
 
 
 def is_number(value: Any) -> bool:
-    return (isinstance(value, (int, float)) and not isinstance(value, bool))
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def is_decimal_u64(value: Any) -> bool:
+    if not isinstance(value, str) or not DECIMAL_U64_RE.match(value):
+        return False
+    return int(value) <= U64_MAX
 
 
 def find_forbidden_keys(value: Any, path: str = "$") -> list[str]:
@@ -94,11 +119,11 @@ def check_exact_keys(obj: Any, required: set[str], label: str) -> list[str]:
     return errors
 
 
-def check_opaque_id(value: Any, label: str, nullable: bool = False) -> list[str]:
+def check_opaque_token(value: Any, label: str, nullable: bool = False) -> list[str]:
     if value is None and nullable:
         return []
-    if not isinstance(value, str) or not (1 <= len(value) <= 128) or not OPAQUE_ID_RE.match(value):
-        return [f"{label}: invalid opaque id {value!r}"]
+    if not isinstance(value, str) or not OPAQUE_TOKEN_RE.match(value):
+        return [f"{label}: invalid opaque token {value!r}"]
     return []
 
 
@@ -135,7 +160,7 @@ def validate_discovery(doc: Any, label: str = "$") -> list[str]:
         return errors
     if doc.get("schema") != SCHEMA_VERSION:
         errors.append(f"{label}.schema: expected {SCHEMA_VERSION!r}, got {doc.get('schema')!r}")
-    errors.extend(check_opaque_id(doc.get("daemon_id"), f"{label}.daemon_id"))
+    errors.extend(check_opaque_token(doc.get("daemon_id"), f"{label}.daemon_id"))
     if not isinstance(doc.get("version"), str) or not doc["version"]:
         errors.append(f"{label}.version: expected non-empty string")
     if not isinstance(doc.get("control_socket"), str) or not doc["control_socket"]:
@@ -200,8 +225,8 @@ def validate_failure(fail: Any, label: str) -> list[str]:
         errors.append(f"{label}.exit_code: expected integer or null")
     if fail.get("signal") is not None and not is_int(fail.get("signal")):
         errors.append(f"{label}.signal: expected integer or null")
-    if not isinstance(fail.get("log_cursor"), str) or not DECIMAL_RE.match(fail["log_cursor"]):
-        errors.append(f"{label}.log_cursor: expected decimal cursor string")
+    if not is_decimal_u64(fail.get("log_cursor")):
+        errors.append(f"{label}.log_cursor: expected canonical DecimalU64 string")
     errors.extend(
         check_string_list(fail.get("log_tail"), f"{label}.log_tail", unique=False, allow_empty_str=True)
     )
@@ -319,7 +344,7 @@ def validate_service_snapshot(snap: Any, label: str = "$") -> list[str]:
         "schema",
         "daemon_id",
         "event_cursor",
-        "repo_id",
+        "project_id",
         "worktree_id",
         "worktree_path",
         "preview_id",
@@ -327,11 +352,12 @@ def validate_service_snapshot(snap: Any, label: str = "$") -> list[str]:
         "service_id",
         "service_name",
         "run_id",
-        "launch_id",
+        "process_run_id",
         "generation",
-        "fork_id",
+        "scenario_id",
         "checkpoint_id",
-        "scenario_run_id",
+        "fork_id",
+        "verification_id",
         "revision",
         "host",
         "url",
@@ -354,21 +380,18 @@ def validate_service_snapshot(snap: Any, label: str = "$") -> list[str]:
 
     if snap.get("schema") != SCHEMA_VERSION:
         errors.append(f"{label}.schema: expected {SCHEMA_VERSION!r}")
-    for k in ("daemon_id", "repo_id", "worktree_id", "group_id", "service_id", "run_id"):
-        errors.extend(check_opaque_id(snap.get(k), f"{label}.{k}"))
-    for k in ("launch_id", "fork_id", "checkpoint_id", "scenario_run_id"):
-        errors.extend(check_opaque_id(snap.get(k), f"{label}.{k}", nullable=True))
+    for k in ("daemon_id", "project_id", "worktree_id", "preview_id", "group_id", "service_id", "run_id"):
+        errors.extend(check_opaque_token(snap.get(k), f"{label}.{k}"))
+    for k in ("process_run_id", "scenario_id", "checkpoint_id", "fork_id", "verification_id"):
+        errors.extend(check_opaque_token(snap.get(k), f"{label}.{k}", nullable=True))
     if not isinstance(snap.get("worktree_path"), str) or not snap["worktree_path"]:
         errors.append(f"{label}.worktree_path: expected non-empty string")
-    pid = snap.get("preview_id")
-    if not isinstance(pid, str) or not (4 <= len(pid) <= 32) or not PREVIEW_ID_RE.match(pid):
-        errors.append(f"{label}.preview_id: invalid preview_id {pid!r}")
     if not isinstance(snap.get("service_name"), str) or not snap["service_name"]:
         errors.append(f"{label}.service_name: expected non-empty string")
-    if not isinstance(snap.get("event_cursor"), str) or not DECIMAL_RE.match(snap["event_cursor"]):
-        errors.append(f"{label}.event_cursor: expected decimal cursor string")
-    if not isinstance(snap.get("log_cursor"), str) or not DECIMAL_RE.match(snap["log_cursor"]):
-        errors.append(f"{label}.log_cursor: expected decimal cursor string")
+    if not is_decimal_u64(snap.get("event_cursor")):
+        errors.append(f"{label}.event_cursor: expected canonical DecimalU64 string")
+    if not is_decimal_u64(snap.get("log_cursor")):
+        errors.append(f"{label}.log_cursor: expected canonical DecimalU64 string")
     if not is_int(snap.get("generation")) or snap["generation"] < 0:
         errors.append(f"{label}.generation: expected non-negative integer")
 
@@ -419,15 +442,15 @@ def validate_service_snapshot(snap: Any, label: str = "$") -> list[str]:
     if state in {"stopped", "sleeping", "removed"}:
         if proc is not None:
             errors.append(f"{label}: state '{state}' must have process == null")
-        if snap.get("launch_id") is not None:
-            errors.append(f"{label}: state '{state}' must have launch_id == null")
+        if snap.get("process_run_id") is not None:
+            errors.append(f"{label}: state '{state}' must have process_run_id == null")
         if rd is not None:
             errors.append(f"{label}: state '{state}' must have readiness == null")
     if state == "ready":
         if ready is not True:
             errors.append(f"{label}: state 'ready' must have ready == true")
-        if snap.get("launch_id") is None:
-            errors.append(f"{label}: state 'ready' must have non-null launch_id")
+        if snap.get("process_run_id") is None:
+            errors.append(f"{label}: state 'ready' must have non-null process_run_id")
         if proc is None:
             errors.append(f"{label}: state 'ready' must have non-null process")
         if not isinstance(rd, dict) or not (
@@ -454,8 +477,8 @@ def validate_wait_result(doc: Any, label: str = "$") -> list[str]:
         errors.append(f"{label}.status: invalid wait status {status!r}")
     if not is_int(doc.get("waited_ms")) or doc["waited_ms"] < 0:
         errors.append(f"{label}.waited_ms: expected non-negative integer")
-    if not isinstance(doc.get("event_cursor"), str) or not DECIMAL_RE.match(doc["event_cursor"]):
-        errors.append(f"{label}.event_cursor: expected decimal cursor string")
+    if not is_decimal_u64(doc.get("event_cursor")):
+        errors.append(f"{label}.event_cursor: expected canonical DecimalU64 string")
     errors.extend(validate_service_snapshot(doc.get("service"), f"{label}.service"))
     fail = doc.get("failure")
     if fail is not None:
@@ -515,9 +538,9 @@ def validate_contract_descriptor(doc: Any, label: str = "$") -> list[str]:
         errors.append(f"{label}.home_env_var: expected BLOOD_LOCALHOST_HOME")
     if doc.get("control_host") != "bdev.localhost":
         errors.append(f"{label}.control_host: expected bdev.localhost")
-    if doc.get("preview_host_template") != "p-<preview_id>.bdev.localhost":
+    if doc.get("preview_host_template") != "p-<preview_token>.bdev.localhost":
         errors.append(f"{label}.preview_host_template: unexpected template")
-    if doc.get("service_host_template") != "<service_slug>-<preview_id>.bdev.localhost":
+    if doc.get("service_host_template") != "<service_slug>-<preview_token>.bdev.localhost":
         errors.append(f"{label}.service_host_template: unexpected template")
     if set(doc.get("states", [])) != LIFECYCLE_STATES or len(doc.get("states", [])) != len(LIFECYCLE_STATES):
         errors.append(f"{label}.states: mismatch against canonical lifecycle states")
@@ -540,13 +563,13 @@ def validate_contract_descriptor(doc: Any, label: str = "$") -> list[str]:
     )
     if isinstance(headers, dict):
         if set(headers.get("upstream", [])) != REQUIRED_UPSTREAM_HEADERS:
-            errors.append(f"{label}.headers.upstream: mismatch against required upstream headers")
+            errors.append(f"{label}.headers.upstream: mismatch against required x-bdev-* upstream headers")
         if set(headers.get("optional_companion", [])) != REQUIRED_COMPANION_HEADERS:
-            errors.append(f"{label}.headers.optional_companion: mismatch against optional companion headers")
-        if headers.get("trace") != "traceparent":
-            errors.append(f"{label}.headers.trace: expected 'traceparent'")
-        if headers.get("strip_inbound_prefix") != "X-Blood-":
-            errors.append(f"{label}.headers.strip_inbound_prefix: expected 'X-Blood-'")
+            errors.append(f"{label}.headers.optional_companion: mismatch against required x-bdev-* companion headers")
+        if set(headers.get("trace", [])) != REQUIRED_TRACE_HEADERS:
+            errors.append(f"{label}.headers.trace: expected ['traceparent', 'tracestate']")
+        if headers.get("strip_inbound_prefix") != "x-bdev-":
+            errors.append(f"{label}.headers.strip_inbound_prefix: expected 'x-bdev-'")
         if "launch_nonce" not in headers.get("forbidden_public_fields", []):
             errors.append(f"{label}.headers.forbidden_public_fields: must list 'launch_nonce'")
 
@@ -554,7 +577,16 @@ def validate_contract_descriptor(doc: Any, label: str = "$") -> list[str]:
     errors.extend(
         check_exact_keys(
             interop,
-            {"blood_localhost_schema", "devtools_contract_version", "state_namespace", "time_machine_join_keys"},
+            {
+                "blood_localhost_schema",
+                "devtools_contract_version",
+                "run_trace_linkage_schema",
+                "evidence_source",
+                "localhost_binary",
+                "devtools_binary",
+                "state_namespace",
+                "join_keys",
+            },
             f"{label}.interop",
         )
     )
@@ -563,11 +595,18 @@ def validate_contract_descriptor(doc: Any, label: str = "$") -> list[str]:
             errors.append(f"{label}.interop.blood_localhost_schema: expected {SCHEMA_VERSION!r}")
         if interop.get("devtools_contract_version") != "1.0.0":
             errors.append(f"{label}.interop.devtools_contract_version: expected '1.0.0'")
+        if interop.get("run_trace_linkage_schema") != "bdev.run-trace-linkage/1.0.0-rc1":
+            errors.append(f"{label}.interop.run_trace_linkage_schema: expected 'bdev.run-trace-linkage/1.0.0-rc1'")
+        if interop.get("evidence_source") != "localhost_request":
+            errors.append(f"{label}.interop.evidence_source: expected 'localhost_request'")
+        if interop.get("localhost_binary") != "bdev":
+            errors.append(f"{label}.interop.localhost_binary: expected 'bdev'")
+        if interop.get("devtools_binary") != "bdev-devtools":
+            errors.append(f"{label}.interop.devtools_binary: expected 'bdev-devtools'")
         if interop.get("state_namespace") != "blood-localhost":
             errors.append(f"{label}.interop.state_namespace: expected 'blood-localhost'")
-        errors.extend(
-            check_string_list(interop.get("time_machine_join_keys"), f"{label}.interop.time_machine_join_keys")
-        )
+        if set(interop.get("join_keys", [])) != REQUIRED_JOIN_KEYS:
+            errors.append(f"{label}.interop.join_keys: mismatch against canonical join keys")
     return errors
 
 
@@ -579,9 +618,9 @@ def validate_service_list(doc: Any, label: str = "$") -> list[str]:
         return errors
     if doc.get("schema") != SCHEMA_VERSION:
         errors.append(f"{label}.schema: expected {SCHEMA_VERSION!r}")
-    errors.extend(check_opaque_id(doc.get("daemon_id"), f"{label}.daemon_id"))
-    if not isinstance(doc.get("event_cursor"), str) or not DECIMAL_RE.match(doc["event_cursor"]):
-        errors.append(f"{label}.event_cursor: expected decimal cursor string")
+    errors.extend(check_opaque_token(doc.get("daemon_id"), f"{label}.daemon_id"))
+    if not is_decimal_u64(doc.get("event_cursor")):
+        errors.append(f"{label}.event_cursor: expected canonical DecimalU64 string")
     services = doc.get("services")
     if not isinstance(services, list):
         errors.append(f"{label}.services: expected array")
@@ -627,9 +666,9 @@ def classify_and_validate(doc: Any, filename: str) -> list[str]:
         return validate_wait_result(doc, filename)
     if "headers" in doc and "interop" in doc:
         return validate_contract_descriptor(doc, filename)
-    if "services" in doc and "repo_id" not in doc:
+    if "services" in doc and "project_id" not in doc:
         return validate_service_list(doc, filename)
-    if "error" in doc and "repo_id" not in doc:
+    if "error" in doc and "project_id" not in doc:
         return validate_error_response(doc, filename)
     return validate_service_snapshot(doc, filename)
 
@@ -644,6 +683,8 @@ def validate_schema_file(schema_path: Path) -> list[str]:
     if not isinstance(defs, dict):
         return ["schema missing $defs object"]
     required_defs = {
+        "DecimalU64",
+        "OpaqueToken",
         "ContractDescriptor",
         "DiscoveryDocument",
         "ServiceSnapshot",
@@ -662,7 +703,6 @@ def validate_schema_file(schema_path: Path) -> list[str]:
     missing = sorted(required_defs - set(defs.keys()))
     if missing:
         errors.append(f"schema missing required $defs: {', '.join(missing)}")
-    # Ensure launch_nonce is never defined as a property anywhere in the schema
     for name, definition in defs.items():
         props = definition.get("properties", {}) if isinstance(definition, dict) else {}
         if isinstance(props, dict) and "launch_nonce" in props:
@@ -768,7 +808,6 @@ def main() -> int:
             else:
                 print("ok: bdev contract --json matches contract-descriptor-valid.json")
 
-        # Verify unknown schema version is rejected with actionable JSON error on stderr and empty stdout
         bad_proc = subprocess.run(
             [str(bdev_bin), "contract", "--schema-version", "blood-localhost/v99", "--json"],
             capture_output=True,
