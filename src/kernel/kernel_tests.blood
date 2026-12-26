@@ -1,0 +1,473 @@
+/// Deterministic unit tests for the pure Blood Localhost lifecycle kernel reducer,
+/// distinct identity types, six process/effect boundaries, eviction eligibility,
+/// checked memory accounting, and write-commit safety.
+namespace bdev.kernel
+
+priv fn step_ok(state: State, event: Event) -> StepOutput needs { std.test.Asserts } {
+    try { step(state, event)? } catch {
+        err => {
+            std.test.fail_msg("expected step to succeed, got StepError: ${err}")
+            StepOutput { state: state.clone(), effects: [] }
+        },
+    }
+}
+
+priv fn step_err(state: State, event: Event) -> StepError needs { std.test.Asserts } {
+    try {
+        let _ = step(state, event)?
+        std.test.fail_msg("expected step to fail with StepError, but it succeeded")
+        StepError.InvalidStateForOperation
+    } catch {
+        err => err,
+    }
+}
+
+priv fn sample_proc(pid: u32, nonce: u64, control_capable: bool) -> ProcessEvidence {
+    ProcessEvidence {
+        pid,
+        pgid: pid,
+        start_unix: 1700000000i64,
+        start_usec: 123456u32,
+        launch_nonce: nonce,
+        control_capable,
+    }
+}
+
+priv fn bring_service_ready(
+    state: State,
+    service_id: ServiceId,
+    host: str,
+    req_id: RequestId,
+    port: u16,
+    pid: u32,
+    now_tick: u64,
+) -> (State, LeaseId, ProcessEvidence) needs { std.test.Asserts } {
+    let r1 = step_ok(state, Event.IncomingRequest {
+        request_id: req_id,
+        host: host.clone(),
+        kind: RequestKind.NormalHttp,
+        now_tick,
+    })
+    assert r1.effects.len() == 1u64
+    let (inc, res_eff) = match r1.effects[0u64] {
+        Effect.ReservePort { incarnation, effect_id, .. } => (incarnation, effect_id),
+        _ => {
+            std.test.fail_msg("expected ReservePort effect")
+            (Incarnation { value: 0u64 }, EffectId { value: 0u64 })
+        },
+    }
+    let r2 = step_ok(r1.state, Event.PortReserved {
+        service_id,
+        incarnation: inc,
+        effect_id: res_eff,
+        port,
+    })
+    assert r2.effects.len() == 1u64
+    let (spawn_eff, nonce) = match r2.effects[0u64] {
+        Effect.SpawnProcess { effect_id, launch_nonce, .. } => (effect_id, launch_nonce),
+        _ => {
+            std.test.fail_msg("expected SpawnProcess effect")
+            (EffectId { value: 0u64 }, 0u64)
+        },
+    }
+    let proc = sample_proc(pid, nonce, true)
+    let r3 = step_ok(r2.state, Event.ProcessSpawned {
+        service_id,
+        incarnation: inc,
+        effect_id: spawn_eff,
+        process: proc,
+    })
+    assert r3.effects.len() == 1u64
+    let probe_eff = match r3.effects[0u64] {
+        Effect.ProbeReadiness { effect_id, .. } => effect_id,
+        _ => {
+            std.test.fail_msg("expected ProbeReadiness effect")
+            EffectId { value: 0u64 }
+        },
+    }
+    let r4 = step_ok(r3.state, Event.ReadinessObserved {
+        service_id,
+        incarnation: inc,
+        effect_id: probe_eff,
+        inspection: InspectionOutcome.Observed { process: proc },
+        listener: ListenerOwnership.VerifiedOwned { port, owner_pid: pid },
+        probe_passed: true,
+        now_tick,
+    })
+    assert r4.effects.len() == 1u64
+    let lease_id = match r4.effects[0u64] {
+        Effect.ForwardRequest { lease_id: lid, .. } => lid,
+        _ => {
+            std.test.fail_msg("expected ForwardRequest effect")
+            LeaseId { value: 0u64 }
+        },
+    }
+    (r4.state, lease_id, proc)
+}
+
+test "kernel distinct revision vs incarnation and Draining vs Stopping public projection" {
+    let s0 = State.new(Config {})
+    let sid = ServiceId { value: 1u64 }
+    let s1 = step_ok(s0, Event.RegisterService {
+        service_id: sid,
+        host: "p-alpha.bdev.localhost",
+        restartable: true,
+        pinned: false,
+        is_worker: false,
+        job_observation_trusted: true,
+    }).state
+
+    let (s2, lease1, proc1) = bring_service_ready(s1, sid, "p-alpha.bdev.localhost", RequestId { value: 10u64 }, 4100u16, 4200u32, 100u64)
+    let s3 = step_ok(s2, Event.ReleaseLease {
+        service_id: sid,
+        incarnation: Incarnation { value: 1u64 },
+        lease_id: lease1,
+        completed_cleanly: true,
+    }).state
+
+    // Enter Draining: revision stays 1, public projection is "draining" with ready=false and process preserved.
+    let rev_before = s3.services[0u64].revision
+    assert rev_before == Revision { value: 1u64 }
+    let drain_out = step_ok(s3, Event.InitiateDrain {
+        service_id: sid,
+        expected_revision: rev_before,
+    })
+    let drain_eff = match drain_out.effects[0u64] {
+        Effect.ArmDrainTimer { effect_id, .. } => effect_id,
+        _ => EffectId { value: 0u64 },
+    }
+    let proj_draining = drain_out.state.services[0u64].public_projection()
+    assert proj_draining.state == bdev.contract.LifecycleState.Draining
+    assert !proj_draining.ready
+    assert proj_draining.has_process
+    assert drain_out.state.services[0u64].revision == rev_before
+
+    // HMR upgrade is refused during Draining and does not cancel drain.
+    let hmr_during_drain = step_ok(drain_out.state, Event.IncomingRequest {
+        request_id: RequestId { value: 11u64 },
+        host: "p-alpha.bdev.localhost",
+        kind: RequestKind.HmrWebSocket,
+        now_tick: 101u64,
+    })
+    assert hmr_during_drain.state.services[0u64].state == InternalState.Draining
+    assert hmr_during_drain.effects == [Effect.RejectRequest {
+        request_id: RequestId { value: 11u64 },
+        status: 503u16,
+        code: RejectCode.HmrRefusedWhileInactive,
+    }]
+
+    // Normal request during Draining cancels drain back to Ready on the same incarnation.
+    let cancel_drain = step_ok(hmr_during_drain.state, Event.IncomingRequest {
+        request_id: RequestId { value: 12u64 },
+        host: "p-alpha.bdev.localhost",
+        kind: RequestKind.NormalHttp,
+        now_tick: 102u64,
+    })
+    assert cancel_drain.state.services[0u64].state == InternalState.Ready
+    assert cancel_drain.state.services[0u64].current_incarnation == Incarnation { value: 1u64 }
+    assert cancel_drain.effects.len() == 2u64
+    assert cancel_drain.effects[0u64] == Effect.CancelDrainTimer {
+        service_id: sid,
+        incarnation: Incarnation { value: 1u64 },
+        effect_id: drain_eff,
+    }
+    let lease2 = match cancel_drain.effects[1u64] {
+        Effect.ForwardRequest { lease_id, .. } => lease_id,
+        _ => LeaseId { value: 0u64 },
+    }
+
+    // Stale drain timer after cancellation is ignored cleanly.
+    let stale_drain = step_ok(cancel_drain.state, Event.DrainTimerExpired {
+        service_id: sid,
+        incarnation: Incarnation { value: 1u64 },
+        effect_id: drain_eff,
+    })
+    assert stale_drain.state.services[0u64].state == InternalState.Ready
+    assert stale_drain.effects == [Effect.IgnoreStaleEvent {
+        service_id: sid,
+        incarnation: Incarnation { value: 1u64 },
+        effect_id: drain_eff,
+        reason: StaleReason.DrainCancelled,
+    }]
+
+    // Release lease, re-drain, then expire drain into irreversible Stopping.
+    let s4 = step_ok(stale_drain.state, Event.ReleaseLease {
+        service_id: sid,
+        incarnation: Incarnation { value: 1u64 },
+        lease_id: lease2,
+        completed_cleanly: true,
+    }).state
+    let drain2 = step_ok(s4, Event.InitiateDrain {
+        service_id: sid,
+        expected_revision: s4.services[0u64].revision,
+    })
+    let drain2_eff = match drain2.effects[0u64] {
+        Effect.ArmDrainTimer { effect_id, .. } => effect_id,
+        _ => EffectId { value: 0u64 },
+    }
+    let stop_out = step_ok(drain2.state, Event.DrainTimerExpired {
+        service_id: sid,
+        incarnation: Incarnation { value: 1u64 },
+        effect_id: drain2_eff,
+    })
+    assert stop_out.state.services[0u64].state == InternalState.Stopping
+    assert stop_out.state.services[0u64].revision == Revision { value: 2u64 }
+    let proj_stopping = stop_out.state.services[0u64].public_projection()
+    assert proj_stopping.state == bdev.contract.LifecycleState.Draining
+    assert !proj_stopping.ready
+    assert proj_stopping.has_process
+    assert proj_stopping.process == .Some(proc1.public_identity())
+
+    // Normal request during Stopping CANNOT cancel stop; waits for next incarnation (inc 2).
+    let wait_next = step_ok(stop_out.state, Event.IncomingRequest {
+        request_id: RequestId { value: 13u64 },
+        host: "p-alpha.bdev.localhost",
+        kind: RequestKind.NormalHttp,
+        now_tick: 105u64,
+    })
+    assert wait_next.state.services[0u64].state == InternalState.Stopping
+    assert wait_next.state.services[0u64].waiters.len() == 1u64
+    assert wait_next.state.services[0u64].waiters[0u64].target_incarnation == Incarnation { value: 2u64 }
+    assert wait_next.effects.len() == 0u64
+
+    // Once ConfirmedExited arrives, reducer launches inc 2 automatically for the waiter.
+    let exited = step_ok(wait_next.state, Event.ProcessInspectionObserved {
+        service_id: sid,
+        incarnation: Incarnation { value: 1u64 },
+        effect_id: EffectId { value: 0u64 },
+        inspection: InspectionOutcome.ConfirmedExited { exit_code: .Some(0i32), signal: .None },
+    })
+    assert exited.state.services[0u64].state == InternalState.Starting
+    assert exited.state.services[0u64].current_incarnation == Incarnation { value: 2u64 }
+    assert exited.effects.len() == 2u64
+    assert exited.effects[0u64] is Effect.ReleasePort { .. }
+    assert exited.effects[1u64] is Effect.ReservePort { incarnation: Incarnation { value: 2u64 }, .. }
+}
+
+test "kernel single-flight wake leader cancellation preserves flight for remaining waiters" {
+    let s0 = State.new(Config {})
+    let sid = ServiceId { value: 1u64 }
+    let s1 = step_ok(s0, Event.RegisterService {
+        service_id: sid,
+        host: "p-wake.bdev.localhost",
+        restartable: true,
+        pinned: false,
+        is_worker: false,
+        job_observation_trusted: true,
+    }).state
+
+    let w1 = step_ok(s1, Event.IncomingRequest {
+        request_id: RequestId { value: 1u64 },
+        host: "p-wake.bdev.localhost",
+        kind: RequestKind.NormalHttp,
+        now_tick: 10u64,
+    })
+    let w2 = step_ok(w1.state, Event.IncomingRequest {
+        request_id: RequestId { value: 2u64 },
+        host: "p-wake.bdev.localhost",
+        kind: RequestKind.NormalHttp,
+        now_tick: 11u64,
+    })
+    assert w2.effects.len() == 0u64
+    assert w2.state.services[0u64].waiters.len() == 2u64
+
+    // Leader cancels; startup remains active and follower stays queued.
+    let c1 = step_ok(w2.state, Event.CancelWaitingRequest {
+        service_id: sid,
+        request_id: RequestId { value: 1u64 },
+    })
+    assert c1.state.services[0u64].state == InternalState.Starting
+    assert c1.state.services[0u64].waiters.len() == 1u64
+    assert c1.state.services[0u64].waiters[0u64].request_id == RequestId { value: 2u64 }
+    assert c1.effects == [Effect.RejectRequest {
+        request_id: RequestId { value: 1u64 },
+        status: 499u16,
+        code: RejectCode.ClientCancelled,
+    }]
+}
+
+test "kernel write-safety forbids auto-retry after Committed and rejects duplicate lease release" {
+    let s0 = State.new(Config {})
+    let sid = ServiceId { value: 1u64 }
+    let s1 = step_ok(s0, Event.RegisterService {
+        service_id: sid,
+        host: "p-write.bdev.localhost",
+        restartable: true,
+        pinned: false,
+        is_worker: false,
+        job_observation_trusted: true,
+    }).state
+
+    let (s2, lease1, _) = bring_service_ready(s1, sid, "p-write.bdev.localhost", RequestId { value: 1u64 }, 4200u16, 5100u32, 10u64)
+    let r2 = step_ok(s2, Event.IncomingRequest {
+        request_id: RequestId { value: 2u64 },
+        host: "p-write.bdev.localhost",
+        kind: RequestKind.NormalHttp,
+        now_tick: 11u64,
+    })
+    let lease2 = match r2.effects[0u64] {
+        Effect.ForwardRequest { lease_id, .. } => lease_id,
+        _ => LeaseId { value: 0u64 },
+    }
+    assert r2.state.services[0u64].metrics.active_http == 2u64
+
+    // Commit lease1, then upstream fails -> MUST emit FailRequestAmbiguous, never retry.
+    let committed = step_ok(r2.state, Event.RequestWriteCommitted {
+        service_id: sid,
+        incarnation: Incarnation { value: 1u64 },
+        request_id: RequestId { value: 1u64 },
+        lease_id: lease1,
+    })
+    // Double commit is illegal.
+    assert step_err(committed.state, Event.RequestWriteCommitted {
+        service_id: sid,
+        incarnation: Incarnation { value: 1u64 },
+        request_id: RequestId { value: 1u64 },
+        lease_id: lease1,
+    }) == StepError.InvalidWritePhaseTransition
+
+    let amb = step_ok(committed.state, Event.UpstreamFailedForRequest {
+        service_id: sid,
+        incarnation: Incarnation { value: 1u64 },
+        request_id: RequestId { value: 1u64 },
+        lease_id: lease1,
+        now_tick: 12u64,
+    })
+    assert amb.effects == [Effect.FailRequestAmbiguous {
+        request_id: RequestId { value: 1u64 },
+        service_id: sid,
+        incarnation: Incarnation { value: 1u64 },
+    }]
+    assert amb.state.services[0u64].metrics.active_http == 1u64
+
+    // Duplicate lease release of lease1 must not decrement lease2's active count!
+    let dup = step_ok(amb.state, Event.ReleaseLease {
+        service_id: sid,
+        incarnation: Incarnation { value: 1u64 },
+        lease_id: lease1,
+        completed_cleanly: true,
+    })
+    assert dup.state.services[0u64].metrics.active_http == 1u64
+    assert dup.effects == [Effect.IgnoreStaleEvent {
+        service_id: sid,
+        incarnation: Incarnation { value: 1u64 },
+        effect_id: EffectId { value: lease1.value },
+        reason: StaleReason.DuplicateLeaseRelease,
+    }]
+
+    // Clean release of lease2 brings active_http to 0.
+    let done = step_ok(dup.state, Event.ReleaseLease {
+        service_id: sid,
+        incarnation: Incarnation { value: 1u64 },
+        lease_id: lease2,
+        completed_cleanly: true,
+    })
+    assert done.state.services[0u64].metrics.active_http == 0u64
+}
+
+test "kernel eviction LRU tie-breaking, blockers, HMR non-blocking, unknown RSS, and pending-reclaim accounting" {
+    let s0 = State.new(Config {})
+    let id1 = ServiceId { value: 1u64 }
+    let id2 = ServiceId { value: 2u64 }
+    let id3 = ServiceId { value: 3u64 }
+
+    let s1 = step_ok(s0, Event.RegisterService {
+        service_id: id1, host: "p-1.bdev.localhost", restartable: true, pinned: false, is_worker: false, job_observation_trusted: true,
+    }).state
+    let s2 = step_ok(s1, Event.RegisterService {
+        service_id: id2, host: "p-2.bdev.localhost", restartable: true, pinned: false, is_worker: false, job_observation_trusted: true,
+    }).state
+    let s3 = step_ok(s2, Event.RegisterService {
+        service_id: id3, host: "p-3.bdev.localhost", restartable: true, pinned: false, is_worker: true, job_observation_trusted: true,
+    }).state
+
+    // Bring all three ready with tied last_active_at=50 on id1 and id2, newer 60 on id3.
+    let (r1, l1, _) = bring_service_ready(s3, id1, "p-1.bdev.localhost", RequestId { value: 1u64 }, 4301u16, 6101u32, 50u64)
+    let r1b = step_ok(r1, Event.ReleaseLease { service_id: id1, incarnation: Incarnation { value: 1u64 }, lease_id: l1, completed_cleanly: true }).state
+    let (r2, l2, _) = bring_service_ready(r1b, id2, "p-2.bdev.localhost", RequestId { value: 2u64 }, 4302u16, 6102u32, 50u64)
+    let r2b = step_ok(r2, Event.ReleaseLease { service_id: id2, incarnation: Incarnation { value: 1u64 }, lease_id: l2, completed_cleanly: true }).state
+    let (r3, l3, _) = bring_service_ready(r2b, id3, "p-3.bdev.localhost", RequestId { value: 3u64 }, 4303u16, 6103u32, 60u64)
+    let r3b = step_ok(r3, Event.ReleaseLease { service_id: id3, incarnation: Incarnation { value: 1u64 }, lease_id: l3, completed_cleanly: true }).state
+
+    // Attach allowlisted HMR socket to id1 (must NOT block eviction!).
+    let r4 = step_ok(r3b, Event.IncomingRequest {
+        request_id: RequestId { value: 4u64 },
+        host: "p-1.bdev.localhost",
+        kind: RequestKind.HmrWebSocket,
+        now_tick: 99u64,
+    }).state
+    assert r4.services[0u64].metrics.hmr_ws == 1u64
+    assert r4.services[0u64].last_active_at == 50u64
+
+    // Set RSS: id1=60, id2=60, id3=None (unknown RSS) and worker missing job visibility!
+    let m1 = step_ok(r4, Event.UpdateMetrics { service_id: id1, rss_bytes: .Some(60u64), running_jobs: .Some(0u64), job_observation_trusted: true }).state
+    let m2 = step_ok(m1, Event.UpdateMetrics { service_id: id2, rss_bytes: .Some(60u64), running_jobs: .Some(0u64), job_observation_trusted: true }).state
+    let m3 = step_ok(m2, Event.UpdateMetrics { service_id: id3, rss_bytes: .None, running_jobs: .None, job_observation_trusted: true }).state
+
+    // Worker with missing job visibility is blocked.
+    assert !is_eviction_eligible(m3.services[2u64])
+    assert eviction_blockers(m3.services[2u64]) == [EvictionBlocker.JobVisibilityUnavailable]
+
+    // Budget = 80: physical=120, projected=120 -> must pick id1 (tied timestamp 50, smaller service_id 1) even though hmr_ws==1!
+    let tick1 = step_ok(m3, Event.MemoryBudgetTick { budget_bytes: 80u64 })
+    assert tick1.state.services[0u64].state == InternalState.Draining
+    assert tick1.state.services[1u64].state == InternalState.Ready
+    assert tick1.effects.len() == 2u64
+    assert tick1.effects[0u64] is Effect.ArmDrainTimer { service_id: ServiceId { value: 1u64 }, .. }
+    match tick1.effects[1u64] {
+        Effect.BudgetUnmet { report } => {
+            assert report.physical_rss_bytes == 120u64
+            assert report.pending_reclaim_bytes == 60u64
+            assert report.projected_rss_bytes == 60u64
+            assert report.remaining_deficit_bytes == 0u64
+            assert report.pending_reclaim_services == [id1]
+            assert report.unknown_rss_services == [id3]
+            assert report.blocked_services.len() == 1u64
+            assert report.blocked_services[0u64].service_id == id3
+        },
+        _ => std.test.fail_msg("expected BudgetUnmet reporting pending reclamation"),
+    }
+
+    // Repeated budget tick while id1 is Draining must NOT over-evict id2 or emit duplicate signals!
+    let tick2 = step_ok(tick1.state, Event.MemoryBudgetTick { budget_bytes: 80u64 })
+    assert tick2.state.services[0u64].state == InternalState.Draining
+    assert tick2.state.services[1u64].state == InternalState.Ready
+    assert tick2.effects.len() == 1u64
+    assert tick2.effects[0u64] is Effect.BudgetUnmet { .. }
+}
+
+test "kernel listener ownership required for publish but not for failed-startup cleanup" {
+    let s0 = State.new(Config {})
+    let sid = ServiceId { value: 1u64 }
+    let s1 = step_ok(s0, Event.RegisterService {
+        service_id: sid, host: "p-id.bdev.localhost", restartable: true, pinned: false, is_worker: false, job_observation_trusted: true,
+    }).state
+
+    let w1 = step_ok(s1, Event.IncomingRequest {
+        request_id: RequestId { value: 1u64 }, host: "p-id.bdev.localhost", kind: RequestKind.NormalHttp, now_tick: 1u64,
+    })
+    let res_eff = match w1.effects[0u64] { Effect.ReservePort { effect_id, .. } => effect_id, _ => EffectId { value: 0u64 } }
+    let p1 = step_ok(w1.state, Event.PortReserved { service_id: sid, incarnation: Incarnation { value: 1u64 }, effect_id: res_eff, port: 4400u16 })
+    let (sp_eff, nonce) = match p1.effects[0u64] { Effect.SpawnProcess { effect_id, launch_nonce, .. } => (effect_id, launch_nonce), _ => (EffectId { value: 0u64 }, 0u64) }
+    let proc = sample_proc(7100u32, nonce, true)
+    let sp1 = step_ok(p1.state, Event.ProcessSpawned { service_id: sid, incarnation: Incarnation { value: 1u64 }, effect_id: sp_eff, process: proc })
+    let pr_eff = match sp1.effects[0u64] { Effect.ProbeReadiness { effect_id, .. } => effect_id, _ => EffectId { value: 0u64 } }
+
+    // NotListening cannot publish Ready.
+    let nl = step_ok(sp1.state, Event.ReadinessObserved {
+        service_id: sid, incarnation: Incarnation { value: 1u64 }, effect_id: pr_eff,
+        inspection: InspectionOutcome.Observed { process: proc },
+        listener: ListenerOwnership.NotListening,
+        probe_passed: true,
+        now_tick: 2u64,
+    })
+    assert nl.state.services[0u64].state == InternalState.Starting
+    let pr_eff2 = match nl.effects[0u64] { Effect.ProbeReadiness { effect_id, .. } => effect_id, _ => EffectId { value: 0u64 } }
+
+    // StartupTimedOut cleans up the failed startup WITH SendSignal even though listener was never bound!
+    let to = step_ok(nl.state, Event.StartupTimedOut { service_id: sid, incarnation: Incarnation { value: 1u64 }, effect_id: pr_eff2 })
+    assert to.state.services[0u64].state == InternalState.Stopping
+    assert to.effects.len() == 2u64
+    assert to.effects[0u64] == Effect.RejectRequest { request_id: RequestId { value: 1u64 }, status: 503u16, code: RejectCode.StartupTimedOut }
+    assert to.effects[1u64] is Effect.SendSignal { signal: SignalKind.Terminate, .. }
+}

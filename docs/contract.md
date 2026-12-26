@@ -64,6 +64,10 @@ Valid `state` values are `"stopped"`, `"starting"`, `"ready"`, `"draining"`, `"s
 
 - `ready` is `true` only when `state == "ready"`.
 - `"stopped"`, `"starting"`, `"draining"`, `"sleeping"`, `"failed"`, `"orphaned"`, and `"removed"` must always set `ready: false`.
+- Public `"draining"` projects two distinct internal kernel states and does not guarantee cancellability:
+  - Internal `Draining` is a reversible pre-signal drain window (`ready: false`, `process` preserved). An incoming normal request cancels the drain back to `"ready"` while preserving valid leases of the same process incarnation.
+  - Internal `Stopping` is an irreversible termination phase (`ready: false`, incremented `generation`/`revision`, `process` preserved until confirmed OS exit). An incoming normal request cannot cancel `Stopping` and instead waits for the next process incarnation.
+- Allowlisted hot-module-replacement WebSocket upgrades are refused while `"draining"` (both internal `Draining` and `Stopping`), `"sleeping"`, `"stopped"`, `"starting"`, or `"failed"` so open browser tabs never cancel drains or trigger wake loops.
 - `"stopped"`, `"sleeping"`, and `"removed"` must set `process: null`, `process_run_id: null`, and `readiness: null`.
 - `"ready"` must provide a non-null `process_run_id`, non-null `process`, and non-null `readiness` where `process_verified`, `listener_verified`, and `probe_passed` are all `true`.
 - `"failed"` must provide a non-null `failure` object.
