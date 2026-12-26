@@ -1,6 +1,6 @@
 ---
 name: verify-blood-localhost
-description: End-to-end verification skill for Blood Localhost (bdev) CLI binary, blood-localhost/v1 contract validation, Git worktree identity, and durable registry state. Use whenever verifying user-facing behavior of bdev before opening or updating a pull request.
+description: End-to-end verification skill for Blood Localhost (bdev) CLI binary, blood-localhost/v1 contract validation, Git worktree identity, durable registry/store, resident daemon election, and peer-UID Unix control IPC. Use whenever verifying user-facing behavior of bdev before opening or updating a pull request.
 ---
 
 # Verify Blood Localhost
@@ -9,7 +9,7 @@ This skill drives the compiled `bdev` binary against real Git repositories and a
 
 ## Launch
 
-`bdev` in the current milestone is a short-lived native CLI binary with no resident daemon. Launch builds the binary into a disposable scratch directory and isolates all state through `BLOOD_LOCALHOST_HOME`.
+`bdev` supports both standalone CLI commands and a per-user resident daemon (`bdev daemon start|status|stop`, `bdev status`). Launch builds the compiled binary into a disposable scratch directory and isolates all state through `BLOOD_LOCALHOST_HOME` (never reading `XDG_STATE_HOME`).
 
 ```sh
 REPO_ROOT="$(git rev-parse --show-toplevel)"
@@ -54,6 +54,7 @@ Read the feature map at [features/README.md](./features/README.md) before drivin
 
 - [Contract and worktree identity](./features/contract-and-identity.md) covers version reporting, contract descriptor and schema negotiation, Git worktree registration, live revision refresh, relocation, copy protection, nested worktree tombstones, concurrent registration, and strict CLI errors.
 - [Framework adapters, own-group supervisor, and segmented logs](./features/adapters-supervisor-logs.md) covers Vite, Next.js 16.0/16.5+, custom, and `--raw` adapters, conservative WebSocket policy, own-group process tree supervision and 5-tuple restart adoption, and the detached `bdev __log-writer` segmented log writer.
+- [Resident daemon election, durable store, crash recovery, and peer-UID control IPC](./features/daemon-store-ipc.md) covers single-writer `daemon.lock` election (`FD_CLOEXEC`), `0700`/`0600` owner-verified layout, XDG immunity, pointer-only `discovery.json` Draft 2020-12 compliance, peer-UID-verified Unix socket HTTP/1.1 + resumable SSE control API, long-path fallback, single-writer CLI routing, `SIGKILL` stale-discovery recovery, and 6-boundary crash recovery.
 
 Always drive the compiled `${BDEV_BIN}` binary directly with `BLOOD_LOCALHOST_HOME="${SCRATCH_DIR}/state"` (or explicit `--state-dir`). Never use internal test helpers or mock stores to claim end-to-end verification.
 
@@ -65,28 +66,29 @@ Proof standards:
 
 - Exercise the real compiled `bdev` binary and real `git` CLI against real repositories in `${SCRATCH_DIR}/repos`.
 - Capture the command, stdout, stderr, and exit code for every step.
-- Verify on-disk side effects alongside stdout: inspect `state.json`, `journal.jsonl`, POSIX `0600` file permissions, and `<git_dir>/blood-localhost-worktree-id`.
+- Verify on-disk side effects alongside stdout: inspect `state.json`, `journal.jsonl`, `daemon.lock`, `discovery.json`, `ctl.sock`, POSIX `0700`/`0600` file permissions, and `<git_dir>/blood-localhost-worktree-id`. Never copy private store files (`state.json`, `journal.jsonl`, `daemon.lock`) containing private launch nonces into `${EVIDENCE_DIR}`.
 - Confirm every registration or mutation from a second user-facing command (`bdev list --json` and `bdev resolve <target> --json`) and validate emitted JSON payloads through `python3 scripts/validate-contract.py --payload <file>`.
 - Record a summary manifest at `${EVIDENCE_DIR}/summary.json` listing each scenario, exit status, and artifact paths.
 
 ## Cleanup
 
-Restore write permissions on any read-only test fixture, then delete only `${SCRATCH_DIR}`:
+Stop any resident daemon started against a scratch state directory, restore write permissions on any read-only test fixture, then delete only `${SCRATCH_DIR}` (and any `/tmp/bdev-*` long-path fallback directory created for `${SCRATCH_DIR}`):
 
 ```sh
+"${BDEV_BIN}" daemon stop --state-dir "${SCRATCH_DIR}/daemon-state" >/dev/null 2>&1 || true
 chmod -R u+w "${SCRATCH_DIR}/repos" 2>/dev/null || true
 rm -rf -- "${SCRATCH_DIR}"
 ```
 
 Rules:
 
-- Never kill processes by name; wait on PIDs spawned by the run (for example concurrent `bdev register` children).
+- Never kill processes by name; stop scratch daemons cleanly via `bdev daemon stop --state-dir` (or signal only verified PIDs spawned by the run) and wait on spawned children.
 - Never delete `${EVIDENCE_DIR}` during cleanup.
 - Confirm after cleanup that `${SCRATCH_DIR}` is gone and `${EVIDENCE_DIR}/summary.json` still exists on disk.
 
 ## Helpers
 
-- `scripts/verify-e2e.sh`: executable end-to-end runner implementing Launch, Doctor, Drive for [features/contract-and-identity.md](./features/contract-and-identity.md) and [features/adapters-supervisor-logs.md](./features/adapters-supervisor-logs.md), Evidence capture (recording per-scenario commands, exit codes, and artifacts in `summary.json`), Cleanup, and post-cleanup evidence survival verification.
+- `scripts/verify-e2e.sh`: executable end-to-end runner implementing Launch, Doctor, Drive for [features/contract-and-identity.md](./features/contract-and-identity.md), [features/adapters-supervisor-logs.md](./features/adapters-supervisor-logs.md), and [features/daemon-store-ipc.md](./features/daemon-store-ipc.md), Evidence capture (recording per-scenario commands, exit codes, and artifacts in `summary.json`), Cleanup, and post-cleanup evidence survival verification.
   - Default run: `./scripts/verify-e2e.sh`
   - Custom evidence path: `BDEV_E2E_EVIDENCE_DIR=/tmp/bdev-proof ./scripts/verify-e2e.sh`
   - Require Draft 2020-12 `jsonschema` evaluation: `BDEV_E2E_REQUIRE_JSONSCHEMA=1 ./scripts/verify-e2e.sh`

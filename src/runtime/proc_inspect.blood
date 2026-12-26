@@ -984,6 +984,187 @@ priv fn posix_revalidated_kill(
     }
 }
 
+/// Basic live OS process start identity `(pid, pgid, start_unix, start_usec)` for daemon
+/// election lock metadata and liveness verification (read-only, zero environment reads).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ProcessStartIdentity {
+    pub pid: u32,
+    pub pgid: u32,
+    pub start_unix: i64,
+    pub start_usec: u32,
+}
+
+/// Reads basic OS start identity for a live non-zombie process `pid` without touching its
+/// environment. Returns `.None` if the process has exited, is a zombie, or cannot be inspected.
+pub fn read_process_start_identity(
+    pid: u32,
+) -> Option<ProcessStartIdentity> needs { std.sys.Fs, std.sys.Process, OsProcSys } {
+    if pid == 0u32 {
+        return .None
+    }
+    match os_read_basic_proc(pid) {
+        BasicProcRead.Live { info } => {
+            if info.is_zombie {
+                .None
+            } else {
+                .Some(ProcessStartIdentity {
+                    pid: info.pid,
+                    pgid: info.pgid,
+                    start_unix: info.start_unix,
+                    start_usec: info.start_usec,
+                })
+            }
+        },
+        BasicProcRead.Exited | BasicProcRead.Unavailable => .None,
+    }
+}
+
+/// Checks whether a previously recorded `(pid, start_unix, start_usec)` identity is still live.
+///
+/// Returns `.Some(true)` if live with matching start timestamp, `.Some(false)` if confirmed
+/// exited or PID-recycled to a different start timestamp, or `.None` if OS inspection failed.
+pub fn is_process_identity_alive(
+    pid: u32,
+    start_unix: i64,
+    start_usec: u32,
+) -> Option<bool> needs { std.sys.Fs, std.sys.Process, OsProcSys } {
+    if pid == 0u32 {
+        return .Some(false)
+    }
+    match os_read_basic_proc(pid) {
+        BasicProcRead.Exited => .Some(false),
+        BasicProcRead.Unavailable => .None,
+        BasicProcRead.Live { info } => {
+            if info.is_zombie {
+                .Some(false)
+            } else {
+                .Some(info.pid == pid && info.start_unix == start_unix && info.start_usec == start_usec)
+            }
+        },
+    }
+}
+
+/// Outcome of scanning same-user live OS processes for a private pre-spawn `BDEV_LAUNCH_NONCE`
+/// during Boundary 3 crash recovery (crash after spawn, before `LaunchRecorded` persisted).
+@derive(Eq)
+pub enum NonceProcessScan {
+    Found {
+        /// Own-pgid (`pgid == pid`) live processes verified with exact `expected_nonce`.
+        roots: Vec<bdev.kernel.ProcessEvidence>,
+        /// Non-root live processes (`pgid != pid`) carrying `expected_nonce`, plus any
+        /// live ancestor-chain descendants discovered when `roots.len() == 1`.
+        descendants: Vec<TrackedDescendant>,
+    },
+    /// Bulk OS enumeration was incomplete or a matching candidate could not be verified
+    /// cleanly; callers MUST fail closed and quarantine ambiguity without signaling!
+    ScanUnavailable,
+}
+
+/// Scans same-user signalable live processes for `expected_nonce` so daemon startup recovery
+/// can identify a child spawned just before a crash prior to `LaunchRecorded` persistence.
+///
+/// Never inspects processes owned by other users (`probe_signal_control != .Some(true)`),
+/// never signals any process, and fails closed (`ScanUnavailable`) on incomplete OS scans.
+pub fn scan_processes_by_launch_nonce(
+    expected_nonce: u64,
+) -> NonceProcessScan needs { std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys } {
+    if expected_nonce == 0u64 {
+        return NonceProcessScan.ScanUnavailable
+    }
+    let self_pid = std.sys.Process.pid()
+    let snap = os_enumerate_basic_procs()
+    if snap.scan_incomplete {
+        return NonceProcessScan.ScanUnavailable
+    }
+
+    let roots: Vec<bdev.kernel.ProcessEvidence> = []
+    let non_root_nodes: Vec<BasicProcInfo> = []
+    let nonce_pids: Vec<u32> = []
+
+    for i in 0u64..snap.procs.len() {
+        let cand = snap.procs[i]
+        if cand.is_zombie || cand.pid == 0u32 || cand.pid == self_pid {
+            continue
+        }
+        // Only inspect processes owned/signalable by the current user!
+        if probe_signal_control(cand.pid) != .Some(true) {
+            continue
+        }
+        if os_read_candidate_launch_nonce(cand.pid) is NonceReadOutcome.Found { nonce } {
+            if nonce != expected_nonce {
+                continue
+            }
+            match capture_spawned_process(cand.pid, expected_nonce) {
+                bdev.kernel.InspectionOutcome.Observed { process } => {
+                    nonce_pids.push(process.pid)
+                    if process.pgid == process.pid {
+                        roots.push(process)
+                    } else {
+                        non_root_nodes.push(cand)
+                    }
+                },
+                bdev.kernel.InspectionOutcome.ConfirmedExited { .. } => (),
+                bdev.kernel.InspectionOutcome.IdentityMismatch { .. }
+                | bdev.kernel.InspectionOutcome.Unavailable => {
+                    return NonceProcessScan.ScanUnavailable
+                },
+            }
+        }
+    }
+
+    let descendants: Vec<TrackedDescendant> = []
+    if roots.len() == 1u64 {
+        let root_ev = roots[0u64]
+        let tree_nodes: Vec<BasicProcInfo> = []
+        for i in 0u64..snap.procs.len() {
+            if snap.procs[i].pid == root_ev.pid && basic_proc_matches_root(snap.procs[i], root_ev) {
+                tree_nodes.push(snap.procs[i])
+                break
+            }
+        }
+        if tree_nodes.is_empty() {
+            return NonceProcessScan.ScanUnavailable
+        }
+        for i in 0u64..non_root_nodes.len() {
+            let n = non_root_nodes[i]
+            if !tree_contains_pid(tree_nodes, n.pid) {
+                tree_nodes.push(n)
+            }
+        }
+        if !expand_ancestor_chain_bounded(mut tree_nodes, root_ev, snap.procs, MAX_TREE_WALK_ITERS) {
+            return NonceProcessScan.ScanUnavailable
+        }
+        for i in 0u64..tree_nodes.len() {
+            let node = tree_nodes[i]
+            if node.pid == root_ev.pid {
+                continue
+            }
+            descendants.push(TrackedDescendant {
+                pid: node.pid,
+                ppid: node.ppid,
+                pgid: node.pgid,
+                start_unix: node.start_unix,
+                start_usec: node.start_usec,
+                nonce_verified: u32_list_contains(nonce_pids, node.pid),
+            })
+        }
+    } else {
+        for i in 0u64..non_root_nodes.len() {
+            let node = non_root_nodes[i]
+            descendants.push(TrackedDescendant {
+                pid: node.pid,
+                ppid: node.ppid,
+                pgid: node.pgid,
+                start_unix: node.start_unix,
+                start_usec: node.start_usec,
+                nonce_verified: true,
+            })
+        }
+    }
+
+    NonceProcessScan.Found { roots, descendants }
+}
+
 // ---------------------------------------------------------------------------
 // Target-dispatched OS hooks (pruned per target OS by Blood codegen)
 // ---------------------------------------------------------------------------
