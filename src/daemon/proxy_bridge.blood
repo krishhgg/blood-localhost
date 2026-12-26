@@ -42,7 +42,7 @@ pub enum HostHeaderParse {
 /// Structured 503 proxy error response body when a registered service is not ready.
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
-priv struct ServiceNotReadyProxyBody {
+pub struct ServiceNotReadyProxyBody {
     pub schema: str,
     pub error: bdev.contract.ErrorDetail,
     pub preview_id: str,
@@ -55,7 +55,7 @@ priv struct ServiceNotReadyProxyBody {
 /// (zero private nonces, zero raw environment variables).
 @derive(std.Json)
 @std.Json(deny_unknown_fields: true)
-priv struct ProxyFailureSummary {
+pub struct ProxyFailureSummary {
     pub code: str,
     pub stage: str,
     pub message: str,
@@ -547,17 +547,20 @@ pub fn bridge_error_local_response(err: Error) -> bdev.transport.LocalHttpRespon
 // ---------------------------------------------------------------------------
 
 /// Serialized route resolver reading live verified state directly from the daemon's
-/// `Mutex<RuntimeState>`. Never routes unpublished, adopted-unverified, stopped, starting,
-/// draining, sleeping, failed, orphaned, or tombstoned services.
+/// `Mutex<RuntimeState>`. Handles exact host routing, reversible drain cancellation,
+/// allowlisted HMR refusal while inactive/draining/sleeping, and non-blocking single-flight
+/// wake enqueueing without blocking traffic to other ready services.
 pub struct RouteResolver {
     pub shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    pub notifier: std.sync.Shared<std.sync.Mutex<ProxyWakeNotifier>>,
     pub bound_port: u16,
     pub is_tls: bool,
 }
 
 pub fn RouteResolver.release(move r: RouteResolver) {
-    let RouteResolver { shared_rt, bound_port: _, is_tls: _ } = move r
+    let RouteResolver { shared_rt, notifier, bound_port: _, is_tls: _ } = move r
     std.sync.Shared.release_mutex<RuntimeState>(move shared_rt)
+    release_proxy_wake_notifier(move notifier)
 }
 
 impl bdev.transport.RouteResolver for RouteResolver {
@@ -594,22 +597,56 @@ impl bdev.transport.RouteResolver for RouteResolver {
             }
         }
 
-        let target_path = req.target.clone()
-        std.sync.Shared.with_mutex<RuntimeState, bdev.transport.RouteDecision>(
+        let is_tls = r.is_tls
+        let (decision, should_notify_wake) = std.sync.Shared.with_mutex<RuntimeState, (bdev.transport.RouteDecision, bool)>(
             r.shared_rt,
-            |mut rt: RuntimeState| -> bdev.transport.RouteDecision {
-                resolve_preview_route_locked(rt, hostname, target_path)
+            |mut rt: RuntimeState| -> (bdev.transport.RouteDecision, bool) {
+                resolve_preview_route_for_request_locked(mut rt, hostname, req, port, is_tls)
             },
         )
+        if should_notify_wake {
+            notify_wake_workers(r.notifier)
+        }
+        decision
     }
 }
 
-/// Pure serialized route resolution against live `RuntimeState` under single-writer mutex.
+/// Pure serialized route resolution helper preserving backwards compatibility for tests.
 pub fn resolve_preview_route_locked(
-    rt: RuntimeState,
+    mut rt: RuntimeState,
     hostname_lower: str,
     target_path: str,
 ) -> bdev.transport.RouteDecision {
+    let req = bdev.transport.RouteRequest {
+        host: hostname_lower.clone(),
+        hostname: hostname_lower.clone(),
+        public_port: rt.http_port,
+        method: http.Method.Get,
+        target: target_path.clone(),
+        scheme: "http",
+        is_upgrade: false,
+        upgrade_protocol: .None,
+        ws_protocols: [],
+    }
+    let (dec, _) = resolve_preview_route_for_request_locked(mut rt, hostname_lower, req, rt.http_port, false)
+    dec
+}
+
+/// Full serialized route resolution + lease admission + reversible drain cancel +
+/// allowlisted HMR refusal while inactive + single-flight wake coalescing.
+pub fn resolve_preview_route_for_request_locked(
+    mut rt: RuntimeState,
+    hostname_lower: str,
+    req: bdev.transport.RouteRequest,
+    bound_port: u16,
+    is_tls: bool,
+) -> (bdev.transport.RouteDecision, bool) {
+    let now_ns = if req.now_ns > 0u64 {
+        rt.leases.advance_clock_hint(req.now_ns)
+        req.now_ns
+    } else {
+        rt.leases.clock_hint_ns
+    }
     let persisted = rt.store.snapshot()
     let launches = rt.supervisor.launches_snapshot()
 
@@ -625,51 +662,106 @@ pub fn resolve_preview_route_locked(
     }
 
     let .Some(entry) = matched_opt else {
-        if target_path.starts_with("/v1/") {
-            return respond_daemon_error(Error.HttpRejected {
+        if req.target.starts_with("/v1/") {
+            return (respond_daemon_error(Error.HttpRejected {
                 status: 403u16,
                 code: "INVALID_CONTROL_HOST",
                 message: "Control API requests must use Host 'bdev.localhost' (rejected '${hostname_lower}').",
                 hint: .Some("Send control requests to bdev.localhost."),
-            })
+            }), false)
         }
-        return respond_daemon_error(Error.HttpRejected {
+        return (respond_daemon_error(Error.HttpRejected {
             status: 404u16,
             code: "ROUTE_NOT_FOUND",
             message: "No preview service is registered for host '${hostname_lower}'.",
             hint: .Some("Run 'bdev list' to inspect registered preview hosts."),
-        })
+        }), false)
     }
 
     // Permanent removed tombstone -> 410 Gone (WORKTREE_REMOVED), NEVER falling back!
     if entry.state == bdev.contract.LifecycleState.Removed {
-        return respond_daemon_error(Error.HttpRejected {
+        return (respond_daemon_error(Error.HttpRejected {
             status: 410u16,
             code: "WORKTREE_REMOVED",
             message: "Preview '${entry.preview_id}' (${entry.host}) was removed and tombstoned.",
             hint: .Some("Register a fresh checkout with 'bdev register' to mint a new preview route."),
-        })
+        }), false)
     }
 
-    // Check authoritative persisted launch record + live verified supervisor handle!
+    let spec_opt = rt.store.find_service_spec(entry.service_id)
     let rec_opt = rt.store.find_launch_record(entry.service_id)
-    if rec_opt is .Some(rec) {
-        let phase_blocks_routing = rec.phase is bdev.identity.PersistedLaunchPhase.Draining
-            || rec.phase is bdev.identity.PersistedLaunchPhase.Stopping
-            || rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned
-        if !phase_blocks_routing {
+    let live_opt: Option<bdev.runtime.SupervisedLaunch> = match rec_opt {
+        .Some(rec) => {
             let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
             let inc = bdev.kernel.Incarnation { value: rec.incarnation }
-            let live_opt: Option<bdev.runtime.SupervisedLaunch> = for j in 0u64..launches.len() {
+            for j in 0u64..launches.len() {
                 if launches[j].service_id == sid && launches[j].incarnation == inc {
                     break .Some(launches[j].clone())
                 }
             } else {
                 .None
             }
+        },
+        .None => .None,
+    }
+
+    let live_adapter_opt: Option<bdev.adapters.AdapterKind> = match live_opt {
+        .Some(h) => .Some(h.adapter),
+        .None => .None,
+    }
+    let preview_origin = if is_tls {
+        format_preview_https_url(entry.host, .Some(bound_port)) ?? "https://${entry.host}"
+    } else {
+        format_preview_http_url(entry.host, bound_port)
+    }
+    let is_hmr_ws = is_allowlisted_inbound_hmr_ws(spec_opt, live_adapter_opt, preview_origin, req)
+    let is_hmr_probe = is_hmr_background_http_probe(spec_opt, live_adapter_opt, req)
+    let initial_lease_kind = if is_hmr_ws {
+        LiveLeaseKind.HmrWs
+    } else if req.is_upgrade {
+        LiveLeaseKind.StatefulWs
+    } else if request_is_sse_hint(req) {
+        LiveLeaseKind.Sse
+    } else {
+        LiveLeaseKind.Http
+    }
+
+    // Check authoritative persisted launch record + live verified supervisor handle!
+    if rec_opt is .Some(rec) {
+        let is_stopping = rec.phase is bdev.identity.PersistedLaunchPhase.Stopping
+        let is_orphaned = rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned
+        let is_draining = (rec.phase is bdev.identity.PersistedLaunchPhase.Draining)
+            && rt.leases.is_actively_draining(entry.service_id, rec.incarnation)
+
+        if !is_stopping && !is_orphaned {
             if live_opt is .Some(handle) {
                 if !handle.confirmed_exited && handle.ready_published {
                     if handle.published_endpoint is .Some(ep) {
+                        if is_draining {
+                            if is_hmr_ws || is_hmr_probe {
+                                // Allowlisted HMR WS/probe arriving during Draining MUST be refused
+                                // and NEVER cancel the drain!
+                                rt.leases.record_hmr_refused(entry.service_id)
+                                return (hmr_refused_response(
+                                    entry.preview_id,
+                                    entry.service_id,
+                                    bdev.contract.LifecycleState.Draining,
+                                ), false)
+                            }
+                            // Normal HTTP / SSE / Stateful WS arriving during reversible Draining
+                            // atomically cancels the drain back to Ready on the SAME incarnation!
+                            rt.leases.clear_draining_window(entry.service_id)
+                        }
+
+                        if !req.request_id.is_empty() {
+                            rt.leases.admit_lease(
+                                req.request_id,
+                                entry.service_id,
+                                rec.incarnation,
+                                initial_lease_kind,
+                                now_ns,
+                            )
+                        }
                         let addr = match ep.family {
                             bdev.kernel.LoopbackFamily.Ipv4 => std.sys.SocketAddr.localhost(ep.port),
                             bdev.kernel.LoopbackFamily.Ipv6 => std.sys.SocketAddr.localhost_v6(ep.port),
@@ -686,22 +778,56 @@ pub fn resolve_preview_route_locked(
                             process_run_id: "prun_${rec.numeric_service_id}_${rec.incarnation}",
                             generation: gen,
                         }
-                        let ws_policy = transport_ws_policy_for_adapter(handle.adapter)
-                        return bdev.transport.RouteDecision.Forward {
+                        let ws_policy = build_transport_ws_policy_for_service(handle.adapter, spec_opt)
+                        return (bdev.transport.RouteDecision.Forward {
                             target: bdev.transport.RouteTarget {
                                 addr,
                                 linkage,
                                 ws_policy,
                             },
-                        }
+                        }, false)
                     }
                 }
             }
         }
     }
 
-    // Non-ready service -> structured 503 Service Unavailable with state-specific code!
+    // Service is NOT ready (Stopping, Sleeping, Starting, Stopped, Failed, Orphaned, or Draining without live handle).
     let effective_state = compute_effective_nonready_state(entry, rec_opt, launches)
+
+    // Refuse allowlisted HMR WebSockets and framework HMR background probes while inactive!
+    if is_hmr_ws || is_hmr_probe {
+        rt.leases.record_hmr_refused(entry.service_id)
+        return (hmr_refused_response(entry.preview_id, entry.service_id, effective_state), false)
+    }
+
+    // Single-flight on-demand wake coalescing for non-HMR requests when Sleeping, active wake Starting,
+    // or queued behind irreversible Stopping!
+    if spec_opt is .Some(sp) {
+        if sp.restartable && !sp.program.is_empty() && !req.request_id.is_empty() && rt.has_wake_workers {
+            let timeout_ms = sp.startup_timeout_ms + 10_000u64
+            if rec_opt is .Some(rec) && (rec.phase is bdev.identity.PersistedLaunchPhase.Stopping) {
+                let wait_id = rt.wakes.queue_for_next_incarnation(
+                    entry.service_id,
+                    req.request_id,
+                    initial_lease_kind,
+                )
+                return (bdev.transport.RouteDecision.WaitForWake { wait_id, timeout_ms }, false)
+            }
+            if effective_state == bdev.contract.LifecycleState.Sleeping
+                || rt.wakes.has_active_flight(entry.service_id)
+            {
+                let (wait_id, started_new) = rt.wakes.join_or_start_proxy_wake(
+                    entry.service_id,
+                    req.request_id,
+                    initial_lease_kind,
+                    now_ns,
+                )
+                return (bdev.transport.RouteDecision.WaitForWake { wait_id, timeout_ms }, started_new)
+            }
+        }
+    }
+
     let (code, message): (str, str) = match effective_state {
         bdev.contract.LifecycleState.Sleeping => (
             "SERVICE_SLEEPING",
@@ -761,12 +887,12 @@ pub fn resolve_preview_route_locked(
         state: effective_state.wire_name(),
         failure: failure_summary,
     }
-    bdev.transport.RouteDecision.Respond {
+    (bdev.transport.RouteDecision.Respond {
         status: 503u16,
         content_type: "application/json",
         extra_headers: [],
         body: "${std.json.encode_pretty(body)}\n",
-    }
+    }, false)
 }
 
 priv fn compute_effective_nonready_state(
@@ -954,8 +1080,65 @@ impl bdev.transport.LocalHttpHandler for LocalControlHandler {
     }
 }
 
-/// Captures runtime proxy response telemetry (`Location` redirect escapes and stripped
-/// parent-domain `Set-Cookie` counts) directly into `RuntimeState.telemetry`.
+/// Non-blocking `WakePoller` bridging `BoundProxy`'s parked `WaitingForWake` connections
+/// directly to `RuntimeState.wakes` and `RuntimeState.leases` under single-writer mutex.
+pub struct ProxyWakePoller {
+    pub shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+}
+
+pub fn ProxyWakePoller.release(move p: ProxyWakePoller) {
+    let ProxyWakePoller { shared_rt } = move p
+    std.sync.Shared.release_mutex<RuntimeState>(move shared_rt)
+}
+
+impl bdev.transport.WakePoller for ProxyWakePoller {
+    fn poll_wait(mut p: ProxyWakePoller, wait_id: u64, _request_id: str) -> bdev.transport.WakePollOutcome {
+        std.sync.Shared.with_mutex<RuntimeState, bdev.transport.WakePollOutcome>(
+            p.shared_rt,
+            |mut rt: RuntimeState| -> bdev.transport.WakePollOutcome {
+                let rec_opt: Option<WakeWaitRecord> = match rt.wakes.waiters.get_view(wait_id) {
+                    .Some(r) => .Some(clone_wake_wait_record(r)),
+                    .None => .None,
+                }
+                let .Some(rec) = rec_opt else {
+                    return bdev.transport.WakePollOutcome.Reject {
+                        status: 503u16,
+                        code: "WAKE_WAIT_UNKNOWN",
+                        message: "wake waiter is no longer active",
+                    }
+                }
+                match rec.outcome {
+                    bdev.transport.WakePollOutcome.Pending => bdev.transport.WakePollOutcome.Pending,
+                    other => {
+                        let _ = rt.wakes.waiters.remove(wait_id)
+                        other
+                    },
+                }
+            },
+        )
+    }
+
+    fn cancel_wait(mut p: ProxyWakePoller, wait_id: u64, request_id: str) {
+        let req_id = request_id.clone()
+        std.sync.Shared.with_mutex<RuntimeState, ()>(
+            p.shared_rt,
+            |mut rt: RuntimeState| {
+                if rt.wakes.waiters.remove(wait_id) is .Some(rec) {
+                    // If wake completed in the tiny race window before cancel arrived and already
+                    // admitted a lease for this waiter, release that lease immediately!
+                    if rec.admitted_lease {
+                        let now_ns = rt.leases.clock_hint_ns
+                        rt.leases.release_lease(req_id, now_ns)
+                    }
+                }
+            },
+        )
+    }
+}
+
+/// Captures runtime proxy lease transitions (`WritePhase`, SSE promotion, upstream-negotiated
+/// WebSocket classification, post-commit ambiguous failure, idempotent `ExchangeClosed` release)
+/// and response telemetry directly into `RuntimeState`.
 pub struct ProxyObserver {
     pub shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
 }
@@ -967,22 +1150,58 @@ pub fn ProxyObserver.release(move obs: ProxyObserver) {
 
 impl bdev.transport.RequestObserver for ProxyObserver {
     fn on_event(mut obs: ProxyObserver, event: bdev.transport.RequestEvent) {
-        if event is bdev.transport.RequestEvent.UpstreamTelemetry {
-            request_id: _,
-            host,
-            preview_id,
-            service_id,
-            status,
-            location,
-            parent_cookie_stripped,
-        } {
-            let sid = service_id.clone()
-            let pid = preview_id.clone()
-            let h = host.clone()
-            let loc = location.clone()
-            std.sync.Shared.with_mutex<RuntimeState, ()>(obs.shared_rt, |mut rt: RuntimeState| {
-                rt.telemetry.record_response(sid, pid, h, status, loc, parent_cookie_stripped)
-            })
+        match event {
+            bdev.transport.RequestEvent.UpstreamTelemetry {
+                request_id: _,
+                host,
+                preview_id,
+                service_id,
+                status,
+                location,
+                parent_cookie_stripped,
+            } => {
+                let sid = service_id.clone()
+                let pid = preview_id.clone()
+                let h = host.clone()
+                let loc = location.clone()
+                std.sync.Shared.with_mutex<RuntimeState, ()>(obs.shared_rt, |mut rt: RuntimeState| {
+                    rt.telemetry.record_response(sid, pid, h, status, loc, parent_cookie_stripped)
+                })
+            },
+            bdev.transport.RequestEvent.WritePhaseChanged { request_id, from: _, to } => {
+                let rid = request_id.clone()
+                std.sync.Shared.with_mutex<RuntimeState, ()>(obs.shared_rt, |mut rt: RuntimeState| {
+                    rt.leases.update_write_phase(rid, to)
+                })
+            },
+            bdev.transport.RequestEvent.SseResponseStarted { request_id, service_id: _ } => {
+                let rid = request_id.clone()
+                std.sync.Shared.with_mutex<RuntimeState, ()>(obs.shared_rt, |mut rt: RuntimeState| {
+                    let now_ns = rt.leases.clock_hint_ns
+                    rt.leases.promote_to_sse(rid, now_ns)
+                })
+            },
+            bdev.transport.RequestEvent.WebSocketUpgraded { request_id, kind, protocol: _ } => {
+                let rid = request_id.clone()
+                std.sync.Shared.with_mutex<RuntimeState, ()>(obs.shared_rt, |mut rt: RuntimeState| {
+                    let now_ns = rt.leases.clock_hint_ns
+                    rt.leases.apply_ws_classification(rid, kind, now_ns)
+                })
+            },
+            bdev.transport.RequestEvent.AmbiguousFailure { request_id, detail: _ } => {
+                let rid = request_id.clone()
+                std.sync.Shared.with_mutex<RuntimeState, ()>(obs.shared_rt, |mut rt: RuntimeState| {
+                    rt.leases.record_ambiguous(rid)
+                })
+            },
+            bdev.transport.RequestEvent.ExchangeClosed { request_id, .. } => {
+                let rid = request_id.clone()
+                std.sync.Shared.with_mutex<RuntimeState, ()>(obs.shared_rt, |mut rt: RuntimeState| {
+                    let now_ns = rt.leases.clock_hint_ns
+                    rt.leases.release_lease(rid, now_ns)
+                })
+            },
+            _ => (),
         }
     }
 }

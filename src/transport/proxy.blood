@@ -39,6 +39,11 @@ pub fn ProxyControl.stop(c: ProxyControl) {
     c.waker.wake()
 }
 
+/// Wakes the proxy poller loop immediately without stopping it (e.g., when an async wake finishes).
+pub fn ProxyControl.wake(c: ProxyControl) {
+    c.waker.wake()
+}
+
 /// Releases the linear `ProxyControl` resources.
 pub fn ProxyControl.release(move c: ProxyControl) {
     let ProxyControl { port: _, has_v6: _, is_tls: _, stop_flag, waker } = move c
@@ -62,9 +67,14 @@ pub fn BoundProxy.has_v6(p: BoundProxy) -> bool { p.v6_listener is .Some(_) }
 pub fn BoundProxy.is_tls(p: BoundProxy) -> bool { p.tls_server is .Some(_) }
 
 /// Creates a thread-safe `std.sys.Waker` targeting this proxy's event poller (`TOKEN_WAKE`)
-/// so asynchronous `LocalHttpHandler` workers can wake the poller when local HTTP responses
-/// complete off-thread.
+/// so asynchronous `LocalHttpHandler` and background wake workers can wake the poller when
+/// local HTTP responses or parked `WaitForWake` flights complete off-thread.
 pub fn BoundProxy.waker(mut p: BoundProxy) -> std.sys.Waker fails { std.sys.IoError } {
+    p.poller.waker(std.sys.Token { raw: TOKEN_WAKE })?
+}
+
+/// Alias creating an additional thread-safe `std.sys.Waker` targeting `TOKEN_WAKE`.
+pub fn BoundProxy.new_waker(mut p: BoundProxy) -> std.sys.Waker fails { std.sys.IoError } {
     p.poller.waker(std.sys.Token { raw: TOKEN_WAKE })?
 }
 
@@ -286,6 +296,7 @@ priv enum ExchangeStage {
     ReadingRequestHead,
     ReadingLocalBody,
     AwaitingLocalResponse,
+    WaitingForWake,
     UpstreamConnecting,
     Proxying,
     Tunneling,
@@ -338,6 +349,7 @@ priv struct ProxyConn {
     req_target: str,
     req_body_mode: ReqBodyMode,
     resp_phase: RespPhase,
+    is_sse_response: bool = false,
     downstream_keep_alive: bool,
     local_req_method: str,
     local_req_hostname: str,
@@ -347,6 +359,10 @@ priv struct ProxyConn {
     local_tx_off: u64,
     req_rx: std.bytes.Bytes,
     req_scan: u64,
+    wake_wait_id: u64,
+    wake_deadline_ns: u64,
+    wake_head_end: u64,
+    wake_traceparent: str,
     resp_rx: std.bytes.Bytes,
     resp_scan: u64,
     client_post_upgrade: std.bytes.Bytes,
@@ -406,6 +422,19 @@ pub fn BoundProxy.run_with_local<R: RouteResolver + ?Discard, L: LocalHttpHandle
     move proxy: BoundProxy,
     mut resolver: R,
     mut local_handler: L,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let noop_wake = NoopWakePoller {}
+    proxy.run_with_local_and_wake<R, L, NoopWakePoller, O>(mut resolver, mut local_handler, mut noop_wake, mut observer)?
+}
+
+/// Runs the non-blocking poller loop with a `RouteResolver`, `LocalHttpHandler`, and
+/// asynchronous `WakePoller` for non-blocking single-flight wake waiting.
+pub fn BoundProxy.run_with_local_and_wake<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, W: WakePoller + ?Discard, O: RequestObserver + ?Discard>(
+    move proxy: BoundProxy,
+    mut resolver: R,
+    mut local_handler: L,
+    mut wake_poller: W,
     mut observer: O,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let BoundProxy { config, port, v4_listener, v6_listener, poller, tls_server, stop_flag } = move proxy
@@ -478,30 +507,35 @@ pub fn BoundProxy.run_with_local<R: RouteResolver + ?Discard, L: LocalHttpHandle
         }
 
         let after_ns = std.sys.Clock.now()
+        let saw_wake_signal = false
         for i in 0u64..ready.len() {
             let ev = ready[i]
             if ev.token.raw == TOKEN_WAKE {
+                saw_wake_signal = true
                 continue
             } else if ev.token.raw == TOKEN_LISTENER_V4 {
-                engine_accept_all<R, L, O>(mut eng, v4_listener, false, after_ns, mut resolver, mut local_handler, mut observer)
+                engine_accept_all<R, L, W, O>(mut eng, v4_listener, false, after_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
             } else if ev.token.raw == TOKEN_LISTENER_V6 {
                 if v6_listener is .Some(v6) {
-                    engine_accept_all<R, L, O>(mut eng, v6, true, after_ns, mut resolver, mut local_handler, mut observer)
+                    engine_accept_all<R, L, W, O>(mut eng, v6, true, after_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
                 }
             } else {
                 match eng.poll_table.resolve(ev.token) {
                     ResolvedPollEvent.Stale => (),
                     ResolvedPollEvent.Active { slot_idx: _, role, conn_idx } => {
-                        engine_on_event<R, L, O>(mut eng, conn_idx, role, ev, after_ns, mut resolver, mut local_handler, mut observer)
+                        engine_on_event<R, L, W, O>(mut eng, conn_idx, role, ev, after_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
                     },
                 }
             }
+        }
+        if saw_wake_signal || engine_has_wake_waiters(eng) {
+            engine_poll_wake_waiters<R, L, W, O>(mut eng, after_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
         }
         if eng.pending_reschedule.len() > 0u64 {
             let batch = std.mem.replace<Vec<RescheduleItem>>(mut eng.pending_reschedule, Vec.new<RescheduleItem>())
             for i in 0u64..batch.len() {
                 let item = batch[i]
-                engine_drive_rescheduled<R, L, O>(mut eng, item.conn_idx, item.conn_gen, after_ns, mut resolver, mut local_handler, mut observer)
+                engine_drive_rescheduled<R, L, W, O>(mut eng, item.conn_idx, item.conn_gen, after_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
             }
         }
         engine_drain_local_completions<L, O>(mut eng, after_ns, mut local_handler, mut observer)
@@ -509,7 +543,7 @@ pub fn BoundProxy.run_with_local<R: RouteResolver + ?Discard, L: LocalHttpHandle
     }
 
     // Clean teardown of every active connection, listeners, TLS server, and poller.
-    engine_close_all<O>(mut eng, mut observer)
+    engine_close_all<W, O>(mut eng, mut wake_poller, mut observer)
     std.sys.Poll.deregister(mut eng.poller, v4_listener.borrow().raw_fd()) ?? ()
     if v6_listener is .Some(v6) {
         std.sys.Poll.deregister(mut eng.poller, v6.borrow().raw_fd()) ?? ()
@@ -640,13 +674,33 @@ priv fn teardown_conn<O: RequestObserver + ?Discard>(
     eng.conn_free.push(idx)
 }
 
-priv fn engine_close_all<O: RequestObserver + ?Discard>(mut eng: Engine, mut observer: O) needs { std.sys.Net, std.sys.Poll } {
+priv fn engine_close_all<W: WakePoller + ?Discard, O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    mut wake_poller: W,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll } {
     let n = eng.conns.len_linear()
     for i in 0u64..n {
         if take_conn(mut eng, i.to_u32()) is .Some(conn) {
+            if (conn.stage is ExchangeStage.WaitingForWake) && conn.wake_wait_id > 0u64 {
+                wake_poller.cancel_wait(conn.wake_wait_id, conn.request_id.clone())
+                conn.wake_wait_id = 0u64
+            }
             teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
         }
     }
+}
+
+priv fn engine_has_wake_waiters(eng: Engine) -> bool {
+    let slots = eng.conns.view_linear()
+    for i in 0u64..slots.len {
+        if slots[i] is ConnSlot.Live { conn } {
+            if conn.stage is ExchangeStage.WaitingForWake {
+                return true
+            }
+        }
+    }
+    false
 }
 
 priv fn engine_next_timeout_ns(eng: Engine, now_ns: u64) -> Option<u64> {
@@ -672,6 +726,15 @@ priv fn engine_next_timeout_ns(eng: Engine, now_ns: u64) -> Option<u64> {
                 if conn.local_wait_deadline_ns > 0u64 && conn.local_wait_deadline_ns < min_dl {
                     min_dl = conn.local_wait_deadline_ns
                     has_dl = true
+                }
+                if conn.stage is ExchangeStage.WaitingForWake {
+                    let wake_poll_dl = now_ns + 25u64 * NS_PER_MS
+                    let eff_dl = if conn.wake_deadline_ns > 0u64 && conn.wake_deadline_ns < wake_poll_dl {
+                        conn.wake_deadline_ns
+                    } else {
+                        wake_poll_dl
+                    }
+                    if eff_dl < min_dl { min_dl = eff_dl; has_dl = true }
                 }
                 if conn.tls_half_close_deadline_ns > 0u64 && conn.tls_half_close_deadline_ns < min_dl {
                     min_dl = conn.tls_half_close_deadline_ns
@@ -773,13 +836,14 @@ priv fn engine_sweep_deadlines<O: RequestObserver + ?Discard>(
     }
 }
 
-priv fn engine_accept_all<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, O: RequestObserver + ?Discard>(
+priv fn engine_accept_all<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, W: WakePoller + ?Discard, O: RequestObserver + ?Discard>(
     mut eng: Engine,
     listener: std.os.Fd,
     is_ipv6: bool,
     now_ns: u64,
     mut resolver: R,
     mut local_handler: L,
+    mut wake_poller: W,
     mut observer: O,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     loop {
@@ -880,6 +944,10 @@ priv fn engine_accept_all<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Di
             local_tx_off: 0u64,
             req_rx: std.bytes.Bytes.new(),
             req_scan: 0u64,
+            wake_wait_id: 0u64,
+            wake_deadline_ns: 0u64,
+            wake_head_end: 0u64,
+            wake_traceparent: "",
             resp_rx: std.bytes.Bytes.new(),
             resp_scan: 0u64,
             client_post_upgrade: std.bytes.Bytes.new(),
@@ -898,14 +966,14 @@ priv fn engine_accept_all<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Di
         }
 
         if is_tls {
-            drive_tls_handshake<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
+            drive_tls_handshake<R, L, W, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
         } else {
-            drive_reading_head<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
+            drive_reading_head<R, L, W, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
         }
     }
 }
 
-priv fn engine_on_event<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, O: RequestObserver + ?Discard>(
+priv fn engine_on_event<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, W: WakePoller + ?Discard, O: RequestObserver + ?Discard>(
     mut eng: Engine,
     conn_idx: u32,
     role: PollRole,
@@ -913,20 +981,21 @@ priv fn engine_on_event<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Disc
     now_ns: u64,
     mut resolver: R,
     mut local_handler: L,
+    mut wake_poller: W,
     mut observer: O,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let .Some(conn) = take_conn(mut eng, conn_idx) else { return }
     match role {
         PollRole.ClientHandshake => {
-            drive_tls_handshake<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
+            drive_tls_handshake<R, L, W, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
         },
         PollRole.UpstreamConnecting => {
-            drive_upstream_connecting<R, L, O>(mut eng, move conn, ev, now_ns, mut resolver, mut local_handler, mut observer)
+            drive_upstream_connecting<R, L, W, O>(mut eng, move conn, ev, now_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
         },
         PollRole.ClientOpen | PollRole.UpstreamOpen => {
             match conn.stage {
                 ExchangeStage.ReadingRequestHead => {
-                    drive_reading_head<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
+                    drive_reading_head<R, L, W, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
                 },
                 ExchangeStage.ReadingLocalBody => {
                     drive_reading_local_body<L, O>(mut eng, move conn, now_ns, mut local_handler, mut observer)
@@ -939,6 +1008,9 @@ priv fn engine_on_event<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Disc
                         put_conn(mut eng, move conn)
                     }
                 },
+                ExchangeStage.WaitingForWake => {
+                    drive_waiting_for_wake_client_event<R, L, W, O>(mut eng, move conn, ev, now_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
+                },
                 ExchangeStage.UpstreamConnecting => {
                     if ev.hangup || ev.error {
                         teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
@@ -948,7 +1020,7 @@ priv fn engine_on_event<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Disc
                     }
                 },
                 ExchangeStage.Proxying => {
-                    drive_proxying<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
+                    drive_proxying<R, L, W, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
                 },
                 ExchangeStage.Tunneling => {
                     drive_tunneling<O>(mut eng, move conn, now_ns, mut observer)
@@ -971,6 +1043,202 @@ priv fn engine_on_event<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Disc
     }
 }
 
+priv fn engine_poll_wake_waiters<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, W: WakePoller + ?Discard, O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    now_ns: u64,
+    mut resolver: R,
+    mut local_handler: L,
+    mut wake_poller: W,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let n = eng.conns.len_linear()
+    for i in 0u64..n {
+        let is_waiting = match eng.conns.view_linear()[i] {
+            ConnSlot.Empty => false,
+            ConnSlot.Live { conn } => conn.stage is ExchangeStage.WaitingForWake,
+        }
+        if !is_waiting {
+            continue
+        }
+        let .Some(conn) = take_conn(mut eng, i.to_u32()) else { continue }
+        drive_waiting_for_wake_poll<R, L, W, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
+    }
+}
+
+priv fn drive_waiting_for_wake_client_event<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, W: WakePoller + ?Discard, O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    move conn: ProxyConn,
+    ev: std.sys.PollEvent,
+    now_ns: u64,
+    mut resolver: R,
+    mut local_handler: L,
+    mut wake_poller: W,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if ev.hangup || ev.error {
+        let wid = conn.wake_wait_id
+        conn.wake_wait_id = 0u64
+        if wid > 0u64 {
+            wake_poller.cancel_wait(wid, conn.request_id.clone())
+        }
+        teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
+        return
+    }
+    // Check for client EOF/RST or buffer any early POST body bytes while waiting for wake.
+    let max_buf = eng.config.max_head_bytes + eng.config.leg_buffer_bytes
+    if ev.readable && conn.req_rx.len() < max_buf {
+        let old_cl = std.mem.replace<ClientSide>(mut conn.client, ClientSide.Closed)
+        let disconnected = match move old_cl {
+            ClientSide.Open { duplex } => {
+                let space = max_buf - conn.req_rx.len()
+                let step = if space > 16384u64 { 16384u64 } else { space }
+                let (d2, flow) = duplex.read(mut conn.req_rx, step)
+                set_client_side(mut conn, ClientSide.Open { duplex: move d2 })
+                match flow {
+                    http.DuplexFlow.Ended | http.DuplexFlow.Failed { .. } => true,
+                    http.DuplexFlow.Moved { .. } | http.DuplexFlow.Blocked => false,
+                }
+            },
+            other => {
+                set_client_side(mut conn, move other)
+                true
+            },
+        }
+        if disconnected {
+            let wid = conn.wake_wait_id
+            conn.wake_wait_id = 0u64
+            if wid > 0u64 {
+                wake_poller.cancel_wait(wid, conn.request_id.clone())
+            }
+            teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
+            return
+        }
+    }
+    drive_waiting_for_wake_poll<R, L, W, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
+}
+
+priv fn drive_waiting_for_wake_poll<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, W: WakePoller + ?Discard, O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    move conn: ProxyConn,
+    now_ns: u64,
+    mut resolver: R,
+    mut local_handler: L,
+    mut wake_poller: W,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let wid = conn.wake_wait_id
+    let req_id = conn.request_id.clone()
+    let outcome = wake_poller.poll_wait(wid, req_id.clone())
+    match outcome {
+        WakePollOutcome.Pending => {
+            if conn.wake_deadline_ns > 0u64 && now_ns >= conn.wake_deadline_ns {
+                conn.wake_wait_id = 0u64
+                if wid > 0u64 {
+                    wake_poller.cancel_wait(wid, req_id.clone())
+                }
+                queue_local_response_and_drain<O>(
+                    mut eng,
+                    move conn,
+                    now_ns,
+                    503u16,
+                    "application/json",
+                    req_id,
+                    [("x-bdev-failure", "SERVICE_WAKE_TIMEOUT")],
+                    "{\"schema\":\"blood-localhost/v1\",\"error\":{\"code\":\"SERVICE_WAKE_TIMEOUT\",\"message\":\"Timed out waiting for sleeping service to wake and become ready.\",\"http_status\":503,\"hint\":\"Inspect service logs with 'bdev logs' or 'bdev inspect'.\",\"candidates\":[]}}\n",
+                    TerminalOutcome.TimedOut,
+                    mut observer,
+                )
+            } else {
+                sync_interests(mut eng, conn)
+                put_conn(mut eng, move conn)
+            }
+        },
+        WakePollOutcome.Respond { status, content_type, extra_headers, body } => {
+            conn.wake_wait_id = 0u64
+            queue_local_response_and_drain<O>(
+                mut eng,
+                move conn,
+                now_ns,
+                status,
+                content_type,
+                req_id,
+                extra_headers,
+                body,
+                if status < 400u16 { TerminalOutcome.Clean } else { TerminalOutcome.Aborted },
+                mut observer,
+            )
+        },
+        WakePollOutcome.Reject { status, code, message } => {
+            conn.wake_wait_id = 0u64
+            queue_error_and_drain<O>(
+                mut eng,
+                move conn,
+                ProxyErrorMeta {
+                    status,
+                    request_id: req_id,
+                    include_commit_headers: false,
+                    request_committed: false,
+                    retry_blocked: false,
+                },
+                code,
+                message,
+                TerminalOutcome.Aborted,
+                mut observer,
+            )
+        },
+        WakePollOutcome.Forward { target } => {
+            conn.wake_wait_id = 0u64
+            let head_end = conn.wake_head_end
+            let traceparent = conn.wake_traceparent.clone()
+            let limits = http.ConnLimits {
+                max_head: eng.config.max_head_bytes,
+                max_headers: eng.config.max_headers,
+                max_body: 0u64,
+            }
+            let parsed_res: Result<ParsedRequestHead, RequestHeadError> = try {
+                Result.Ok(parse_client_request_head(conn.req_rx.view_of(), head_end, limits)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match parsed_res {
+                .Ok(parsed) => {
+                    proceed_with_forward_target<R, L, W, O>(
+                        mut eng,
+                        move conn,
+                        parsed,
+                        head_end,
+                        req_id,
+                        traceparent,
+                        target,
+                        now_ns,
+                        mut resolver,
+                        mut local_handler,
+                        mut wake_poller,
+                        mut observer,
+                    )
+                },
+                .Err(err) => {
+                    queue_error_and_drain<O>(
+                        mut eng,
+                        move conn,
+                        ProxyErrorMeta {
+                            status: err.status,
+                            request_id: req_id,
+                            include_commit_headers: false,
+                            request_committed: false,
+                            retry_blocked: false,
+                        },
+                        err.code,
+                        err.message,
+                        TerminalOutcome.Aborted,
+                        mut observer,
+                    )
+                },
+            }
+        },
+    }
+}
+
 priv fn schedule_reschedule(mut eng: Engine, conn_idx: u32, conn_gen: u32) {
     for item in eng.pending_reschedule {
         if item.conn_idx == conn_idx && item.conn_gen == conn_gen {
@@ -980,13 +1248,14 @@ priv fn schedule_reschedule(mut eng: Engine, conn_idx: u32, conn_gen: u32) {
     eng.pending_reschedule.push(RescheduleItem { conn_idx, conn_gen })
 }
 
-priv fn engine_drive_rescheduled<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, O: RequestObserver + ?Discard>(
+priv fn engine_drive_rescheduled<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, W: WakePoller + ?Discard, O: RequestObserver + ?Discard>(
     mut eng: Engine,
     conn_idx: u32,
     conn_gen: u32,
     now_ns: u64,
     mut resolver: R,
     mut local_handler: L,
+    mut wake_poller: W,
     mut observer: O,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let .Some(conn) = take_conn(mut eng, conn_idx) else { return }
@@ -996,13 +1265,16 @@ priv fn engine_drive_rescheduled<R: RouteResolver + ?Discard, L: LocalHttpHandle
     }
     match conn.stage {
         ExchangeStage.Proxying => {
-            drive_proxying<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
+            drive_proxying<R, L, W, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
         },
         ExchangeStage.Tunneling => {
             drive_tunneling<O>(mut eng, move conn, now_ns, mut observer)
         },
         ExchangeStage.ReadingRequestHead => {
-            drive_reading_head<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
+            drive_reading_head<R, L, W, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
+        },
+        ExchangeStage.WaitingForWake => {
+            drive_waiting_for_wake_poll<R, L, W, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
         },
         ExchangeStage.ReadingLocalBody => {
             drive_reading_local_body<L, O>(mut eng, move conn, now_ns, mut local_handler, mut observer)
@@ -1018,12 +1290,13 @@ priv fn engine_drive_rescheduled<R: RouteResolver + ?Discard, L: LocalHttpHandle
 // Stage 1: Non-blocking TLS 1.3 handshake (`tls.io.Handshake`)
 // ---------------------------------------------------------------------------
 
-priv fn drive_tls_handshake<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, O: RequestObserver + ?Discard>(
+priv fn drive_tls_handshake<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, W: WakePoller + ?Discard, O: RequestObserver + ?Discard>(
     mut eng: Engine,
     move conn: ProxyConn,
     now_ns: u64,
     mut resolver: R,
     mut local_handler: L,
+    mut wake_poller: W,
     mut observer: O,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let old_client = std.mem.replace<ClientSide>(mut conn.client, ClientSide.Closed)
@@ -1078,7 +1351,7 @@ priv fn drive_tls_handshake<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?
                         teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
                         return
                     }
-                    drive_reading_head<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
+                    drive_reading_head<R, L, W, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
                 },
             }
         },
@@ -1093,12 +1366,13 @@ priv fn drive_tls_handshake<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?
 // Stage 2: Reading and validating client HTTP/1.1 request head
 // ---------------------------------------------------------------------------
 
-priv fn drive_reading_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, O: RequestObserver + ?Discard>(
+priv fn drive_reading_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, W: WakePoller + ?Discard, O: RequestObserver + ?Discard>(
     mut eng: Engine,
     move conn: ProxyConn,
     now_ns: u64,
     mut resolver: R,
     mut local_handler: L,
+    mut wake_poller: W,
     mut observer: O,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let max_head_buf = eng.config.max_head_bytes + 4u64
@@ -1279,6 +1553,7 @@ priv fn drive_reading_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?D
     })
 
     let route_req = RouteRequest {
+        request_id: request_id.clone(),
         host: parsed.host.clone(),
         hostname: parsed.hostname.clone(),
         public_port: eng.public_port,
@@ -1288,10 +1563,32 @@ priv fn drive_reading_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?D
         is_upgrade: parsed.is_ws_upgrade,
         upgrade_protocol: parsed.upgrade_protocol.clone(),
         ws_protocols: parsed.ws_protocols.clone(),
+        origin: parsed.origin.clone(),
+        accept: parsed.accept.clone(),
+        sec_fetch_dest: parsed.sec_fetch_dest.clone(),
+        sec_fetch_mode: parsed.sec_fetch_mode.clone(),
+        now_ns,
     }
     let decision = resolver.resolve(route_req)
     let target = match decision {
         RouteDecision.Forward { target } => target,
+        RouteDecision.WaitForWake { wait_id, timeout_ms } => {
+            conn.wake_wait_id = wait_id
+            conn.wake_deadline_ns = if timeout_ms > 0u64 { now_ns + timeout_ms * NS_PER_MS } else { 0u64 }
+            conn.wake_head_end = head_end
+            conn.wake_traceparent = traceparent
+            conn.stage = ExchangeStage.WaitingForWake
+            drive_waiting_for_wake_poll<R, L, W, O>(
+                mut eng,
+                move conn,
+                now_ns,
+                mut resolver,
+                mut local_handler,
+                mut wake_poller,
+                mut observer,
+            )
+            return
+        },
         RouteDecision.Reject { status, code, message } => {
             queue_error_and_drain<O>(
                 mut eng,
@@ -1367,12 +1664,42 @@ priv fn drive_reading_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?D
             return
         },
     }
+    proceed_with_forward_target<R, L, W, O>(
+        mut eng,
+        move conn,
+        parsed,
+        head_end,
+        request_id,
+        traceparent,
+        target,
+        now_ns,
+        mut resolver,
+        mut local_handler,
+        mut wake_poller,
+        mut observer,
+    )
+}
+
+priv fn proceed_with_forward_target<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, W: WakePoller + ?Discard, O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    move conn: ProxyConn,
+    parsed: ParsedRequestHead,
+    head_end: u64,
+    request_id: str,
+    traceparent: str,
+    target: RouteTarget,
+    now_ns: u64,
+    mut resolver: R,
+    mut local_handler: L,
+    mut wake_poller: W,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     conn.route_preview_id = target.linkage.preview_id.clone()
     conn.route_service_id = target.linkage.service_id.clone()
     conn.route_generation = target.linkage.generation
     conn.route_has_linkage = true
     conn.route_ws_policy = target.ws_policy.clone()
-    let tracestate = build_tracestate(parsed.inbound_tracestate.clone(), target.linkage, request_id)
+    let tracestate = build_tracestate(parsed.inbound_tracestate, target.linkage, request_id)
     observer.on_event(RequestEvent.RouteResolved {
         request_id: request_id.clone(),
         target: RouteTarget {
@@ -1409,7 +1736,7 @@ priv fn drive_reading_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?D
             move conn,
             ProxyErrorMeta {
                 status: 431u16,
-                request_id,
+                request_id: request_id.clone(),
                 preview_id,
                 generation,
                 include_route_linkage: true,
@@ -1455,7 +1782,7 @@ priv fn drive_reading_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?D
                 move conn,
                 ProxyErrorMeta {
                     status: 502u16,
-                    request_id,
+                    request_id: request_id.clone(),
                     preview_id,
                     generation,
                     include_route_linkage: true,
@@ -1492,7 +1819,7 @@ priv fn drive_reading_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?D
                         move conn,
                         ProxyErrorMeta {
                             status: 502u16,
-                            request_id,
+                            request_id: request_id.clone(),
                             preview_id,
                             generation,
                             include_route_linkage: true,
@@ -1541,7 +1868,7 @@ priv fn drive_reading_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?D
                         move conn,
                         ProxyErrorMeta {
                             status: 502u16,
-                            request_id,
+                            request_id: request_id.clone(),
                             preview_id,
                             generation,
                             include_route_linkage: true,
@@ -1560,7 +1887,7 @@ priv fn drive_reading_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?D
                     let up_duplex = http.Duplex.from_fd(conn.conn_id, move fd, std.bytes.Bytes.new())
                     set_upstream_side(mut conn, UpstreamSide.Open { duplex: move up_duplex })
                     conn.stage = ExchangeStage.Proxying
-                    drive_proxying<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
+                    drive_proxying<R, L, W, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
                 },
             }
         },
@@ -1817,13 +2144,14 @@ priv fn drive_draining_local_response<O: RequestObserver + ?Discard>(
 // Stage 3: Completing non-blocking upstream TCP connect
 // ---------------------------------------------------------------------------
 
-priv fn drive_upstream_connecting<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, O: RequestObserver + ?Discard>(
+priv fn drive_upstream_connecting<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, W: WakePoller + ?Discard, O: RequestObserver + ?Discard>(
     mut eng: Engine,
     move conn: ProxyConn,
     _ev: std.sys.PollEvent,
     now_ns: u64,
     mut resolver: R,
     mut local_handler: L,
+    mut wake_poller: W,
     mut observer: O,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let old_up = std.mem.replace<UpstreamSide>(mut conn.upstream, UpstreamSide.None)
@@ -1895,7 +2223,7 @@ priv fn drive_upstream_connecting<R: RouteResolver + ?Discard, L: LocalHttpHandl
                 return
             }
             conn.stage = ExchangeStage.Proxying
-            drive_proxying<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
+            drive_proxying<R, L, W, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
         },
         other => {
             set_upstream_side(mut conn, move other)
@@ -1926,12 +2254,13 @@ priv fn response_head_accepted(phase: RespPhase) -> bool {
     !(phase is RespPhase.ReadingHead)
 }
 
-priv fn drive_proxying<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, O: RequestObserver + ?Discard>(
+priv fn drive_proxying<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, W: WakePoller + ?Discard, O: RequestObserver + ?Discard>(
     mut eng: Engine,
     move conn: ProxyConn,
     now_ns: u64,
     mut resolver: R,
     mut local_handler: L,
+    mut wake_poller: W,
     mut observer: O,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let steps: u64 = 0u64
@@ -1965,6 +2294,7 @@ priv fn drive_proxying<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Disca
             transition_write_phase<O>(mut conn, WritePhase.Complete, mut observer)
             emit_exchange_closed<O>(mut conn, TerminalOutcome.Clean, mut observer)
             conn.stage = ExchangeStage.ReadingRequestHead
+            conn.is_sse_response = false
             conn.req_scan = 0u64
             conn.resp_rx.clear()
             conn.resp_scan = 0u64
@@ -1974,7 +2304,7 @@ priv fn drive_proxying<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Disca
             conn.u2c.peak = 0u64
             conn.c2u.stream_peak = 0u64
             conn.u2c.stream_peak = 0u64
-            drive_reading_head<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
+            drive_reading_head<R, L, W, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
         },
         ProxyStepOutcome.FinishedClose => {
             close_upstream_only(mut eng, mut conn)
@@ -1985,7 +2315,7 @@ priv fn drive_proxying<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Disca
             if conn.resp_phase is RespPhase.ReadingHead {
                 let rescued = try_rescue_early_response<O>(mut eng, mut conn, mut observer)
                 if rescued {
-                    drive_proxying<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
+                    drive_proxying<R, L, W, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut wake_poller, mut observer)
                     return
                 }
             }
@@ -2129,6 +2459,30 @@ priv fn proxy_micro_step<O: RequestObserver + ?Discard>(
         }
         if drain_st is DrainStatus.Failed {
             return ProxyStepOutcome.ClientDisconnected
+        }
+    }
+
+    // 4b. For live SSE streams (`text/event-stream`), detect immediate downstream client FIN/RST
+    //     even while upstream is quiet so `active_sse` leases release without waiting for heartbeats!
+    if conn.is_sse_response && !conn.client_read_eof && conn.req_rx.len() == 0u64 {
+        let old_cli = std.mem.replace<ClientSide>(mut conn.client, ClientSide.Closed)
+        let cli_flow = match move old_cli {
+            ClientSide.Open { duplex: cli_d } => {
+                let (cli_d2, f) = cli_d.read(mut conn.req_rx, 16u64)
+                set_client_side(mut conn, ClientSide.Open { duplex: move cli_d2 })
+                f
+            },
+            other => {
+                set_client_side(mut conn, move other)
+                http.DuplexFlow.Ended
+            },
+        }
+        match cli_flow {
+            http.DuplexFlow.Ended | http.DuplexFlow.Failed { .. } => {
+                conn.client_read_eof = true
+                return ProxyStepOutcome.ClientDisconnected
+            },
+            http.DuplexFlow.Moved { .. } | http.DuplexFlow.Blocked => (),
         }
     }
 
@@ -2500,6 +2854,13 @@ priv fn pump_upstream_response_head<O: RequestObserver + ?Discard>(
             status: rw.status,
             parent_cookie_stripped: rw.parent_cookie_stripped,
         })
+        if rw.is_sse {
+            conn.is_sse_response = true
+            observer.on_event(RequestEvent.SseResponseStarted {
+                request_id: conn.request_id.clone(),
+                service_id: conn.route_service_id.clone(),
+            })
+        }
         if rw.parent_cookie_stripped > 0u64 || rw.location.is_some() {
             observer.on_event(RequestEvent.UpstreamTelemetry {
                 request_id: conn.request_id.clone(),
@@ -3209,12 +3570,14 @@ priv fn sync_interests(mut eng: Engine, conn: ProxyConn) needs { std.sys.Poll } 
                     ExchangeStage.ReadingRequestHead => conn.req_rx.len() < eng.config.max_head_bytes + 4u64,
                     ExchangeStage.ReadingLocalBody => conn.req_rx.len() < conn.local_body_expected,
                     ExchangeStage.AwaitingLocalResponse | ExchangeStage.UpstreamConnecting => false,
+                    ExchangeStage.WaitingForWake => conn.req_rx.len() < eng.config.max_head_bytes + eng.config.leg_buffer_bytes,
                     ExchangeStage.Proxying => {
-                        !conn.client_read_eof
+                        (!conn.client_read_eof
                             && !response_head_accepted(conn.resp_phase)
                             && req_body_needs_more(conn.req_body_mode)
                             && conn.req_rx.len() == 0u64
-                            && conn.c2u.available() > 0u64
+                            && conn.c2u.available() > 0u64)
+                            || (conn.is_sse_response && !conn.client_read_eof && conn.req_rx.len() == 0u64)
                     },
                     ExchangeStage.Tunneling => {
                         conn.client_post_upgrade.len() == 0u64

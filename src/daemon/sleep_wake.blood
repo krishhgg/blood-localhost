@@ -1,0 +1,3047 @@
+/// Live serialized lease accounting, adapter-owned WebSocket/HMR refusal, real OS
+/// process-tree metrics sampling, single-flight on-demand wake coalescing, reversible
+/// `Draining` vs irreversible `Stopping` pre-stop eligibility recheck, idle timeout, and
+/// memory-target LRU eviction for the resident Blood Localhost daemon.
+namespace bdev.daemon
+
+priv const DEFAULT_WAKE_TIMEOUT_MS: u64 = 35_000u64
+priv const WAKE_POLL_STEP_MS: i64 = 15i64
+priv const DRAIN_POLL_STEP_MS: i64 = 10i64
+priv const METRICS_REFRESH_MIN_INTERVAL_NS: u64 = 250_000_000u64
+
+/// Live proxy lease category tracked per admitted request/socket.
+@derive(Copy, std.Eq, std.Show)
+pub enum LiveLeaseKind {
+    Http,
+    Sse,
+    HmrWs,
+    StatefulWs,
+}
+
+/// One active proxy request or upgraded WebSocket lease keyed by `request_id`.
+@derive(std.Eq)
+pub struct LiveLeaseEntry {
+    pub request_id: str,
+    pub service_id: str,
+    pub incarnation: u64,
+    pub kind: LiveLeaseKind,
+    pub phase: bdev.transport.WritePhase,
+    pub started_at_ns: u64,
+}
+
+/// Per-service live runtime lease counts, activity timestamp, drain window state, and
+/// worker job / unknown-RSS observation metadata.
+@derive(std.Eq)
+pub struct LiveServiceRuntime {
+    pub service_id: str,
+    pub active_http: u64 = 0u64,
+    pub active_sse: u64 = 0u64,
+    pub hmr_ws: u64 = 0u64,
+    pub stateful_ws: u64 = 0u64,
+    pub last_activity_at_ns: u64 = 0u64,
+    pub draining_since_ns: Option<u64> = .None,
+    pub drain_deadline_ns: Option<u64> = .None,
+    pub drain_incarnation: Option<u64> = .None,
+    pub worker_running_jobs: Option<u64> = .None,
+    pub worker_jobs_observed_at_ns: Option<u64> = .None,
+    pub job_observation_trusted: bool = true,
+    pub force_rss_unknown: bool = false,
+    pub hmr_ws_refused_count: u64 = 0u64,
+    pub ambiguous_write_count: u64 = 0u64,
+    pub wake_spawn_count: u64 = 0u64,
+    pub last_metrics_sample_ns: u64 = 0u64,
+}
+
+/// Serialized lease and live-runtime metrics manager owned by `RuntimeState`.
+pub struct LiveLeaseManager {
+    pub leases: Map<str, LiveLeaseEntry>,
+    pub services: Map<str, LiveServiceRuntime>,
+    pub clock_hint_ns: u64,
+}
+
+pub fn LiveLeaseManager.new() -> LiveLeaseManager {
+    LiveLeaseManager {
+        leases: Map.new<str, LiveLeaseEntry>(),
+        services: Map.new<str, LiveServiceRuntime>(),
+        clock_hint_ns: 0u64,
+    }
+}
+
+pub fn LiveLeaseManager.advance_clock_hint(mut m: LiveLeaseManager, now_ns: u64) {
+    if now_ns > m.clock_hint_ns {
+        m.clock_hint_ns = now_ns
+    }
+}
+
+pub fn LiveLeaseManager.is_actively_draining(m: LiveLeaseManager, service_id: str, incarnation: u64) -> bool {
+    let rec = m.get_service(service_id)
+    rec.draining_since_ns.is_some() && rec.drain_incarnation == .Some(incarnation)
+}
+
+pub fn LiveLeaseManager.get_service(m: LiveLeaseManager, service_id: str) -> LiveServiceRuntime {
+    match m.services.get_view(service_id) {
+        .Some(rec) => clone_service_runtime(rec),
+        .None => LiveServiceRuntime { service_id: service_id.clone() },
+    }
+}
+
+priv fn clone_service_runtime(rec: LiveServiceRuntime) -> LiveServiceRuntime {
+    LiveServiceRuntime {
+        service_id: rec.service_id.clone(),
+        active_http: rec.active_http,
+        active_sse: rec.active_sse,
+        hmr_ws: rec.hmr_ws,
+        stateful_ws: rec.stateful_ws,
+        last_activity_at_ns: rec.last_activity_at_ns,
+        draining_since_ns: rec.draining_since_ns,
+        drain_deadline_ns: rec.drain_deadline_ns,
+        drain_incarnation: rec.drain_incarnation,
+        worker_running_jobs: rec.worker_running_jobs,
+        worker_jobs_observed_at_ns: rec.worker_jobs_observed_at_ns,
+        job_observation_trusted: rec.job_observation_trusted,
+        force_rss_unknown: rec.force_rss_unknown,
+        hmr_ws_refused_count: rec.hmr_ws_refused_count,
+        ambiguous_write_count: rec.ambiguous_write_count,
+        wake_spawn_count: rec.wake_spawn_count,
+        last_metrics_sample_ns: rec.last_metrics_sample_ns,
+    }
+}
+
+priv fn clone_lease_entry(e: LiveLeaseEntry) -> LiveLeaseEntry {
+    LiveLeaseEntry {
+        request_id: e.request_id.clone(),
+        service_id: e.service_id.clone(),
+        incarnation: e.incarnation,
+        kind: e.kind,
+        phase: e.phase,
+        started_at_ns: e.started_at_ns,
+    }
+}
+
+priv fn LiveLeaseManager.put_service(mut m: LiveLeaseManager, rec: LiveServiceRuntime) {
+    let key = rec.service_id.clone()
+    m.services.insert(key, clone_service_runtime(rec))
+}
+
+pub fn LiveLeaseManager.touch_activity(mut m: LiveLeaseManager, service_id: str, now_ns: u64) {
+    let rec = m.get_service(service_id)
+    if now_ns > rec.last_activity_at_ns {
+        rec.last_activity_at_ns = now_ns
+    }
+    m.put_service(rec)
+}
+
+pub fn LiveLeaseManager.record_hmr_refused(mut m: LiveLeaseManager, service_id: str) {
+    let rec = m.get_service(service_id)
+    rec.hmr_ws_refused_count += 1u64
+    m.put_service(rec)
+}
+
+pub fn LiveLeaseManager.record_wake_spawn(mut m: LiveLeaseManager, service_id: str) {
+    let rec = m.get_service(service_id)
+    rec.wake_spawn_count += 1u64
+    m.put_service(rec)
+}
+
+/// Atomically admits a lease for `request_id` (idempotent if `request_id` is already admitted).
+///
+/// Updates `last_activity_at_ns` for every non-HMR lease; allowlisted `HmrWs` never updates
+/// activity timestamps and never blocks eviction.
+pub fn LiveLeaseManager.admit_lease(
+    mut m: LiveLeaseManager,
+    request_id: str,
+    service_id: str,
+    incarnation: u64,
+    kind: LiveLeaseKind,
+    now_ns: u64,
+) {
+    if request_id.is_empty() || service_id.is_empty() {
+        return
+    }
+    if m.leases.get_view(request_id) is .Some(_) {
+        return
+    }
+    let rec = m.get_service(service_id)
+    match kind {
+        LiveLeaseKind.Http => rec.active_http += 1u64,
+        LiveLeaseKind.Sse => rec.active_sse += 1u64,
+        LiveLeaseKind.HmrWs => rec.hmr_ws += 1u64,
+        LiveLeaseKind.StatefulWs => rec.stateful_ws += 1u64,
+    }
+    if !(kind is LiveLeaseKind.HmrWs) && now_ns > rec.last_activity_at_ns {
+        rec.last_activity_at_ns = now_ns
+    }
+    m.put_service(rec)
+    m.leases.insert(request_id.clone(), LiveLeaseEntry {
+        request_id: request_id.clone(),
+        service_id: service_id.clone(),
+        incarnation,
+        kind,
+        phase: bdev.transport.WritePhase.PreCommit,
+        started_at_ns: now_ns,
+    })
+}
+
+/// Promotes an active `Http` lease to `Sse` when upstream responds with `text/event-stream`.
+pub fn LiveLeaseManager.promote_to_sse(mut m: LiveLeaseManager, request_id: str, now_ns: u64) {
+    let entry_opt: Option<LiveLeaseEntry> = match m.leases.get_view(request_id) {
+        .Some(e) => .Some(clone_lease_entry(e)),
+        .None => .None,
+    }
+    let .Some(entry) = entry_opt else { return }
+    if !(entry.kind is LiveLeaseKind.Http) {
+        return
+    }
+    let rec = m.get_service(entry.service_id)
+    if rec.active_http > 0u64 {
+        rec.active_http -= 1u64
+    }
+    rec.active_sse += 1u64
+    if now_ns > rec.last_activity_at_ns {
+        rec.last_activity_at_ns = now_ns
+    }
+    m.put_service(rec)
+    let updated = LiveLeaseEntry { kind: LiveLeaseKind.Sse, ..entry }
+    m.leases.insert(request_id.clone(), updated)
+}
+
+/// Applies the upstream-negotiated WebSocket classification (`Hmr` vs fail-closed `Stateful`)
+/// to an admitted lease.
+pub fn LiveLeaseManager.apply_ws_classification(
+    mut m: LiveLeaseManager,
+    request_id: str,
+    kind: bdev.transport.SocketKind,
+    now_ns: u64,
+) {
+    let entry_opt: Option<LiveLeaseEntry> = match m.leases.get_view(request_id) {
+        .Some(e) => .Some(clone_lease_entry(e)),
+        .None => .None,
+    }
+    let .Some(entry) = entry_opt else { return }
+    let next_kind = match kind {
+        bdev.transport.SocketKind.Hmr => LiveLeaseKind.HmrWs,
+        bdev.transport.SocketKind.Stateful => LiveLeaseKind.StatefulWs,
+    }
+    if entry.kind == next_kind {
+        return
+    }
+    let rec = m.get_service(entry.service_id)
+    match entry.kind {
+        LiveLeaseKind.Http => if rec.active_http > 0u64 { rec.active_http -= 1u64 },
+        LiveLeaseKind.Sse => if rec.active_sse > 0u64 { rec.active_sse -= 1u64 },
+        LiveLeaseKind.HmrWs => if rec.hmr_ws > 0u64 { rec.hmr_ws -= 1u64 },
+        LiveLeaseKind.StatefulWs => if rec.stateful_ws > 0u64 { rec.stateful_ws -= 1u64 },
+    }
+    match next_kind {
+        LiveLeaseKind.HmrWs => rec.hmr_ws += 1u64,
+        LiveLeaseKind.StatefulWs => {
+            rec.stateful_ws += 1u64
+            if now_ns > rec.last_activity_at_ns {
+                rec.last_activity_at_ns = now_ns
+            }
+        },
+        LiveLeaseKind.Http => rec.active_http += 1u64,
+        LiveLeaseKind.Sse => rec.active_sse += 1u64,
+    }
+    m.put_service(rec)
+    let updated = LiveLeaseEntry { kind: next_kind, ..entry }
+    m.leases.insert(request_id.clone(), updated)
+}
+
+pub fn LiveLeaseManager.update_write_phase(
+    mut m: LiveLeaseManager,
+    request_id: str,
+    phase: bdev.transport.WritePhase,
+) {
+    let entry_opt: Option<LiveLeaseEntry> = match m.leases.get_view(request_id) {
+        .Some(e) => .Some(clone_lease_entry(e)),
+        .None => .None,
+    }
+    let .Some(entry) = entry_opt else { return }
+    let updated = LiveLeaseEntry { phase, ..entry }
+    m.leases.insert(request_id.clone(), updated)
+}
+
+pub fn LiveLeaseManager.record_ambiguous(mut m: LiveLeaseManager, request_id: str) {
+    let entry_opt: Option<LiveLeaseEntry> = match m.leases.get_view(request_id) {
+        .Some(e) => .Some(clone_lease_entry(e)),
+        .None => .None,
+    }
+    let .Some(entry) = entry_opt else { return }
+    let rec = m.get_service(entry.service_id)
+    rec.ambiguous_write_count += 1u64
+    m.put_service(rec)
+    let updated = LiveLeaseEntry { phase: bdev.transport.WritePhase.Ambiguous, ..entry }
+    m.leases.insert(request_id.clone(), updated)
+}
+
+/// Strictly idempotent lease release on `ExchangeClosed` (or cancelled wake-ready race).
+pub fn LiveLeaseManager.release_lease(mut m: LiveLeaseManager, request_id: str, now_ns: u64) {
+    if request_id.is_empty() {
+        return
+    }
+    let removed = m.leases.remove(request_id)
+    let .Some(entry) = removed else { return }
+    let rec = m.get_service(entry.service_id)
+    match entry.kind {
+        LiveLeaseKind.Http => if rec.active_http > 0u64 { rec.active_http -= 1u64 },
+        LiveLeaseKind.Sse => if rec.active_sse > 0u64 { rec.active_sse -= 1u64 },
+        LiveLeaseKind.HmrWs => if rec.hmr_ws > 0u64 { rec.hmr_ws -= 1u64 },
+        LiveLeaseKind.StatefulWs => if rec.stateful_ws > 0u64 { rec.stateful_ws -= 1u64 },
+    }
+    if !(entry.kind is LiveLeaseKind.HmrWs) && now_ns > rec.last_activity_at_ns {
+        rec.last_activity_at_ns = now_ns
+    }
+    m.put_service(rec)
+}
+
+/// Resets process-scoped metrics (worker job observations, drain window, and dead incarnation
+/// leases) on confirmed process exit so restarted workers start unobserved (`running_jobs: None`).
+pub fn LiveLeaseManager.reset_on_confirmed_exit(
+    mut m: LiveLeaseManager,
+    service_id: str,
+    incarnation: u64,
+) {
+    let stale_keys: Vec<str> = []
+    let lease_keys = m.leases.keys()
+    for i in 0u64..lease_keys.len() {
+        let k = lease_keys[i]
+        if m.leases.get_view(k) is .Some(e) {
+            if e.service_id == service_id && e.incarnation == incarnation {
+                stale_keys.push(k.clone())
+            }
+        }
+    }
+    for i in 0u64..stale_keys.len() {
+        let _ = m.leases.remove(stale_keys[i])
+    }
+    let rec = m.get_service(service_id)
+    rec.active_http = 0u64
+    rec.active_sse = 0u64
+    rec.hmr_ws = 0u64
+    rec.stateful_ws = 0u64
+    rec.draining_since_ns = .None
+    rec.drain_deadline_ns = .None
+    rec.drain_incarnation = .None
+    rec.worker_running_jobs = .None
+    rec.worker_jobs_observed_at_ns = .None
+    m.put_service(rec)
+}
+
+pub fn LiveLeaseManager.set_draining_window(
+    mut m: LiveLeaseManager,
+    service_id: str,
+    incarnation: u64,
+    now_ns: u64,
+    drain_ms: u64,
+) {
+    let rec = m.get_service(service_id)
+    rec.draining_since_ns = .Some(now_ns)
+    rec.drain_deadline_ns = .Some(now_ns + drain_ms * 1_000_000u64)
+    rec.drain_incarnation = .Some(incarnation)
+    m.put_service(rec)
+}
+
+pub fn LiveLeaseManager.clear_draining_window(mut m: LiveLeaseManager, service_id: str) {
+    let rec = m.get_service(service_id)
+    rec.draining_since_ns = .None
+    rec.drain_deadline_ns = .None
+    rec.drain_incarnation = .None
+    m.put_service(rec)
+}
+
+pub fn LiveLeaseManager.set_worker_jobs(
+    mut m: LiveLeaseManager,
+    service_id: str,
+    running_jobs: Option<u64>,
+    trusted: Option<bool>,
+    force_rss_unknown: Option<bool>,
+    now_ns: u64,
+) {
+    let rec = m.get_service(service_id)
+    rec.worker_running_jobs = running_jobs
+    rec.worker_jobs_observed_at_ns = if running_jobs.is_some() { .Some(now_ns) } else { .None }
+    if trusted is .Some(t) {
+        rec.job_observation_trusted = t
+    }
+    if force_rss_unknown is .Some(f) {
+        rec.force_rss_unknown = f
+    }
+    m.put_service(rec)
+}
+
+/// Computes effective `running_jobs`, decaying stale worker observations to `.None`
+/// (which triggers `job_visibility_unavailable` blocker rather than assuming `0`).
+pub fn effective_running_jobs(
+    live: LiveServiceRuntime,
+    is_worker: bool,
+    worker_job_stale_ms: u64,
+    now_ns: u64,
+) -> Option<u64> {
+    if !live.job_observation_trusted {
+        return .None
+    }
+    match live.worker_running_jobs {
+        .Some(n) => {
+            if is_worker && worker_job_stale_ms > 0u64 {
+                match live.worker_jobs_observed_at_ns {
+                    .Some(obs_ns) => {
+                        if now_ns >= obs_ns && (now_ns - obs_ns) > worker_job_stale_ms * 1_000_000u64 {
+                            return .None
+                        }
+                    },
+                    .None => return .None,
+                }
+            }
+            .Some(n)
+        },
+        .None => {
+            if is_worker { .None } else { .Some(0u64) }
+        },
+    }
+}
+
+/// Policy inputs for deterministic eviction-blocker evaluation.
+@derive(Copy)
+pub struct EvictionCheckPolicy {
+    pub state: bdev.contract.LifecycleState,
+    pub require_ready: bool,
+    pub pinned: bool,
+    pub restartable: bool,
+    pub is_worker: bool,
+    pub worker_job_stale_ms: u64,
+    pub now_ns: u64,
+}
+
+/// Computes exact eviction blockers in deterministic kernel order (`not_ready`,
+/// `not_restartable`, `pinned`, `active_http`, `active_sse`, `stateful_ws`,
+/// `running_jobs`, `job_visibility_unavailable`).
+///
+/// Allowlisted `hmr_ws` NEVER appears in blockers and NEVER blocks eviction.
+pub fn compute_eviction_blockers(
+    policy: EvictionCheckPolicy,
+    live: LiveServiceRuntime,
+) -> Vec<str> {
+    let blockers: Vec<str> = []
+    if policy.require_ready && policy.state != bdev.contract.LifecycleState.Ready {
+        blockers.push("not_ready")
+    }
+    if !policy.restartable {
+        blockers.push("not_restartable")
+    }
+    if policy.pinned {
+        blockers.push("pinned")
+    }
+    if live.active_http > 0u64 {
+        blockers.push("active_http")
+    }
+    if live.active_sse > 0u64 {
+        blockers.push("active_sse")
+    }
+    if live.stateful_ws > 0u64 {
+        blockers.push("stateful_ws")
+    }
+    if !live.job_observation_trusted {
+        blockers.push("job_visibility_unavailable")
+    } else {
+        match effective_running_jobs(live, policy.is_worker, policy.worker_job_stale_ms, policy.now_ns) {
+            .Some(n) => {
+                if n > 0u64 {
+                    blockers.push("running_jobs")
+                }
+            },
+            .None => {
+                if policy.is_worker {
+                    blockers.push("job_visibility_unavailable")
+                }
+            },
+        }
+    }
+    blockers
+}
+
+// ---------------------------------------------------------------------------
+// Single-Flight Wake Coordinator & Proxy Waker Notifier
+// ---------------------------------------------------------------------------
+
+/// One background single-flight wake job consumed by the daemon's wake worker pool.
+@derive(std.Eq)
+pub struct WakeJob {
+    pub service_id: str,
+    pub flight_id: u64,
+    pub started_at_ns: u64,
+    pub allow_from_stopped: bool,
+}
+
+/// One queued proxy connection awaiting a single-flight wake flight.
+pub struct WakeWaitRecord {
+    pub wait_id: u64,
+    pub flight_id: u64,
+    pub service_id: str,
+    pub request_id: str,
+    pub kind: LiveLeaseKind,
+    pub cancelled: bool,
+    pub outcome: bdev.transport.WakePollOutcome,
+    pub admitted_lease: bool,
+}
+
+/// Status of one single-flight wake attempt tracked for coalesced proxy waiters and `bdev wake`.
+pub struct WakeFlight {
+    pub flight_id: u64,
+    pub service_id: str,
+    pub started_at_ns: u64,
+    pub cancelled: bool,
+    pub done: bool,
+    pub succeeded: bool,
+    pub error: Option<Error>,
+    pub wait_ids: Vec<u64>,
+}
+
+/// Serialized single-flight wake coordinator owned inside `RuntimeState`.
+pub struct WakeCoordinator {
+    pub next_flight_id: u64,
+    pub next_wait_id: u64,
+    pub active_flight_by_service: Map<str, u64>,
+    pub flights: Map<u64, WakeFlight>,
+    pub waiters: Map<u64, WakeWaitRecord>,
+    pub pending_next_waiters: Map<str, Vec<u64>>,
+    pub pending_jobs: Vec<WakeJob>,
+}
+
+pub fn WakeCoordinator.new() -> WakeCoordinator {
+    WakeCoordinator {
+        next_flight_id: 1u64,
+        next_wait_id: 1u64,
+        active_flight_by_service: Map.new<str, u64>(),
+        flights: Map.new<u64, WakeFlight>(),
+        waiters: Map.new<u64, WakeWaitRecord>(),
+        pending_next_waiters: Map.new<str, Vec<u64>>(),
+        pending_jobs: [],
+    }
+}
+
+pub fn WakeCoordinator.has_active_flight(w: WakeCoordinator, service_id: str) -> bool {
+    w.active_flight_by_service.get_view(service_id).is_some()
+}
+
+pub fn WakeCoordinator.pop_pending_job(mut w: WakeCoordinator) -> Option<WakeJob> {
+    if w.pending_jobs.is_empty() {
+        return .None
+    }
+    let first = w.pending_jobs[0u64].clone()
+    let rest: Vec<WakeJob> = []
+    for i in 1u64..w.pending_jobs.len() {
+        rest.push(w.pending_jobs[i].clone())
+    }
+    w.pending_jobs = rest
+    .Some(first)
+}
+
+/// Enqueues a proxy waiter onto an active `WakeFlight` for `service_id`, or creates ONE new
+/// single-flight `WakeFlight` + `WakeJob` if none exists yet.
+pub fn WakeCoordinator.join_or_start_proxy_wake(
+    mut w: WakeCoordinator,
+    service_id: str,
+    request_id: str,
+    kind: LiveLeaseKind,
+    now_ns: u64,
+) -> (u64, bool) {
+    let wait_id = w.next_wait_id
+    w.next_wait_id += 1u64
+
+    if w.active_flight_by_service.get_view(service_id) is .Some(existing_fid) {
+        let fid: u64 = existing_fid.to_owned()
+        if w.flights.get_view(fid) is .Some(f) {
+            let updated = clone_wake_flight(f)
+            updated.wait_ids.push(wait_id)
+            w.flights.insert(fid, updated)
+        }
+        w.waiters.insert(wait_id, WakeWaitRecord {
+            wait_id,
+            flight_id: fid,
+            service_id: service_id.clone(),
+            request_id: request_id.clone(),
+            kind,
+            cancelled: false,
+            outcome: bdev.transport.WakePollOutcome.Pending,
+            admitted_lease: false,
+        })
+        return (wait_id, false)
+    }
+
+    let fid = w.next_flight_id
+    w.next_flight_id += 1u64
+    w.active_flight_by_service.insert(service_id.clone(), fid)
+    w.flights.insert(fid, WakeFlight {
+        flight_id: fid,
+        service_id: service_id.clone(),
+        started_at_ns: now_ns,
+        cancelled: false,
+        done: false,
+        succeeded: false,
+        error: .None,
+        wait_ids: [wait_id],
+    })
+    w.waiters.insert(wait_id, WakeWaitRecord {
+        wait_id,
+        flight_id: fid,
+        service_id: service_id.clone(),
+        request_id: request_id.clone(),
+        kind,
+        cancelled: false,
+        outcome: bdev.transport.WakePollOutcome.Pending,
+        admitted_lease: false,
+    })
+    w.pending_jobs.push(WakeJob {
+        service_id: service_id.clone(),
+        flight_id: fid,
+        started_at_ns: now_ns,
+        allow_from_stopped: false,
+    })
+    (wait_id, true)
+}
+
+/// Queues a proxy waiter for the NEXT incarnation while `service_id` is in irreversible `Stopping`.
+pub fn WakeCoordinator.queue_for_next_incarnation(
+    mut w: WakeCoordinator,
+    service_id: str,
+    request_id: str,
+    kind: LiveLeaseKind,
+) -> u64 {
+    let wait_id = w.next_wait_id
+    w.next_wait_id += 1u64
+    w.waiters.insert(wait_id, WakeWaitRecord {
+        wait_id,
+        flight_id: 0u64,
+        service_id: service_id.clone(),
+        request_id: request_id.clone(),
+        kind,
+        cancelled: false,
+        outcome: bdev.transport.WakePollOutcome.Pending,
+        admitted_lease: false,
+    })
+    let list: Vec<u64> = match w.pending_next_waiters.get_view(service_id) {
+        .Some(xs) => xs.to_owned(),
+        .None => [],
+    }
+    list.push(wait_id)
+    w.pending_next_waiters.insert(service_id.clone(), list)
+    wait_id
+}
+
+/// Promotes any waiters queued during irreversible `Stopping` into ONE single-flight `WakeFlight`
+/// immediately after confirmed process exit.
+pub fn WakeCoordinator.promote_pending_next_waiters(
+    mut w: WakeCoordinator,
+    service_id: str,
+    now_ns: u64,
+) -> bool {
+    let queued_opt = w.pending_next_waiters.remove(service_id)
+    let .Some(queued) = queued_opt else { return false }
+    let live_ids: Vec<u64> = []
+    for i in 0u64..queued.len() {
+        let wid = queued[i]
+        if w.waiters.get_view(wid) is .Some(rec) {
+            if !rec.cancelled {
+                live_ids.push(wid)
+            }
+        }
+    }
+    if live_ids.is_empty() {
+        return false
+    }
+    if w.active_flight_by_service.get_view(service_id) is .Some(existing_fid) {
+        let fid: u64 = existing_fid.to_owned()
+        if w.flights.get_view(fid) is .Some(f) {
+            let updated = clone_wake_flight(f)
+            for i in 0u64..live_ids.len() {
+                let wid = live_ids[i]
+                updated.wait_ids.push(wid)
+                if w.waiters.get_view(wid) is .Some(wr) {
+                    let next_wr = WakeWaitRecord { flight_id: fid, ..clone_wake_wait_record(wr) }
+                    w.waiters.insert(wid, next_wr)
+                }
+            }
+            w.flights.insert(fid, updated)
+        }
+        return false
+    }
+    let fid = w.next_flight_id
+    w.next_flight_id += 1u64
+    w.active_flight_by_service.insert(service_id.clone(), fid)
+    for i in 0u64..live_ids.len() {
+        let wid = live_ids[i]
+        if w.waiters.get_view(wid) is .Some(wr) {
+            let next_wr = WakeWaitRecord { flight_id: fid, ..clone_wake_wait_record(wr) }
+            w.waiters.insert(wid, next_wr)
+        }
+    }
+    w.flights.insert(fid, WakeFlight {
+        flight_id: fid,
+        service_id: service_id.clone(),
+        started_at_ns: now_ns,
+        cancelled: false,
+        done: false,
+        succeeded: false,
+        error: .None,
+        wait_ids: live_ids,
+    })
+    w.pending_jobs.push(WakeJob {
+        service_id: service_id.clone(),
+        flight_id: fid,
+        started_at_ns: now_ns,
+        allow_from_stopped: false,
+    })
+    true
+}
+
+/// Joins an existing active `WakeFlight` for explicit `bdev wake`, or starts ONE new flight.
+pub fn WakeCoordinator.join_or_start_cli_wake(
+    mut w: WakeCoordinator,
+    service_id: str,
+    now_ns: u64,
+) -> (u64, bool) {
+    if w.active_flight_by_service.get_view(service_id) is .Some(existing_fid) {
+        return (existing_fid.to_owned(), false)
+    }
+    let fid = w.next_flight_id
+    w.next_flight_id += 1u64
+    w.active_flight_by_service.insert(service_id.clone(), fid)
+    w.flights.insert(fid, WakeFlight {
+        flight_id: fid,
+        service_id: service_id.clone(),
+        started_at_ns: now_ns,
+        cancelled: false,
+        done: false,
+        succeeded: false,
+        error: .None,
+        wait_ids: [],
+    })
+    w.pending_jobs.push(WakeJob {
+        service_id: service_id.clone(),
+        flight_id: fid,
+        started_at_ns: now_ns,
+        allow_from_stopped: true,
+    })
+    (fid, true)
+}
+
+/// Rejects every active and pending-next waiter for `service_id` (used on `bdev remove`,
+/// `bdev stop`, `Orphaned`, or daemon shutdown).
+pub fn WakeCoordinator.reject_all_waiters_for_service(
+    mut w: WakeCoordinator,
+    service_id: str,
+    outcome: bdev.transport.WakePollOutcome,
+    err: Error,
+) {
+    if w.active_flight_by_service.remove(service_id) is .Some(fid) {
+        if w.flights.get_view(fid) is .Some(f) {
+            let updated = clone_wake_flight(f)
+            updated.cancelled = true
+            updated.done = true
+            updated.succeeded = false
+            updated.error = .Some(err.clone())
+            for i in 0u64..updated.wait_ids.len() {
+                let wid = updated.wait_ids[i]
+                if w.waiters.get_view(wid) is .Some(wr) {
+                    if !wr.cancelled {
+                        let next_wr = WakeWaitRecord {
+                            outcome: clone_wake_poll_outcome(outcome),
+                            ..clone_wake_wait_record(wr)
+                        }
+                        w.waiters.insert(wid, next_wr)
+                    }
+                }
+            }
+            w.flights.insert(fid, updated)
+        }
+    }
+    if w.pending_next_waiters.remove(service_id) is .Some(queued) {
+        for i in 0u64..queued.len() {
+            let wid = queued[i]
+            if w.waiters.get_view(wid) is .Some(wr) {
+                if !wr.cancelled {
+                    let next_wr = WakeWaitRecord {
+                        outcome: clone_wake_poll_outcome(outcome),
+                        ..clone_wake_wait_record(wr)
+                    }
+                    w.waiters.insert(wid, next_wr)
+                }
+            }
+        }
+    }
+}
+
+pub fn clone_wake_wait_record(wr: WakeWaitRecord) -> WakeWaitRecord {
+    WakeWaitRecord {
+        wait_id: wr.wait_id,
+        flight_id: wr.flight_id,
+        service_id: wr.service_id.clone(),
+        request_id: wr.request_id.clone(),
+        kind: wr.kind,
+        cancelled: wr.cancelled,
+        outcome: clone_wake_poll_outcome(wr.outcome),
+        admitted_lease: wr.admitted_lease,
+    }
+}
+
+priv fn clone_wake_flight(f: WakeFlight) -> WakeFlight {
+    let err_copy: Option<Error> = match f.error {
+        .Some(e) => .Some(e.clone()),
+        .None => .None,
+    }
+    WakeFlight {
+        flight_id: f.flight_id,
+        service_id: f.service_id.clone(),
+        started_at_ns: f.started_at_ns,
+        cancelled: f.cancelled,
+        done: f.done,
+        succeeded: f.succeeded,
+        error: err_copy,
+        wait_ids: f.wait_ids.clone(),
+    }
+}
+
+priv fn clone_wake_poll_outcome(o: bdev.transport.WakePollOutcome) -> bdev.transport.WakePollOutcome {
+    match o {
+        bdev.transport.WakePollOutcome.Pending => bdev.transport.WakePollOutcome.Pending,
+        bdev.transport.WakePollOutcome.Forward { target } => bdev.transport.WakePollOutcome.Forward {
+            target: bdev.transport.RouteTarget {
+                addr: target.addr,
+                linkage: target.linkage.clone(),
+                ws_policy: target.ws_policy.clone(),
+            },
+        },
+        bdev.transport.WakePollOutcome.Respond { status, content_type, extra_headers, body } => {
+            bdev.transport.WakePollOutcome.Respond {
+                status,
+                content_type: content_type.clone(),
+                extra_headers: extra_headers.clone(),
+                body: body.clone(),
+            }
+        },
+        bdev.transport.WakePollOutcome.Reject { status, code, message } => {
+            bdev.transport.WakePollOutcome.Reject {
+                status,
+                code: code.clone(),
+                message: message.clone(),
+            }
+        },
+    }
+}
+
+/// Linear thread-safe notifier holding optional HTTP + HTTPS `BoundProxy` wakers plus a
+/// shared `WaitFlag` for the daemon's background wake worker pool (never waited on under mutex!).
+pub linear struct ProxyWakeNotifier {
+    pub http_waker: Option<std.sys.Waker>,
+    pub https_waker: Option<std.sys.Waker>,
+    pub wake_workers_flag: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+pub fn ProxyWakeNotifier.new(
+    move http_waker: Option<std.sys.Waker>,
+    move https_waker: Option<std.sys.Waker>,
+    move wake_workers_flag: std.sync.Shared<std.sync.WaitFlag>,
+) -> ProxyWakeNotifier {
+    ProxyWakeNotifier {
+        http_waker: move http_waker,
+        https_waker: move https_waker,
+        wake_workers_flag: move wake_workers_flag,
+    }
+}
+
+pub fn notify_proxies_wake(notifier: std.sync.Shared<std.sync.Mutex<ProxyWakeNotifier>>) {
+    std.sync.Shared.with_mutex<ProxyWakeNotifier, ()>(notifier, |mut n: ProxyWakeNotifier| {
+        if n.http_waker is .Some(w) {
+            w.wake()
+        }
+        if n.https_waker is .Some(w) {
+            w.wake()
+        }
+    })
+}
+
+pub fn notify_wake_workers(notifier: std.sync.Shared<std.sync.Mutex<ProxyWakeNotifier>>) {
+    std.sync.Shared.with_mutex<ProxyWakeNotifier, ()>(notifier, |mut n: ProxyWakeNotifier| {
+        std.sync.Shared.with<std.sync.WaitFlag, ()>(n.wake_workers_flag, |wf: std.sync.WaitFlag| {
+            wf.notify_all()
+        })
+    })
+}
+
+pub fn release_proxy_wake_notifier(move notifier: std.sync.Shared<std.sync.Mutex<ProxyWakeNotifier>>) {
+    std.sync.Shared.release_with<std.sync.Mutex<ProxyWakeNotifier>>(
+        move notifier,
+        |move m: std.sync.Mutex<ProxyWakeNotifier>| {
+            let inner = std.sync.Mutex.into_inner<ProxyWakeNotifier>(move m)
+            let ProxyWakeNotifier { http_waker, https_waker, wake_workers_flag } = move inner
+            if move http_waker is .Some(w) {
+                std.sys.Waker.release(move w)
+            }
+            if move https_waker is .Some(w) {
+                std.sys.Waker.release(move w)
+            }
+            release_shared_waitflag(move wake_workers_flag)
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Adapter-Owned WebSocket & HMR Probe Classification
+// ---------------------------------------------------------------------------
+
+/// Builds the exact `bdev.transport.WebSocketClassificationPolicy` for a live service from
+/// its persisted adapter configuration (`basePath`, `assetPrefix`, custom `hmr_paths` /
+/// `hmr_protocols`), failing closed to `AdapterKind.Unknown` (`Stateful`) when unspecified.
+pub fn build_transport_ws_policy_for_service(
+    adapter: bdev.adapters.AdapterKind,
+    spec_opt: Option<bdev.identity.PersistedServiceSpec>,
+) -> bdev.transport.WebSocketClassificationPolicy {
+    let base_path = match spec_opt {
+        .Some(sp) => {
+            if adapter is bdev.adapters.AdapterKind.NextJs {
+                effective_nextjs_hmr_base(sp.base_path, sp.asset_prefix)
+            } else {
+                sp.base_path.clone()
+            }
+        },
+        .None => "",
+    }
+    let hmr_paths: Vec<str> = match spec_opt {
+        .Some(sp) => sp.hmr_paths.clone(),
+        .None => [],
+    }
+    let hmr_protocols: Vec<str> = match spec_opt {
+        .Some(sp) => sp.hmr_protocols.clone(),
+        .None => [],
+    }
+    match adapter {
+        bdev.adapters.AdapterKind.Vite => bdev.transport.WebSocketClassificationPolicy {
+            adapter: bdev.transport.AdapterKind.Vite,
+            base_path,
+            hmr_paths,
+            hmr_protocols,
+        },
+        bdev.adapters.AdapterKind.NextJs => bdev.transport.WebSocketClassificationPolicy {
+            adapter: bdev.transport.AdapterKind.NextJs,
+            base_path,
+            hmr_paths,
+            hmr_protocols,
+        },
+        bdev.adapters.AdapterKind.Custom => {
+            if hmr_paths.is_empty() && hmr_protocols.is_empty() {
+                bdev.transport.WebSocketClassificationPolicy {
+                    adapter: bdev.transport.AdapterKind.Unknown,
+                }
+            } else {
+                bdev.transport.WebSocketClassificationPolicy {
+                    adapter: bdev.transport.AdapterKind.Custom,
+                    base_path,
+                    hmr_paths,
+                    hmr_protocols,
+                }
+            }
+        },
+        bdev.adapters.AdapterKind.Raw => bdev.transport.WebSocketClassificationPolicy {
+            adapter: bdev.transport.AdapterKind.Unknown,
+        },
+    }
+}
+
+priv fn effective_nextjs_hmr_base(base_path: str, asset_prefix: Option<str>) -> str {
+    if asset_prefix is .Some(ap) {
+        let trimmed = ap.trim()
+        if !trimmed.is_empty() && trimmed != "/" {
+            let lower = bdev.transport.ascii_lower_owned(trimmed)
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                let start_pos: u64 = if lower.starts_with("https://") { 8u64 } else { 7u64 }
+                let slash_opt: Option<u64> = try { .Some(trimmed.find_from("/", start_pos)?) } catch { std.NotFound {} => .None }
+                return match slash_opt {
+                    .Some(pos) => normalize_prefix_clean(trimmed[pos..trimmed.len()]),
+                    .None => "",
+                }
+            }
+            return normalize_prefix_clean(trimmed)
+        }
+    }
+    normalize_prefix_clean(base_path)
+}
+
+priv fn normalize_prefix_clean(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "/" {
+        return ""
+    }
+    let end = trimmed.len()
+    while end > 0u64 && trimmed.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end == 0u64 { "" } else { trimmed[0u64..end].clone() }
+}
+
+priv fn adapter_kind_from_spec(spec_opt: Option<bdev.identity.PersistedServiceSpec>) -> bdev.adapters.AdapterKind {
+    match spec_opt {
+        .Some(sp) => {
+            let lower = bdev.transport.ascii_lower_owned(sp.adapter)
+            if lower == "vite" {
+                bdev.adapters.AdapterKind.Vite
+            } else if lower == "next" || lower == "nextjs" {
+                bdev.adapters.AdapterKind.NextJs
+            } else if lower == "raw" {
+                bdev.adapters.AdapterKind.Raw
+            } else {
+                bdev.adapters.AdapterKind.Custom
+            }
+        },
+        .None => bdev.adapters.AdapterKind.Custom,
+    }
+}
+
+/// Classifies an inbound WebSocket upgrade request against the service's adapter policy
+/// BEFORE connecting upstream (used to refuse allowlisted HMR reconnects while inactive or
+/// draining, and to pick the initial lease kind before upstream `101` negotiation).
+///
+/// Fails closed to `false` (Stateful) for unknown adapters, unrecognized subprotocols,
+/// lookalike paths, path traversal, and mismatched `Origin` headers.
+pub fn is_allowlisted_inbound_hmr_ws(
+    spec_opt: Option<bdev.identity.PersistedServiceSpec>,
+    live_adapter_opt: Option<bdev.adapters.AdapterKind>,
+    preview_origin: str,
+    req: bdev.transport.RouteRequest,
+) -> bool {
+    if !req.is_upgrade {
+        return false
+    }
+    let adapter = live_adapter_opt ?? adapter_kind_from_spec(spec_opt)
+    let .Some(clean_path) = bdev.adapters.extract_strict_ws_path(req.target) else {
+        return false
+    }
+    // Fail closed if Origin is present and does not match the preview origin.
+    if req.origin is .Some(raw_origin) {
+        let norm_req = bdev.adapters.normalize_origin(raw_origin)
+        let norm_prev = bdev.adapters.normalize_origin(preview_origin)
+        match (norm_req, norm_prev) {
+            (.Some(a), .Some(b)) if a == b => (),
+            _ => return false,
+        }
+    }
+
+    match adapter {
+        bdev.adapters.AdapterKind.Vite => {
+            if req.ws_protocols.is_empty() {
+                if spec_opt is .Some(sp) {
+                    return str_list_contains(sp.hmr_paths, clean_path)
+                }
+                return false
+            }
+            for i in 0u64..req.ws_protocols.len() {
+                let p = bdev.transport.ascii_lower_owned(req.ws_protocols[i].trim())
+                if p != "vite-hmr" && p != "vite-ping" {
+                    return false
+                }
+            }
+            true
+        },
+        bdev.adapters.AdapterKind.NextJs => {
+            if !req.ws_protocols.is_empty() {
+                return false
+            }
+            let prefix = match spec_opt {
+                .Some(sp) => effective_nextjs_hmr_base(sp.base_path, sp.asset_prefix),
+                .None => "",
+            }
+            let rel = strip_exact_prefix(clean_path, prefix)
+            match rel {
+                .Some("/_next/webpack-hmr") | .Some("/_next/hmr") | .Some("/_next/turbopack-hmr") => true,
+                _ => false,
+            }
+        },
+        bdev.adapters.AdapterKind.Custom => {
+            let .Some(sp) = spec_opt else { return false }
+            if !req.ws_protocols.is_empty() {
+                if sp.hmr_protocols.is_empty() {
+                    return false
+                }
+                for i in 0u64..req.ws_protocols.len() {
+                    let p = bdev.transport.ascii_lower_owned(req.ws_protocols[i].trim())
+                    if !str_list_contains_ci(sp.hmr_protocols, p) {
+                        return false
+                    }
+                }
+                true
+            } else {
+                str_list_contains(sp.hmr_paths, clean_path)
+            }
+        },
+        bdev.adapters.AdapterKind.Raw => false,
+    }
+}
+
+/// Detects non-navigation framework HMR background HTTP reconnect probes (such as Vite's
+/// `@vite/client` `waitForSuccessfulPing()` `Accept: text/x-vite-ping` fetch loop) while a
+/// service is inactive/draining/sleeping so an open background tab NEVER triggers unintended
+/// wakes or cancels a drain, while real user navigations/reloads wake cleanly!
+pub fn is_hmr_background_http_probe(
+    spec_opt: Option<bdev.identity.PersistedServiceSpec>,
+    live_adapter_opt: Option<bdev.adapters.AdapterKind>,
+    req: bdev.transport.RouteRequest,
+) -> bool {
+    if req.is_upgrade {
+        return false
+    }
+    let adapter = live_adapter_opt ?? adapter_kind_from_spec(spec_opt)
+    match adapter {
+        bdev.adapters.AdapterKind.Vite => {
+            if req.accept is .Some(acc) {
+                let lower = bdev.transport.ascii_lower_owned(acc)
+                if lower.contains("text/x-vite-ping") {
+                    return true
+                }
+            }
+            false
+        },
+        bdev.adapters.AdapterKind.NextJs => {
+            // Next.js client HMR reconnect polls or internal `/_next/webpack-hmr` / `/_next/hmr`
+            // endpoints over HTTP (e.g. legacy EventSource fallback or ping checks) must not wake.
+            let .Some(clean_path) = bdev.adapters.extract_strict_ws_path(req.target) else {
+                return false
+            }
+            let prefix = match spec_opt {
+                .Some(sp) => effective_nextjs_hmr_base(sp.base_path, sp.asset_prefix),
+                .None => "",
+            }
+            match strip_exact_prefix(clean_path, prefix) {
+                .Some("/_next/webpack-hmr") | .Some("/_next/hmr") | .Some("/_next/turbopack-hmr") => true,
+                _ => false,
+            }
+        },
+        bdev.adapters.AdapterKind.Custom | bdev.adapters.AdapterKind.Raw => false,
+    }
+}
+
+priv fn strip_exact_prefix(path: str, prefix: str) -> Option<str> {
+    if prefix.is_empty() {
+        return .Some(path.clone())
+    }
+    if path == prefix {
+        return .Some("/")
+    }
+    if path.len() > prefix.len() && path.starts_with(prefix) && path.byte(prefix.len()) == '/' {
+        return .Some(path[prefix.len()..path.len()].clone())
+    }
+    .None
+}
+
+priv fn str_list_contains(xs: Vec<str>, val: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == val {
+            return true
+        }
+    }
+    false
+}
+
+priv fn str_list_contains_ci(xs: Vec<str>, lower_val: str) -> bool {
+    for i in 0u64..xs.len() {
+        if bdev.transport.ascii_lower_owned(xs[i].trim()) == lower_val {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks whether a request advertises SSE (`Accept: text/event-stream`).
+pub fn request_is_sse_hint(req: bdev.transport.RouteRequest) -> bool {
+    if req.is_upgrade {
+        return false
+    }
+    match req.accept {
+        .Some(acc) => bdev.transport.ascii_lower_owned(acc).contains("text/event-stream"),
+        .None => false,
+    }
+}
+
+/// Builds a structured `503 HMR_REFUSED_WHILE_INACTIVE` response for refused HMR upgrades
+/// or probes while a service is draining, stopping, sleeping, stopped, starting, failed,
+/// or orphaned.
+pub fn hmr_refused_response(
+    preview_id: str,
+    service_id: str,
+    state: bdev.contract.LifecycleState,
+) -> bdev.transport.RouteDecision {
+    let body = ServiceNotReadyProxyBody {
+        schema: bdev.contract.SCHEMA_VERSION,
+        error: bdev.contract.ErrorDetail {
+            code: "HMR_REFUSED_WHILE_INACTIVE",
+            message: "Refused HMR reconnect for '${preview_id}' while service is '${state.wire_name()}'.",
+            http_status: .Some(503u16),
+            hint: .Some("Reload the browser tab or run 'bdev wake ${preview_id}' to wake this preview."),
+            candidates: [],
+        },
+        preview_id: preview_id.clone(),
+        service_id: service_id.clone(),
+        state: state.wire_name(),
+        failure: .None,
+    }
+    bdev.transport.RouteDecision.Respond {
+        status: 503u16,
+        content_type: "application/json",
+        extra_headers: [("x-bdev-failure", "HMR_REFUSED_WHILE_INACTIVE")],
+        body: "${std.json.encode_pretty(body)}\n",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live OS Process-Tree Metrics Sampling (Fail-Closed Unknown RSS)
+// ---------------------------------------------------------------------------
+
+/// Samples real OS process-tree RSS and CPU usage (`bdev.runtime.inspect_process_tree_with_known`)
+/// across all active supervised launches.
+///
+/// Guarantees:
+/// - Incomplete tree scans or unreadable members set `rss_bytes = .None` (NEVER fabricated `0`).
+/// - Confirmed unexpected exits clean up the active launch record cleanly.
+pub fn refresh_live_process_metrics_locked(
+    mut rt: RuntimeState,
+    force: bool,
+) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    bdev.runtime.OsProcSys,
+} {
+    let now_ns = std.sys.Clock.now()
+    let persisted = rt.store.snapshot()
+    for i in 0u64..persisted.launch_records.len() {
+        let rec = persisted.launch_records[i].clone()
+        let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
+        let inc = bdev.kernel.Incarnation { value: rec.incarnation }
+        let h_opt: Option<bdev.runtime.SupervisedLaunch> = try {
+            .Some(rt.supervisor.get_launch(sid, inc)?)
+        } catch {
+            bdev.runtime.SupervisorError.UnknownService { .. }
+            | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+            | bdev.runtime.SupervisorError.SpawnFailed { .. }
+            | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+            | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+            | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+            | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+            | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
+        }
+        let .Some(handle) = h_opt else { continue }
+        if handle.confirmed_exited {
+            continue
+        }
+        let live_svc = rt.leases.get_service(rec.service_id)
+        if !force && live_svc.last_metrics_sample_ns > 0u64
+            && now_ns >= live_svc.last_metrics_sample_ns
+            && (now_ns - live_svc.last_metrics_sample_ns) < METRICS_REFRESH_MIN_INTERVAL_NS
+        {
+            continue
+        }
+        let known_pids = collect_known_desc_pids(handle.known_descendants)
+        let obs = bdev.runtime.inspect_process_tree_with_known(handle.root_process, known_pids)
+        live_svc.last_metrics_sample_ns = now_ns
+        rt.leases.put_service(live_svc)
+        match obs {
+            bdev.runtime.TreeInspectionOutcome.Observed { tree } => {
+                let eff_rss: Option<u64> = if live_svc.force_rss_unknown {
+                    .None
+                } else {
+                    tree.total_rss_bytes
+                }
+                let _ = try {
+                    rt.supervisor.update_metrics(sid, inc, eff_rss, tree.total_cpu_ns)?
+                    true
+                } catch {
+                    bdev.runtime.SupervisorError.UnknownService { .. }
+                    | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+                    | bdev.runtime.SupervisorError.SpawnFailed { .. }
+                    | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+                    | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+                    | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+                    | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+                    | bdev.runtime.SupervisorError.RuntimeFailed { .. } => false,
+                }
+            },
+            bdev.runtime.TreeInspectionOutcome.Unavailable => {
+                // Fail closed: unknown RSS is strictly None, never fabricated 0!
+                let _ = try {
+                    rt.supervisor.update_metrics(sid, inc, .None, .None)?
+                    true
+                } catch {
+                    bdev.runtime.SupervisorError.UnknownService { .. }
+                    | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+                    | bdev.runtime.SupervisorError.SpawnFailed { .. }
+                    | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+                    | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+                    | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+                    | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+                    | bdev.runtime.SupervisorError.RuntimeFailed { .. } => false,
+                }
+            },
+            bdev.runtime.TreeInspectionOutcome.ConfirmedExited => {
+                if !(rec.phase is bdev.identity.PersistedLaunchPhase.Stopping) {
+                    let h2 = handle.clone()
+                    h2.confirmed_exited = true
+                    h2.ready_published = false
+                    h2.published_endpoint = .None
+                    h2.last_rss_bytes = .None
+                    h2.last_cpu_ns = .None
+                    let _ = try {
+                        rt.supervisor.update_active_launch(h2)?
+                        true
+                    } catch {
+                        bdev.runtime.SupervisorError.UnknownService { .. }
+                        | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+                        | bdev.runtime.SupervisorError.SpawnFailed { .. }
+                        | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+                        | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+                        | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+                        | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+                        | bdev.runtime.SupervisorError.RuntimeFailed { .. } => false,
+                    }
+                    rt.leases.reset_on_confirmed_exit(rec.service_id, rec.incarnation)
+                    let fail_detail = bdev.contract.FailureDetail {
+                        code: "PROCESS_EXITED",
+                        stage: "running",
+                        message: "supervised service process exited unexpectedly",
+                        redacted_command: .Some(handle.redacted_command.clone()),
+                        exit_code: handle.root_exit_code,
+                        signal: handle.root_signal,
+                        log_cursor: latest_service_log_cursor(rt, rec.service_id),
+                        log_tail: [],
+                    }
+                    let _ = try {
+                        rt.store.clear_launch_record(
+                            rec.service_id,
+                            rec.incarnation,
+                            bdev.contract.LifecycleState.Failed,
+                            rec.generation + 1u64,
+                            .Some(fail_detail),
+                        )?
+                        true
+                    } catch {
+                        Error.AlreadyRunning { .. }
+                        | Error.NotRunning { .. }
+                        | Error.Busy { .. }
+                        | Error.InvalidStateDir { .. }
+                        | Error.InsecureLayout { .. }
+                        | Error.PeerAuthRejected { .. }
+                        | Error.StoreCorrupt { .. }
+                        | Error.StoreIo { .. }
+                        | Error.IpcError { .. }
+                        | Error.IdentityFailed { .. }
+                        | Error.Conflict { .. }
+                        | Error.SupervisorFailed { .. }
+                        | Error.ContractViolation { .. }
+                        | Error.BadRequest { .. }
+                        | Error.HttpRejected { .. } => false,
+                    }
+                    let _ = rt.ports.release(sid, inc, handle.port)
+                }
+            },
+            bdev.runtime.TreeInspectionOutcome.IdentityMismatch { .. } => {
+                // Fail closed: unknown RSS + revoke route!
+                let _ = try {
+                    rt.supervisor.update_metrics(sid, inc, .None, .None)?
+                    true
+                } catch {
+                    bdev.runtime.SupervisorError.UnknownService { .. }
+                    | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+                    | bdev.runtime.SupervisorError.SpawnFailed { .. }
+                    | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+                    | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+                    | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+                    | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+                    | bdev.runtime.SupervisorError.RuntimeFailed { .. } => false,
+                }
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reversible Drain -> Pre-Stop Eligibility Recheck -> Stopping -> Sleeping
+// ---------------------------------------------------------------------------
+
+priv struct PreparedStopExecution {
+    service_id: str,
+    preview_id: str,
+    next_generation: u64,
+    handle: bdev.runtime.SupervisedLaunch,
+    sup_cfg: bdev.runtime.SupervisorConfig,
+}
+
+/// Executes manual `bdev sleep <target>` with:
+/// 1. Optimistic concurrency / PID guard & blocker verification.
+/// 2. Optional reversible `Draining` window (`drain_ms`).
+/// 3. Strict **pre-stop eligibility recheck** right before transitioning `Draining -> Stopping`
+///    (normal HTTP/SSE/stateful WS arrival cancels drain back to `Ready`; allowlisted HMR WS
+///    is refused `503 HMR_REFUSED_WHILE_INACTIVE` and never cancels the drain).
+/// 4. Unlocked verified process-tree termination & confirmed OS exit.
+/// 5. Atomic `"sleeping"` state persistence (`process == null`, `process_run_id == null`,
+///    `readiness == null`, port released, `last_capture_at` untouched!).
+pub fn execute_sleep_service_shared(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    notifier_opt: Option<std.sync.Shared<std.sync.Mutex<ProxyWakeNotifier>>>,
+    req: SleepServiceRequest,
+) -> Result<bdev.contract.ServiceSnapshot, Error> needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    let drain_ms = req.drain_ms ?? 0u64
+
+    // Phase 1 (locked): validate target, guards, eviction blockers, and enter reversible Draining.
+    let phase1: Result<(str, str, u64, u64), Error> = std.sync.Shared.with_mutex<RuntimeState, Result<(str, str, u64, u64), Error>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Result<(str, str, u64, u64), Error> {
+            try {
+                refresh_live_process_metrics_locked(mut rt, true)
+                let current = resolve_live_target(mut rt, req.target)?
+                check_service_mutation_guard(
+                    current,
+                    req.expected_generation,
+                    req.expected_process_identity,
+                    req.expected_process_id,
+                )?
+                if current.state == bdev.contract.LifecycleState.Removed {
+                    fail Error.HttpRejected {
+                        status: 410u16,
+                        code: "WORKTREE_REMOVED",
+                        message: "Worktree '${current.preview_id}' has been removed.",
+                        hint: .None,
+                    }
+                }
+                if current.state == bdev.contract.LifecycleState.Sleeping {
+                    fail Error.Conflict {
+                        code: "ALREADY_SLEEPING",
+                        message: "Service '${current.preview_id}' is already sleeping.",
+                        hint: .None,
+                    }
+                }
+                let spec_opt = rt.store.find_service_spec(current.service_id)
+                let pinned = match spec_opt { .Some(sp) => sp.pinned, .None => false }
+                let restartable = match spec_opt { .Some(sp) => sp.restartable, .None => true }
+                let is_worker = match spec_opt { .Some(sp) => sp.is_worker, .None => false }
+                let live_svc = rt.leases.get_service(current.service_id)
+                let cfg = rt.store.budget_config()
+                let now_ns = std.sys.Clock.now()
+                let blockers = compute_eviction_blockers(
+                    EvictionCheckPolicy {
+                        state: current.state,
+                        require_ready: true,
+                        pinned,
+                        restartable,
+                        is_worker,
+                        worker_job_stale_ms: cfg.worker_job_stale_ms,
+                        now_ns,
+                    },
+                    live_svc,
+                )
+                if !blockers.is_empty() {
+                    let joined = std.text.join(blockers, ", ")
+                    fail Error.Conflict {
+                        code: "EVICTION_BLOCKED",
+                        message: "Cannot sleep service '${current.preview_id}'; active blockers: [${joined}].",
+                        hint: .Some("Clear active requests/stateful sockets, unpin, enable restartable, or report 0 worker jobs before sleeping."),
+                    }
+                }
+                let .Some(rec) = rt.store.find_launch_record(current.service_id) else {
+                    fail Error.Conflict {
+                        code: "EVICTION_BLOCKED",
+                        message: "Cannot sleep service '${current.preview_id}'; no active running process.",
+                        hint: .None,
+                    }
+                }
+                let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
+                let inc = bdev.kernel.Incarnation { value: rec.incarnation }
+                let handle = try {
+                    rt.supervisor.get_launch(sid, inc)?
+                } catch {
+                    _ => fail Error.Conflict {
+                        code: "EVICTION_BLOCKED",
+                        message: "Cannot sleep service '${current.preview_id}'; supervisor handle unavailable.",
+                        hint: .None,
+                    },
+                }
+                persist_shutdown_phase(
+                    mut rt.store,
+                    current.service_id,
+                    handle,
+                    bdev.identity.PersistedLaunchPhase.Draining,
+                    current.generation,
+                )?
+                rt.leases.set_draining_window(current.service_id, rec.incarnation, now_ns, drain_ms)
+                let _ = rt.events.push(
+                    rt.store.event_cursor(),
+                    "service.draining",
+                    "{\"service_id\":\"${current.service_id}\",\"preview_id\":\"${current.preview_id}\",\"incarnation\":${rec.incarnation}}",
+                )
+                Result.Ok((current.service_id, current.preview_id, rec.incarnation, current.generation))
+            } catch {
+                err => Result.Err(err),
+            }
+        },
+    )
+    let (service_id, preview_id, expected_inc, _base_gen) = match phase1 {
+        Result.Ok(v) => v,
+        Result.Err(err) => return Result.Err(err),
+    }
+
+    // Phase 1b (unlocked): wait out optional reversible drain window, watching for cancel!
+    if drain_ms > 0u64 {
+        let deadline_ns = std.sys.Clock.now() + drain_ms * 1_000_000u64
+        while std.sys.Clock.now() < deadline_ns {
+            let still_draining = std.sync.Shared.with_mutex<RuntimeState, bool>(
+                shared_rt,
+                |mut rt: RuntimeState| -> bool {
+                    match rt.store.find_launch_record(service_id) {
+                        .Some(rec) => {
+                            rec.incarnation == expected_inc
+                                && (rec.phase is bdev.identity.PersistedLaunchPhase.Draining)
+                                && rt.leases.is_actively_draining(service_id, expected_inc)
+                        },
+                        .None => false,
+                    }
+                },
+            )
+            if !still_draining {
+                // Persist revert Draining -> Running cleanly if proxy cancelled in memory!
+                std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+                    revert_cancelled_drain_on_disk_locked(mut rt, service_id, expected_inc)
+                })
+                return Result.Err(Error.Conflict {
+                    code: "DRAIN_CANCELLED",
+                    message: "Sleep drain for '${preview_id}' was cancelled by an incoming request or lifecycle change.",
+                    hint: .None,
+                })
+            }
+            std.sys.Clock.sleep(std.time.millis(DRAIN_POLL_STEP_MS))
+        }
+    }
+
+    complete_draining_to_sleeping_shared(shared_rt, notifier_opt, service_id, preview_id, expected_inc)
+}
+
+/// Performs the mandatory **pre-stop eligibility recheck** under `Mutex<RuntimeState>`,
+/// atomically transitions `Draining -> Stopping` (unpublishing the route), terminates the
+/// verified process tree unlocked, and commits `"sleeping"` state (kicking any next-incarnation
+/// wake waiters that arrived during irreversible `Stopping`).
+pub fn complete_draining_to_sleeping_shared(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    notifier_opt: Option<std.sync.Shared<std.sync.Mutex<ProxyWakeNotifier>>>,
+    service_id: str,
+    preview_id: str,
+    expected_incarnation: u64,
+) -> Result<bdev.contract.ServiceSnapshot, Error> needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    // Phase 2 (locked): PRE-STOP ELIGIBILITY RECHECK right before irreversible Stopping!
+    let prep_res: Result<PreparedStopExecution, Error> = std.sync.Shared.with_mutex<RuntimeState, Result<PreparedStopExecution, Error>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Result<PreparedStopExecution, Error> {
+            try {
+                let .Some(rec) = rt.store.find_launch_record(service_id) else {
+                    fail Error.Conflict {
+                        code: "DRAIN_CANCELLED",
+                        message: "Sleep drain for '${preview_id}' no longer has an active launch.",
+                        hint: .None,
+                    }
+                }
+                if rec.incarnation != expected_incarnation || !(rec.phase is bdev.identity.PersistedLaunchPhase.Draining) {
+                    fail Error.Conflict {
+                        code: "DRAIN_CANCELLED",
+                        message: "Sleep drain for '${preview_id}' was cancelled before stop.",
+                        hint: .None,
+                    }
+                }
+                if !rt.leases.is_actively_draining(service_id, expected_incarnation) {
+                    revert_cancelled_drain_on_disk_locked(mut rt, service_id, expected_incarnation)
+                    fail Error.Conflict {
+                        code: "DRAIN_CANCELLED",
+                        message: "Sleep drain for '${preview_id}' was cancelled by an incoming request before stop.",
+                        hint: .None,
+                    }
+                }
+                let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
+                let inc = bdev.kernel.Incarnation { value: rec.incarnation }
+                let handle = try {
+                    rt.supervisor.get_launch(sid, inc)?
+                } catch {
+                    _ => fail Error.Conflict {
+                        code: "DRAIN_CANCELLED",
+                        message: "Supervisor handle disappeared before stop.",
+                        hint: .None,
+                    },
+                }
+
+                let spec_opt = rt.store.find_service_spec(service_id)
+                let pinned = match spec_opt { .Some(sp) => sp.pinned, .None => false }
+                let restartable = match spec_opt { .Some(sp) => sp.restartable, .None => true }
+                let is_worker = match spec_opt { .Some(sp) => sp.is_worker, .None => false }
+                let live_svc = rt.leases.get_service(service_id)
+                let cfg = rt.store.budget_config()
+                let now_ns = std.sys.Clock.now()
+                let blockers = compute_eviction_blockers(
+                    EvictionCheckPolicy {
+                        state: bdev.contract.LifecycleState.Ready,
+                        require_ready: false,
+                        pinned,
+                        restartable,
+                        is_worker,
+                        worker_job_stale_ms: cfg.worker_job_stale_ms,
+                        now_ns,
+                    },
+                    live_svc,
+                )
+                if !blockers.is_empty() {
+                    // Revert reversible Draining back to Ready — NEVER signal a newly busy/pinned service!
+                    persist_shutdown_phase(
+                        mut rt.store,
+                        service_id,
+                        handle,
+                        bdev.identity.PersistedLaunchPhase.Running,
+                        rec.generation,
+                    )?
+                    rt.leases.clear_draining_window(service_id)
+                    let joined = std.text.join(blockers, ", ")
+                    fail Error.Conflict {
+                        code: "EVICTION_BLOCKED",
+                        message: "Pre-stop eligibility recheck blocked sleep for '${preview_id}': [${joined}].",
+                        hint: .None,
+                    }
+                }
+
+                // Atomically cross into irreversible Stopping and unpublish the route!
+                let next_gen = rec.generation + 1u64
+                let h_stop = handle.clone()
+                h_stop.ready_published = false
+                h_stop.published_endpoint = .None
+                let _ = try {
+                    rt.supervisor.update_active_launch(h_stop.clone())?
+                    true
+                } catch {
+                    bdev.runtime.SupervisorError.UnknownService { .. }
+                    | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+                    | bdev.runtime.SupervisorError.SpawnFailed { .. }
+                    | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+                    | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+                    | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+                    | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+                    | bdev.runtime.SupervisorError.RuntimeFailed { .. } => false,
+                }
+                persist_shutdown_phase(
+                    mut rt.store,
+                    service_id,
+                    h_stop,
+                    bdev.identity.PersistedLaunchPhase.Stopping,
+                    next_gen,
+                )?
+                rt.leases.clear_draining_window(service_id)
+                Result.Ok(PreparedStopExecution {
+                    service_id: service_id.clone(),
+                    preview_id: preview_id.clone(),
+                    next_generation: next_gen,
+                    handle: h_stop,
+                    sup_cfg: rt.sup_cfg.clone(),
+                })
+            } catch {
+                err => Result.Err(err),
+            }
+        },
+    )
+    let prep = match prep_res {
+        Result.Ok(p) => p,
+        Result.Err(err) => return Result.Err(err),
+    }
+
+    // Phase 3 (unlocked): terminate verified own-group execution tree and confirm OS exit!
+    let term_handle = prep.handle.clone()
+    let shut_out = bdev.runtime.terminate_execution_tree(
+        mut term_handle,
+        prep.sup_cfg.graceful_shutdown_ms,
+        prep.sup_cfg.kill_reap_timeout_ms,
+        prep.sup_cfg.poll_interval_ms,
+    )
+
+    // Phase 4 (locked): persist Sleeping (or Orphaned), release port, reset metrics, kick next wakes!
+    let (res, kick_workers): (Result<bdev.contract.ServiceSnapshot, Error>, bool) = std.sync.Shared.with_mutex<RuntimeState, (Result<bdev.contract.ServiceSnapshot, Error>, bool)>(
+        shared_rt,
+        |mut rt: RuntimeState| -> (Result<bdev.contract.ServiceSnapshot, Error>, bool) {
+            let kicked = false
+            let out: Result<bdev.contract.ServiceSnapshot, Error> = try {
+                match shut_out {
+                    bdev.runtime.ShutdownOutcome.AlreadyExited { .. }
+                    | bdev.runtime.ShutdownOutcome.GracefulExit { .. }
+                    | bdev.runtime.ShutdownOutcome.KilledAfterGrace { .. } => {
+                        term_handle.confirmed_exited = true
+                        term_handle.ready_published = false
+                        term_handle.published_endpoint = .None
+                        term_handle.last_rss_bytes = .None
+                        term_handle.last_cpu_ns = .None
+                        let _ = try {
+                            rt.supervisor.update_active_launch(term_handle.clone())?
+                            true
+                        } catch {
+                            bdev.runtime.SupervisorError.UnknownService { .. }
+                            | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+                            | bdev.runtime.SupervisorError.SpawnFailed { .. }
+                            | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+                            | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+                            | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+                            | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+                            | bdev.runtime.SupervisorError.RuntimeFailed { .. } => false,
+                        }
+                        finalize_shutdown_in_store(
+                            mut rt.store,
+                            mut rt.ports,
+                            prep.service_id,
+                            term_handle,
+                            shut_out,
+                            prep.next_generation,
+                            bdev.contract.LifecycleState.Sleeping,
+                        )?
+                        rt.leases.reset_on_confirmed_exit(prep.service_id, term_handle.incarnation.value)
+                        let snap = resolve_live_target(mut rt, prep.preview_id)?
+                        let _ = rt.events.push(rt.store.event_cursor(), "service.sleeping", std.json.encode(snap))
+                        // Promote any normal requests that arrived during irreversible Stopping!
+                        kicked = rt.wakes.promote_pending_next_waiters(prep.service_id, std.sys.Clock.now())
+                        Result.Ok(snap)
+                    },
+                    bdev.runtime.ShutdownOutcome.Orphaned { reason } => {
+                        let qport: Option<u16> = if term_handle.port > 0u16 { .Some(term_handle.port) } else { .None }
+                        rt.supervisor.retain_unresolved_cleanup(bdev.runtime.CleanupRecord {
+                            handle: term_handle.clone(),
+                            quarantined_port: qport,
+                            reason: "sleep shutdown orphaned: ${reason}",
+                            last_outcome: shut_out.clone(),
+                        })
+                        finalize_shutdown_in_store(
+                            mut rt.store,
+                            mut rt.ports,
+                            prep.service_id,
+                            term_handle,
+                            shut_out,
+                            prep.next_generation,
+                            bdev.contract.LifecycleState.Sleeping,
+                        )?
+                        rt.wakes.reject_all_waiters_for_service(
+                            prep.service_id,
+                            bdev.transport.WakePollOutcome.Respond {
+                                status: 503u16,
+                                content_type: "application/json",
+                                extra_headers: [("x-bdev-failure", "SERVICE_ORPHANED")],
+                                body: "${std.json.encode_pretty(Error.Conflict { code: "SERVICE_ORPHANED", message: "Service became orphaned during sleep.", hint: .None }.to_error_response())}\n",
+                            },
+                            Error.Conflict {
+                                code: "SERVICE_ORPHANED",
+                                message: "Service became orphaned during sleep.",
+                                hint: .None,
+                            },
+                        )
+                        fail Error.Conflict {
+                            code: "SERVICE_ORPHANED",
+                            message: "Service '${prep.preview_id}' became orphaned during sleep; port ${term_handle.port} quarantined.",
+                            hint: .None,
+                        }
+                    },
+                }
+            } catch {
+                err => Result.Err(err),
+            }
+            (out, kicked)
+        },
+    )
+    if notifier_opt is .Some(n) {
+        if kick_workers {
+            notify_wake_workers(n)
+        }
+        notify_proxies_wake(n)
+    }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Single-Flight On-Demand & Explicit Wake Worker Execution
+// ---------------------------------------------------------------------------
+
+/// Executes one queued `WakeJob` across 3 phases (spawn -> unlocked readiness wait ->
+/// atomic publish, measured `last_wake_ms`, atomic waiter lease admission, and instant
+/// proxy waker notification).
+pub fn execute_wake_job_shared(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    notifier_opt: Option<std.sync.Shared<std.sync.Mutex<ProxyWakeNotifier>>>,
+    job: WakeJob,
+) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    // Phase 1 (locked): verify flight still valid, prepare & spawn ONE incarnation!
+    let phase1: Result<LaunchedForWait, Error> = std.sync.Shared.with_mutex<RuntimeState, Result<LaunchedForWait, Error>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Result<LaunchedForWait, Error> {
+            let flight_active = match rt.wakes.flights.get_view(job.flight_id) {
+                .Some(f) => !f.cancelled && !f.done,
+                .None => false,
+            }
+            if !flight_active || rt.shutdown_requested {
+                return Result.Err(Error.Conflict {
+                    code: "WAKE_CANCELLED",
+                    message: "Wake flight was cancelled before spawn.",
+                    hint: .None,
+                })
+            }
+            try {
+                let target_preview_id = find_preview_id_for_service(rt.store.snapshot(), job.service_id)
+                let current = resolve_live_target(mut rt, target_preview_id)?
+                if current.state == bdev.contract.LifecycleState.Removed {
+                    fail Error.HttpRejected {
+                        status: 410u16,
+                        code: "WORKTREE_REMOVED",
+                        message: "Worktree '${current.preview_id}' has been removed.",
+                        hint: .None,
+                    }
+                }
+                let .Some(saved_spec) = rt.store.find_service_spec(current.service_id) else {
+                    fail Error.HttpRejected {
+                        status: 400u16,
+                        code: "SERVICE_NOT_CONFIGURED",
+                        message: "Service '${current.preview_id}' has no configured launch command.",
+                        hint: .None,
+                    }
+                }
+                if !saved_spec.restartable {
+                    fail Error.Conflict {
+                        code: "NOT_RESTARTABLE",
+                        message: "Service '${current.preview_id}' is marked non-restartable.",
+                        hint: .Some("Enable restartability with 'bdev restartable ${current.preview_id} --on'."),
+                    }
+                }
+                if !job.allow_from_stopped && current.state != bdev.contract.LifecycleState.Sleeping {
+                    fail Error.HttpRejected {
+                        status: 503u16,
+                        code: "SERVICE_NOT_READY",
+                        message: "Service '${current.preview_id}' is in state '${current.state.wire_name()}' and cannot auto-wake.",
+                        hint: .None,
+                    }
+                }
+                let launched = phase1_prepare_and_spawn_for_start(mut rt, StartServiceRequest {
+                    target: current.preview_id.clone(),
+                })?
+                rt.leases.record_wake_spawn(current.service_id)
+                Result.Ok(launched)
+            } catch {
+                err => Result.Err(err),
+            }
+        },
+    )
+
+    let launched = match phase1 {
+        Result.Ok(l) => l,
+        Result.Err(err) => {
+            complete_wake_flight_failed(shared_rt, notifier_opt, job.service_id, job.flight_id, err)
+            return
+        },
+    }
+
+    // Phase 2 (unlocked): wait for verified Option A listener ownership + HTTP readiness!
+    let phase2_out = phase2_wait_for_readiness(shared_rt, launched)
+
+    // Phase 3 (locked): atomically publish route, record real monotonic `last_wake_ms`,
+    // admit leases for EVERY surviving coalesced waiter, and mark flight done!
+    std.sync.Shared.with_mutex<RuntimeState, ()>(
+        shared_rt,
+        |mut rt: RuntimeState| {
+            let fin_res: Result<(bdev.contract.ServiceSnapshot, bool), Error> = try {
+                Result.Ok(phase3_finalize_launch_locked(mut rt, launched, phase2_out)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match fin_res {
+                Result.Ok((snap, true)) => {
+                    let now_ns = std.sys.Clock.now()
+                    let elapsed_ns = if now_ns >= job.started_at_ns { now_ns - job.started_at_ns } else { 0u64 }
+                    let raw_ms = elapsed_ns / 1_000_000u64
+                    let wake_ms = if raw_ms == 0u64 && elapsed_ns > 0u64 { 1u64 } else { raw_ms }
+                    let _ = try {
+                        rt.store.record_service_wake(launched.service_id, wake_ms)?
+                        true
+                    } catch {
+                        Error.AlreadyRunning { .. }
+                        | Error.NotRunning { .. }
+                        | Error.Busy { .. }
+                        | Error.InvalidStateDir { .. }
+                        | Error.InsecureLayout { .. }
+                        | Error.PeerAuthRejected { .. }
+                        | Error.StoreCorrupt { .. }
+                        | Error.StoreIo { .. }
+                        | Error.IpcError { .. }
+                        | Error.IdentityFailed { .. }
+                        | Error.Conflict { .. }
+                        | Error.SupervisorFailed { .. }
+                        | Error.ContractViolation { .. }
+                        | Error.BadRequest { .. }
+                        | Error.HttpRejected { .. } => false,
+                    }
+                    rt.leases.touch_activity(launched.service_id, now_ns)
+                    refresh_live_process_metrics_locked(mut rt, true)
+                    let route_target_opt = build_live_route_target_locked(rt, launched.service_id)
+                    let _ = rt.wakes.active_flight_by_service.remove(job.service_id)
+                    if rt.wakes.flights.get_view(job.flight_id) is .Some(f) {
+                        let updated = clone_wake_flight(f)
+                        updated.done = true
+                        updated.succeeded = true
+                        updated.error = .None
+                        for i in 0u64..updated.wait_ids.len() {
+                            let wid = updated.wait_ids[i]
+                            if rt.wakes.waiters.get_view(wid) is .Some(wr) {
+                                if !wr.cancelled {
+                                    match route_target_opt {
+                                        .Some((target, inc_val)) => {
+                                            rt.leases.admit_lease(
+                                                wr.request_id,
+                                                launched.service_id,
+                                                inc_val,
+                                                wr.kind,
+                                                now_ns,
+                                            )
+                                            let next_wr = WakeWaitRecord {
+                                                outcome: bdev.transport.WakePollOutcome.Forward {
+                                                    target: bdev.transport.RouteTarget {
+                                                        addr: target.addr,
+                                                        linkage: target.linkage.clone(),
+                                                        ws_policy: target.ws_policy.clone(),
+                                                    },
+                                                },
+                                                admitted_lease: true,
+                                                ..clone_wake_wait_record(wr)
+                                            }
+                                            rt.wakes.waiters.insert(wid, next_wr)
+                                        },
+                                        .None => {
+                                            let next_wr = WakeWaitRecord {
+                                                outcome: wake_error_poll_outcome(Error.SupervisorFailed {
+                                                    code: "ROUTE_UNAVAILABLE",
+                                                    message: "Service became ready without verified route target.",
+                                                }),
+                                                ..clone_wake_wait_record(wr)
+                                            }
+                                            rt.wakes.waiters.insert(wid, next_wr)
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                        rt.wakes.flights.insert(job.flight_id, updated)
+                    }
+                    let _ = rt.events.push(
+                        rt.store.event_cursor(),
+                        "service.woke",
+                        "{\"service_id\":\"${snap.service_id}\",\"preview_id\":\"${snap.preview_id}\",\"wake_ms\":${wake_ms}}",
+                    )
+                },
+                Result.Ok((snap, false)) => {
+                    let err = Error.HttpRejected {
+                        status: 503u16,
+                        code: "SERVICE_FAILED",
+                        message: match snap.failure {
+                            .Some(f) => f.message.clone(),
+                            .None => "Service '${snap.preview_id}' failed to become ready during wake.",
+                        },
+                        hint: .Some("Run 'bdev logs ${snap.preview_id}' or 'bdev inspect ${snap.preview_id}'."),
+                    }
+                    mark_flight_failed_locked(mut rt, job.service_id, job.flight_id, err)
+                },
+                Result.Err(err) => {
+                    mark_flight_failed_locked(mut rt, job.service_id, job.flight_id, err)
+                },
+            }
+        },
+    )
+
+    if notifier_opt is .Some(n) {
+        notify_proxies_wake(n)
+    }
+}
+
+priv fn complete_wake_flight_failed(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    notifier_opt: Option<std.sync.Shared<std.sync.Mutex<ProxyWakeNotifier>>>,
+    service_id: str,
+    flight_id: u64,
+    err: Error,
+) {
+    std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+        mark_flight_failed_locked(mut rt, service_id, flight_id, err)
+    })
+    if notifier_opt is .Some(n) {
+        notify_proxies_wake(n)
+    }
+}
+
+priv fn mark_flight_failed_locked(
+    mut rt: RuntimeState,
+    service_id: str,
+    flight_id: u64,
+    err: Error,
+) {
+    if rt.wakes.active_flight_by_service.get_view(service_id) is .Some(cur_fid) {
+        if cur_fid == flight_id {
+            let _ = rt.wakes.active_flight_by_service.remove(service_id)
+        }
+    }
+    if rt.wakes.flights.get_view(flight_id) is .Some(f) {
+        let updated = clone_wake_flight(f)
+        updated.done = true
+        updated.succeeded = false
+        updated.error = .Some(err.clone())
+        let out = wake_error_poll_outcome(err)
+        for i in 0u64..updated.wait_ids.len() {
+            let wid = updated.wait_ids[i]
+            if rt.wakes.waiters.get_view(wid) is .Some(wr) {
+                if !wr.cancelled {
+                    let next_wr = WakeWaitRecord {
+                        outcome: clone_wake_poll_outcome(out),
+                        ..clone_wake_wait_record(wr)
+                    }
+                    rt.wakes.waiters.insert(wid, next_wr)
+                }
+            }
+        }
+        rt.wakes.flights.insert(flight_id, updated)
+    }
+}
+
+priv fn wake_error_poll_outcome(err: Error) -> bdev.transport.WakePollOutcome {
+    bdev.transport.WakePollOutcome.Respond {
+        status: err.http_status(),
+        content_type: "application/json",
+        extra_headers: [("x-bdev-failure", err.code())],
+        body: "${std.json.encode_pretty(err.to_error_response())}\n",
+    }
+}
+
+/// Builds a live `bdev.transport.RouteTarget` plus active incarnation for `service_id` ONLY
+/// when the active supervised process is live and `ready_published == true`.
+pub fn build_live_route_target_locked(
+    rt: RuntimeState,
+    service_id: str,
+) -> Option<(bdev.transport.RouteTarget, u64)> {
+    let persisted = rt.store.snapshot()
+    let entry_opt: Option<bdev.identity.WorktreeRecord> = for i in 0u64..persisted.entries.len() {
+        if persisted.entries[i].service_id == service_id {
+            break .Some(persisted.entries[i].clone())
+        }
+    } else {
+        .None
+    }
+    let .Some(entry) = entry_opt else { return .None }
+    if entry.state == bdev.contract.LifecycleState.Removed {
+        return .None
+    }
+    let .Some(rec) = rt.store.find_launch_record(service_id) else { return .None }
+    if rec.phase is bdev.identity.PersistedLaunchPhase.Stopping | bdev.identity.PersistedLaunchPhase.Orphaned {
+        return .None
+    }
+    let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
+    let inc = bdev.kernel.Incarnation { value: rec.incarnation }
+    let launches = rt.supervisor.launches_snapshot()
+    let live_opt: Option<bdev.runtime.SupervisedLaunch> = for j in 0u64..launches.len() {
+        if launches[j].service_id == sid && launches[j].incarnation == inc {
+            break .Some(launches[j].clone())
+        }
+    } else {
+        .None
+    }
+    let .Some(handle) = live_opt else { return .None }
+    if handle.confirmed_exited || !handle.ready_published {
+        return .None
+    }
+    let .Some(ep) = handle.published_endpoint else { return .None }
+    let addr = match ep.family {
+        bdev.kernel.LoopbackFamily.Ipv4 => std.sys.SocketAddr.localhost(ep.port),
+        bdev.kernel.LoopbackFamily.Ipv6 => std.sys.SocketAddr.localhost_v6(ep.port),
+    }
+    let gen = if rec.generation > entry.generation { rec.generation } else { entry.generation }
+    let linkage = bdev.transport.TraceLinkage {
+        contract: bdev.contract.SCHEMA_VERSION,
+        project_id: entry.project_id.clone(),
+        worktree_id: entry.worktree_id.clone(),
+        preview_id: entry.preview_id.clone(),
+        group_id: entry.group_id.clone(),
+        service_id: entry.service_id.clone(),
+        run_id: entry.run_id.clone(),
+        process_run_id: "prun_${rec.numeric_service_id}_${rec.incarnation}",
+        generation: gen,
+    }
+    let spec_opt = rt.store.find_service_spec(service_id)
+    let ws_policy = build_transport_ws_policy_for_service(handle.adapter, spec_opt)
+    .Some((
+        bdev.transport.RouteTarget {
+            addr,
+            linkage,
+            ws_policy,
+        },
+        rec.incarnation,
+    ))
+}
+
+/// Executes explicit `POST /v1/services/wake` (`bdev wake <target>`), coalescing onto any
+/// in-flight single-flight wake for that service or starting ONE wake flight.
+pub fn execute_wake_service_shared(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    notifier_opt: Option<std.sync.Shared<std.sync.Mutex<ProxyWakeNotifier>>>,
+    req: WakeServiceRequest,
+) -> Result<(bdev.contract.ServiceSnapshot, bool), Error> needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    let start_res: Result<(Option<bdev.contract.ServiceSnapshot>, Option<(str, str, u64, u64, bool, Option<WakeJob>)>), Error> = std.sync.Shared.with_mutex<RuntimeState, Result<(Option<bdev.contract.ServiceSnapshot>, Option<(str, str, u64, u64, bool, Option<WakeJob>)>), Error>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Result<(Option<bdev.contract.ServiceSnapshot>, Option<(str, str, u64, u64, bool, Option<WakeJob>)>), Error> {
+            try {
+                let current = resolve_live_target(mut rt, req.target)?
+                if current.state == bdev.contract.LifecycleState.Removed {
+                    fail Error.HttpRejected {
+                        status: 410u16,
+                        code: "WORKTREE_REMOVED",
+                        message: "Worktree '${current.preview_id}' has been removed.",
+                        hint: .None,
+                    }
+                }
+                if current.state == bdev.contract.LifecycleState.Ready && current.ready {
+                    return Result.Ok((.Some(current), .None))
+                }
+                if current.state == bdev.contract.LifecycleState.Orphaned {
+                    fail Error.Conflict {
+                        code: "SERVICE_ORPHANED",
+                        message: "Service '${current.preview_id}' has an unresolved orphaned process tree.",
+                        hint: .None,
+                    }
+                }
+                let .Some(saved_spec) = rt.store.find_service_spec(current.service_id) else {
+                    fail Error.HttpRejected {
+                        status: 400u16,
+                        code: "SERVICE_NOT_CONFIGURED",
+                        message: "Service '${current.preview_id}' has no configured launch command.",
+                        hint: .Some("Run 'bdev run --cwd ${current.worktree_path} -- <cmd...>' first."),
+                    }
+                }
+                if saved_spec.program.is_empty() {
+                    fail Error.HttpRejected {
+                        status: 400u16,
+                        code: "SERVICE_NOT_CONFIGURED",
+                        message: "Service '${current.preview_id}' has no configured launch command.",
+                        hint: .None,
+                    }
+                }
+                if !saved_spec.restartable {
+                    fail Error.Conflict {
+                        code: "NOT_RESTARTABLE",
+                        message: "Service '${current.preview_id}' is not restartable.",
+                        hint: .Some("Enable restartability with 'bdev restartable ${current.preview_id} --on'."),
+                    }
+                }
+
+                // If service is currently in reversible Draining, cancel drain back to Ready immediately!
+                if rt.store.find_launch_record(current.service_id) is .Some(rec) {
+                    if rec.phase is bdev.identity.PersistedLaunchPhase.Draining {
+                        let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
+                        let inc = bdev.kernel.Incarnation { value: rec.incarnation }
+                        let h_opt: Option<bdev.runtime.SupervisedLaunch> = try {
+                            .Some(rt.supervisor.get_launch(sid, inc)?)
+                        } catch {
+                            bdev.runtime.SupervisorError.UnknownService { .. }
+                            | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+                            | bdev.runtime.SupervisorError.SpawnFailed { .. }
+                            | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+                            | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+                            | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+                            | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+                            | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
+                        }
+                        if h_opt is .Some(h) && h.ready_published && !h.confirmed_exited {
+                            persist_shutdown_phase(
+                                mut rt.store,
+                                current.service_id,
+                                h,
+                                bdev.identity.PersistedLaunchPhase.Running,
+                                rec.generation,
+                            )?
+                            rt.leases.clear_draining_window(current.service_id)
+                            rt.leases.touch_activity(current.service_id, std.sys.Clock.now())
+                            let refreshed = resolve_live_target(mut rt, current.preview_id)?
+                            return Result.Ok((.Some(refreshed), .None))
+                        }
+                    }
+                }
+
+                let now_ns = std.sys.Clock.now()
+                let (fid, started_new) = rt.wakes.join_or_start_cli_wake(current.service_id, now_ns)
+                let inline_job: Option<WakeJob> = if started_new && !rt.has_wake_workers {
+                    rt.wakes.pop_pending_job()
+                } else {
+                    .None
+                }
+                let timeout_ms = saved_spec.startup_timeout_ms + 10_000u64
+                Result.Ok((.None, .Some((current.service_id, current.preview_id, fid, timeout_ms, started_new && rt.has_wake_workers, inline_job))))
+            } catch {
+                err => Result.Err(err),
+            }
+        },
+    )
+
+    let (ready_snap_opt, wait_info_opt) = match start_res {
+        Result.Ok(v) => v,
+        Result.Err(err) => return Result.Err(err),
+    }
+    if ready_snap_opt is .Some(snap) {
+        return Result.Ok((snap, true))
+    }
+    let .Some((_service_id, preview_id, fid, timeout_ms, should_notify, inline_job_opt)) = wait_info_opt else {
+        return Result.Err(Error.SupervisorFailed { code: "WAKE_INTERNAL", message: "missing wake flight state" })
+    }
+
+    if inline_job_opt is .Some(inline_job) {
+        execute_wake_job_shared(shared_rt, notifier_opt, inline_job)
+    } else if should_notify {
+        if notifier_opt is .Some(n) {
+            notify_wake_workers(n)
+        }
+    }
+
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let poll: Option<Result<(), Error>> = std.sync.Shared.with_mutex<RuntimeState, Option<Result<(), Error>>>(
+            shared_rt,
+            |mut rt: RuntimeState| -> Option<Result<(), Error>> {
+                match rt.wakes.flights.get_view(fid) {
+                    .Some(f) if f.done => {
+                        if f.succeeded {
+                            .Some(Result.Ok(()))
+                        } else {
+                            .Some(Result.Err(f.error.clone() ?? Error.HttpRejected {
+                                status: 503u16,
+                                code: "SERVICE_FAILED",
+                                message: "Service '${preview_id}' failed during wake.",
+                                hint: .None,
+                            }))
+                        }
+                    },
+                    .Some(_) => .None,
+                    .None => .Some(Result.Err(Error.Conflict {
+                        code: "WAKE_CANCELLED",
+                        message: "Wake flight for '${preview_id}' disappeared.",
+                        hint: .None,
+                    })),
+                }
+            },
+        )
+        if poll is .Some(res) {
+            return match res {
+                Result.Ok(()) => std.sync.Shared.with_mutex<RuntimeState, Result<(bdev.contract.ServiceSnapshot, bool), Error>>(
+                    shared_rt,
+                    |mut rt: RuntimeState| -> Result<(bdev.contract.ServiceSnapshot, bool), Error> {
+                        try {
+                            let snap = resolve_live_target(mut rt, preview_id)?
+                            let ready = snap.ready
+                            Result.Ok((snap, ready))
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                    },
+                ),
+                Result.Err(err) => {
+                    // If service persisted a Failed snapshot, return (snap, false) for consistent CLI output when appropriate.
+                    if err.code() == "SERVICE_FAILED" {
+                        let snap_res = std.sync.Shared.with_mutex<RuntimeState, Option<bdev.contract.ServiceSnapshot>>(
+                            shared_rt,
+                            |mut rt: RuntimeState| -> Option<bdev.contract.ServiceSnapshot> {
+                                try {
+                                    .Some(resolve_live_target(mut rt, preview_id)?)
+                                } catch {
+                                    Error.AlreadyRunning { .. }
+                                    | Error.NotRunning { .. }
+                                    | Error.Busy { .. }
+                                    | Error.InvalidStateDir { .. }
+                                    | Error.InsecureLayout { .. }
+                                    | Error.PeerAuthRejected { .. }
+                                    | Error.StoreCorrupt { .. }
+                                    | Error.StoreIo { .. }
+                                    | Error.IpcError { .. }
+                                    | Error.IdentityFailed { .. }
+                                    | Error.Conflict { .. }
+                                    | Error.SupervisorFailed { .. }
+                                    | Error.ContractViolation { .. }
+                                    | Error.BadRequest { .. }
+                                    | Error.HttpRejected { .. } => .None,
+                                }
+                            },
+                        )
+                        if snap_res is .Some(snap) && snap.state == bdev.contract.LifecycleState.Failed {
+                            return Result.Ok((snap, false))
+                        }
+                    }
+                    Result.Err(err)
+                },
+            }
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return Result.Err(Error.HttpRejected {
+                status: 503u16,
+                code: "SERVICE_WAKE_TIMEOUT",
+                message: "Timed out waiting for service '${preview_id}' to wake.",
+                hint: .None,
+            })
+        }
+        std.sys.Clock.sleep(std.time.millis(WAKE_POLL_STEP_MS))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pin / Restartable / Capture / Worker Metrics Controls
+// ---------------------------------------------------------------------------
+
+pub fn apply_service_policy_locked(
+    mut rt: RuntimeState,
+    req: ServicePolicyRequest,
+) -> bdev.contract.ServiceSnapshot needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let current = resolve_live_target(mut rt, req.target)?
+    if current.state == bdev.contract.LifecycleState.Removed {
+        fail Error.HttpRejected {
+            status: 410u16,
+            code: "WORKTREE_REMOVED",
+            message: "Worktree '${current.preview_id}' has been removed.",
+            hint: .None,
+        }
+    }
+    let existing = match rt.store.find_service_spec(current.service_id) {
+        .Some(sp) => ServicePolicy { pinned: sp.pinned, restartable: sp.restartable },
+        .None => ServicePolicy { pinned: false, restartable: true },
+    }
+    let next_policy = ServicePolicy {
+        pinned: req.pinned ?? existing.pinned,
+        restartable: req.restartable ?? existing.restartable,
+    }
+    rt.store.set_service_policy(current.service_id, next_policy)?
+    let updated = resolve_live_target(mut rt, current.preview_id)?
+    let _ = rt.events.push(rt.store.event_cursor(), "service.policy_updated", std.json.encode(updated))
+    updated
+}
+
+pub fn record_service_capture_locked(
+    mut rt: RuntimeState,
+    req: RecordCaptureRequest,
+) -> bdev.contract.ServiceSnapshot needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let current = resolve_live_target(mut rt, req.target)?
+    if current.state == bdev.contract.LifecycleState.Removed {
+        fail Error.HttpRejected {
+            status: 410u16,
+            code: "WORKTREE_REMOVED",
+            message: "Worktree '${current.preview_id}' has been removed.",
+            hint: .None,
+        }
+    }
+    let ts = match req.captured_at {
+        .Some(raw) if !raw.trim().is_empty() => raw.trim().clone(),
+        _ => std.time.format_rfc3339(std.sys.Clock.wall()),
+    }
+    rt.store.record_service_capture(current.service_id, ts)?
+    let updated = resolve_live_target(mut rt, current.preview_id)?
+    try {
+        bdev.contract.validate_snapshot(updated)?
+    } catch {
+        bdev.contract.Error.InvalidPayload { field, message } => fail Error.BadRequest {
+            code: "INVALID_CAPTURE_TIMESTAMP",
+            message: "Invalid capture timestamp at '${field}': ${message}",
+        },
+        bdev.contract.Error.UnsupportedSchemaVersion { requested, .. } => fail Error.ContractViolation {
+            field: "schema",
+            message: "unsupported schema '${requested}'",
+        },
+    }
+    let _ = rt.events.push(rt.store.event_cursor(), "service.captured", std.json.encode(updated))
+    updated
+}
+
+pub fn update_service_metrics_locked(
+    mut rt: RuntimeState,
+    req: UpdateServiceMetricsRequest,
+) -> bdev.contract.ServiceSnapshot needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    bdev.runtime.OsProcSys,
+} fails { Error } {
+    let current = resolve_live_target(mut rt, req.target)?
+    if current.state == bdev.contract.LifecycleState.Removed {
+        fail Error.HttpRejected {
+            status: 410u16,
+            code: "WORKTREE_REMOVED",
+            message: "Worktree '${current.preview_id}' has been removed.",
+            hint: .None,
+        }
+    }
+    if req.is_worker is .Some(w_flag) {
+        let base_spec = match rt.store.find_service_spec(current.service_id) {
+            .Some(sp) => sp,
+            .None => bdev.identity.PersistedServiceSpec {
+                service_id: current.service_id.clone(),
+                numeric_service_id: rt.store.allocate_numeric_service_id(current.service_id),
+                pinned: false,
+                restartable: true,
+                adapter: "custom",
+                program: "",
+                args: [],
+                cwd: current.worktree_path.clone(),
+                readiness_path: "/",
+                startup_timeout_ms: DEFAULT_RUN_READY_TIMEOUT_MS,
+                preferred_port: .None,
+                env_overrides: [],
+            },
+        }
+        let next_spec = bdev.identity.PersistedServiceSpec { is_worker: w_flag, ..base_spec }
+        rt.store.set_service_spec(next_spec)?
+    }
+    if req.worker_job_stale_ms is .Some(ms) {
+        let cur_cfg = rt.store.budget_config()
+        let next_cfg = bdev.identity.PersistedBudgetConfig { worker_job_stale_ms: ms, ..cur_cfg }
+        rt.store.set_budget_config(next_cfg)?
+    }
+    let now_ns = std.sys.Clock.now()
+    let cur_live = rt.leases.get_service(current.service_id)
+    let next_jobs: Option<u64> = if req.clear_running_jobs {
+        .None
+    } else if req.running_jobs.is_some() {
+        req.running_jobs
+    } else {
+        cur_live.worker_running_jobs
+    }
+    rt.leases.set_worker_jobs(
+        current.service_id,
+        next_jobs,
+        req.job_observation_trusted,
+        req.force_rss_unknown,
+        now_ns,
+    )
+    refresh_live_process_metrics_locked(mut rt, true)
+    resolve_live_target(mut rt, current.preview_id)?
+}
+
+// ---------------------------------------------------------------------------
+// Idle Timeout & Memory-Target LRU Eviction Engine + Budget Reporting
+// ---------------------------------------------------------------------------
+
+priv struct EvictCandidate {
+    service_id: str,
+    preview_id: str,
+    numeric_id: u64,
+    incarnation: u64,
+    last_activity_at_ns: u64,
+    rss_bytes: Option<u64>,
+    state: bdev.contract.LifecycleState,
+    is_draining_or_stopping: bool,
+    blockers: Vec<str>,
+}
+
+/// Evaluates idle timeouts and memory-target LRU eviction, executing drains + pre-stop
+/// eligibility rechecks cleanly (synchronously when `synchronous_reclaim == true` for
+/// `bdev budget --tick`, or asynchronously across daemon ticks when `false`).
+pub fn execute_budget_request_shared(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    notifier_opt: Option<std.sync.Shared<std.sync.Mutex<ProxyWakeNotifier>>>,
+    req: BudgetRequest,
+    synchronous_reclaim: bool,
+) -> Result<BudgetReportResponse, Error> needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    // Step 1 (locked): persist any budget config updates, refresh OS RSS, initiate drains for
+    // idle-expired and over-budget LRU victims, and collect expired drains to finish!
+    let step1: Result<(Vec<(str, str, u64)>, Vec<(str, str, u64)>, u64), Error> = std.sync.Shared.with_mutex<RuntimeState, Result<(Vec<(str, str, u64)>, Vec<(str, str, u64)>, u64), Error>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Result<(Vec<(str, str, u64)>, Vec<(str, str, u64)>, u64), Error> {
+            try {
+                let cfg = rt.store.budget_config()
+                let changed = false
+                if req.clear_memory_budget {
+                    cfg.memory_budget_bytes = .None
+                    changed = true
+                } else if req.memory_budget_bytes is .Some(b) {
+                    cfg.memory_budget_bytes = .Some(b)
+                    changed = true
+                }
+                if req.clear_idle_timeout {
+                    cfg.idle_timeout_ms = .None
+                    changed = true
+                } else if req.idle_timeout_ms is .Some(ms) {
+                    cfg.idle_timeout_ms = .Some(ms)
+                    changed = true
+                }
+                if req.drain_window_ms is .Some(dw) {
+                    cfg.drain_window_ms = dw
+                    changed = true
+                }
+                if req.worker_job_stale_ms is .Some(ws) {
+                    cfg.worker_job_stale_ms = ws
+                    changed = true
+                }
+                if changed {
+                    rt.store.set_budget_config(cfg)?
+                }
+
+                refresh_live_process_metrics_locked(mut rt, true)
+                let newly_draining: Vec<(str, str, u64)> = []
+                let expired_drains: Vec<(str, str, u64)> = []
+
+                if req.tick {
+                    let now_ns = std.sys.Clock.now()
+                    collect_expired_drains_locked(rt, now_ns, mut expired_drains)
+                    select_and_initiate_evictions_locked(mut rt, cfg, now_ns, mut newly_draining)?
+                }
+
+                Result.Ok((newly_draining, expired_drains, cfg.drain_window_ms))
+            } catch {
+                err => Result.Err(err),
+            }
+        },
+    )
+
+    let (newly_draining, expired_drains, drain_window_ms) = match step1 {
+        Result.Ok(v) => v,
+        Result.Err(err) => return Result.Err(err),
+    }
+
+    let evicted_ids: Vec<str> = []
+
+    // Complete any already-expired drains first (with pre-stop eligibility recheck!).
+    for i in 0u64..expired_drains.len() {
+        let (sid, pid, inc) = expired_drains[i]
+        if complete_draining_to_sleeping_shared(shared_rt, notifier_opt, sid, pid, inc) is Result.Ok(_) {
+            if !str_list_contains(evicted_ids, sid) {
+                evicted_ids.push(sid.clone())
+            }
+        }
+    }
+
+    // For synchronous `bdev budget --tick`, wait out `drain_window_ms` unlocked (allowing any
+    // concurrent normal HTTP request to cancel a drain!), then perform pre-stop recheck -> sleep!
+    if synchronous_reclaim && !newly_draining.is_empty() {
+        if drain_window_ms > 0u64 {
+            let deadline_ns = std.sys.Clock.now() + drain_window_ms * 1_000_000u64
+            while std.sys.Clock.now() < deadline_ns {
+                std.sys.Clock.sleep(std.time.millis(DRAIN_POLL_STEP_MS))
+            }
+        }
+        for i in 0u64..newly_draining.len() {
+            let (sid, pid, inc) = newly_draining[i]
+            if complete_draining_to_sleeping_shared(shared_rt, notifier_opt, sid, pid, inc) is Result.Ok(_) {
+                if !str_list_contains(evicted_ids, sid) {
+                    evicted_ids.push(sid.clone())
+                }
+            }
+        }
+    } else {
+        for i in 0u64..newly_draining.len() {
+            let sid = newly_draining[i].0
+            if !str_list_contains(evicted_ids, sid) {
+                evicted_ids.push(sid.clone())
+            }
+        }
+    }
+
+    // Final fresh OS RSS measurement and exact budget report!
+    std.sync.Shared.with_mutex<RuntimeState, Result<BudgetReportResponse, Error>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Result<BudgetReportResponse, Error> {
+            refresh_live_process_metrics_locked(mut rt, true)
+            Result.Ok(build_budget_report_locked(rt, evicted_ids))
+        },
+    )
+}
+
+/// Runs one non-blocking background periodic tick on the resident daemon loop:
+/// refreshes live OS metrics, finishes expired drains (pre-stop recheck -> sleep),
+/// and initiates new drains when idle timeout or memory target is exceeded.
+pub fn run_periodic_daemon_eviction_tick_shared(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    notifier_opt: Option<std.sync.Shared<std.sync.Mutex<ProxyWakeNotifier>>>,
+) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    let expired_drains: Vec<(str, str, u64)> = std.sync.Shared.with_mutex<RuntimeState, Vec<(str, str, u64)>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Vec<(str, str, u64)> {
+            let now_ns = std.sys.Clock.now()
+            rt.leases.advance_clock_hint(now_ns)
+            reconcile_cancelled_drains_on_disk_locked(mut rt)
+            refresh_live_process_metrics_locked(mut rt, false)
+            let cfg = rt.store.budget_config()
+            let exp: Vec<(str, str, u64)> = []
+            collect_expired_drains_locked(rt, now_ns, mut exp)
+            if cfg.idle_timeout_ms.is_some() || cfg.memory_budget_bytes.is_some() {
+                let newly: Vec<(str, str, u64)> = []
+                let _ = try {
+                    select_and_initiate_evictions_locked(mut rt, cfg, now_ns, mut newly)?
+                    true
+                } catch {
+                    Error.AlreadyRunning { .. }
+                    | Error.NotRunning { .. }
+                    | Error.Busy { .. }
+                    | Error.InvalidStateDir { .. }
+                    | Error.InsecureLayout { .. }
+                    | Error.PeerAuthRejected { .. }
+                    | Error.StoreCorrupt { .. }
+                    | Error.StoreIo { .. }
+                    | Error.IpcError { .. }
+                    | Error.IdentityFailed { .. }
+                    | Error.Conflict { .. }
+                    | Error.SupervisorFailed { .. }
+                    | Error.ContractViolation { .. }
+                    | Error.BadRequest { .. }
+                    | Error.HttpRejected { .. } => false,
+                }
+            }
+            exp
+        },
+    )
+    for i in 0u64..expired_drains.len() {
+        let (sid, pid, inc) = expired_drains[i]
+        let _ = complete_draining_to_sleeping_shared(shared_rt, notifier_opt, sid, pid, inc)
+    }
+}
+
+priv fn reconcile_cancelled_drains_on_disk_locked(
+    mut rt: RuntimeState,
+) needs { std.sys.Fs, std.os.Libc } {
+    let persisted = rt.store.snapshot()
+    for i in 0u64..persisted.launch_records.len() {
+        let rec = persisted.launch_records[i]
+        if (rec.phase is bdev.identity.PersistedLaunchPhase.Draining)
+            && !rt.leases.is_actively_draining(rec.service_id, rec.incarnation)
+        {
+            revert_cancelled_drain_on_disk_locked(mut rt, rec.service_id, rec.incarnation)
+        }
+    }
+}
+
+priv fn collect_expired_drains_locked(
+    rt: RuntimeState,
+    now_ns: u64,
+    mut out: Vec<(str, str, u64)>,
+) {
+    let persisted = rt.store.snapshot()
+    for i in 0u64..persisted.launch_records.len() {
+        let rec = persisted.launch_records[i]
+        if !(rec.phase is bdev.identity.PersistedLaunchPhase.Draining) {
+            continue
+        }
+        let live = rt.leases.get_service(rec.service_id)
+        let expired = match (live.drain_deadline_ns, live.drain_incarnation) {
+            (.Some(dl), .Some(d_inc)) => d_inc == rec.incarnation && now_ns >= dl,
+            _ => false,
+        }
+        if expired {
+            let pid = find_preview_id_for_service(persisted, rec.service_id)
+            out.push((rec.service_id.clone(), pid, rec.incarnation))
+        }
+    }
+}
+
+priv fn select_and_initiate_evictions_locked(
+    mut rt: RuntimeState,
+    cfg: bdev.identity.PersistedBudgetConfig,
+    now_ns: u64,
+    mut newly_draining: Vec<(str, str, u64)>,
+) needs {
+    std.sys.Fs,
+    std.os.Libc,
+} fails { Error } {
+    let cands = collect_live_candidates_locked(rt, cfg, now_ns)
+
+    // 1. Idle timeout eviction for eligible Ready services.
+    if cfg.idle_timeout_ms is .Some(idle_ms) {
+        let idle_ns = idle_ms * 1_000_000u64
+        for i in 0u64..cands.len() {
+            let c = cands[i]
+            if c.blockers.is_empty() && !c.is_draining_or_stopping {
+                let elapsed = if now_ns >= c.last_activity_at_ns { now_ns - c.last_activity_at_ns } else { 0u64 }
+                if elapsed >= idle_ns {
+                    if initiate_drain_for_candidate_locked(mut rt, c, now_ns, cfg.drain_window_ms)? {
+                        newly_draining.push((c.service_id.clone(), c.preview_id.clone(), c.incarnation))
+                        cands[i].is_draining_or_stopping = true
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Memory-target deterministic LRU eviction (oldest `last_activity_at_ns`, smallest `numeric_id`).
+    if cfg.memory_budget_bytes is .Some(budget_bytes) {
+        loop {
+            let phys: u64 = 0u64
+            let pend: u64 = 0u64
+            for i in 0u64..cands.len() {
+                if cands[i].rss_bytes is .Some(b) {
+                    phys = saturating_add_u64(phys, b)
+                    if cands[i].is_draining_or_stopping {
+                        pend = saturating_add_u64(pend, b)
+                    }
+                }
+            }
+            let proj = if phys >= pend { phys - pend } else { 0u64 }
+            if proj <= budget_bytes {
+                break
+            }
+            // Select strictly oldest last_activity_at_ns, tie-breaking by smallest numeric_id.
+            let best_idx: Option<u64> = .None
+            for i in 0u64..cands.len() {
+                let cand = cands[i]
+                if cand.is_draining_or_stopping || !cand.blockers.is_empty() {
+                    continue
+                }
+                best_idx = match best_idx {
+                    .None => .Some(i),
+                    .Some(cur_i) => {
+                        let cur = cands[cur_i]
+                        let older = cand.last_activity_at_ns < cur.last_activity_at_ns
+                        let tied = cand.last_activity_at_ns == cur.last_activity_at_ns
+                            && cand.numeric_id < cur.numeric_id
+                        if older || tied { .Some(i) } else { .Some(cur_i) }
+                    },
+                }
+            }
+            let .Some(v_idx) = best_idx else { break }
+            let victim = cands[v_idx]
+            if initiate_drain_for_candidate_locked(mut rt, victim, now_ns, cfg.drain_window_ms)? {
+                newly_draining.push((victim.service_id.clone(), victim.preview_id.clone(), victim.incarnation))
+            }
+            cands[v_idx].is_draining_or_stopping = true
+        }
+    }
+}
+
+priv fn initiate_drain_for_candidate_locked(
+    mut rt: RuntimeState,
+    cand: EvictCandidate,
+    now_ns: u64,
+    drain_window_ms: u64,
+) -> bool needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let .Some(rec) = rt.store.find_launch_record(cand.service_id) else { return false }
+    if rec.incarnation != cand.incarnation || (rec.phase is bdev.identity.PersistedLaunchPhase.Draining | bdev.identity.PersistedLaunchPhase.Stopping | bdev.identity.PersistedLaunchPhase.Orphaned) {
+        return false
+    }
+    let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
+    let inc = bdev.kernel.Incarnation { value: rec.incarnation }
+    let h_opt: Option<bdev.runtime.SupervisedLaunch> = try {
+        .Some(rt.supervisor.get_launch(sid, inc)?)
+    } catch {
+        bdev.runtime.SupervisorError.UnknownService { .. }
+        | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+        | bdev.runtime.SupervisorError.SpawnFailed { .. }
+        | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+        | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+        | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+        | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+        | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
+    }
+    let .Some(handle) = h_opt else { return false }
+    persist_shutdown_phase(
+        mut rt.store,
+        cand.service_id,
+        handle,
+        bdev.identity.PersistedLaunchPhase.Draining,
+        rec.generation,
+    )?
+    rt.leases.set_draining_window(cand.service_id, rec.incarnation, now_ns, drain_window_ms)
+    let _ = rt.events.push(
+        rt.store.event_cursor(),
+        "service.draining",
+        "{\"service_id\":\"${cand.service_id}\",\"preview_id\":\"${cand.preview_id}\",\"incarnation\":${rec.incarnation}}",
+    )
+    true
+}
+
+/// Builds a live `BudgetReportResponse` matching `src/kernel/eviction.blood` and exposing
+/// `"uncertain"` explicitly whenever live services have unknown RSS (`rss_bytes == None`)
+/// even when known `physical_rss_bytes <= memory_budget_bytes`.
+pub fn build_budget_report_locked(
+    rt: RuntimeState,
+    evicted_services: Vec<str>,
+) -> BudgetReportResponse needs {
+    std.sys.Clock,
+} {
+    let cfg = rt.store.budget_config()
+    let now_ns = std.sys.Clock.now()
+    let cands = collect_live_candidates_locked(rt, cfg, now_ns)
+
+    let physical_rss: u64 = 0u64
+    let pending_reclaim: u64 = 0u64
+    let unknown_rss: Vec<str> = []
+    let pending_svcs: Vec<str> = []
+    let blocked: Vec<BudgetBlockedService> = []
+
+    for i in 0u64..cands.len() {
+        let c = cands[i]
+        if c.is_draining_or_stopping {
+            pending_svcs.push(c.service_id.clone())
+        }
+        match c.rss_bytes {
+            .Some(b) => {
+                physical_rss = saturating_add_u64(physical_rss, b)
+                if c.is_draining_or_stopping {
+                    pending_reclaim = saturating_add_u64(pending_reclaim, b)
+                }
+            },
+            .None => {
+                unknown_rss.push(c.service_id.clone())
+            },
+        }
+        if !c.is_draining_or_stopping && !c.blockers.is_empty() {
+            blocked.push(BudgetBlockedService {
+                service_id: c.service_id.clone(),
+                preview_id: c.preview_id.clone(),
+                state: c.state.wire_name(),
+                rss_bytes: c.rss_bytes,
+                blockers: c.blockers.clone(),
+            })
+        }
+    }
+
+    let projected_rss = if physical_rss >= pending_reclaim {
+        physical_rss - pending_reclaim
+    } else {
+        0u64
+    }
+    let remaining_deficit: u64 = match cfg.memory_budget_bytes {
+        .Some(budget) if projected_rss > budget => projected_rss - budget,
+        _ => 0u64,
+    }
+    let budget_status: str = match cfg.memory_budget_bytes {
+        .Some(budget) => {
+            if projected_rss > budget || physical_rss > budget {
+                "unmet"
+            } else if !unknown_rss.is_empty() {
+                "uncertain"
+            } else {
+                "met"
+            }
+        },
+        .None => if !unknown_rss.is_empty() { "uncertain" } else { "met" },
+    }
+
+    BudgetReportResponse {
+        schema: bdev.contract.SCHEMA_VERSION,
+        daemon_id: rt.store.daemon_id(),
+        event_cursor: "${effective_runtime_event_cursor(rt)}",
+        memory_budget_bytes: cfg.memory_budget_bytes,
+        idle_timeout_ms: cfg.idle_timeout_ms,
+        drain_window_ms: cfg.drain_window_ms,
+        physical_rss_bytes: physical_rss,
+        pending_reclaim_bytes: pending_reclaim,
+        projected_rss_bytes: projected_rss,
+        remaining_deficit_bytes: remaining_deficit,
+        budget_status,
+        unknown_rss_services: unknown_rss,
+        pending_reclaim_services: pending_svcs,
+        evicted_services: evicted_services.clone(),
+        blocked_services: blocked,
+    }
+}
+
+priv fn collect_live_candidates_locked(
+    rt: RuntimeState,
+    cfg: bdev.identity.PersistedBudgetConfig,
+    now_ns: u64,
+) -> Vec<EvictCandidate> {
+    let persisted = rt.store.snapshot()
+    let launches = rt.supervisor.launches_snapshot()
+    let out: Vec<EvictCandidate> = []
+
+    for i in 0u64..persisted.launch_records.len() {
+        let rec = persisted.launch_records[i]
+        let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
+        let inc = bdev.kernel.Incarnation { value: rec.incarnation }
+        let live_opt: Option<bdev.runtime.SupervisedLaunch> = for j in 0u64..launches.len() {
+            if launches[j].service_id == sid && launches[j].incarnation == inc {
+                break .Some(launches[j].clone())
+            }
+        } else {
+            .None
+        }
+        let (state, rss_bytes, is_reclaiming): (bdev.contract.LifecycleState, Option<u64>, bool) = match live_opt {
+            .Some(h) if h.confirmed_exited => continue,
+            .Some(h) => {
+                let live_svc = rt.leases.get_service(rec.service_id)
+                let eff_rss: Option<u64> = if live_svc.force_rss_unknown { .None } else { h.last_rss_bytes }
+                let reclaiming = (rec.phase is bdev.identity.PersistedLaunchPhase.Stopping)
+                    || ((rec.phase is bdev.identity.PersistedLaunchPhase.Draining)
+                        && rt.leases.is_actively_draining(rec.service_id, rec.incarnation))
+                let st = if h.ready_published && !reclaiming && !(rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned) {
+                    bdev.contract.LifecycleState.Ready
+                } else {
+                    match rec.phase {
+                        bdev.identity.PersistedLaunchPhase.Draining | bdev.identity.PersistedLaunchPhase.Stopping => bdev.contract.LifecycleState.Draining,
+                        bdev.identity.PersistedLaunchPhase.Orphaned => bdev.contract.LifecycleState.Orphaned,
+                        bdev.identity.PersistedLaunchPhase.Starting | bdev.identity.PersistedLaunchPhase.Running => bdev.contract.LifecycleState.Starting,
+                    }
+                }
+                (st, eff_rss, reclaiming)
+            },
+            .None => {
+                let reclaiming = rec.phase is bdev.identity.PersistedLaunchPhase.Draining | bdev.identity.PersistedLaunchPhase.Stopping
+                let st = match rec.phase {
+                    bdev.identity.PersistedLaunchPhase.Draining | bdev.identity.PersistedLaunchPhase.Stopping => bdev.contract.LifecycleState.Draining,
+                    bdev.identity.PersistedLaunchPhase.Orphaned => bdev.contract.LifecycleState.Orphaned,
+                    bdev.identity.PersistedLaunchPhase.Starting | bdev.identity.PersistedLaunchPhase.Running => bdev.contract.LifecycleState.Starting,
+                }
+                (st, .None, reclaiming)
+            },
+        }
+        let spec_opt = rt.store.find_service_spec(rec.service_id)
+        let pinned = match spec_opt { .Some(sp) => sp.pinned, .None => false }
+        let restartable = match spec_opt { .Some(sp) => sp.restartable, .None => true }
+        let is_worker = match spec_opt { .Some(sp) => sp.is_worker, .None => false }
+        let live_svc = rt.leases.get_service(rec.service_id)
+        let blockers = compute_eviction_blockers(
+            EvictionCheckPolicy {
+                state,
+                require_ready: true,
+                pinned,
+                restartable,
+                is_worker,
+                worker_job_stale_ms: cfg.worker_job_stale_ms,
+                now_ns,
+            },
+            live_svc,
+        )
+        out.push(EvictCandidate {
+            service_id: rec.service_id.clone(),
+            preview_id: find_preview_id_for_service(persisted, rec.service_id),
+            numeric_id: rec.numeric_service_id,
+            incarnation: rec.incarnation,
+            last_activity_at_ns: live_svc.last_activity_at_ns,
+            rss_bytes,
+            state,
+            is_draining_or_stopping: is_reclaiming,
+            blockers,
+        })
+    }
+    out
+}
+
+priv fn revert_cancelled_drain_on_disk_locked(
+    mut rt: RuntimeState,
+    service_id: str,
+    incarnation: u64,
+) needs { std.sys.Fs, std.os.Libc } {
+    let .Some(rec) = rt.store.find_launch_record(service_id) else { return }
+    if rec.incarnation != incarnation || !(rec.phase is bdev.identity.PersistedLaunchPhase.Draining) {
+        return
+    }
+    let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
+    let inc = bdev.kernel.Incarnation { value: rec.incarnation }
+    let h_opt: Option<bdev.runtime.SupervisedLaunch> = try {
+        .Some(rt.supervisor.get_launch(sid, inc)?)
+    } catch {
+        bdev.runtime.SupervisorError.UnknownService { .. }
+        | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+        | bdev.runtime.SupervisorError.SpawnFailed { .. }
+        | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+        | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+        | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+        | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+        | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
+    }
+    if h_opt is .Some(h) {
+        let _ = try {
+            persist_shutdown_phase(
+                mut rt.store,
+                service_id,
+                h,
+                bdev.identity.PersistedLaunchPhase.Running,
+                rec.generation,
+            )?
+            true
+        } catch {
+            Error.AlreadyRunning { .. }
+            | Error.NotRunning { .. }
+            | Error.Busy { .. }
+            | Error.InvalidStateDir { .. }
+            | Error.InsecureLayout { .. }
+            | Error.PeerAuthRejected { .. }
+            | Error.StoreCorrupt { .. }
+            | Error.StoreIo { .. }
+            | Error.IpcError { .. }
+            | Error.IdentityFailed { .. }
+            | Error.Conflict { .. }
+            | Error.SupervisorFailed { .. }
+            | Error.ContractViolation { .. }
+            | Error.BadRequest { .. }
+            | Error.HttpRejected { .. } => false,
+        }
+    }
+}
+
+priv fn find_preview_id_for_service(persisted: bdev.identity.PersistedState, service_id: str) -> str {
+    for i in 0u64..persisted.entries.len() {
+        if persisted.entries[i].service_id == service_id {
+            return persisted.entries[i].preview_id.clone()
+        }
+    }
+    service_id.clone()
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    try { a.checked_add(b)? } catch { std.Overflow {} => std.u64.MAX }
+}
