@@ -1,0 +1,1504 @@
+/// Independently surviving per-launch segmented log writer, crash-safe atomic rotator,
+/// `DecimalU64` monotonic cursor reader, and boundary-spanning `BDEV_LAUNCH_NONCE` redactor.
+///
+/// Architecture:
+/// - No `copytruncate`, no daemon-owned `Capture` pipe: each launched process writes stdout
+///   and stderr directly into an OS pipe whose read end is owned by a detached `bdev __log-writer`
+///   process running in its own POSIX session (`setsid`).
+/// - Permissions: `0700` per-incarnation log directory, `0600` segment files (`seg-000001.log`,
+///   `seg-000002.log`, ...) and `0600` atomic metadata (`log.meta`).
+/// - Atomic 4-step rotation sequence:
+///   1. Flush + `fsync` closing segment.
+///   2. Open (`O_CREAT | O_EXCL`, `0600`) & `fsync` next segment + parent dir `fsync`.
+///   3. Atomically replace `log.meta` via `std.os.save_atomic` (`Durability.Synced`) + `0600` + parent dir `fsync`.
+///   4. Unlink expired oldest segments + parent dir `fsync`.
+/// - Crash recovery reconciles interruptions between ANY two rotation steps with ZERO cursor reuse.
+/// - Storage write errors and backpressure are recorded explicitly (`dropped_bytes`,
+///   `write_error_count`, `last_error`) and surfaced — never silently dropped.
+/// - Public reads and startup failure tails apply overlap-window same-length redaction so
+///   private `BDEV_LAUNCH_NONCE` values NEVER leak across segment OR read-chunk boundaries.
+namespace bdev.runtime
+
+pub const LOG_META_SCHEMA: str = "blood-localhost/logs-meta/v1"
+pub const LOG_META_FILE_NAME: str = "log.meta"
+pub const LOG_DIR_MODE: u32 = 448u32
+pub const LOG_FILE_MODE: u32 = 384u32
+pub const REDACTED_NONCE_MASK_16: str = "[REDACTED:NONCE]"
+
+/// Bounded disk and chunk configuration for one per-incarnation segmented log store.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct LogConfig {
+    pub max_segment_bytes: u64 = 1_048_576u64,
+    pub max_segments: u64 = 8u64,
+    pub max_total_bytes: u64 = 8_388_608u64,
+    pub read_chunk_bytes: u64 = 16_384u64,
+}
+
+pub fn LogConfig.validate(config: LogConfig) fails { LogError } {
+    if config.max_segment_bytes == 0u64 {
+        fail LogError.InvalidConfig { detail: "max_segment_bytes must be > 0" }
+    }
+    if config.max_segments == 0u64 {
+        fail LogError.InvalidConfig { detail: "max_segments must be >= 1" }
+    }
+    if config.max_total_bytes < config.max_segment_bytes {
+        fail LogError.InvalidConfig {
+            detail: "max_total_bytes must be >= max_segment_bytes so at least one full segment fits",
+        }
+    }
+    if config.read_chunk_bytes == 0u64 {
+        fail LogError.InvalidConfig { detail: "read_chunk_bytes must be > 0" }
+    }
+}
+
+/// Deterministic fault-injection points between every atomic rotation step for crash-recovery testing.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RotationFaultPoint {
+    None,
+    /// Interrupt immediately after flushing/syncing & closing the active segment (Step 1).
+    AfterCloseSegmentSync,
+    /// Interrupt immediately after creating & syncing the next segment (Step 2), before `log.meta` update.
+    AfterOpenNextSegmentSync,
+    /// Interrupt immediately after atomically persisting `log.meta` (Step 3), before unlinking expired segments.
+    AfterSaveMetaBeforeUnlink,
+    /// Interrupt immediately after unlinking the first expired segment (Step 4), leaving later expired ones on disk.
+    AfterPartialUnlink,
+}
+
+/// Optional deterministic fault-injection configuration for crash recovery, storage errors,
+/// and slow-storage backpressure tests. Defaults to zero faults in production.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct LogFaultInjection {
+    pub crash_at: RotationFaultPoint = RotationFaultPoint.None,
+    /// Fail writes with `fail_write_errno` once `total_bytes_attempted >= limit`.
+    pub fail_write_after_bytes: Option<u64> = .None,
+    pub fail_write_errno: i32 = std.os.ENOSPC,
+    /// Cap each underlying write syscall slice to exercise short-write & backpressure loops.
+    pub max_bytes_per_write_call: Option<u64> = .None,
+    /// Sleep `inject_write_delay_ms` per write chunk to simulate slow storage.
+    pub inject_write_delay_ms: u64 = 0u64,
+}
+
+/// Typed errors for segmented log writing, recovery, and cursor reads.
+@derive(Eq, Show)
+pub enum LogError {
+    InvalidConfig { detail: str },
+    CursorExpired {
+        requested_cursor: u64,
+        earliest_available_cursor: u64,
+    },
+    CursorOverflow,
+    StorageWriteError {
+        errno: i32,
+        dropped_bytes: u64,
+        detail: str,
+    },
+    Io {
+        path: str,
+        code: i32,
+        detail: str,
+    },
+    CorruptMeta {
+        path: str,
+        detail: str,
+    },
+    SimulatedCrash {
+        point: RotationFaultPoint,
+    },
+}
+
+/// Metadata entry for one retained segment file on disk.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct LogSegmentMeta {
+    pub id: u64,
+    pub file_name: str,
+    pub start_offset: u64,
+    pub byte_len: u64,
+}
+
+/// Durable atomic metadata persisted in `log.meta` (`0600`).
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct LogMeta {
+    pub schema: str,
+    pub max_segment_bytes: u64,
+    pub max_segments: u64,
+    pub max_total_bytes: u64,
+    pub next_segment_id: u64,
+    pub earliest_cursor: u64,
+    pub active_segment_id: u64,
+    pub next_cursor: u64,
+    pub total_bytes_written: u64,
+    pub dropped_bytes: u64,
+    pub write_error_count: u64,
+    pub last_error: Option<str>,
+    pub writer_pid: Option<u32>,
+    pub writer_exited: bool,
+    pub writer_exit_reason: Option<str>,
+    pub segments: Vec<LogSegmentMeta>,
+}
+
+/// Result of reading a redacted cursor range from a segmented log directory.
+@derive(Eq, Show)
+pub struct LogReadResult {
+    pub text: str,
+    pub bytes: Vec<u8>,
+    pub from_cursor: u64,
+    pub next_cursor: u64,
+    pub earliest_cursor: u64,
+    pub available_end_cursor: u64,
+    pub from_cursor_decimal: str,
+    pub next_cursor_decimal: str,
+    pub dropped_bytes: u64,
+    pub write_error_count: u64,
+    pub last_error: Option<str>,
+    pub writer_exited: bool,
+    pub writer_exit_reason: Option<str>,
+}
+
+/// Formats `val` as a canonical `DecimalU64` string compatible with `contracts/localhost-v1.schema.json`.
+pub fn format_decimal_u64(val: u64) -> str {
+    "${val}"
+}
+
+/// Strictly parses a canonical `DecimalU64` string (no leading zeros except `"0"`, no sign,
+/// no whitespace, `<= u64::MAX`).
+pub fn parse_decimal_u64(raw: str) -> Option<u64> {
+    let n = raw.len()
+    if n == 0u64 || n > 20u64 {
+        return .None
+    }
+    if n > 1u64 && raw.byte(0u64) == '0' {
+        return .None
+    }
+    parse_ascii_u64_strict(raw)
+}
+
+/// Formats a 1-indexed segment ID as `seg-000001.log`, `seg-000002.log`, etc.
+pub fn format_segment_file_name(id: u64) -> str {
+    let raw = "${id}"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_str("seg-")
+    if raw.len() < 6u64 {
+        let pad = 6u64 - raw.len()
+        for _ in 0u64..pad {
+            out.push_byte('0')
+        }
+    }
+    out.push_str(raw)
+    out.push_str(".log")
+    out.to_str() ?? "seg-${id}.log"
+}
+
+/// Parses a segment filename (`seg-000001.log`) back to its strictly positive segment ID (`>= 1`).
+pub fn parse_segment_file_id(name: str) -> Option<u64> {
+    if !name.starts_with("seg-") || !name.ends_with(".log") {
+        return .None
+    }
+    let n = name.len()
+    if n <= 8u64 {
+        return .None
+    }
+    let digits = name[4u64..n - 4u64]
+    let id = parse_ascii_u64_strict(digits)?
+    if id == 0u64 { .None } else { .Some(id) }
+}
+
+// ---------------------------------------------------------------------------
+// Boundary-spanning nonce redaction (overlap window + streaming chunk redactor)
+// ---------------------------------------------------------------------------
+
+/// Redacts every occurrence of every non-empty secret in `secrets` inside `buf` using
+/// deterministic same-length replacement (`"[REDACTED:NONCE]"` for 16-byte nonces), so
+/// logical byte cursors stay 100% invariant across arbitrary chunk splits.
+pub fn redact_bytes_in_place(mut buf: Vec<u8>, secrets: Vec<str>) {
+    let buf_len = buf.len()
+    if buf_len == 0u64 || secrets.is_empty() {
+        return
+    }
+    // Mark all byte positions belonging to any secret match before overwriting so overlapping
+    // secret patterns cannot mask each other out.
+    let masked: Vec<bool> = Vec.filled<bool>(buf_len, false)
+    let mask_char: Vec<u8> = Vec.filled<u8>(buf_len, '*' )
+
+    for s_idx in 0u64..secrets.len() {
+        let secret = secrets[s_idx]
+        let slen = secret.len()
+        if slen == 0u64 || slen > buf_len {
+            continue
+        }
+        let max_start = buf_len - slen
+        let pos: u64 = 0u64
+        while pos <= max_start {
+            let matched = for j in 0u64..slen {
+                if buf[pos + j] != secret.byte(j) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                for j in 0u64..slen {
+                    masked[pos + j] = true
+                    mask_char[pos + j] = if slen == 16u64 {
+                        REDACTED_NONCE_MASK_16.byte(j)
+                    } else {
+                        '*'
+                    }
+                }
+            }
+            pos += 1u64
+        }
+    }
+
+    for i in 0u64..buf_len {
+        if masked[i] {
+            buf[i] = mask_char[i]
+        }
+    }
+}
+
+/// Stateful streaming redactor guaranteeing zero secret leakage across arbitrary read/write
+/// chunk boundaries by holding a trailing overlap window of `max_secret_len - 1` bytes.
+pub struct StreamingNonceRedactor {
+    priv secrets: Vec<str>,
+    priv overlap_len: u64,
+    priv pending: Vec<u8>,
+}
+
+pub fn StreamingNonceRedactor.new(secrets: Vec<str>) -> StreamingNonceRedactor {
+    let clean: Vec<str> = []
+    let max_len: u64 = 0u64
+    for i in 0u64..secrets.len() {
+        let s = secrets[i]
+        if !s.is_empty() {
+            if s.len() > max_len {
+                max_len = s.len()
+            }
+            clean.push(s.clone())
+        }
+    }
+    let overlap_len = if max_len > 1u64 { max_len - 1u64 } else { 0u64 }
+    StreamingNonceRedactor {
+        secrets: clean,
+        overlap_len,
+        pending: [],
+    }
+}
+
+/// Feeds the next chunk and returns all safely redacted bytes that cannot be completed into
+/// a secret by subsequent chunks.
+pub fn StreamingNonceRedactor.push(mut red: StreamingNonceRedactor, chunk: [u8]) -> Vec<u8> {
+    for i in 0u64..chunk.len {
+        red.pending.push(chunk[i])
+    }
+    if red.secrets.is_empty() {
+        return std.mem.take(mut red.pending)
+    }
+    redact_bytes_in_place(mut red.pending, red.secrets)
+    let n = red.pending.len()
+    if n <= red.overlap_len {
+        return []
+    }
+    let emit_len = n - red.overlap_len
+    let out: Vec<u8> = Vec.with_capacity<u8>(emit_len)
+    for i in 0u64..emit_len {
+        out.push(red.pending[i])
+    }
+    let tail: Vec<u8> = Vec.with_capacity<u8>(red.overlap_len)
+    for i in emit_len..n {
+        tail.push(red.pending[i])
+    }
+    red.pending = tail
+    out
+}
+
+/// Flushes the final trailing bytes at EOF after redacting any remaining complete secrets.
+pub fn StreamingNonceRedactor.finish(mut red: StreamingNonceRedactor) -> Vec<u8> {
+    if !red.secrets.is_empty() {
+        redact_bytes_in_place(mut red.pending, red.secrets)
+    }
+    std.mem.take(mut red.pending)
+}
+
+// ---------------------------------------------------------------------------
+// Active segmented log writer with exact 4-step atomic rotation
+// ---------------------------------------------------------------------------
+
+/// Active per-incarnation segmented log writer holding the open active segment descriptor.
+pub struct SegmentedLogWriter {
+    priv dir: str,
+    priv config: LogConfig,
+    priv faults: LogFaultInjection,
+    priv meta: LogMeta,
+    priv active_fd: i32,
+    priv active_bytes: u64,
+    priv next_cursor: u64,
+    priv bytes_attempted_since_open: u64,
+}
+
+/// Opens or crash-recovers a segmented log directory (`0700`) and prepares the active segment
+/// (`0600`) for writing without ever reusing prior segment IDs or logical byte cursors.
+pub fn SegmentedLogWriter.open(
+    dir: str,
+    config: LogConfig,
+    faults: LogFaultInjection,
+) -> SegmentedLogWriter needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { LogError } {
+    config.validate()?
+    ensure_private_log_dir(dir)?
+
+    let meta = recover_log_dir(dir, config)?
+    let my_pid = std.sys.Process.pid()
+    meta.writer_pid = .Some(my_pid)
+    meta.writer_exited = false
+    meta.writer_exit_reason = .None
+
+    let (active_fd, active_bytes) = if meta.segments.is_empty() {
+        let seg_id = if meta.next_segment_id == 0u64 { 1u64 } else { meta.next_segment_id }
+        let file_name = format_segment_file_name(seg_id)
+        let fd = open_and_sync_new_segment(dir, file_name)?
+        let start = meta.next_cursor
+        meta.segments.push(LogSegmentMeta {
+            id: seg_id,
+            file_name,
+            start_offset: start,
+            byte_len: 0u64,
+        })
+        meta.active_segment_id = seg_id
+        meta.next_segment_id = checked_add_u64(seg_id, 1u64)?
+        meta.earliest_cursor = start
+        save_log_meta_atomic(dir, meta)?
+        (fd, 0u64)
+    } else {
+        let last_idx = meta.segments.len() - 1u64
+        let active_seg = meta.segments[last_idx].clone()
+        let seg_path = std.path.join(dir, active_seg.file_name)
+        let fd = open_existing_segment_append(seg_path)?
+        save_log_meta_atomic(dir, meta)?
+        (fd, active_seg.byte_len)
+    }
+
+    let init_cursor = meta.next_cursor
+    SegmentedLogWriter {
+        dir: dir.clone(),
+        config,
+        faults,
+        meta,
+        active_fd,
+        active_bytes,
+        next_cursor: init_cursor,
+        bytes_attempted_since_open: 0u64,
+    }
+}
+
+/// Returns a snapshot of the writer's current metadata.
+pub fn SegmentedLogWriter.meta_snapshot(w: SegmentedLogWriter) -> LogMeta {
+    w.meta.clone()
+}
+
+/// Appends `data` to the segmented log store, rotating atomically across segment boundaries
+/// and enforcing `max_segment_bytes`, `max_segments`, and `max_total_bytes`.
+///
+/// Surfaces any write or storage error explicitly by updating `dropped_bytes`,
+/// `write_error_count`, and `last_error` in `log.meta` before failing.
+pub fn SegmentedLogWriter.append(
+    mut w: SegmentedLogWriter,
+    data: [u8],
+) -> u64 needs { std.os.Libc, std.sys.Clock } fails { LogError } {
+    if w.active_fd < 0i32 {
+        fail LogError.Io {
+            path: w.dir.clone(),
+            code: std.os.EBADF,
+            detail: "cannot append to closed SegmentedLogWriter",
+        }
+    }
+    let total_len = data.len
+    if total_len == 0u64 {
+        return 0u64
+    }
+    let off: u64 = 0u64
+    while off < total_len {
+        if w.active_bytes >= w.config.max_segment_bytes {
+            rotate_segment(mut w)?
+        }
+        let room = w.config.max_segment_bytes - w.active_bytes
+        let rem = total_len - off
+        let take = if rem < room { rem } else { room }
+        let slice = data[off..off + take]
+
+        let write_out = write_chunk_with_faults(mut w, slice)
+        if write_out.bytes_written > 0u64 {
+            let written = write_out.bytes_written
+            w.active_bytes = checked_add_u64(w.active_bytes, written)?
+            w.next_cursor = checked_add_u64(w.next_cursor, written)?
+            w.meta.next_cursor = w.next_cursor
+            w.meta.total_bytes_written = checked_add_u64(w.meta.total_bytes_written, written)?
+            if !w.meta.segments.is_empty() {
+                let last = w.meta.segments.len() - 1u64
+                w.meta.segments[last].byte_len = w.active_bytes
+            }
+            off += written
+        }
+        if write_out.error is .Some((code, detail)) {
+            let unwritten = total_len - off
+            let prev_dropped = w.meta.dropped_bytes
+            let new_dropped = try {
+                prev_dropped.checked_add(unwritten)?
+            } catch {
+                std.Overflow {} => std.u64.MAX,
+            }
+            w.meta.dropped_bytes = new_dropped
+            w.meta.write_error_count += 1u64
+            w.meta.last_error = .Some(detail.clone())
+            // Best-effort persist of error/drop counters into log.meta so readers/supervisor observe it.
+            let _ = try {
+                save_log_meta_atomic(w.dir, w.meta)?
+                true
+            } catch {
+                LogError.Io { .. }
+                | LogError.StorageWriteError { .. }
+                | LogError.InvalidConfig { .. }
+                | LogError.CursorExpired { .. }
+                | LogError.CursorOverflow
+                | LogError.CorruptMeta { .. }
+                | LogError.SimulatedCrash { .. } => false,
+            }
+            fail LogError.StorageWriteError {
+                errno: code,
+                dropped_bytes: unwritten,
+                detail,
+            }
+        }
+    }
+    off
+}
+
+/// Flushes and `fsync`s the active segment and persists `log.meta` atomically.
+pub fn SegmentedLogWriter.flush_and_sync(
+    mut w: SegmentedLogWriter,
+) needs { std.os.Libc } fails { LogError } {
+    if w.active_fd >= 0i32 {
+        sync_raw_fd(w.active_fd, w.dir)?
+    }
+    save_log_meta_atomic(w.dir, w.meta)?
+}
+
+/// Flushes, syncs, closes the active segment descriptor, marks `writer_exited = true`,
+/// and atomically persists final `log.meta`.
+pub fn SegmentedLogWriter.close_clean(
+    mut w: SegmentedLogWriter,
+    reason: str,
+) needs { std.os.Libc } fails { LogError } {
+    if w.active_fd >= 0i32 {
+        let sync_res: Result<(), LogError> = try {
+            sync_raw_fd(w.active_fd, w.dir)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        close_raw_fd_quiet(w.active_fd)
+        w.active_fd = -1i32
+        if sync_res is .Err(err) {
+            fail err
+        }
+    }
+    w.meta.writer_exited = true
+    w.meta.writer_exit_reason = .Some(reason.clone())
+    save_log_meta_atomic(w.dir, w.meta)?
+}
+
+/// Closes the writer's active descriptor immediately without syncing `log.meta` (used after a
+/// simulated crash fault so tests leak zero file descriptors).
+pub fn SegmentedLogWriter.abort_unclean(mut w: SegmentedLogWriter) needs { std.os.Libc } {
+    if w.active_fd >= 0i32 {
+        close_raw_fd_quiet(w.active_fd)
+        w.active_fd = -1i32
+    }
+}
+
+/// Executes the exact 4-step atomic rotation sequence:
+/// 1. Flush + `fsync` closing segment -> close.
+/// 2. Open (`O_CREAT | O_EXCL`, `0600`) & `fsync` next segment + parent dir `fsync`.
+/// 3. Atomically write `log.meta` via `std.os.save_atomic` (`Synced`) + `0600` + parent dir `fsync`.
+/// 4. Unlink expired oldest segments + parent dir `fsync`.
+priv fn rotate_segment(
+    mut w: SegmentedLogWriter,
+) needs { std.os.Libc } fails { LogError } {
+    // Step 1: Flush + fsync closing segment and close its FD.
+    if w.active_fd >= 0i32 {
+        sync_raw_fd(w.active_fd, w.dir)?
+        close_raw_fd_quiet(w.active_fd)
+        w.active_fd = -1i32
+    }
+    if w.faults.crash_at is RotationFaultPoint.AfterCloseSegmentSync {
+        fail LogError.SimulatedCrash { point: RotationFaultPoint.AfterCloseSegmentSync }
+    }
+
+    // Step 2: Open & fsync next segment (0600) + sync parent directory.
+    let new_id = w.meta.next_segment_id
+    let next_id_after = checked_add_u64(new_id, 1u64)?
+    let new_file_name = format_segment_file_name(new_id)
+    let new_fd = open_and_sync_new_segment(w.dir, new_file_name)?
+    if w.faults.crash_at is RotationFaultPoint.AfterOpenNextSegmentSync {
+        close_raw_fd_quiet(new_fd)
+        fail LogError.SimulatedCrash { point: RotationFaultPoint.AfterOpenNextSegmentSync }
+    }
+
+    // Step 3: Compute retention pruning & atomically save log.meta (Synced) + parent dir fsync.
+    let next_meta = w.meta.clone()
+    if !next_meta.segments.is_empty() {
+        let last_idx = next_meta.segments.len() - 1u64
+        next_meta.segments[last_idx].byte_len = w.active_bytes
+    }
+    next_meta.segments.push(LogSegmentMeta {
+        id: new_id,
+        file_name: new_file_name,
+        start_offset: w.next_cursor,
+        byte_len: 0u64,
+    })
+    next_meta.active_segment_id = new_id
+    next_meta.next_segment_id = next_id_after
+    next_meta.next_cursor = w.next_cursor
+
+    let expired_files = prune_segments_to_bounds(mut next_meta, w.config)
+    let save_res: Result<(), LogError> = try {
+        save_log_meta_atomic(w.dir, next_meta)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if save_res is .Err(err) {
+        close_raw_fd_quiet(new_fd)
+        fail err
+    }
+
+    w.meta = next_meta
+    w.active_fd = new_fd
+    w.active_bytes = 0u64
+
+    if w.faults.crash_at is RotationFaultPoint.AfterSaveMetaBeforeUnlink {
+        close_raw_fd_quiet(w.active_fd)
+        w.active_fd = -1i32
+        fail LogError.SimulatedCrash { point: RotationFaultPoint.AfterSaveMetaBeforeUnlink }
+    }
+
+    // Step 4: Unlink expired oldest segments + parent dir fsync.
+    if !expired_files.is_empty() {
+        for i in 0u64..expired_files.len() {
+            let exp_path = std.path.join(w.dir, expired_files[i])
+            unlink_ignore_not_found(exp_path)?
+            if i == 0u64 && (w.faults.crash_at is RotationFaultPoint.AfterPartialUnlink) {
+                close_raw_fd_quiet(w.active_fd)
+                w.active_fd = -1i32
+                fail LogError.SimulatedCrash { point: RotationFaultPoint.AfterPartialUnlink }
+            }
+        }
+        sync_dir_logged(w.dir)?
+    }
+}
+
+priv struct WriteChunkOutcome {
+    bytes_written: u64,
+    error: Option<(i32, str)>,
+}
+
+priv fn write_chunk_with_faults(
+    mut w: SegmentedLogWriter,
+    slice: [u8],
+) -> WriteChunkOutcome needs { std.os.Libc, std.sys.Clock } {
+    if w.faults.inject_write_delay_ms > 0u64 {
+        std.sys.Clock.sleep(std.time.millis(w.faults.inject_write_delay_ms.to_i64()))
+    }
+    let total = slice.len
+    let written: u64 = 0u64
+    while written < total {
+        if w.faults.fail_write_after_bytes is .Some(limit) {
+            if w.bytes_attempted_since_open >= limit {
+                let code = w.faults.fail_write_errno
+                return WriteChunkOutcome {
+                    bytes_written: written,
+                    error: .Some((code, "simulated storage write failure (errno ${code})")),
+                }
+            }
+        }
+        let rem = total - written
+        let step_cap = match w.faults.max_bytes_per_write_call {
+            .Some(cap) if cap > 0u64 && cap < rem => cap,
+            _ => rem,
+        }
+        let step_len = match w.faults.fail_write_after_bytes {
+            .Some(limit) => {
+                let left_before_fail = limit - w.bytes_attempted_since_open
+                if left_before_fail < step_cap { left_before_fail } else { step_cap }
+            },
+            .None => step_cap,
+        }
+        if step_len == 0u64 {
+            let code = w.faults.fail_write_errno
+            return WriteChunkOutcome {
+                bytes_written: written,
+                error: .Some((code, "simulated storage write failure (errno ${code})")),
+            }
+        }
+
+        let n_res: Result<i64, i32> = try {
+            Result.Ok(std.os.Libc.write(w.active_fd, slice[written..written + step_len])?)
+        } catch {
+            std.os.Errno { code } => Result.Err(code),
+        }
+        match n_res {
+            .Ok(n) if n > 0i64 => {
+                let nu = n.to_u64()
+                written += nu
+                w.bytes_attempted_since_open += nu
+            },
+            .Ok(_) => {
+                return WriteChunkOutcome {
+                    bytes_written: written,
+                    error: .Some((std.os.EIO, "segment write returned zero bytes")),
+                }
+            },
+            .Err(code) => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                return WriteChunkOutcome {
+                    bytes_written: written,
+                    error: .Some((code, "segment write failed (errno ${code})")),
+                }
+            },
+        }
+    }
+    WriteChunkOutcome {
+        bytes_written: written,
+        error: .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Crash recovery (zero cursor reuse across ANY interruption point)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv struct DiskSegmentEntry {
+    id: u64,
+    file_name: str,
+    byte_len: u64,
+}
+
+/// Reconciles `log.meta`, partial active segments, orphan next segments, expired un-unlinked
+/// segments, and temporary atomic-save files inside `dir`.
+///
+/// Guarantees:
+/// - `next_cursor` NEVER moves backward (zero cursor reuse).
+/// - `next_segment_id` strictly exceeds every segment ID observed on disk or in `log.meta`.
+/// - Orphan expired segments and empty orphan next segments are unlinked cleanly.
+/// - Non-empty orphan segments are adopted monotonically so zero written bytes vanish silently.
+pub fn recover_log_dir(
+    dir: str,
+    config: LogConfig,
+) -> LogMeta needs { std.sys.Fs, std.os.Libc } fails { LogError } {
+    config.validate()?
+    ensure_private_log_dir(dir)?
+
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        err => fail io_err_to_log_error(dir, err, "failed listing log directory"),
+    }
+
+    let disk_segs: Vec<DiskSegmentEntry> = []
+    let cleaned_tmp = false
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if name.contains(".blood-tmp-") {
+            let tmp_path = std.path.join(dir, name)
+            unlink_ignore_not_found(tmp_path)?
+            cleaned_tmp = true
+            continue
+        }
+        if parse_segment_file_id(name) is .Some(id) {
+            let full = std.path.join(dir, name)
+            let st = try {
+                std.sys.Fs.stat(full)?
+            } catch {
+                err => fail io_err_to_log_error(full, err, "failed stating segment during recovery"),
+            }
+            disk_segs.push(DiskSegmentEntry {
+                id,
+                file_name: name.clone(),
+                byte_len: st.len,
+            })
+        }
+    }
+
+    // Sort disk_segs ascending by numeric segment ID (insertion sort; bounded by max_segments + few orphans).
+    sort_disk_segments_by_id(mut disk_segs)
+
+    let meta_path = std.path.join(dir, LOG_META_FILE_NAME)
+    let meta = match read_log_meta_optional(meta_path)? {
+        .Some(loaded) => loaded,
+        .None => LogMeta {
+            schema: LOG_META_SCHEMA,
+            max_segment_bytes: config.max_segment_bytes,
+            max_segments: config.max_segments,
+            max_total_bytes: config.max_total_bytes,
+            next_segment_id: 1u64,
+            earliest_cursor: 0u64,
+            active_segment_id: 0u64,
+            next_cursor: 0u64,
+            total_bytes_written: 0u64,
+            dropped_bytes: 0u64,
+            write_error_count: 0u64,
+            last_error: .None,
+            writer_pid: .None,
+            writer_exited: false,
+            writer_exit_reason: .None,
+            segments: [],
+        },
+    }
+
+    // Update bounds to configured policy while preserving monotonic counters.
+    meta.max_segment_bytes = config.max_segment_bytes
+    meta.max_segments = config.max_segments
+    meta.max_total_bytes = config.max_total_bytes
+
+    let high_cursor = meta.next_cursor
+    let high_seg_id = if meta.next_segment_id == 0u64 { 1u64 } else { meta.next_segment_id }
+
+    // 1. Reconcile all segments referenced by log.meta against actual disk sizes.
+    let reconciled: Vec<LogSegmentMeta> = []
+    for i in 0u64..meta.segments.len() {
+        let seg = meta.segments[i].clone()
+        let next_after = checked_add_u64(seg.id, 1u64)?
+        if next_after > high_seg_id {
+            high_seg_id = next_after
+        }
+        match find_disk_segment(disk_segs, seg.id) {
+            .Some(dseg) => {
+                let actual_len = if dseg.byte_len > seg.byte_len { dseg.byte_len } else { seg.byte_len }
+                let seg_end = checked_add_u64(seg.start_offset, actual_len)?
+                if seg_end > high_cursor {
+                    let delta = seg_end - high_cursor
+                    meta.total_bytes_written = try {
+                        meta.total_bytes_written.checked_add(delta)?
+                    } catch {
+                        std.Overflow {} => std.u64.MAX,
+                    }
+                    high_cursor = seg_end
+                }
+                reconciled.push(LogSegmentMeta {
+                    id: seg.id,
+                    file_name: dseg.file_name,
+                    start_offset: seg.start_offset,
+                    byte_len: actual_len,
+                })
+            },
+            .None => {
+                // Segment listed in log.meta disappeared externally; never move high_cursor backward.
+                let seg_end = checked_add_u64(seg.start_offset, seg.byte_len)?
+                if seg_end > high_cursor {
+                    high_cursor = seg_end
+                }
+            },
+        }
+    }
+
+    // 2. Reconcile every on-disk segment NOT listed in log.meta.
+    let unlinked_any = cleaned_tmp
+    let earliest_listed_id: Option<u64> = if reconciled.is_empty() { .None } else { .Some(reconciled[0u64].id) }
+    for i in 0u64..disk_segs.len() {
+        let dseg = disk_segs[i].clone()
+        let next_after = checked_add_u64(dseg.id, 1u64)?
+        if next_after > high_seg_id {
+            high_seg_id = next_after
+        }
+        if meta_segments_contains(reconciled, dseg.id) {
+            continue
+        }
+        let is_expired_orphan = match earliest_listed_id {
+            .Some(eid) => dseg.id < eid,
+            .None => false,
+        }
+        if is_expired_orphan {
+            // Expired segment whose unlink was interrupted before/during Step 4 -> clean up!
+            unlink_ignore_not_found(std.path.join(dir, dseg.file_name))?
+            unlinked_any = true
+        } else if dseg.byte_len == 0u64 {
+            // Empty orphan segment created in Step 2 before Step 3 persisted log.meta -> unlink it
+            // while keeping high_seg_id > dseg.id so IDs and cursors are never reused!
+            unlink_ignore_not_found(std.path.join(dir, dseg.file_name))?
+            unlinked_any = true
+        } else {
+            // Non-empty orphan segment: adopt monotonically from high_cursor so zero bytes vanish!
+            let start = high_cursor
+            high_cursor = checked_add_u64(start, dseg.byte_len)?
+            meta.total_bytes_written = try {
+                meta.total_bytes_written.checked_add(dseg.byte_len)?
+            } catch {
+                std.Overflow {} => std.u64.MAX,
+            }
+            reconciled.push(LogSegmentMeta {
+                id: dseg.id,
+                file_name: dseg.file_name,
+                start_offset: start,
+                byte_len: dseg.byte_len,
+            })
+        }
+    }
+
+    meta.segments = reconciled
+    meta.next_segment_id = high_seg_id
+    meta.next_cursor = high_cursor
+    meta.active_segment_id = if meta.segments.is_empty() {
+        0u64
+    } else {
+        meta.segments[meta.segments.len() - 1u64].id
+    }
+
+    // 3. Enforce retention bounds after adoption & clean up any pruned oldest segments.
+    let expired = prune_segments_to_bounds(mut meta, config)
+    save_log_meta_atomic(dir, meta)?
+    if !expired.is_empty() {
+        for i in 0u64..expired.len() {
+            unlink_ignore_not_found(std.path.join(dir, expired[i]))?
+        }
+        unlinked_any = true
+    }
+    if unlinked_any {
+        sync_dir_logged(dir)?
+    }
+    meta
+}
+
+// ---------------------------------------------------------------------------
+// Monotonic cursor reader, tail reader, and standalone stdin writer loop
+// ---------------------------------------------------------------------------
+
+/// Reads current `log.meta` and refreshes the live active segment's on-disk byte length so
+/// readers observe live writes before the next rotation.
+pub fn inspect_log_state(dir: str) -> LogMeta needs { std.sys.Fs } fails { LogError } {
+    let meta_path = std.path.join(dir, LOG_META_FILE_NAME)
+    let meta = match read_log_meta_optional(meta_path)? {
+        .Some(m) => m,
+        .None => fail LogError.Io {
+            path: meta_path,
+            code: std.os.ENOENT,
+            detail: "log.meta not found",
+        },
+    }
+    if !meta.segments.is_empty() {
+        let last_idx = meta.segments.len() - 1u64
+        let seg_path = std.path.join(dir, meta.segments[last_idx].file_name)
+        let stat_res: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(seg_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if stat_res is .Some(st) {
+            if st.len > meta.segments[last_idx].byte_len {
+                meta.segments[last_idx].byte_len = st.len
+                let end = checked_add_u64(meta.segments[last_idx].start_offset, st.len)?
+                if end > meta.next_cursor {
+                    meta.next_cursor = end
+                }
+            }
+        }
+    }
+    meta
+}
+
+/// Reads up to `max_bytes` starting at logical offset `from_cursor` from `dir`, applying
+/// overlap-window same-length redaction for every secret in `redact_secrets` across both
+/// segment boundaries and read-buffer chunk boundaries.
+///
+/// Fails with `LogError.CursorExpired` if `from_cursor < earliest_available_cursor`.
+pub fn read_logs(
+    dir: str,
+    from_cursor: u64,
+    max_bytes: u64,
+    redact_secrets: Vec<str>,
+) -> LogReadResult needs { std.sys.Fs, std.os.Libc } fails { LogError } {
+    let meta = inspect_log_state(dir)?
+    let earliest = meta.earliest_cursor
+    let avail_end = meta.next_cursor
+
+    if from_cursor < earliest {
+        fail LogError.CursorExpired {
+            requested_cursor: from_cursor,
+            earliest_available_cursor: earliest,
+        }
+    }
+
+    let req_start = if from_cursor > avail_end { avail_end } else { from_cursor }
+    let req_end_raw = try {
+        req_start.checked_add(max_bytes)?
+    } catch {
+        std.Overflow {} => avail_end,
+    }
+    let req_end = if req_end_raw > avail_end { avail_end } else { req_end_raw }
+    let req_len = req_end - req_start
+
+    if req_len == 0u64 {
+        return LogReadResult {
+            text: "",
+            bytes: [],
+            from_cursor: req_start,
+            next_cursor: req_start,
+            earliest_cursor: earliest,
+            available_end_cursor: avail_end,
+            from_cursor_decimal: format_decimal_u64(req_start),
+            next_cursor_decimal: format_decimal_u64(req_start),
+            dropped_bytes: meta.dropped_bytes,
+            write_error_count: meta.write_error_count,
+            last_error: meta.last_error,
+            writer_exited: meta.writer_exited,
+            writer_exit_reason: meta.writer_exit_reason,
+        }
+    }
+
+    // Expand read window by `max_secret_len - 1` on BOTH ends so any secret spanning a segment
+    // boundary OR a `max_bytes` chunk boundary is fully detected and masked consistently!
+    let max_secret_len: u64 = 0u64
+    for i in 0u64..redact_secrets.len() {
+        let sl = redact_secrets[i].len()
+        if sl > max_secret_len {
+            max_secret_len = sl
+        }
+    }
+    let overlap = if max_secret_len > 1u64 { max_secret_len - 1u64 } else { 0u64 }
+    let win_start = if req_start > earliest + overlap {
+        req_start - overlap
+    } else {
+        earliest
+    }
+    let win_end_raw = try {
+        req_end.checked_add(overlap)?
+    } catch {
+        std.Overflow {} => avail_end,
+    }
+    let win_end = if win_end_raw > avail_end { avail_end } else { win_end_raw }
+
+    let win_bytes = read_logical_range_raw(dir, meta, win_start, win_end)?
+    if !redact_secrets.is_empty() {
+        redact_bytes_in_place(mut win_bytes, redact_secrets)
+    }
+
+    let slice_start = req_start - win_start
+    let slice_end = slice_start + req_len
+    let clamped_end = if slice_end > win_bytes.len() { win_bytes.len() } else { slice_end }
+    let out_bytes: Vec<u8> = Vec.with_capacity<u8>(clamped_end - slice_start)
+    for i in slice_start..clamped_end {
+        out_bytes.push(win_bytes[i])
+    }
+    let text = bytes_to_lossy_utf8(out_bytes.view_of())
+    let actual_next = req_start + out_bytes.len()
+
+    LogReadResult {
+        text,
+        bytes: out_bytes,
+        from_cursor: req_start,
+        next_cursor: actual_next,
+        earliest_cursor: earliest,
+        available_end_cursor: avail_end,
+        from_cursor_decimal: format_decimal_u64(req_start),
+        next_cursor_decimal: format_decimal_u64(actual_next),
+        dropped_bytes: meta.dropped_bytes,
+        write_error_count: meta.write_error_count,
+        last_error: meta.last_error,
+        writer_exited: meta.writer_exited,
+        writer_exit_reason: meta.writer_exit_reason,
+    }
+}
+
+/// Reads the redacted tail of a log directory (up to `max_tail_bytes` and `max_lines`),
+/// returning `(decimal_u64_cursor, redacted_lines)` suitable for `bdev.contract.FailureDetail`.
+pub fn read_redacted_log_tail(
+    dir: str,
+    max_tail_bytes: u64,
+    max_lines: u64,
+    redact_secrets: Vec<str>,
+) -> (str, Vec<str>) needs { std.sys.Fs, std.os.Libc } {
+    let meta_res: Result<LogMeta, LogError> = try {
+        Result.Ok(inspect_log_state(dir)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let meta = match meta_res {
+        .Ok(m) => m,
+        .Err(_) => return ("0", []),
+    }
+    let end = meta.next_cursor
+    let earliest = meta.earliest_cursor
+    let start = if end > earliest + max_tail_bytes {
+        end - max_tail_bytes
+    } else {
+        earliest
+    }
+    let read_res: Result<LogReadResult, LogError> = try {
+        Result.Ok(read_logs(dir, start, end - start, redact_secrets)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match read_res {
+        .Ok(res) => {
+            let all_lines = res.text.lines()
+            let kept: Vec<str> = []
+            let total = all_lines.len()
+            let first = if max_lines > 0u64 && total > max_lines { total - max_lines } else { 0u64 }
+            for i in first..total {
+                kept.push(all_lines[i].clone())
+            }
+            (res.next_cursor_decimal, kept)
+        },
+        .Err(_) => (format_decimal_u64(end), []),
+    }
+}
+
+/// Runs the independently surviving segmented log-writer drain loop reading raw bytes from
+/// `stdin_fd` until clean EOF, rotating atomically and surfacing any storage errors cleanly.
+pub fn run_log_writer_from_fd(
+    stdin_fd: i32,
+    dir: str,
+    config: LogConfig,
+    faults: LogFaultInjection,
+) -> LogMeta needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } fails { LogError } {
+    let writer = SegmentedLogWriter.open(dir, config, faults)?
+    let chunk_cap = if config.read_chunk_bytes > 262_144u64 {
+        262_144u64
+    } else {
+        config.read_chunk_bytes
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(chunk_cap, 0u8)
+    let exit_reason: str = "eof"
+
+    loop {
+        let rd_res: Result<i64, i32> = try {
+            Result.Ok(std.os.Libc.read(stdin_fd, mut buf.items.slice_mut(0u64, chunk_cap))?)
+        } catch {
+            std.os.Errno { code } => Result.Err(code),
+        }
+        match rd_res {
+            .Ok(0i64) => break,
+            .Ok(n) if n > 0i64 => {
+                let nu = n.to_u64()
+                let app_res: Result<u64, LogError> = try {
+                    Result.Ok(writer.append(buf.view_of()[0u64..nu])?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match app_res {
+                    .Ok(_) => (),
+                    .Err(LogError.StorageWriteError { .. }) => {
+                        // Continue draining stdin so the supervised child NEVER gets SIGPIPE,
+                        // while every subsequent failed chunk increments dropped_bytes & last_error!
+                        exit_reason = "storage_write_error"
+                    },
+                    .Err(err) => {
+                        writer.abort_unclean()
+                        fail err
+                    },
+                }
+            },
+            .Ok(_) => break,
+            .Err(code) => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                exit_reason = "stdin_read_error_${code}"
+                break
+            },
+        }
+    }
+
+    writer.close_clean(exit_reason)?
+    writer.meta_snapshot()
+}
+
+// ---------------------------------------------------------------------------
+// Internal file, sync, retention, and segment-range helpers
+// ---------------------------------------------------------------------------
+
+priv fn prune_segments_to_bounds(mut meta: LogMeta, config: LogConfig) -> Vec<str> {
+    let expired: Vec<str> = []
+    loop {
+        if meta.segments.len() <= 1u64 {
+            break
+        }
+        // Account for all closed segments' committed bytes plus the active segment's full capacity
+        // so live disk usage stays strictly bounded <= max_total_bytes throughout active writes.
+        let closed_bytes: u64 = 0u64
+        let last_idx = meta.segments.len() - 1u64
+        for i in 0u64..last_idx {
+            closed_bytes = try {
+                closed_bytes.checked_add(meta.segments[i].byte_len)?
+            } catch {
+                std.Overflow {} => std.u64.MAX,
+            }
+        }
+        let active_budget = if meta.segments[last_idx].byte_len > config.max_segment_bytes {
+            meta.segments[last_idx].byte_len
+        } else {
+            config.max_segment_bytes
+        }
+        let projected_total = try {
+            closed_bytes.checked_add(active_budget)?
+        } catch {
+            std.Overflow {} => std.u64.MAX,
+        }
+        let too_many_segs = meta.segments.len() > config.max_segments
+        let too_many_bytes = projected_total > config.max_total_bytes
+        if !too_many_segs && !too_many_bytes {
+            break
+        }
+        expired.push(meta.segments[0u64].file_name.clone())
+        let shifted: Vec<LogSegmentMeta> = []
+        for i in 1u64..meta.segments.len() {
+            shifted.push(meta.segments[i].clone())
+        }
+        meta.segments = shifted
+    }
+    meta.earliest_cursor = if meta.segments.is_empty() {
+        meta.next_cursor
+    } else {
+        meta.segments[0u64].start_offset
+    }
+    expired
+}
+
+priv fn read_logical_range_raw(
+    dir: str,
+    meta: LogMeta,
+    win_start: u64,
+    win_end: u64,
+) -> Vec<u8> needs { std.os.Libc } fails { LogError } {
+    if win_end <= win_start {
+        return []
+    }
+    let want_total = win_end - win_start
+    let out: Vec<u8> = Vec.with_capacity<u8>(want_total)
+    let cursor = win_start
+
+    for i in 0u64..meta.segments.len() {
+        if cursor >= win_end {
+            break
+        }
+        let seg = meta.segments[i]
+        let seg_start = seg.start_offset
+        let seg_end = checked_add_u64(seg_start, seg.byte_len)?
+        if seg_end <= cursor {
+            continue
+        }
+        if seg_start >= win_end {
+            break
+        }
+        let read_from = if cursor > seg_start { cursor - seg_start } else { 0u64 }
+        let read_to_logical = if win_end < seg_end { win_end } else { seg_end }
+        let read_len = read_to_logical - (seg_start + read_from)
+        if read_len == 0u64 {
+            continue
+        }
+        let seg_path = std.path.join(dir, seg.file_name)
+        read_segment_pread_exact(seg_path, read_from, read_len, mut out)?
+        cursor = seg_start + read_from + read_len
+    }
+    out
+}
+
+priv fn read_segment_pread_exact(
+    path: str,
+    file_offset: u64,
+    count: u64,
+    mut out: Vec<u8>,
+) needs { std.os.Libc } fails { LogError } {
+    let fd = try {
+        std.os.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, LOG_FILE_MODE)?
+    } catch {
+        std.os.Errno { code } => fail LogError.Io {
+            path: path.clone(),
+            code,
+            detail: "failed opening log segment for reading",
+        },
+    }
+    defer std.os.close_quiet(move fd)
+
+    let raw_fd = fd.borrow().raw_fd()
+    let buf: Vec<u8> = Vec.filled<u8>(16_384u64, 0u8)
+    let off = file_offset
+    let remaining = count
+    while remaining > 0u64 {
+        let want = if remaining > 16_384u64 { 16_384u64 } else { remaining }
+        let n_res: Result<i64, i32> = try {
+            Result.Ok(std.os.Libc.pread(raw_fd, mut buf.items.slice_mut(0u64, want), off.to_i64())?)
+        } catch {
+            std.os.Errno { code } => Result.Err(code),
+        }
+        match n_res {
+            .Ok(0i64) => break,
+            .Ok(n) if n > 0i64 => {
+                let nu = n.to_u64()
+                for j in 0u64..nu {
+                    out.push(buf[j])
+                }
+                off += nu
+                remaining -= nu
+            },
+            .Ok(_) => break,
+            .Err(code) => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                fail LogError.Io {
+                    path: path.clone(),
+                    code,
+                    detail: "pread failed on log segment",
+                }
+            },
+        }
+    }
+}
+
+priv fn ensure_private_log_dir(dir: str) needs { std.sys.Fs, std.os.Libc } fails { LogError } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        err => fail io_err_to_log_error(dir, err, "failed creating private log directory"),
+    }
+    try {
+        let fd = std.os.open(dir, std.os.O_RDONLY | std.os.O_CLOEXEC, LOG_DIR_MODE)?
+        defer std.os.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), LOG_DIR_MODE)?
+    } catch {
+        std.os.Errno { code } => fail LogError.Io {
+            path: dir.clone(),
+            code,
+            detail: "failed tightening log directory mode to 0700",
+        },
+    }
+}
+
+priv fn open_and_sync_new_segment(dir: str, file_name: str) -> i32 needs { std.os.Libc } fails { LogError } {
+    let path = std.path.join(dir, file_name)
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+    let fd = try {
+        std.os.open(path, flags, LOG_FILE_MODE)?
+    } catch {
+        std.os.Errno { code } => fail LogError.Io {
+            path: path.clone(),
+            code,
+            detail: "failed creating new log segment",
+        },
+    }
+    errdefer std.os.close_quiet(move fd)
+    try {
+        std.os.fchmod(fd.borrow().raw_fd(), LOG_FILE_MODE)?
+        std.os.sync(fd)?
+    } catch {
+        std.os.Errno { code } => fail LogError.Io {
+            path: path.clone(),
+            code,
+            detail: "failed fchmod/fsync on new log segment",
+        },
+    }
+    sync_dir_logged(dir)?
+    std.os.into_raw(move fd)
+}
+
+priv fn open_existing_segment_append(path: str) -> i32 needs { std.os.Libc } fails { LogError } {
+    let flags = std.os.O_WRONLY | std.os.O_APPEND | std.os.O_CLOEXEC
+    let fd = try {
+        std.os.open(path, flags, LOG_FILE_MODE)?
+    } catch {
+        std.os.Errno { code } => fail LogError.Io {
+            path: path.clone(),
+            code,
+            detail: "failed opening active log segment for append",
+        },
+    }
+    errdefer std.os.close_quiet(move fd)
+    try {
+        std.os.fchmod(fd.borrow().raw_fd(), LOG_FILE_MODE)?
+    } catch {
+        std.os.Errno { code } => fail LogError.Io {
+            path: path.clone(),
+            code,
+            detail: "failed tightening active log segment mode to 0600",
+        },
+    }
+    std.os.into_raw(move fd)
+}
+
+priv fn save_log_meta_atomic(dir: str, meta: LogMeta) needs { std.os.Libc } fails { LogError } {
+    let meta_path = std.path.join(dir, LOG_META_FILE_NAME)
+    let encoded = "${std.json.encode_pretty(meta)}\n"
+    try {
+        std.os.save_atomic(meta_path, encoded)?
+        let fd = std.os.open(meta_path, std.os.O_RDONLY | std.os.O_CLOEXEC, LOG_FILE_MODE)?
+        defer std.os.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), LOG_FILE_MODE)?
+    } catch {
+        std.os.Errno { code } => fail LogError.Io {
+            path: meta_path,
+            code,
+            detail: "atomic save of log.meta failed",
+        },
+    }
+    sync_dir_logged(dir)?
+}
+
+priv fn read_log_meta_optional(meta_path: str) -> Option<LogMeta> needs { std.sys.Fs } fails { LogError } {
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(meta_path)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        std.sys.IoError { kind, path: _ } => fail LogError.Io {
+            path: meta_path.clone(),
+            code: io_error_code(std.sys.IoError { kind, path: meta_path.clone() }),
+            detail: "failed reading log.meta",
+        },
+        std.Malformed { at } => fail LogError.CorruptMeta {
+            path: meta_path.clone(),
+            detail: "invalid UTF-8 in log.meta at byte ${at}",
+        },
+    }
+    let .Some(raw) = raw_opt else { return .None }
+    let parsed = try {
+        std.json.decode<LogMeta>(raw)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail LogError.CorruptMeta {
+            path: meta_path.clone(),
+            detail: "invalid log.meta JSON at byte ${at}: expected ${expected}",
+        },
+    }
+    if parsed.schema != LOG_META_SCHEMA {
+        fail LogError.CorruptMeta {
+            path: meta_path.clone(),
+            detail: "unsupported log.meta schema '${parsed.schema}'",
+        }
+    }
+    .Some(parsed)
+}
+
+priv fn sync_raw_fd(raw_fd: i32, path_label: str) needs { std.os.Libc } fails { LogError } {
+    let fd = std.os.from_raw(raw_fd)
+    let res: Result<(), i32> = try {
+        std.os.sync(fd)?
+        Result.Ok(())
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    let _ = std.os.into_raw(move fd)
+    if res is .Err(code) {
+        fail LogError.Io {
+            path: path_label.clone(),
+            code,
+            detail: "fsync failed on log segment",
+        }
+    }
+}
+
+priv fn close_raw_fd_quiet(raw_fd: i32) needs { std.os.Libc } {
+    if raw_fd >= 0i32 {
+        let fd = std.os.from_raw(raw_fd)
+        std.os.close_quiet(move fd)
+    }
+}
+
+priv fn sync_dir_logged(dir: str) needs { std.os.Libc } fails { LogError } {
+    try {
+        std.os.sync_dir(dir)?
+    } catch {
+        std.os.Errno { code } => fail LogError.Io {
+            path: dir.clone(),
+            code,
+            detail: "directory fsync failed",
+        },
+    }
+}
+
+priv fn unlink_ignore_not_found(path: str) needs { std.os.Libc } fails { LogError } {
+    try {
+        let _ = std.os.Libc.unlink(path)?
+    } catch {
+        std.os.Errno { code } => {
+            if code != std.os.ENOENT {
+                fail LogError.Io {
+                    path: path.clone(),
+                    code,
+                    detail: "unlink failed during log rotation/recovery",
+                }
+            }
+        },
+    }
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { LogError } {
+    try {
+        a.checked_add(b)?
+    } catch {
+        std.Overflow {} => fail LogError.CursorOverflow,
+    }
+}
+
+priv fn sort_disk_segments_by_id(mut segs: Vec<DiskSegmentEntry>) {
+    let n = segs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = segs[i].clone()
+        let j = i
+        while j > 0u64 && segs[j - 1u64].id > key.id {
+            segs[j] = segs[j - 1u64].clone()
+            j -= 1u64
+        }
+        segs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn find_disk_segment(segs: Vec<DiskSegmentEntry>, id: u64) -> Option<DiskSegmentEntry> {
+    for i in 0u64..segs.len() {
+        if segs[i].id == id {
+            return .Some(segs[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn meta_segments_contains(segs: Vec<LogSegmentMeta>, id: u64) -> bool {
+    for i in 0u64..segs.len() {
+        if segs[i].id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn io_err_to_log_error(path: str, err: std.sys.IoError, detail: str) -> LogError {
+    LogError.Io {
+        path: path.clone(),
+        code: io_error_code(err),
+        detail: detail.clone(),
+    }
+}
+
+priv fn bytes_to_lossy_utf8(raw: [u8]) -> str {
+    let exact: Option<str> = try {
+        .Some(std.text.from_utf8_slice(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if exact is .Some(s) {
+        return s
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    for i in 0u64..raw.len {
+        let b = raw[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            out.push_str("?")
+        }
+    }
+    out.to_str() ?? ""
+}

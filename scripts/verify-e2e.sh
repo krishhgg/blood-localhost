@@ -124,7 +124,19 @@ if mode != 0o600:
 PY
 }
 
-echo "==> [drive 1/7] Two independent clones at identical commit and ambiguous branch resolve"
+check_mode_0700() {
+  local target="$1"
+  python3 - "${target}" <<'PY'
+import os, stat, sys
+p = sys.argv[1]
+mode = stat.S_IMODE(os.stat(p).st_mode)
+if mode != 0o700:
+    print(f"error: expected 0700 on {p}, got {oct(mode)}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+echo "==> [drive 1/9] Two independent clones at identical commit and ambiguous branch resolve"
 ORIGIN_REPO="${SCRATCH_DIR}/repos/origin"
 CLONE_A="${SCRATCH_DIR}/repos/clone-a"
 CLONE_B="${SCRATCH_DIR}/repos/clone-b"
@@ -182,7 +194,7 @@ PY
 record_scenario "drive-1-ambiguous-branch" "bdev resolve main --json" "${ambig_rc}" "passed" \
   "05-ambiguous-branch.stdout.txt" "05-ambiguous-branch.stderr.json"
 
-echo "==> [drive 2/7] Linked worktree, named service, and git worktree move relocation"
+echo "==> [drive 2/9] Linked worktree, named service, and git worktree move relocation"
 WT_A="${SCRATCH_DIR}/repos/wt-a"
 WT_B="${SCRATCH_DIR}/repos/wt-b"
 git -C "${CLONE_A}" worktree add -q -b feat/linked "${WT_A}"
@@ -213,7 +225,7 @@ PY
 record_scenario "drive-2-linked-and-move" "bdev register --path wt-a --service api --json && git worktree move && bdev resolve <preview_id> --json" 0 "passed" \
   "06-register-linked.json" "07-resolved-moved.json"
 
-echo "==> [drive 3/7] Branch switch, rename, dirty state, detached HEAD, and unborn branch"
+echo "==> [drive 3/9] Branch switch, rename, dirty state, detached HEAD, and unborn branch"
 CLONE_A_PREVIEW_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["preview_id"])' "${EVIDENCE_DIR}/03-register-clone-a.json")"
 git -C "${CLONE_A}" checkout -q -b feat/live-switch
 git -C "${CLONE_A}" branch -m feat/live-renamed
@@ -255,7 +267,7 @@ PY
 record_scenario "drive-3-git-revisions" "bdev resolve <preview_id> --json (switch/rename/dirty/detached) && bdev register --path unborn --json" 0 "passed" \
   "08-branch-switched.json" "09-detached.json" "10-unborn.json"
 
-echo "==> [drive 4/7] Copy protection (cp -R) and read-only repo"
+echo "==> [drive 4/9] Copy protection (cp -R) and read-only repo"
 COPY_REPO="${SCRATCH_DIR}/repos/clone-b-copy"
 cp -R "${CLONE_B}" "${COPY_REPO}"
 "${BDEV_BIN}" register --path "${COPY_REPO}" --json >"${EVIDENCE_DIR}/11-cp-copy.json"
@@ -278,7 +290,7 @@ chmod -R u+w "${RO_REPO}"
 record_scenario "drive-4-copy-and-readonly" "bdev register --path clone-b-copy --json && bdev register --path ro-repo --json" 0 "passed" \
   "11-cp-copy.json" "12-readonly.json"
 
-echo "==> [drive 5/7] Deleted nested worktree inside parent repo and non-resurrection"
+echo "==> [drive 5/9] Deleted nested worktree inside parent repo and non-resurrection"
 PARENT_REPO="${SCRATCH_DIR}/repos/parent"
 NESTED_REPO="${PARENT_REPO}/nested"
 init_repo "${PARENT_REPO}" "parent-main"
@@ -319,7 +331,7 @@ PY
 record_scenario "drive-5-nested-non-resurrection" "bdev register --path parent/nested --json" 0 "passed" \
   "15-nested-recreated.json"
 
-echo "==> [drive 6/7] Concurrent multi-process registration and list verification"
+echo "==> [drive 6/9] Concurrent multi-process registration and list verification"
 CONC_REPO="${SCRATCH_DIR}/repos/concurrent"
 init_repo "${CONC_REPO}" "conc-main"
 pids=()
@@ -346,7 +358,7 @@ record_scenario "drive-6-concurrent-register" "4x parallel bdev register --path 
 python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} --payload-only --payload "${EVIDENCE_DIR}/17-list-all.json"
 record_scenario "drive-6-list-all" "bdev list --json" 0 "passed" "17-list-all.json" "17-list-all.stderr.txt"
 
-echo "==> [drive 7/7] Strict CLI negative checks"
+echo "==> [drive 7/9] Strict CLI negative checks"
 check_cli_reject() {
   local label="$1"
   shift
@@ -381,6 +393,76 @@ check_cli_reject "unknown-subcmd" bogus-subcommand
 check_cli_reject "bare-no-args"
 check_cli_reject "bogus-json" --bogus --json
 python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} --payload-only --payload "${EVIDENCE_DIR}/18-cli-bogus-json.stderr.txt"
+check_cli_reject "log-writer-bogus" __log-writer --bogus
+
+echo "==> [drive 8/9] Compiled bdev __log-writer segmented rotation, 0700/0600 modes, and DecimalU64 metadata"
+LOG_WRITER_DIR="${SCRATCH_DIR}/log-writer-proof"
+LOG_WRITER_OUT="${EVIDENCE_DIR}/19-log-writer.stdout.txt"
+LOG_WRITER_ERR="${EVIDENCE_DIR}/19-log-writer.stderr.txt"
+python3 - <<'PY' | "${BDEV_BIN}" __log-writer --dir "${LOG_WRITER_DIR}" --max-segment-bytes 128 --max-segments 3 --max-total-bytes 384 --chunk-bytes 64 >"${LOG_WRITER_OUT}" 2>"${LOG_WRITER_ERR}"
+import sys
+for i in range(1, 41):
+    sys.stdout.write(f"LOG-REC-{i:04d}-SEGMENTED-CHECK\n")
+sys.stdout.flush()
+PY
+[[ ! -s "${LOG_WRITER_OUT}" ]] || { echo "error: bdev __log-writer wrote unexpected stdout" >&2; exit 1; }
+[[ ! -s "${LOG_WRITER_ERR}" ]] || { echo "error: bdev __log-writer wrote unexpected stderr" >&2; exit 1; }
+check_mode_0700 "${LOG_WRITER_DIR}"
+check_mode_0600 "${LOG_WRITER_DIR}/log.meta"
+cp "${LOG_WRITER_DIR}/log.meta" "${EVIDENCE_DIR}/19-log-writer.meta.json"
+python3 - "${LOG_WRITER_DIR}" <<'PY'
+import json, os, pathlib, stat, sys
+d = pathlib.Path(sys.argv[1])
+meta = json.loads((d / "log.meta").read_text(encoding="utf-8"))
+assert meta["schema"] == "blood-localhost/logs-meta/v1", meta
+assert meta["writer_exited"] is True, meta
+assert meta["writer_exit_reason"] == "eof", meta
+assert meta["dropped_bytes"] == 0, meta
+assert meta["write_error_count"] == 0, meta
+assert meta["total_bytes_written"] == 40 * len("LOG-REC-0001-SEGMENTED-CHECK\n"), meta
+assert meta["next_cursor"] == meta["total_bytes_written"], meta
+assert meta["earliest_cursor"] > 0, meta
+assert 1 <= len(meta["segments"]) <= 3, meta
+total_disk = 0
+for seg in meta["segments"]:
+    p = d / seg["file_name"]
+    assert p.is_file(), f"missing segment {p}"
+    mode = stat.S_IMODE(os.stat(p).st_mode)
+    assert mode == 0o600, f"expected 0600 on {p}, got {oct(mode)}"
+    total_disk += p.stat().st_size
+assert total_disk <= 384, f"disk usage exceeded max_total_bytes: {total_disk}"
+PY
+record_scenario "drive-8-log-writer" "bdev __log-writer --dir <dir> --max-segment-bytes 128 --max-segments 3 --max-total-bytes 384" 0 "passed" \
+  "19-log-writer.stdout.txt" "19-log-writer.stderr.txt" "19-log-writer.meta.json"
+
+echo "==> [drive 9/9] Compiled adapter probe and own-group supervisor + detached bdev __log-writer E2E"
+ADAPTERS_PROBE_BIN="${SCRATCH_DIR}/bdev-adapters-probe"
+RUNTIME_PROBE_BIN="${SCRATCH_DIR}/bdev-runtime-probe"
+SUP_SCRATCH="${SCRATCH_DIR}/sup-e2e"
+mkdir -p "${SUP_SCRATCH}"
+(cd "${REPO_ROOT}" && blood build bdev.adapters.probe.main -o "${ADAPTERS_PROBE_BIN}")
+(cd "${REPO_ROOT}" && blood build bdev.runtime.probe.main -o "${RUNTIME_PROBE_BIN}")
+
+"${ADAPTERS_PROBE_BIN}" >"${EVIDENCE_DIR}/20-adapters-probe.stdout.txt" 2>"${EVIDENCE_DIR}/20-adapters-probe.stderr.txt"
+record_scenario "drive-9-adapters-probe" "bdev-adapters-probe" 0 "passed" \
+  "20-adapters-probe.stdout.txt" "20-adapters-probe.stderr.txt"
+
+"${RUNTIME_PROBE_BIN}" >"${EVIDENCE_DIR}/21-runtime-probe.stdout.txt" 2>"${EVIDENCE_DIR}/21-runtime-probe.stderr.txt"
+"${RUNTIME_PROBE_BIN}" --supervisor-e2e --bdev "${BDEV_BIN}" --scratch "${SUP_SCRATCH}" >"${EVIDENCE_DIR}/22-supervisor-e2e.stdout.txt" 2>"${EVIDENCE_DIR}/22-supervisor-e2e.stderr.txt"
+check_mode_0700 "${SUP_SCRATCH}/e2e-sup-logs"
+check_mode_0600 "${SUP_SCRATCH}/e2e-sup-handle.json"
+python3 - "${SUP_SCRATCH}/e2e-sup-handle.json" <<'PY'
+import json, pathlib, sys
+raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+doc = json.loads(raw)
+assert doc["schema"] == "blood-localhost/launch-handle/v1", doc
+assert doc["root_pid"] == doc["root_pgid"] and doc["root_pid"] > 0, doc
+assert doc["log_writer_pid"] == doc["log_writer_pgid"] and doc["log_writer_pid"] != doc["root_pid"], doc
+assert "PATH=" not in raw, "persisted launch handle leaked raw environment"
+PY
+cp "${SUP_SCRATCH}/e2e-sup-logs/log.meta" "${EVIDENCE_DIR}/22-supervisor-e2e.log-meta.json"
+record_scenario "drive-9-supervisor-e2e" "bdev-runtime-probe --supervisor-e2e --bdev bdev --scratch <dir>" 0 "passed" \
+  "21-runtime-probe.stdout.txt" "21-runtime-probe.stderr.txt" "22-supervisor-e2e.stdout.txt" "22-supervisor-e2e.stderr.txt" "22-supervisor-e2e.log-meta.json"
 
 python3 - "${EVIDENCE_DIR}" "${RUN_ID}" "${SCENARIOS_LOG}" <<'PY'
 import json, pathlib, sys
