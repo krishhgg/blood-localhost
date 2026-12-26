@@ -3,33 +3,45 @@ set -euo pipefail
 
 shopt -s nocasematch
 
+repo_root="$(git rev-parse --show-toplevel)"
+
+files_list=""
+cleanup() {
+  if [[ -n "$files_list" && -f "$files_list" ]]; then
+    rm -f -- "$files_list"
+  fi
+}
+trap cleanup EXIT
+
+files_list="$(mktemp)"
+git -C "$repo_root" ls-files -z > "$files_list"
+
 checked=0
 violations=0
 
 check_path() {
   local path="$1"
-
-  # Allow explicitly documented environment templates (matches .gitignore's !.env.example).
-  if [[ "$path" =~ (^|/)\.env\.(example|sample|template)$ ]]; then
-    return 0
-  fi
-
   local reason=""
-  if [[ "$path" =~ (^|/)\.env($|\.) ]]; then
-    reason="environment file (.env)"
+
+  if [[ "$path" =~ (^|/)\.env($|\.|/) && ! "$path" =~ (^|/)\.env\.(example|sample|template)$ ]]; then
+    reason="environment file or directory (.env)"
+  elif [[ "$path" =~ (^|/)\.envrc$ ]]; then
+    reason="direnv file (.envrc)"
   elif [[ "$path" =~ \.secret$ ]]; then
     reason="secret file (*.secret)"
-  elif [[ "$path" =~ \.(pem|key|crt|p12)$ ]]; then
+  elif [[ "$path" =~ \.(pem|key|crt|p12|pfx|p8|jks|keystore)$ ]]; then
     reason="certificate or private key material"
-  elif [[ "$path" =~ (^|/)certs(/|$) ]]; then
+  elif [[ "$path" =~ (^|/)id_(rsa|dsa|ecdsa|ed25519)$ ]]; then
+    reason="SSH private key"
+  elif [[ "$path" =~ ^certs/ ]]; then
     reason="local certificate directory (certs/)"
-  elif [[ "$path" =~ \.(sqlite|sqlite3|sqlite-shm|sqlite-wal|db|db-shm|db-wal)$ ]]; then
+  elif [[ "$path" =~ \.(sqlite|sqlite3|db)(-(shm|wal|journal))?$ ]]; then
     reason="database artifact"
-  elif [[ "$path" =~ (^|/)\.bdev-state(/|$) || "$path" =~ (^|/)\.bdev-runtime(/|$) ]]; then
+  elif [[ "$path" =~ (^|/)\.bdev-state/ || "$path" =~ (^|/)\.bdev-runtime/ ]]; then
     reason="runtime state directory"
-  elif [[ "$path" =~ (^|/)\.blood(/|$) ]]; then
+  elif [[ "$path" =~ (^|/)\.blood/ ]]; then
     reason="Blood compiler cache directory (.blood/)"
-  elif [[ "$path" =~ (^|/)evidence(/|$) ]]; then
+  elif [[ "$path" =~ ^evidence/ ]]; then
     reason="verification evidence artifact directory"
   elif [[ "$path" == "bdev" ]]; then
     reason="compiled root binary (bdev)"
@@ -44,12 +56,6 @@ check_path() {
     violations=$((violations + 1))
   fi
 }
-
-git rev-parse --is-inside-work-tree >/dev/null
-
-files_list="$(mktemp)"
-trap 'rm -f -- "$files_list"' EXIT
-git ls-files -z > "$files_list"
 
 while IFS= read -r -d '' tracked_path; do
   checked=$((checked + 1))

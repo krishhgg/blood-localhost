@@ -15,18 +15,28 @@ if [[ ! "$BLOOD_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   die "invalid BLOOD_VERSION '${BLOOD_VERSION}': expected X.Y.Z"
 fi
 
+if [[ ! "$BLOOD_RELEASE_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+  die "invalid BLOOD_RELEASE_REPO '${BLOOD_RELEASE_REPO}': expected owner/repo"
+fi
+
 if [[ -n "$BLOOD_EXPECTED_SHA256" && ! "$BLOOD_EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
   die "invalid BLOOD_EXPECTED_SHA256 '${BLOOD_EXPECTED_SHA256}': expected 64 lowercase hex characters"
 fi
 
-if [[ -f package.blood ]]; then
+manifest_file=""
+if [[ -f workspace.blood ]]; then
+  manifest_file="workspace.blood"
+elif [[ -f package.blood ]]; then
+  manifest_file="package.blood"
+fi
+
+if [[ -n "$manifest_file" ]]; then
   pkg_toolchain="$(
-    { grep -Eo 'toolchain[[:space:]]*:[[:space:]]*"[^"]+"' package.blood || true; } \
-      | head -n 1 \
-      | sed -E 's/.*"([^"]+)"$/\1/'
+    { grep -Eo '^[[:space:]]*toolchain[[:space:]]*:[[:space:]]*"[^"]+"' "$manifest_file" || true; } \
+      | sed -En '1s/.*"([^"]+)"$/\1/p'
   )"
   if [[ -n "$pkg_toolchain" && "$pkg_toolchain" != "$BLOOD_VERSION" ]]; then
-    die "package.blood toolchain '${pkg_toolchain}' does not match BLOOD_VERSION '${BLOOD_VERSION}'"
+    die "${manifest_file} toolchain '${pkg_toolchain}' does not match BLOOD_VERSION '${BLOOD_VERSION}'"
   fi
 fi
 
@@ -50,12 +60,116 @@ detect_host_target() {
   esac
 }
 
+ensure_real_dir() {
+  local dir="$1"
+  if [[ -L "$dir" || ( -e "$dir" && ! -d "$dir" ) ]]; then
+    rm -rf -- "$dir"
+  fi
+  mkdir -p -- "$dir"
+}
+
+write_toolchain_manifest() {
+  local dir="$1"
+  python3 - "$dir" <<'PY'
+import hashlib
+import os
+import sys
+
+root = sys.argv[1]
+manifest_path = os.path.join(root, ".files.sha256")
+entries = []
+
+for current, dirs, files in os.walk(root, followlinks=False):
+    dirs.sort()
+    files.sort()
+    for dname in dirs:
+        dpath = os.path.join(current, dname)
+        if os.path.islink(dpath):
+            sys.exit(f"error: unexpected symlink directory in staged toolchain: {dpath}")
+    for fname in files:
+        if current == root and fname == ".files.sha256":
+            continue
+        fpath = os.path.join(current, fname)
+        if os.path.islink(fpath) or not os.path.isfile(fpath):
+            sys.exit(f"error: unexpected non-regular entry in staged toolchain: {fpath}")
+        rel = os.path.relpath(fpath, root).replace(os.sep, "/")
+        h = hashlib.sha256()
+        with open(fpath, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        entries.append((rel, h.hexdigest()))
+
+entries.sort(key=lambda item: item[0])
+with open(manifest_path, "w", encoding="utf-8") as out:
+    for rel, digest in entries:
+        out.write(f"{digest}  {rel}\n")
+PY
+}
+
+verify_toolchain_manifest() {
+  local dir="$1"
+  [[ -f "$dir/.files.sha256" && ! -L "$dir/.files.sha256" ]] || return 1
+  python3 - "$dir" <<'PY'
+import hashlib
+import os
+import re
+import sys
+
+root = sys.argv[1]
+manifest_path = os.path.join(root, ".files.sha256")
+line_re = re.compile(r"^([0-9a-f]{64})  (.+)$")
+
+expected = {}
+with open(manifest_path, "r", encoding="utf-8") as mf:
+    for line in mf:
+        line = line.rstrip("\n")
+        if not line:
+            continue
+        m = line_re.match(line)
+        if not m:
+            sys.exit(1)
+        digest, rel = m.group(1), m.group(2)
+        if rel in expected or rel.startswith("/") or ".." in rel.split("/"):
+            sys.exit(1)
+        expected[rel] = digest
+
+if not expected:
+    sys.exit(1)
+
+actual = set()
+for current, dirs, files in os.walk(root, followlinks=False):
+    for dname in dirs:
+        if os.path.islink(os.path.join(current, dname)):
+            sys.exit(1)
+    for fname in files:
+        if current == root and fname == ".files.sha256":
+            continue
+        fpath = os.path.join(current, fname)
+        if os.path.islink(fpath) or not os.path.isfile(fpath):
+            sys.exit(1)
+        rel = os.path.relpath(fpath, root).replace(os.sep, "/")
+        if rel not in expected:
+            sys.exit(1)
+        h = hashlib.sha256()
+        with open(fpath, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        if h.hexdigest() != expected[rel]:
+            sys.exit(1)
+        actual.add(rel)
+
+if actual != set(expected.keys()):
+    sys.exit(1)
+PY
+}
+
 verify_installed_toolchain() {
   local dir="$1"
-  local actual_repo actual_sha version_line
+  local actual_repo actual_sha version_output version_line
 
   [[ -d "$dir" && ! -L "$dir" ]] || return 1
   [[ -f "$dir/blood" && ! -L "$dir/blood" && -x "$dir/blood" ]] || return 1
+  [[ -d "$dir/std-store" && ! -L "$dir/std-store" ]] || return 1
   [[ -f "$dir/std-store/sysroot.k2" && ! -L "$dir/std-store/sysroot.k2" ]] || return 1
   [[ -f "$dir/.source-repo" && ! -L "$dir/.source-repo" ]] || return 1
   [[ -f "$dir/.archive-sha256" && ! -L "$dir/.archive-sha256" ]] || return 1
@@ -69,19 +183,23 @@ verify_installed_toolchain() {
     return 1
   fi
 
-  version_line="$(BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0 "$dir/blood" --version | head -n 1)" || return 1
+  verify_toolchain_manifest "$dir" || return 1
+
+  version_output="$(BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0 "$dir/blood" --version)" || return 1
+  IFS= read -r version_line <<< "$version_output"
   [[ "$version_line" == "blood ${BLOOD_VERSION}" || "$version_line" == "blood ${BLOOD_VERSION} "* ]] || return 1
 }
 
 ensure_symlinks() {
   local dir="$1"
-  mkdir -p "${BLOOD_HOME}/bin"
-  ln -sfn "toolchains/v${BLOOD_VERSION}" "${BLOOD_HOME}/default"
-  ln -sfn "../default/blood" "${BLOOD_HOME}/bin/blood"
+  ensure_real_dir "${BLOOD_HOME}"
+  ensure_real_dir "${BLOOD_HOME}/bin"
+
+  rm -rf -- "${BLOOD_HOME}/default" "${BLOOD_HOME}/bin/blood" "${BLOOD_HOME}/bin/blood-dev"
+  ln -s -- "toolchains/v${BLOOD_VERSION}" "${BLOOD_HOME}/default"
+  ln -s -- "../default/blood" "${BLOOD_HOME}/bin/blood"
   if [[ -f "$dir/blood-dev" && ! -L "$dir/blood-dev" && -x "$dir/blood-dev" ]]; then
-    ln -sfn "../default/blood-dev" "${BLOOD_HOME}/bin/blood-dev"
-  else
-    rm -f "${BLOOD_HOME}/bin/blood-dev"
+    ln -s -- "../default/blood-dev" "${BLOOD_HOME}/bin/blood-dev"
   fi
 }
 
@@ -100,31 +218,33 @@ verify_archive_checksum() {
 }
 
 check_archive_safe() {
-  local work_dir="$1"
-  local archive_path="$2"
-  local list_file="${work_dir}/tar-list.txt"
-  local verb_file="${work_dir}/tar-verbose.txt"
-  local member line
+  local archive_path="$1"
+  python3 - "$archive_path" <<'PY'
+import re
+import sys
+import tarfile
 
-  tar -tzf "$archive_path" > "$list_file"
-  while IFS= read -r member; do
-    case "$member" in
-      "") continue ;;
-      /*) die "archive contains unsafe absolute path: ${member}" ;;
-      [A-Za-z]:*) die "archive contains unsafe drive-qualified path: ${member}" ;;
-    esac
-    case "/${member}/" in
-      */../*) die "archive contains unsafe parent traversal path: ${member}" ;;
-    esac
-  done < "$list_file"
+archive_path = sys.argv[1]
+drive_re = re.compile(r"^[A-Za-z]:")
 
-  tar -tvzf "$archive_path" > "$verb_file"
-  while IFS= read -r line; do
-    case "$line" in
-      ""|-*|d*) ;;
-      *) die "archive contains unsafe non-regular entry: ${line}" ;;
-    esac
-  done < "$verb_file"
+with tarfile.open(archive_path, mode="r:gz") as tf:
+    members = tf.getmembers()
+    if not members:
+        sys.exit(f"error: archive is empty: {archive_path}")
+    for m in members:
+        name = m.name
+        if not name:
+            continue
+        if "\x00" in name or "\n" in name or "\r" in name:
+            sys.exit(f"error: archive contains control characters in entry name: {name!r}")
+        if name.startswith("/") or drive_re.match(name):
+            sys.exit(f"error: archive contains unsafe absolute or drive-qualified path: {name}")
+        parts = name.replace("\\", "/").split("/")
+        if ".." in parts:
+            sys.exit(f"error: archive contains unsafe parent traversal path: {name}")
+        if not (m.isreg() or m.isdir()):
+            sys.exit(f"error: archive contains unsafe non-regular entry: {name}")
+PY
 }
 
 host_target="$(detect_host_target)"
@@ -147,7 +267,10 @@ if verify_installed_toolchain "$target_dir"; then
   ensure_symlinks "$target_dir"
   echo "ok: using cached Blood ${BLOOD_VERSION} toolchain at ${target_dir}"
 else
+  ensure_real_dir "${BLOOD_HOME}"
+  ensure_real_dir "${BLOOD_HOME}/toolchains"
   rm -rf -- "$target_dir"
+
   work_dir="$(mktemp -d)"
   release_base="https://github.com/${BLOOD_RELEASE_REPO}/releases/download/v${BLOOD_VERSION}"
 
@@ -159,6 +282,7 @@ else
 
   expected_sha="$(
     awk -v target="$archive_name" '
+      BEGIN { count = 0 }
       {
         sub(/\r$/, "")
         if ($0 == "") next
@@ -194,9 +318,8 @@ else
     "${release_base}/${archive_name}"
 
   verify_archive_checksum "$work_dir" "$archive_name" "$expected_sha"
-  check_archive_safe "$work_dir" "${work_dir}/${archive_name}"
+  check_archive_safe "${work_dir}/${archive_name}"
 
-  mkdir -p "${BLOOD_HOME}/toolchains"
   stage_dir="$(mktemp -d "${BLOOD_HOME}/toolchains/.stage-${BLOOD_VERSION}.XXXXXX")"
   tar -xzf "${work_dir}/${archive_name}" -C "$stage_dir"
 
@@ -208,6 +331,7 @@ else
 
   printf '%s\n' "$BLOOD_RELEASE_REPO" > "${stage_dir}/.source-repo"
   printf '%s\n' "$expected_sha" > "${stage_dir}/.archive-sha256"
+  write_toolchain_manifest "$stage_dir"
 
   verify_installed_toolchain "$stage_dir" || die "staged Blood ${BLOOD_VERSION} toolchain failed verification"
 

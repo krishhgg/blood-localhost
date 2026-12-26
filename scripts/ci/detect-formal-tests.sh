@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+output_file=""
+stderr_file=""
+cleanup() {
+  rm -f -- "${output_file}" "${stderr_file}"
+}
+trap cleanup EXIT
+
 output_file="$(mktemp)"
 stderr_file="$(mktemp)"
-trap 'rm -f -- "$output_file" "$stderr_file"' EXIT
 
 set +e
 blood test --json --list --tag formal >"$output_file" 2>"$stderr_file"
@@ -32,6 +38,9 @@ def fail(msg: str) -> None:
         print(f"stderr:\n{raw_err}", file=sys.stderr)
     sys.exit(1)
 
+def is_non_bool_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
 try:
     data = json.loads(raw_out)
 except Exception as exc:
@@ -48,12 +57,22 @@ choices = data.get("choices")
 exclusions = data.get("exclusions")
 
 if rc == 0:
-    if data.get("ok") is not True or data.get("failed", 0) != 0 or data.get("refused", 0) != 0:
-        fail("blood test --list --tag formal returned rc=0 with unexpected error state")
-    matched = data.get("listed", 0) + data.get("skipped", 0)
-    if matched <= 0 and not choices and not exclusions:
+    listed = data.get("listed")
+    skipped = data.get("skipped")
+    if (
+        data.get("ok") is not True
+        or data.get("exit_code") != 0
+        or data.get("failed") != 0
+        or data.get("refused") != 0
+        or not is_non_bool_int(listed)
+        or not is_non_bool_int(skipped)
+        or not isinstance(choices, list)
+        or not isinstance(exclusions, list)
+    ):
+        fail("blood test --list --tag formal returned rc=0 with unexpected payload")
+    if (listed + skipped) <= 0 and not choices and not exclusions:
         fail("blood test --list --tag formal returned rc=0 but reported zero matched or excluded tests")
-    print(f"true {data.get('listed', 0)} {data.get('skipped', 0)}")
+    print(f"true {listed} {skipped}")
     sys.exit(0)
 
 is_empty_formal_tag = (
