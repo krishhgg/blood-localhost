@@ -73,6 +73,8 @@ pub struct LogFaultInjection {
     /// Fail writes with `fail_write_errno` once `total_bytes_attempted >= limit`.
     pub fail_write_after_bytes: Option<u64> = .None,
     pub fail_write_errno: i32 = std.os.ENOSPC,
+    /// Fail rotation segment creation/metadata I/O with this errno (e.g. `ENOSPC`).
+    pub fail_rotation_io_errno: Option<i32> = .None,
     /// Cap each underlying write syscall slice to exercise short-write & backpressure loops.
     pub max_bytes_per_write_call: Option<u64> = .None,
     /// Sleep `inject_write_delay_ms` per write chunk to simulate slow storage.
@@ -420,7 +422,21 @@ pub fn SegmentedLogWriter.append(
     let off: u64 = 0u64
     while off < total_len {
         if w.active_bytes >= w.config.max_segment_bytes {
-            rotate_segment(mut w)?
+            let rot_res: Result<(), LogError> = try {
+                rotate_segment(mut w)?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            match rot_res {
+                .Ok(()) => (),
+                .Err(LogError.Io { path, code, detail }) => {
+                    let unwritten = total_len - off
+                    record_dropped_error_best_effort(mut w, unwritten, detail, true)
+                    fail LogError.Io { path, code, detail }
+                },
+                .Err(err) => fail err,
+            }
         }
         let room = w.config.max_segment_bytes - w.active_bytes
         let rem = total_len - off
@@ -536,6 +552,13 @@ priv fn rotate_segment(
     }
 
     // Step 2: Open & fsync next segment (0600) + sync parent directory.
+    if w.faults.fail_rotation_io_errno is .Some(code) {
+        fail LogError.Io {
+            path: w.dir.clone(),
+            code,
+            detail: "simulated rotation storage failure (errno ${code})",
+        }
+    }
     let new_id = w.meta.next_segment_id
     let next_id_after = checked_add_u64(new_id, 1u64)?
     let new_file_name = format_segment_file_name(new_id)
@@ -985,12 +1008,26 @@ pub fn read_logs(
         redact_bytes_in_place(mut win_bytes, redact_secrets)
     }
 
+    // While the detached log writer is still live (`!meta.writer_exited`), withhold any trailing
+    // bytes at `avail_end` that match a proper prefix of a redacted secret so polling between
+    // split writes NEVER returns partial unredacted nonce bytes or advances the cursor past them.
+    let effective_req_end = if !meta.writer_exited && !redact_secrets.is_empty() && win_end == avail_end {
+        let holdback = trailing_secret_prefix_len(win_bytes.view_of(), redact_secrets)
+        let safe_avail_end = if avail_end > holdback { avail_end - holdback } else { earliest }
+        if req_end > safe_avail_end { safe_avail_end } else { req_end }
+    } else {
+        req_end
+    }
+
     let slice_start = req_start - win_start
-    let slice_end = slice_start + req_len
+    let effective_len = if effective_req_end > req_start { effective_req_end - req_start } else { 0u64 }
+    let slice_end = slice_start + effective_len
     let clamped_end = if slice_end > win_bytes.len() { win_bytes.len() } else { slice_end }
-    let out_bytes: Vec<u8> = Vec.with_capacity<u8>(clamped_end - slice_start)
-    for i in slice_start..clamped_end {
-        out_bytes.push(win_bytes[i])
+    let out_bytes: Vec<u8> = Vec.with_capacity<u8>(if clamped_end > slice_start { clamped_end - slice_start } else { 0u64 })
+    if clamped_end > slice_start {
+        for i in slice_start..clamped_end {
+            out_bytes.push(win_bytes[i])
+        }
     }
     let text = bytes_to_lossy_utf8(out_bytes.view_of())
     let actual_next = req_start + out_bytes.len()
@@ -1072,6 +1109,7 @@ pub fn run_log_writer_from_fd(
     }
     let buf: Vec<u8> = Vec.filled<u8>(chunk_cap, 0u8)
     let exit_reason: str = "eof"
+    let drain_only = false
 
     loop {
         let rd_res: Result<i64, i32> = try {
@@ -1083,6 +1121,11 @@ pub fn run_log_writer_from_fd(
             .Ok(0i64) => break,
             .Ok(n) if n > 0i64 => {
                 let nu = n.to_u64()
+                if drain_only {
+                    let err_msg = writer.meta.last_error.clone() ?? "storage degraded (drain-and-drop mode)"
+                    record_dropped_error_best_effort(mut writer, nu, err_msg, false)
+                    continue
+                }
                 let app_res: Result<u64, LogError> = try {
                     Result.Ok(writer.append(buf.view_of()[0u64..nu])?)
                 } catch {
@@ -1093,6 +1136,14 @@ pub fn run_log_writer_from_fd(
                     .Err(LogError.StorageWriteError { .. }) => {
                         // Continue draining stdin so the supervised child NEVER gets SIGPIPE,
                         // while every subsequent failed chunk increments dropped_bytes & last_error!
+                        exit_reason = "storage_write_error"
+                    },
+                    .Err(LogError.Io { .. }) => {
+                        // Rotation/metadata storage failure (e.g. ENOSPC creating next segment or
+                        // saving log.meta): enter drain-and-drop mode so the child's stdout/stderr
+                        // pipe NEVER breaks with SIGPIPE while error accounting stays preserved!
+                        writer.abort_unclean()
+                        drain_only = true
                         exit_reason = "storage_write_error"
                     },
                     .Err(err) => {
@@ -1112,8 +1163,91 @@ pub fn run_log_writer_from_fd(
         }
     }
 
-    writer.close_clean(exit_reason)?
+    if drain_only {
+        let _ = try {
+            writer.close_clean(exit_reason)?
+            true
+        } catch {
+            LogError.Io { .. }
+            | LogError.StorageWriteError { .. }
+            | LogError.InvalidConfig { .. }
+            | LogError.CursorExpired { .. }
+            | LogError.CursorOverflow
+            | LogError.CorruptMeta { .. }
+            | LogError.SimulatedCrash { .. } => {
+                writer.meta.writer_exited = true
+                writer.meta.writer_exit_reason = .Some(exit_reason)
+                false
+            },
+        }
+    } else {
+        writer.close_clean(exit_reason)?
+    }
     writer.meta_snapshot()
+}
+
+/// Returns the length of the longest non-empty suffix of `buf` that is a proper prefix of any
+/// secret in `secrets` (bounded by `max_secret_len - 1`).
+priv fn trailing_secret_prefix_len(buf: [u8], secrets: Vec<str>) -> u64 {
+    let blen = buf.len
+    if blen == 0u64 || secrets.is_empty() {
+        return 0u64
+    }
+    let max_hold: u64 = 0u64
+    for s_idx in 0u64..secrets.len() {
+        let secret = secrets[s_idx]
+        let slen = secret.len()
+        if slen <= 1u64 {
+            continue
+        }
+        let max_k = if slen - 1u64 < blen { slen - 1u64 } else { blen }
+        let k = max_k
+        while k > max_hold {
+            let start = blen - k
+            let is_prefix = for j in 0u64..k {
+                if buf[start + j] != secret.byte(j) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if is_prefix {
+                max_hold = k
+                break
+            }
+            k -= 1u64
+        }
+    }
+    max_hold
+}
+
+priv fn record_dropped_error_best_effort(
+    mut w: SegmentedLogWriter,
+    dropped: u64,
+    detail: str,
+    persist_meta: bool,
+) needs { std.os.Libc } {
+    w.meta.dropped_bytes = try {
+        w.meta.dropped_bytes.checked_add(dropped)?
+    } catch {
+        std.Overflow {} => std.u64.MAX,
+    }
+    w.meta.write_error_count += 1u64
+    w.meta.last_error = .Some(detail.clone())
+    if persist_meta {
+        let _ = try {
+            save_log_meta_atomic(w.dir, w.meta)?
+            true
+        } catch {
+            LogError.Io { .. }
+            | LogError.StorageWriteError { .. }
+            | LogError.InvalidConfig { .. }
+            | LogError.CursorExpired { .. }
+            | LogError.CursorOverflow
+            | LogError.CorruptMeta { .. }
+            | LogError.SimulatedCrash { .. } => false,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
