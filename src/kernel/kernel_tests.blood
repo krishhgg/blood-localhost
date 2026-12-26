@@ -471,3 +471,162 @@ test "kernel listener ownership required for publish but not for failed-startup 
     assert to.effects[0u64] == Effect.RejectRequest { request_id: RequestId { value: 1u64 }, status: 503u16, code: RejectCode.StartupTimedOut }
     assert to.effects[1u64] is Effect.SendSignal { signal: SignalKind.Terminate, .. }
 }
+
+test "kernel unobserved worker blocks eviction before any UpdateMetrics arrives" {
+    let s0 = State.new(Config {})
+    let wid = ServiceId { value: 9u64 }
+    let s1 = step_ok(s0, Event.RegisterService {
+        service_id: wid,
+        host: "p-worker.bdev.localhost",
+        restartable: true,
+        pinned: false,
+        is_worker: true,
+        job_observation_trusted: true,
+    }).state
+    // Unobserved worker MUST default to running_jobs == .None (no fabricated zero!).
+    assert s1.services[0u64].metrics.running_jobs is .None
+
+    let (s2, lid, _) = bring_service_ready(s1, wid, "p-worker.bdev.localhost", RequestId { value: 1u64 }, 4450u16, 7500u32, 10u64)
+    let s3 = step_ok(s2, Event.ReleaseLease {
+        service_id: wid,
+        incarnation: Incarnation { value: 1u64 },
+        lease_id: lid,
+        completed_cleanly: true,
+    }).state
+
+    // Even after startup and lease release, eviction MUST remain blocked with JobVisibilityUnavailable.
+    assert !is_eviction_eligible(s3.services[0u64])
+    assert eviction_blockers(s3.services[0u64]) == [EvictionBlocker.JobVisibilityUnavailable]
+    assert step_err(s3, Event.InitiateDrain {
+        service_id: wid,
+        expected_revision: s3.services[0u64].revision,
+    }) == StepError.NotEvictionEligible
+
+    // Only after an explicit trusted UpdateMetrics with running_jobs: .Some(0) may the worker drain.
+    let s4 = step_ok(s3, Event.UpdateMetrics {
+        service_id: wid,
+        rss_bytes: .Some(50u64),
+        running_jobs: .Some(0u64),
+        job_observation_trusted: true,
+    }).state
+    assert is_eviction_eligible(s4.services[0u64])
+    let drain = step_ok(s4, Event.InitiateDrain {
+        service_id: wid,
+        expected_revision: s4.services[0u64].revision,
+    })
+    assert drain.state.services[0u64].state == InternalState.Draining
+}
+
+test "kernel superseded in-flight spawn after StartupTimedOut and RemoveWorktree is cleaned up safely" {
+    let s0 = State.new(Config {})
+    let sid = ServiceId { value: 1u64 }
+    let s1 = step_ok(s0, Event.RegisterService {
+        service_id: sid,
+        host: "p-sup.bdev.localhost",
+        restartable: true,
+        pinned: false,
+        is_worker: false,
+        job_observation_trusted: true,
+    }).state
+
+    // Emit ReservePort -> PortReserved -> SpawnProcess, then time out BEFORE ProcessSpawned arrives.
+    let w1 = step_ok(s1, Event.IncomingRequest {
+        request_id: RequestId { value: 1u64 }, host: "p-sup.bdev.localhost", kind: RequestKind.NormalHttp, now_tick: 1u64,
+    })
+    let res_eff = match w1.effects[0u64] { Effect.ReservePort { effect_id, .. } => effect_id, _ => EffectId { value: 0u64 } }
+    let p1 = step_ok(w1.state, Event.PortReserved {
+        service_id: sid, incarnation: Incarnation { value: 1u64 }, effect_id: res_eff, port: 4461u16,
+    })
+    let (sp_eff1, nonce1) = match p1.effects[0u64] {
+        Effect.SpawnProcess { effect_id, launch_nonce, .. } => (effect_id, launch_nonce),
+        _ => (EffectId { value: 0u64 }, 0u64),
+    }
+
+    let to1 = step_ok(p1.state, Event.StartupTimedOut {
+        service_id: sid, incarnation: Incarnation { value: 1u64 }, effect_id: sp_eff1,
+    })
+    assert to1.state.services[0u64].state == InternalState.Failed
+    assert to1.state.services[0u64].superseded_spawns.len() == 1u64
+
+    // Start incarnation 2 on a fresh port while inc 1's spawn is still in flight.
+    let w2 = step_ok(to1.state, Event.IncomingRequest {
+        request_id: RequestId { value: 2u64 }, host: "p-sup.bdev.localhost", kind: RequestKind.NormalHttp, now_tick: 2u64,
+    })
+    assert w2.state.services[0u64].state == InternalState.Starting
+    assert w2.state.services[0u64].current_incarnation == Incarnation { value: 2u64 }
+
+    // Late ProcessSpawned for superseded inc 1 MUST emit SendSignal(Terminate) without disturbing inc 2!
+    let proc1 = sample_proc(7601u32, nonce1, true)
+    let late1 = step_ok(w2.state, Event.ProcessSpawned {
+        service_id: sid, incarnation: Incarnation { value: 1u64 }, effect_id: sp_eff1, process: proc1,
+    })
+    assert late1.state.services[0u64].state == InternalState.Starting
+    assert late1.state.services[0u64].current_incarnation == Incarnation { value: 2u64 }
+    assert late1.effects.len() == 1u64
+    let sig_eff1 = match late1.effects[0u64] {
+        Effect.SendSignal { incarnation, effect_id, signal, expected_process, .. } => {
+            assert incarnation == Incarnation { value: 1u64 }
+            assert signal == SignalKind.Terminate
+            assert expected_process == proc1
+            effect_id
+        },
+        _ => {
+            std.test.fail_msg("expected SendSignal for superseded inc 1 spawn")
+            EffectId { value: 0u64 }
+        },
+    }
+
+    // Duplicate late ProcessSpawned for inc 1 is ignored cleanly.
+    let dup_late1 = step_ok(late1.state, Event.ProcessSpawned {
+        service_id: sid, incarnation: Incarnation { value: 1u64 }, effect_id: sp_eff1, process: proc1,
+    })
+    assert dup_late1.effects == [Effect.IgnoreStaleEvent {
+        service_id: sid,
+        incarnation: Incarnation { value: 1u64 },
+        effect_id: sp_eff1,
+        reason: StaleReason.IncarnationMismatch,
+    }]
+
+    // Signal Signaled -> ConfirmedExited releases inc 1's port and clears superseded record without touching inc 2.
+    let sig_ack = step_ok(dup_late1.state, Event.SignalResultObserved {
+        service_id: sid, incarnation: Incarnation { value: 1u64 }, effect_id: sig_eff1, outcome: SignalOutcome.Signaled,
+    })
+    assert sig_ack.effects.len() == 0u64
+    let exit1 = step_ok(sig_ack.state, Event.ProcessInspectionObserved {
+        service_id: sid,
+        incarnation: Incarnation { value: 1u64 },
+        effect_id: EffectId { value: 0u64 },
+        inspection: InspectionOutcome.ConfirmedExited { exit_code: .Some(0i32), signal: .Some(15i32) },
+    })
+    assert exit1.state.services[0u64].superseded_spawns.len() == 0u64
+    assert exit1.state.services[0u64].state == InternalState.Starting
+    assert exit1.state.services[0u64].current_incarnation == Incarnation { value: 2u64 }
+    assert exit1.effects == [Effect.ReleasePort {
+        service_id: sid, incarnation: Incarnation { value: 1u64 }, port: 4461u16,
+    }]
+
+    // Now test RemoveWorktree during inc 2's in-flight SpawnProcess with a mismatched nonce -> RecordOrphaned, NEVER SendSignal!
+    let res_eff2 = exit1.state.services[0u64].pending_effect_id ?? EffectId { value: 0u64 }
+    let p2 = step_ok(exit1.state, Event.PortReserved {
+        service_id: sid, incarnation: Incarnation { value: 2u64 }, effect_id: res_eff2, port: 4462u16,
+    })
+    let (sp_eff2, nonce2) = match p2.effects[0u64] {
+        Effect.SpawnProcess { effect_id, launch_nonce, .. } => (effect_id, launch_nonce),
+        _ => (EffectId { value: 0u64 }, 0u64),
+    }
+    let rem = step_ok(p2.state, Event.RemoveWorktree {
+        service_id: sid, expected_revision: p2.state.services[0u64].revision,
+    })
+    assert rem.state.services[0u64].state == InternalState.Removed
+    assert rem.state.services[0u64].superseded_spawns.len() == 1u64
+
+    let bad_proc2 = sample_proc(7602u32, nonce2 + 999u64, true)
+    let late2_bad = step_ok(rem.state, Event.ProcessSpawned {
+        service_id: sid, incarnation: Incarnation { value: 2u64 }, effect_id: sp_eff2, process: bad_proc2,
+    })
+    assert late2_bad.state.services[0u64].state == InternalState.Removed
+    assert late2_bad.state.services[0u64].superseded_spawns.len() == 0u64
+    assert late2_bad.effects == [Effect.RecordOrphaned {
+        service_id: sid, incarnation: Incarnation { value: 2u64 }, reason: OrphanReason.LaunchNonceMismatch,
+    }]
+}
