@@ -35,7 +35,7 @@ All durable 64-bit counters and cursors (`event_cursor`, `log_cursor`) use canon
 - `service_name`: logical service name (`"default"` for a single-service preview, or a named service such as `"web"` or `"api"`).
 - `run_id`: opaque ID (`run_...`) for the logical activation or experiment across sleep/wake cycles.
 - `process_run_id`: opaque ID (`prun_...`) for the current OS process incarnation, or `null` when no process is running.
-- `generation`: unsigned 64-bit counter incremented on every lifecycle mutation.
+- `generation`: unsigned 64-bit monotonic lifecycle mutation counter projected from internal kernel `bdev.kernel.Revision` (increments on irreversible `Draining -> Stopping`, worktree relocation, orphaning, and worktree removal). Distinct from both `process_run_id` / internal `Incarnation` and Git `revision` metadata (`{ branch, head_sha, detached, unborn, dirty, observed_at }`).
 - `scenario_id`, `checkpoint_id`, `fork_id`, `verification_id`: nullable optional companion IDs (`null` when unused).
 
 `launch_nonce` is strictly private to the internal store and child process environment. It must never appear in any public JSON payload, schema property, log tail, or HTTP header.
@@ -64,6 +64,10 @@ Valid `state` values are `"stopped"`, `"starting"`, `"ready"`, `"draining"`, `"s
 
 - `ready` is `true` only when `state == "ready"`.
 - `"stopped"`, `"starting"`, `"draining"`, `"sleeping"`, `"failed"`, `"orphaned"`, and `"removed"` must always set `ready: false`.
+- Public `"draining"` projects two distinct internal kernel states and does not guarantee cancellability:
+  - Internal `Draining` is a reversible pre-signal drain window (`ready: false`, `process` preserved). An incoming normal request cancels the drain back to `"ready"` while preserving valid leases of the same process incarnation.
+  - Internal `Stopping` is an irreversible termination phase (`ready: false`, incremented `generation` from internal `bdev.kernel.Revision`, `process` preserved until confirmed OS exit). An incoming normal request cannot cancel `Stopping` and instead waits for the next process incarnation.
+- Allowlisted hot-module-replacement WebSocket upgrades are refused while `"draining"` (both internal `Draining` and `Stopping`), `"sleeping"`, `"stopped"`, `"starting"`, or `"failed"` so open browser tabs never cancel drains or trigger wake loops.
 - `"stopped"`, `"sleeping"`, and `"removed"` must set `process: null`, `process_run_id: null`, and `readiness: null`.
 - `"ready"` must provide a non-null `process_run_id`, non-null `process`, and non-null `readiness` where `process_verified`, `listener_verified`, and `probe_passed` are all `true`.
 - `"failed"` must provide a non-null `failure` object.
