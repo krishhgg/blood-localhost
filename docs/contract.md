@@ -1,0 +1,118 @@
+# Blood Localhost v1 contract
+
+This document defines the `blood-localhost/v1` machine-readable contract published in [contracts/localhost-v1.schema.json](../contracts/localhost-v1.schema.json) and reported by `bdev contract --json`.
+
+## Discovery document
+
+Blood Localhost writes a pointer-only `discovery.json` file at `~/.local/state/blood-localhost/discovery.json`.
+
+- Override the state directory only through the `BLOOD_LOCALHOST_HOME` environment variable (`$BLOOD_LOCALHOST_HOME/discovery.json`). Using one fixed override lets shells, editors, and GUI apps locate the same daemon without drifting on XDG variables.
+- Write `discovery.json` atomically (`std.os.save_atomic` with synced durability) and restrict permissions to `0600`.
+- Required fields are `schema` (`"blood-localhost/v1"`), `daemon_id`, `version`, `control_socket`, `ui_url`, and `capabilities`.
+- `discovery.json` never stores credentials, secrets, `launch_nonce`, or cached service lists. Callers query the control socket or CLI for live state.
+
+## Canonical service snapshot
+
+Every preview and service returned by the CLI and control API uses the `ServiceSnapshot` object. Absent or unavailable measurements are serialized as explicit `null` values instead of fabricated zeroes.
+
+### Shared token and counter grammar
+
+All Localhost-minted opaque identifiers conform to the Blood DevTools opaque token grammar `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` (`prj_...`, `wt_...`, `prv_...`, `grp_...`, `svc_...`, `run_...`, `prun_...`, `dmn_...`) with no control characters or trailing newlines.
+
+All durable 64-bit counters and cursors (`event_cursor`, `log_cursor`) use canonical `DecimalU64` strings matching `^(0|[1-9][0-9]{0,19})$` with value `<= 18446744073709551615`. Numeric 64-bit counters (`generation`, `expected_generation`, `waited_ms`, `last_wake_ms`, and integer metrics) enforce `0 <= value <= 18446744073709551615`. Optional ports in `ui_url`, `url`, and `https_url` must be in `1..65535` with no leading zeroes.
+
+### Identifiers
+
+- `schema`: always `"blood-localhost/v1"`.
+- `daemon_id`: opaque identifier (`dmn_...`) for the owning daemon or registry state store.
+- `event_cursor`: canonical `DecimalU64` monotonic event sequence.
+- `project_id`: canonical installation/clone repository ID (`prj_...`) bound to the canonical realpath of the Git `common_dir`. Two clones of the same remote always receive distinct `project_id` values. Two linked worktrees sharing a `common_dir` share one `project_id`.
+- `worktree_id`: opaque random persisted ID (`wt_...`) anchored in `<git_dir>/blood-localhost-worktree-id` (never in the tracked working tree) and corroborated by the canonical worktree path and directory `(dev, inode)` identity.
+- `worktree_path`: canonical absolute path of the registered Git worktree root.
+- `preview_id`: opaque persisted ID (`prv_...`) that stays stable across branch switches, commits, sleep/wake cycles, inner-port reassignments, and restarts.
+- `group_id`: opaque ID (`grp_...`) shared by all services registered in the same worktree service group.
+- `service_id`: opaque ID (`svc_...`) unique to one `(worktree_id, service_name)` entry.
+- `service_name`: logical service name (`"default"` for a single-service preview, or a named service such as `"web"` or `"api"`).
+- `run_id`: opaque ID (`run_...`) for the logical activation or experiment across sleep/wake cycles.
+- `process_run_id`: opaque ID (`prun_...`) for the current OS process incarnation, or `null` when no process is running.
+- `generation`: unsigned 64-bit counter incremented on every lifecycle mutation.
+- `scenario_id`, `checkpoint_id`, `fork_id`, `verification_id`: nullable optional companion IDs (`null` when unused).
+
+`launch_nonce` is strictly private to the internal store and child process environment. It must never appear in any public JSON payload, schema property, log tail, or HTTP header.
+
+### Hostnames and routing
+
+- Control UI host: `bdev.localhost`.
+- Default single-service preview host: `p-<preview_token>.bdev.localhost`.
+- Named service host: `<service_slug>-<preview_token>.bdev.localhost`.
+- Every DNS label uses lowercase `[a-z0-9-]`, stays within 63 characters, never begins or ends with `-`, and never contains `--` at positions 3 and 4 (0-indexed 2 and 3).
+- Routing performs an exact lookup against the host table. Blood Localhost never parses IDs back out of hostnames.
+
+### Git revision metadata
+
+`revision` records `{ branch, head_sha, detached, unborn, dirty, observed_at }`:
+
+- `branch` is `null` for detached HEAD and nullable for unborn or removed worktrees.
+- `head_sha` is `null` for an unborn branch (fresh `git init` with no commits) or removed worktree.
+- `detached` and `unborn` are mutually exclusive.
+- `observed_at` is an RFC 3339 UTC timestamp.
+- Mutable branch metadata refreshes live when checking out or renaming branches while `project_id`, `worktree_id`, `preview_id`, and `host` remain unchanged.
+
+### Lifecycle states and readiness invariants
+
+Valid `state` values are `"stopped"`, `"starting"`, `"ready"`, `"draining"`, `"sleeping"`, `"failed"`, `"orphaned"`, and `"removed"`.
+
+- `ready` is `true` only when `state == "ready"`.
+- `"stopped"`, `"starting"`, `"draining"`, `"sleeping"`, `"failed"`, `"orphaned"`, and `"removed"` must always set `ready: false`.
+- `"stopped"`, `"sleeping"`, and `"removed"` must set `process: null`, `process_run_id: null`, and `readiness: null`.
+- `"ready"` must provide a non-null `process_run_id`, non-null `process`, and non-null `readiness` where `process_verified`, `listener_verified`, and `probe_passed` are all `true`.
+- `"failed"` must provide a non-null `failure` object.
+- `"removed"` is a permanent tombstone (`410 WORKTREE_REMOVED`). Deleting a nested worktree inside a parent repository marks the entry `removed` and never falls back to the parent repository. Creating a new checkout at the same path requires a new registration and never resurrects a tombstoned route.
+
+### Process, metrics, eviction, isolation, wait, and guards
+
+- `process`: `{ pid, pgid, start_unix, start_usec }` or `null`.
+- `metrics`: `{ rss_bytes, cpu_ns, cpu_percent, active_http, active_sse, hmr_ws, stateful_ws, running_jobs }`. Every field is nullable; unavailable readings are `null`.
+- `eviction`: `{ pinned, restartable, eligible, blockers }`. Pinned or non-restartable services cannot be eligible. Eligible services have an empty `blockers` list.
+- `isolation`: three-state model with `mode` (`"standard"` or `"strict"`), `verified`, resource IDs (`browser_context_id`, `database_id`, `redis_namespace_id`, `queue_destination_id`), and pairwise disjoint arrays `verified_resources`, `shared`, and `unknown`. In `"strict"` mode, `verified` may be `true` only when `shared` and `unknown` are both empty.
+- `wait_result`: `{ schema, status, waited_ms, event_cursor, service, failure }` where `status` is `"ready"`, `"failed"`, or `"timed_out"`.
+- `mutation_guard`: `{ expected_generation, expected_process_identity }` for optimistic concurrency checks before lifecycle mutations.
+- `failure`: `{ code, stage, message, redacted_command, exit_code, signal, log_cursor, log_tail }` or `null`.
+
+## HTTP correlation headers
+
+When the proxy forwards traffic to an upstream preview server, it strips all inbound `x-bdev-*` headers (case-insensitively) from untrusted clients and injects authoritative correlation headers:
+
+- `x-bdev-contract`: `"blood-localhost/v1"`
+- `x-bdev-project-id`
+- `x-bdev-worktree-id`
+- `x-bdev-preview-id`
+- `x-bdev-group-id`
+- `x-bdev-service-id`
+- `x-bdev-run-id`
+- `x-bdev-process-run-id`
+- `x-bdev-generation`
+- `x-bdev-request-id`
+- Optional companion headers: `x-bdev-scenario-id`, `x-bdev-checkpoint-id`, `x-bdev-fork-id`, `x-bdev-verification-id`
+- Distributed tracing: W3C `traceparent` and `tracestate`
+
+`x-bdev-launch-nonce` is forbidden and never emitted.
+
+## Cross-project interoperability
+
+Blood Localhost aligns directly with Blood DevTools (`bdev.contract` `1.0.0` and `bdev.run-trace-linkage/1.0.0-rc1`) and Blood Time Machine so records join with zero translation layer:
+
+- **Standalone operation.** Blood Localhost (`bdev`) runs completely standalone with no dependency on Blood DevTools. When DevTools is absent, optional companion IDs (`scenario_id`, `checkpoint_id`, `fork_id`, `verification_id`) remain `null`.
+- **Binary naming.** Blood Localhost ships the `bdev` binary and Blood DevTools ships `bdev-devtools`, so both binaries coexist on `PATH` without collision.
+- **Disjoint state namespace.** Blood Localhost keeps all persistent state under `~/.local/state/blood-localhost/` (or `$BLOOD_LOCALHOST_HOME`), never overlapping with DevTools or Time Machine directories.
+- **Identity ownership and `bdev.run-trace-linkage/1.0.0-rc1`.** Blood Localhost owns `project_id`, `worktree_id`, `preview_id`, `group_id`, `service_id`, `run_id`, and `process_run_id`. Proxy-correlated HTTP traffic emitted to DevTools uses `evidence_source: "localhost_request"`, string `request_id`, and `x-bdev-contract: blood-localhost/v1`, joining through the shared `x-bdev-*` headers and opaque token IDs without relying on ephemeral loopback ports or wall-clock timestamps.
+- **Pinned DevTools schema and companion fixture.** [contracts/vendor/devtools-run-trace-linkage-1.0.0-rc1.schema.json](../contracts/vendor/devtools-run-trace-linkage-1.0.0-rc1.schema.json) pins `contracts/run-trace-linkage.schema.json` from `krishhgg/blood-devtools` at commit `c41acd2224af84a28bf53719d65d971dbeaad7a2` (SHA-256 `8101fa961966364bdbd48cf9b9d93a123334d9f68d2435a1e5bce4bf17383d54`). [contracts/examples/valid/devtools-localhost-event.json](../contracts/examples/valid/devtools-localhost-event.json) is a full `IngestEventEnvelope` derived from [contracts/examples/valid/service-snapshot-ready.json](../contracts/examples/valid/service-snapshot-ready.json), validated directly against the vendored Draft 2020-12 schema alongside exact field-parity checks and negative fixture [contracts/examples/invalid/devtools-localhost-event-bad-envelope.json](../contracts/examples/invalid/devtools-localhost-event-bad-envelope.json).
+- **Schema version negotiation.** Passing an unknown `--schema-version` to `bdev contract` (or sending an unsupported schema version to a companion consumer) exits nonzero with error code `UNSUPPORTED_SCHEMA_VERSION` listing supported versions (`["blood-localhost/v1"]`).
+
+## Worktree identity relocation and copy protection
+
+- **Read-only repositories.** If `<git_dir>` is read-only and `<git_dir>/blood-localhost-worktree-id` cannot be created, registration succeeds in registry-only mode (`anchor_written: false`) using canonical paths and directory `(dev, inode)` metadata.
+- **Atomic anchor publication across registries.** First-time checkout anchor creation uses atomic create-if-absent (`link(2)` with `EEXIST` read-back) so concurrent registrations targeting different `--state-dir` registries converge on one winning `worktree_id` without clobbering.
+- **Legitimate `git worktree move`.** A linked worktree retains its `<git_dir>` inside `<common_dir>/worktrees/<name>` and updates `<git_dir>/gitdir` to point to the moved checkout. Blood Localhost verifies the `<git_dir>/gitdir` backlink, persisted anchor, and admin directory identity before preserving `project_id`, `worktree_id`, `preview_id`, `service_id`, and `host`. If a linked worktree is deleted with `git worktree remove` and a new worktree reuses the same `<git_dir>` basename without a matching anchor and directory identity, the old registration is tombstoned and the new worktree receives fresh IDs.
+- **Defeating `cp -R`.** Copying a standalone repository duplicates `<git_dir>/blood-localhost-worktree-id`. Copying a linked worktree leaves both checkouts pointing at the original `<git_dir>` whose `gitdir` backlink still targets the original checkout. Blood Localhost checks the backlink before ever touching an admin directory, mints a fresh registry-only identity for a copied linked worktree without altering the original anchor, and mints a fresh identity for a copied standalone repo.
+- **Transient permission or metadata errors.** Temporary `EACCES` or metadata read failures preserve the registration and identity with a transient `WORKTREE_METADATA_UNAVAILABLE` diagnostic instead of creating a permanent `removed` tombstone. Only confirmed absence (`ENOENT`/`ENOTDIR`) or verified replacement tombstones a route.

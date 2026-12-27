@@ -39,8 +39,10 @@ check_path() {
     reason="local certificate directory (certs/)"
   elif [[ "$path" =~ \.(sqlite|sqlite3|db)(-(shm|wal|journal))?$ ]]; then
     reason="database artifact"
-  elif [[ "$path" =~ (^|/)\.bdev-state/ || "$path" =~ (^|/)\.bdev-runtime/ ]]; then
+  elif [[ "$path" =~ (^|/)\.bdev/ || "$path" =~ (^|/)\.bdev-state/ || "$path" =~ (^|/)\.bdev-runtime/ ]]; then
     reason="runtime state directory"
+  elif [[ "$path" =~ (^|/)(state\.json|journal\.jsonl|registry\.lock|discovery\.json|runtime\.json)$ ]]; then
+    reason="runtime state or discovery artifact"
   elif [[ "$path" =~ (^|/)\.blood/ ]]; then
     reason="Blood compiler cache directory (.blood/)"
   elif [[ "$path" =~ ^evidence/ ]]; then
