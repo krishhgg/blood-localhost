@@ -1,0 +1,925 @@
+/// HTTP/1.1 request and response head parsing, hop-by-hop stripping, smuggling rejection,
+/// authoritative `X-Forwarded-*` / `x-bdev-*` (`bdev.run-trace-linkage/1.0.0-rc1`) / W3C
+/// `traceparent` + `tracestate` injection, WebSocket `101` handshake validation, and
+/// parent-domain `Set-Cookie` protection.
+namespace bdev.transport
+
+/// Failure while validating an inbound HTTP/1.1 request head.
+@derive(Eq, Show)
+pub struct RequestHeadError {
+    pub status: u16,
+    pub code: str,
+    pub message: str,
+}
+
+/// Failure while validating or rewriting an upstream HTTP/1.1 response head.
+@derive(Eq, Show)
+pub enum ResponseRewriteError {
+    BadWebSocketHandshake { detail: str },
+}
+
+/// Validated metadata extracted from a client HTTP/1.1 request head.
+pub struct ParsedRequestHead {
+    pub head: http.RequestHead,
+    pub end: u64,
+    pub host: str,
+    pub hostname: str,
+    pub target: str,
+    pub inbound_traceparent: Option<str>,
+    pub inbound_tracestate: Option<str>,
+    pub is_ws_upgrade: bool,
+    pub upgrade_protocol: Option<str>,
+    pub ws_key: str,
+    pub expected_ws_accept: str,
+    pub ws_protocols: Vec<str>,
+}
+
+/// Outcome of rewriting an upstream HTTP/1.1 response head.
+pub struct RewrittenResponseHead {
+    pub status: u16,
+    pub framing: http.BodyFraming,
+    pub parent_cookie_stripped: u64,
+    pub negotiated_ws_protocol: Option<str>,
+}
+
+/// Context flags for rewriting a client request head to upstream.
+pub struct UpstreamRequestMeta {
+    pub request_id: str,
+    pub is_tls: bool,
+    pub is_ipv6: bool,
+    pub public_port: u16,
+}
+
+/// Options for rewriting an upstream response head to the downstream client.
+pub struct DownstreamResponseMeta {
+    pub is_ws_upgrade_req: bool,
+    pub keep_alive_downstream: bool,
+    pub request_id: str,
+    pub strip_parent_cookies: bool,
+}
+
+/// Commit and linkage metadata attached to structured proxy error responses.
+pub struct ProxyErrorMeta {
+    pub status: u16,
+    pub request_id: str,
+    pub preview_id: str = "",
+    pub generation: u64 = 0u64,
+    pub include_route_linkage: bool = false,
+    pub include_commit_headers: bool,
+    pub request_committed: bool,
+    pub retry_blocked: bool,
+}
+
+/// Structured JSON error payload returned by the proxy for local/upstream failures.
+@derive(std.Json)
+pub struct ProxyErrorBody {
+    pub error: str,
+    pub status: u16,
+    pub request_id: str,
+    pub preview_id: str,
+    pub generation: u64,
+    pub request_committed: bool,
+    pub retry_blocked: bool,
+    pub detail: str,
+}
+
+/// Parses and validates a complete client HTTP/1.1 request head in `rx[0..end]`.
+///
+/// Delegates core framing and smuggling checks (`Content-Length` + `Transfer-Encoding`,
+/// duplicate conflicting `Content-Length`, non-`chunked` `Transfer-Encoding`, limits) to
+/// `http.parse_head`, then enforces `Host` presence/uniqueness and RFC 6455 WebSocket upgrade
+/// validation when `Upgrade: websocket` is requested.
+pub fn parse_client_request_head(
+    rx: [u8],
+    end: u64,
+    limits: http.ConnLimits,
+) -> ParsedRequestHead fails { RequestHeadError } requires end <= rx.len {
+    let head: http.RequestHead = try {
+        http.parse_head(rx, end, limits)?
+    } catch {
+        http.Rejected { status, at: _ } => fail RequestHeadError {
+            status,
+            code: "bad-request-head",
+            message: "malformed or ambiguous HTTP request head",
+        },
+    }
+
+    let hdr_start = head.headers.off.to_u64()
+    let hdr_end = hdr_start + head.headers.len.to_u64()
+    let host_count: u64 = 0u64
+    let host_val: str = ""
+    let inbound_tp: Option<str> = .None
+    let inbound_ts: Option<str> = .None
+    let ws_key: str = ""
+    let ws_version: str = ""
+    let ws_protocols: Vec<str> = Vec.new<str>()
+    let has_upgrade_ws: bool = false
+    let has_conn_upgrade: bool = false
+
+    let at = hdr_start
+    while at < hdr_end {
+        let eol = find_crlf(rx, at, hdr_end)
+        let colon = find_byte_range(rx, at, eol, ':')
+        if colon < eol {
+            let name = rx[at..colon]
+            let (v0, v1) = trim_ows_range(rx, colon + 1u64, eol)
+            let val = rx[v0..v1]
+            if ascii_eq_ci(name, "host") {
+                host_count += 1u64
+                host_val = bytes_to_str_lossy(val)
+            } else if ascii_eq_ci(name, "traceparent") && inbound_tp is .None {
+                inbound_tp = .Some(bytes_to_str_lossy(val))
+            } else if ascii_eq_ci(name, "tracestate") && inbound_ts is .None {
+                inbound_ts = .Some(bytes_to_str_lossy(val))
+            } else if ascii_eq_ci(name, "upgrade") {
+                if header_list_contains_ci(val, "websocket") {
+                    has_upgrade_ws = true
+                }
+            } else if ascii_eq_ci(name, "connection") {
+                if header_list_contains_ci(val, "upgrade") {
+                    has_conn_upgrade = true
+                }
+            } else if ascii_eq_ci(name, "sec-websocket-key") {
+                ws_key = bytes_to_str_lossy(val)
+            } else if ascii_eq_ci(name, "sec-websocket-version") {
+                ws_version = bytes_to_str_lossy(val)
+            } else if ascii_eq_ci(name, "sec-websocket-protocol") {
+                push_csv_tokens(val, mut ws_protocols)
+            }
+        }
+        if eol + 2u64 <= hdr_end {
+            at = eol + 2u64
+        } else {
+            break
+        }
+    }
+
+    if host_count > 1u64 {
+        fail RequestHeadError {
+            status: 400u16,
+            code: "duplicate-host",
+            message: "duplicate Host header",
+        }
+    }
+    if head.minor >= 1u8 && host_val.len() == 0u64 {
+        fail RequestHeadError {
+            status: 400u16,
+            code: "missing-host",
+            message: "HTTP/1.1 request missing Host header",
+        }
+    }
+
+    let target_start = head.target.off.to_u64()
+    let target_end = target_start + head.target.len.to_u64()
+    let target_str = bytes_to_str_lossy(rx[target_start..target_end])
+    let hostname = extract_hostname(host_val)
+
+    let upgrade_protocol: Option<str> = head.upgrade_protocol(rx)
+    let is_ws_upgrade = head.minor >= 1u8
+        && (head.method is http.Method.Get)
+        && has_upgrade_ws
+        && has_conn_upgrade
+    let expected_ws_accept: str = ""
+    if is_ws_upgrade {
+        if ws_version != "13" {
+            fail RequestHeadError {
+                status: 400u16,
+                code: "bad-websocket-version",
+                message: "WebSocket upgrade requires Sec-WebSocket-Version: 13",
+            }
+        }
+        expected_ws_accept = http.websocket_accept_key(ws_key)
+        if expected_ws_accept.len() == 0u64 {
+            fail RequestHeadError {
+                status: 400u16,
+                code: "bad-websocket-key",
+                message: "WebSocket upgrade requires a valid 16-byte base64 Sec-WebSocket-Key",
+            }
+        }
+    }
+
+    ParsedRequestHead {
+        head,
+        end,
+        host: host_val,
+        hostname,
+        target: target_str,
+        inbound_traceparent: inbound_tp,
+        inbound_tracestate: inbound_ts,
+        is_ws_upgrade,
+        upgrade_protocol,
+        ws_key,
+        expected_ws_accept,
+        ws_protocols,
+    }
+}
+
+/// Generates or derives a child W3C `traceparent` header using `http.TraceContext`.
+pub fn resolve_traceparent(inbound: Option<str>) -> str needs { std.sys.Random } {
+    let span_id = random_nonzero_8()
+    if inbound is .Some(raw) {
+        if http.TraceContext.parse(raw) is .Some(parent) {
+            if parent.is_valid() {
+                return parent.child(span_id, parent.is_sampled()).format()
+            }
+        }
+    }
+    let trace_id = random_nonzero_16()
+    let fresh = http.TraceContext {
+        version: 0u8,
+        trace_id,
+        parent_id: span_id,
+        flags: 1u8,
+    }
+    fresh.format()
+}
+
+/// Builds an authoritative W3C `tracestate` header combining Blood Localhost's `bdev=` entry
+/// with any non-`bdev` vendor entries from the inbound `tracestate`.
+pub fn build_tracestate(inbound: Option<str>, linkage: TraceLinkage, request_id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("bdev=")
+    if linkage.preview_id.len() > 0u64 {
+        push_tracestate_safe(mut out, linkage.preview_id)
+        out.push_byte(':')
+        out.push_u64(linkage.generation)
+        out.push_byte(':')
+        push_tracestate_safe(mut out, request_id)
+    } else {
+        push_tracestate_safe(mut out, request_id)
+    }
+    if inbound is .Some(raw) {
+        let pos: u64 = 0u64
+        while pos < raw.len() {
+            let comma = find_byte_range(raw, pos, raw.len(), ',')
+            let (e0, e1) = trim_ows_range(raw, pos, comma)
+            if e1 > e0 {
+                let entry = raw[e0..e1]
+                let eq = find_byte_range(entry, 0u64, entry.len, '=')
+                if eq > 0u64 && eq < entry.len && !ascii_eq_ci(entry[0u64..eq], "bdev") {
+                    out.push_byte(',')
+                    out.push_bytes(entry)
+                }
+            }
+            if comma < raw.len() { pos = comma + 1u64 } else { break }
+        }
+    }
+    out.to_str() ?? "bdev=req"
+}
+
+priv fn push_tracestate_safe(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 0x21u8 && b <= 0x7eu8 && b != ',' && b != '=' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('-')
+        }
+    }
+}
+
+/// Rewrites a validated client request head into `out` for forwarding to the upstream target.
+///
+/// - Preserves exact method, path, query bytes, `Host` (including port), `Origin`,
+///   `Content-Length`, `Transfer-Encoding`, `Expect`, and WebSocket negotiation headers.
+/// - Strips hop-by-hop headers (including all tokens nominated in `Connection`).
+/// - Strips untrusted inbound `X-Forwarded-*`, `Forwarded`, `x-bdev-*`, `x-blood-*`,
+///   `traceparent`, and `tracestate`.
+/// - Authoritatively injects `X-Forwarded-*`, `bdev.run-trace-linkage/1.0.0-rc1` `x-bdev-*`
+///   headers (core + optional companions when set), and W3C `traceparent` + `tracestate`.
+pub fn write_upstream_request_head(
+    rx: [u8],
+    parsed: ParsedRequestHead,
+    target: RouteTarget,
+    meta: UpstreamRequestMeta,
+    traceparent: str,
+    tracestate: str,
+    mut out: std.bytes.Bytes,
+) {
+    let hdr_start = parsed.head.headers.off.to_u64()
+    let hdr_end = hdr_start + parsed.head.headers.len.to_u64()
+    let conn_tokens = collect_connection_tokens(rx, hdr_start, hdr_end)
+
+    // Request line: preserve exact raw target bytes (path + query).
+    out.push_str(http.method_name(parsed.head.method))
+    out.push_byte(' ')
+    let t0 = parsed.head.target.off.to_u64()
+    let t1 = t0 + parsed.head.target.len.to_u64()
+    out.push_bytes(rx[t0..t1])
+    out.push_str(" HTTP/1.1\r\n")
+
+    // Forward sanitized end-to-end headers.
+    let at = hdr_start
+    while at < hdr_end {
+        let eol = find_crlf(rx, at, hdr_end)
+        let colon = find_byte_range(rx, at, eol, ':')
+        if colon < eol {
+            let name = rx[at..colon]
+            let strip = is_standard_hop_by_hop(name)
+                || token_list_contains_ci(conn_tokens.view_of(), name)
+                || is_spoofable_inbound_header(name)
+            if !strip {
+                out.push_bytes(rx[at..eol])
+                out.push_str("\r\n")
+            }
+        }
+        if eol + 2u64 <= hdr_end {
+            at = eol + 2u64
+        } else {
+            break
+        }
+    }
+
+    // Connection / Upgrade control (fresh upstream socket per request in v1).
+    if parsed.is_ws_upgrade {
+        out.push_str("Connection: Upgrade\r\n")
+        out.push_str("Upgrade: websocket\r\n")
+    } else {
+        out.push_str("Connection: close\r\n")
+    }
+
+    // Authoritative forwarding headers.
+    if parsed.host.len() > 0u64 {
+        out.push_str("X-Forwarded-Host: ")
+        out.push_str(parsed.host)
+        out.push_str("\r\n")
+    }
+    out.push_str("X-Forwarded-Proto: ")
+    out.push_str(if meta.is_tls { "https" } else { "http" })
+    out.push_str("\r\n")
+    out.push_str("X-Forwarded-Port: ")
+    out.push_u64(meta.public_port.to_u64())
+    out.push_str("\r\n")
+    out.push_str("X-Forwarded-For: ")
+    out.push_str(if meta.is_ipv6 { "::1" } else { "127.0.0.1" })
+    out.push_str("\r\n")
+
+    // Authoritative `blood-localhost/v1` correlation headers (`x-bdev-*`).
+    let link = target.linkage
+    let contract_val = if link.contract.len() > 0u64 { link.contract } else { BDEV_CONTRACT_VALUE }
+    push_header_line(mut out, "x-bdev-contract", contract_val)
+    push_header_if_nonempty(mut out, "x-bdev-project-id", link.project_id)
+    push_header_if_nonempty(mut out, "x-bdev-worktree-id", link.worktree_id)
+    push_header_if_nonempty(mut out, "x-bdev-preview-id", link.preview_id)
+    push_header_if_nonempty(mut out, "x-bdev-group-id", link.group_id)
+    push_header_if_nonempty(mut out, "x-bdev-service-id", link.service_id)
+    push_header_if_nonempty(mut out, "x-bdev-run-id", link.run_id)
+    push_header_if_nonempty(mut out, "x-bdev-process-run-id", link.process_run_id)
+    out.push_str("x-bdev-generation: ")
+    out.push_u64(link.generation)
+    out.push_str("\r\n")
+    if is_valid_opaque_id(meta.request_id) {
+        push_header_line(mut out, "x-bdev-request-id", meta.request_id)
+    }
+    // Optional companion linkage headers.
+    push_header_if_nonempty(mut out, "x-bdev-scenario-id", link.scenario_id)
+    push_header_if_nonempty(mut out, "x-bdev-checkpoint-id", link.checkpoint_id)
+    push_header_if_nonempty(mut out, "x-bdev-fork-id", link.fork_id)
+    push_header_if_nonempty(mut out, "x-bdev-verification-id", link.verification_id)
+
+    // W3C Trace Context headers.
+    push_header_line(mut out, "traceparent", traceparent)
+    push_header_line(mut out, "tracestate", tracestate)
+    out.push_str("\r\n")
+}
+
+priv fn push_header_line(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(name)
+    out.push_str(": ")
+    out.push_str(value)
+    out.push_str("\r\n")
+}
+
+priv fn push_header_if_nonempty(mut out: std.bytes.Bytes, name: str, value: str) {
+    if value.len() > 0u64 {
+        push_header_line(mut out, name, value)
+    }
+}
+
+/// Rewrites an upstream HTTP/1.1 response head into `out` for delivery to the downstream client.
+///
+/// - Preserves repeated `Set-Cookie` headers individually.
+/// - Strips (and flags via `x-bdev-cookie-policy`) upstream `Set-Cookie` headers that set
+///   `Domain` to `parent_domain` (e.g. `bdev.localhost` or `.bdev.localhost`) or `localhost`.
+/// - Strips hop-by-hop headers (including tokens nominated in `Connection`), except WebSocket
+///   upgrade headers on a validated `101 Switching Protocols`.
+/// - For `101 Switching Protocols`, validates `Upgrade: websocket`, `Connection: Upgrade`,
+///   `Sec-WebSocket-Accept == expected_ws_accept`, and RFC 6455 §4.1 / §11.3.4 subprotocol
+///   acceptance (at most one `Sec-WebSocket-Protocol` header, single HTTP token with no commas
+///   or whitespace, exact case-sensitive membership in `offered_ws_protocols`).
+pub fn write_downstream_response_head(
+    rx: [u8],
+    span: http.ReplyHeadSpan,
+    meta: DownstreamResponseMeta,
+    expected_ws_accept: str,
+    offered_ws_protocols: [str],
+    parent_domain: str,
+    mut out: std.bytes.Bytes,
+) -> RewrittenResponseHead fails { ResponseRewriteError } {
+    let is_101 = span.status == 101u16
+    if is_101 && !meta.is_ws_upgrade_req {
+        fail ResponseRewriteError.BadWebSocketHandshake {
+            detail: "upstream returned 101 for non-WebSocket request",
+        }
+    }
+
+    let hdr_start = span.head_start
+    let hdr_end = span.head_end
+    let conn_tokens = collect_connection_tokens(rx, hdr_start, hdr_end)
+
+    let negotiated_proto: Option<str> = .None
+    if is_101 {
+        let has_upgrade_ws: bool = false
+        let has_conn_upgrade: bool = false
+        let accept_count: u64 = 0u64
+        let got_accept: str = ""
+        let ws_proto_count: u64 = 0u64
+        let at = hdr_start
+        while at < hdr_end {
+            let eol = find_crlf(rx, at, hdr_end)
+            let colon = find_byte_range(rx, at, eol, ':')
+            if colon < eol {
+                let name = rx[at..colon]
+                let (v0, v1) = trim_ows_range(rx, colon + 1u64, eol)
+                let val = rx[v0..v1]
+                if ascii_eq_ci(name, "upgrade") && header_list_contains_ci(val, "websocket") {
+                    has_upgrade_ws = true
+                } else if ascii_eq_ci(name, "connection") && header_list_contains_ci(val, "upgrade") {
+                    has_conn_upgrade = true
+                } else if ascii_eq_ci(name, "sec-websocket-accept") {
+                    accept_count += 1u64
+                    if accept_count > 1u64 {
+                        fail ResponseRewriteError.BadWebSocketHandshake {
+                            detail: "upstream 101 included duplicate Sec-WebSocket-Accept headers",
+                        }
+                    }
+                    got_accept = bytes_to_str_lossy(val)
+                } else if ascii_eq_ci(name, "sec-websocket-protocol") {
+                    ws_proto_count += 1u64
+                    if ws_proto_count > 1u64 {
+                        fail ResponseRewriteError.BadWebSocketHandshake {
+                            detail: "upstream 101 included duplicate Sec-WebSocket-Protocol headers",
+                        }
+                    }
+                    if !is_valid_ws_protocol_token(val) {
+                        fail ResponseRewriteError.BadWebSocketHandshake {
+                            detail: "upstream 101 Sec-WebSocket-Protocol must be a single valid token",
+                        }
+                    }
+                    let selected = bytes_to_str_lossy(val)
+                    if !token_list_contains_exact(offered_ws_protocols, selected) {
+                        fail ResponseRewriteError.BadWebSocketHandshake {
+                            detail: "upstream 101 selected Sec-WebSocket-Protocol not offered by client",
+                        }
+                    }
+                    negotiated_proto = .Some(selected)
+                }
+            }
+            if eol + 2u64 <= hdr_end { at = eol + 2u64 } else { break }
+        }
+        if !has_upgrade_ws || !has_conn_upgrade {
+            fail ResponseRewriteError.BadWebSocketHandshake {
+                detail: "upstream 101 missing Upgrade: websocket or Connection: Upgrade",
+            }
+        }
+        if accept_count != 1u64 || got_accept != expected_ws_accept {
+            fail ResponseRewriteError.BadWebSocketHandshake {
+                detail: "upstream 101 Sec-WebSocket-Accept mismatch",
+            }
+        }
+    }
+
+    // Status line: emit HTTP/1.1 plus upstream status code and reason phrase verbatim.
+    let status_line_end = find_crlf(rx, 0u64, hdr_start)
+    out.push_str("HTTP/1.1 ")
+    if status_line_end > 9u64 {
+        out.push_bytes(rx[9u64..status_line_end])
+    } else {
+        out.push_u64(span.status.to_u64())
+        out.push_byte(' ')
+        out.push_str(reason_phrase(span.status))
+    }
+    out.push_str("\r\n")
+
+    let stripped_cookies: u64 = 0u64
+    let at = hdr_start
+    while at < hdr_end {
+        let eol = find_crlf(rx, at, hdr_end)
+        let colon = find_byte_range(rx, at, eol, ':')
+        if colon < eol {
+            let name = rx[at..colon]
+            let (v0, v1) = trim_ows_range(rx, colon + 1u64, eol)
+            let val = rx[v0..v1]
+            let drop_hdr = is_standard_hop_by_hop(name)
+                || token_list_contains_ci(conn_tokens.view_of(), name)
+                || is_reserved_proxy_response_header(name)
+            if !drop_hdr {
+                if ascii_eq_ci(name, "set-cookie") {
+                    if set_cookie_targets_parent_domain(val, parent_domain) {
+                        stripped_cookies += 1u64
+                        if !meta.strip_parent_cookies {
+                            out.push_bytes(rx[at..eol])
+                            out.push_str("\r\n")
+                        }
+                    } else {
+                        out.push_bytes(rx[at..eol])
+                        out.push_str("\r\n")
+                    }
+                } else {
+                    out.push_bytes(rx[at..eol])
+                    out.push_str("\r\n")
+                }
+            }
+        }
+        if eol + 2u64 <= hdr_end { at = eol + 2u64 } else { break }
+    }
+
+    if stripped_cookies > 0u64 {
+        out.push_str("x-bdev-cookie-policy: ")
+        out.push_str(if meta.strip_parent_cookies { "stripped-parent-domain" } else { "flagged-parent-domain" })
+        out.push_str("\r\n")
+        out.push_str("x-bdev-stripped-parent-cookies: ")
+        out.push_u64(stripped_cookies)
+        out.push_str("\r\n")
+    }
+    if is_valid_opaque_id(meta.request_id) {
+        push_header_line(mut out, "x-bdev-request-id", meta.request_id)
+    }
+
+    if is_101 {
+        out.push_str("Connection: Upgrade\r\n")
+        out.push_str("Upgrade: websocket\r\n")
+    } else if meta.keep_alive_downstream {
+        out.push_str("Connection: keep-alive\r\n")
+    } else {
+        out.push_str("Connection: close\r\n")
+    }
+    out.push_str("\r\n")
+
+    RewrittenResponseHead {
+        status: span.status,
+        framing: span.framing,
+        parent_cookie_stripped: stripped_cookies,
+        negotiated_ws_protocol: negotiated_proto,
+    }
+}
+
+/// Writes a structured JSON HTTP/1.1 proxy error response into `out`.
+pub fn write_proxy_error_response(
+    meta: ProxyErrorMeta,
+    failure_code: str,
+    detail: str,
+    mut out: std.bytes.Bytes,
+) {
+    let payload = ProxyErrorBody {
+        error: failure_code.clone(),
+        status: meta.status,
+        request_id: meta.request_id.clone(),
+        preview_id: meta.preview_id.clone(),
+        generation: meta.generation,
+        request_committed: meta.request_committed,
+        retry_blocked: meta.retry_blocked,
+        detail: detail.clone(),
+    }
+    let body = std.json.encode<ProxyErrorBody>(payload)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(meta.status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason_phrase(meta.status))
+    out.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nCache-Control: no-store\r\nConnection: close\r\n")
+    if is_valid_opaque_id(meta.request_id) {
+        push_header_line(mut out, "x-bdev-request-id", meta.request_id)
+    }
+    if meta.include_route_linkage {
+        push_header_if_nonempty(mut out, "x-bdev-preview-id", meta.preview_id)
+        out.push_str("x-bdev-generation: ")
+        out.push_u64(meta.generation)
+        out.push_str("\r\n")
+    }
+    out.push_str("x-bdev-failure: ")
+    out.push_str(failure_code)
+    out.push_str("\r\n")
+    if meta.include_commit_headers {
+        out.push_str("x-bdev-request-committed: ")
+        out.push_str(if meta.request_committed { "true" } else { "false" })
+        out.push_str("\r\nx-bdev-retry-blocked: ")
+        out.push_str(if meta.retry_blocked { "true" } else { "false" })
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_str(body)
+}
+
+/// Returns `true` if a `Set-Cookie` header value specifies a `Domain` attribute that targets
+/// `parent_domain` (e.g. `bdev.localhost` or `.bdev.localhost`), `localhost`, or a broader
+/// superdomain of `parent_domain`.
+pub fn set_cookie_targets_parent_domain(cookie_val: [u8], parent_domain: str) -> bool {
+    let norm_parent = normalize_domain_str(parent_domain)
+    if norm_parent.len() == 0u64 {
+        return false
+    }
+    let first_semi = find_byte_range(cookie_val, 0u64, cookie_val.len, ';')
+    if first_semi >= cookie_val.len {
+        return false
+    }
+    let pos = first_semi + 1u64
+    while pos < cookie_val.len {
+        let next_semi = find_byte_range(cookie_val, pos, cookie_val.len, ';')
+        let (a0, a1) = trim_ows_range(cookie_val, pos, next_semi)
+        let eq = find_byte_range(cookie_val, a0, a1, '=')
+        if eq < a1 {
+            let (k0, k1) = trim_ows_range(cookie_val, a0, eq)
+            if ascii_eq_ci(cookie_val[k0..k1], "domain") {
+                let (d0, d1) = trim_ows_range(cookie_val, eq + 1u64, a1)
+                let dom = normalize_domain_bytes(cookie_val[d0..d1])
+                if dom.len() > 0u64 {
+                    if dom == norm_parent || dom == "localhost" {
+                        return true
+                    }
+                    // Also block any superdomain of parent_domain (e.g. parent ends with ".<dom>").
+                    if norm_parent.len() > dom.len()
+                        && norm_parent.ends_with(dom)
+                        && norm_parent.byte(norm_parent.len() - dom.len() - 1u64) == '.'
+                    {
+                        return true
+                    }
+                }
+            }
+        }
+        if next_semi < cookie_val.len {
+            pos = next_semi + 1u64
+        } else {
+            break
+        }
+    }
+    false
+}
+
+/// Extracts the lowercased hostname (without `:port` or IPv6 brackets) from an HTTP `Host` value.
+pub fn extract_hostname(host: str) -> str {
+    let trimmed = host.trim()
+    if trimmed.len() == 0u64 {
+        return ""
+    }
+    if trimmed.byte(0u64) == '[' {
+        let close = find_byte_range(trimmed, 1u64, trimmed.len(), ']')
+        if close < trimmed.len() {
+            return ascii_lower_owned(trimmed[1u64..close])
+        }
+        return ascii_lower_owned(trimmed)
+    }
+    let colon = find_byte_range(trimmed, 0u64, trimmed.len(), ':')
+    if colon < trimmed.len() {
+        ascii_lower_owned(trimmed[0u64..colon])
+    } else {
+        ascii_lower_owned(trimmed)
+    }
+}
+
+priv fn normalize_domain_str(s: str) -> str {
+    normalize_domain_bytes(s)
+}
+
+priv fn normalize_domain_bytes(bs: [u8]) -> str {
+    let lo: u64 = 0u64
+    let hi: u64 = bs.len
+    while lo < hi && (bs[lo] == ' ' || bs[lo] == '\t' || bs[lo] == '.') {
+        lo += 1u64
+    }
+    while hi > lo && (bs[hi - 1u64] == ' ' || bs[hi - 1u64] == '\t' || bs[hi - 1u64] == '.') {
+        hi -= 1u64
+    }
+    ascii_lower_owned(bs[lo..hi])
+}
+
+priv fn is_standard_hop_by_hop(name: [u8]) -> bool {
+    ascii_eq_ci(name, "connection")
+        || ascii_eq_ci(name, "keep-alive")
+        || ascii_eq_ci(name, "proxy-authenticate")
+        || ascii_eq_ci(name, "proxy-authorization")
+        || ascii_eq_ci(name, "proxy-connection")
+        || ascii_eq_ci(name, "te")
+        || ascii_eq_ci(name, "trailer")
+        || ascii_eq_ci(name, "upgrade")
+}
+
+priv fn is_spoofable_inbound_header(name: [u8]) -> bool {
+    ascii_starts_with_ci(name, "x-forwarded-")
+        || ascii_eq_ci(name, "forwarded")
+        || ascii_starts_with_ci(name, "x-bdev-")
+        || ascii_starts_with_ci(name, "x-blood-")
+        || ascii_eq_ci(name, "traceparent")
+        || ascii_eq_ci(name, "tracestate")
+}
+
+priv fn is_reserved_proxy_response_header(name: [u8]) -> bool {
+    ascii_starts_with_ci(name, "x-bdev-")
+        || ascii_starts_with_ci(name, "x-blood-")
+}
+
+priv fn collect_connection_tokens(rx: [u8], hdr_start: u64, hdr_end: u64) -> Vec<str> {
+    let tokens: Vec<str> = Vec.new<str>()
+    let at = hdr_start
+    while at < hdr_end {
+        let eol = find_crlf(rx, at, hdr_end)
+        let colon = find_byte_range(rx, at, eol, ':')
+        if colon < eol && ascii_eq_ci(rx[at..colon], "connection") {
+            push_csv_tokens(rx[colon + 1u64..eol], mut tokens)
+        }
+        if eol + 2u64 <= hdr_end { at = eol + 2u64 } else { break }
+    }
+    tokens
+}
+
+priv fn push_csv_tokens(val: [u8], mut out: Vec<str>) {
+    let pos: u64 = 0u64
+    while pos < val.len {
+        let comma = find_byte_range(val, pos, val.len, ',')
+        let (t0, t1) = trim_ows_range(val, pos, comma)
+        if t1 > t0 {
+            out.push(bytes_to_str_lossy(val[t0..t1]))
+        }
+        if comma < val.len { pos = comma + 1u64 } else { break }
+    }
+}
+
+priv fn header_list_contains_ci(val: [u8], needle: [u8]) -> bool {
+    let pos: u64 = 0u64
+    while pos < val.len {
+        let comma = find_byte_range(val, pos, val.len, ',')
+        let (t0, t1) = trim_ows_range(val, pos, comma)
+        if ascii_eq_ci(val[t0..t1], needle) {
+            return true
+        }
+        if comma < val.len { pos = comma + 1u64 } else { break }
+    }
+    false
+}
+
+priv fn token_list_contains_ci(tokens: [str], name: [u8]) -> bool {
+    for tok in tokens {
+        if ascii_eq_ci(tok, name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn token_list_contains_exact(tokens: [str], needle: str) -> bool {
+    for tok in tokens {
+        if tok == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a single RFC 6455 §11.3.4 / RFC 7230 `token` (`1*tchar`), rejecting empty values,
+/// commas (multi-value lists), whitespace, control characters, and HTTP separators.
+priv fn is_valid_ws_protocol_token(val: [u8]) -> bool {
+    if val.len == 0u64 {
+        return false
+    }
+    for i in 0u64..val.len {
+        let b = val[i]
+        let ok = (b >= '0' && b <= '9')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || b == '!' || b == '#' || b == '$' || b == '%' || b == '&'
+            || b == '\'' || b == '*' || b == '+' || b == '-' || b == '.'
+            || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn ascii_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0u64..a.len {
+        let ca = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32u8 } else { a[i] }
+        let cb = if b[i] >= 'A' && b[i] <= 'Z' { b[i] + 32u8 } else { b[i] }
+        if ca != cb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_starts_with_ci(s: [u8], prefix: [u8]) -> bool {
+    if s.len < prefix.len {
+        return false
+    }
+    ascii_eq_ci(s[0u64..prefix.len], prefix)
+}
+
+priv fn find_byte_range(bs: [u8], from: u64, to: u64, needle: u8) -> u64 {
+    let i = from
+    while i < to {
+        if bs[i] == needle {
+            return i
+        }
+        i += 1u64
+    }
+    to
+}
+
+priv fn find_crlf(bs: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i + 1u64 < to {
+        if bs[i] == 13u8 && bs[i + 1u64] == 10u8 {
+            return i
+        }
+        i += 1u64
+    }
+    to
+}
+
+priv fn trim_ows_range(bs: [u8], from: u64, to: u64) -> (u64, u64) {
+    let lo = from
+    let hi = to
+    while lo < hi && (bs[lo] == ' ' || bs[lo] == '\t') {
+        lo += 1u64
+    }
+    while hi > lo && (bs[hi - 1u64] == ' ' || bs[hi - 1u64] == '\t') {
+        hi -= 1u64
+    }
+    (lo, hi)
+}
+
+priv fn bytes_to_str_lossy(bs: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(bs.len)
+    b.push_bytes(bs)
+    b.to_str() ?? ""
+}
+
+priv fn random_nonzero_8() -> [u8; 8] needs { std.sys.Random } {
+    let out: [u8; 8] = [0u8; 8]
+    let raw: Option<Vec<u8>> = try {
+        .Some(std.sys.Random.bytes(8u64)?)
+    } catch {
+        std.os.Errno { code: _ } => .None,
+    }
+    let any_nz: bool = false
+    if raw is .Some(v) && v.len() == 8u64 {
+        for i in 0u64..8u64 {
+            out[i] = v[i]
+            if v[i] != 0u8 { any_nz = true }
+        }
+    }
+    if !any_nz {
+        out[7] = 1u8
+    }
+    out
+}
+
+priv fn random_nonzero_16() -> [u8; 16] needs { std.sys.Random } {
+    let out: [u8; 16] = [0u8; 16]
+    let raw: Option<Vec<u8>> = try {
+        .Some(std.sys.Random.bytes(16u64)?)
+    } catch {
+        std.os.Errno { code: _ } => .None,
+    }
+    let any_nz: bool = false
+    if raw is .Some(v) && v.len() == 16u64 {
+        for i in 0u64..16u64 {
+            out[i] = v[i]
+            if v[i] != 0u8 { any_nz = true }
+        }
+    }
+    if !any_nz {
+        out[15] = 1u8
+    }
+    out
+}
+
+pub fn reason_phrase(status: u16) -> str {
+    match status {
+        100u16 => "Continue",
+        101u16 => "Switching Protocols",
+        200u16 => "OK",
+        201u16 => "Created",
+        202u16 => "Accepted",
+        204u16 => "No Content",
+        304u16 => "Not Modified",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        408u16 => "Request Timeout",
+        413u16 => "Payload Too Large",
+        414u16 => "URI Too Long",
+        431u16 => "Request Header Fields Too Large",
+        500u16 => "Internal Server Error",
+        502u16 => "Bad Gateway",
+        503u16 => "Service Unavailable",
+        504u16 => "Gateway Timeout",
+        _ => "Status",
+    }
+}

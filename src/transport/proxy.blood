@@ -1,0 +1,2899 @@
+/// Single-threaded non-blocking poller-driven loopback reverse proxy over
+/// `std.sys.Net` + `std.sys.Poll` + `http.Duplex` + `tls.io.Stream`.
+///
+/// Architectural guarantees:
+/// - Does NOT use `http.BoundServer.run_tls*` or `http.Outcome.Pipe`.
+/// - Opens a fresh upstream TCP connection per request (zero pooling, zero post-commit retry).
+/// - Dual-stack loopback listener binding BOTH `127.0.0.1:<port>` and `[::1]:<port>`.
+/// - Generational poll tokens (`PollTable`) so stale events never touch reused descriptors.
+/// - Bounded per-leg buffers (default 64 KiB) with real read/write interest backpressure.
+/// - Immediate zero-buffer flushing for SSE and streaming responses, with no idle timeout kill.
+/// - Upstream-first WebSocket `101` upgrade validation, trailing-byte preservation, verbatim
+///   rejection relay (e.g. `403`), and bidirectional `Duplex` tunneling for `ws://` and `wss://`.
+/// - Strict `WritePhase` commit boundary (`PreCommit` -> `Committed` -> `ResponseStarted` ->
+///   `Complete` / `Ambiguous`).
+namespace bdev.transport
+
+priv const NS_PER_MS: u64 = 1000000u64
+priv const MAX_MICRO_STEPS: u64 = 32u64
+priv const EPHEMERAL_DUAL_BIND_ATTEMPTS: u64 = 8u64
+
+/// Thread-safe handle to inspect bound addresses and gracefully stop a running `BoundProxy`.
+pub linear struct ProxyControl {
+    priv port: u16,
+    priv has_v6: bool,
+    priv is_tls: bool,
+    priv stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv waker: std.sys.Waker,
+}
+
+pub fn ProxyControl.port(c: ProxyControl) -> u16 { c.port }
+pub fn ProxyControl.has_v6(c: ProxyControl) -> bool { c.has_v6 }
+pub fn ProxyControl.is_tls(c: ProxyControl) -> bool { c.is_tls }
+
+/// Signals the proxy poller loop to exit cleanly. Safe to call from another thread.
+pub fn ProxyControl.stop(c: ProxyControl) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(c.stop_flag, |flag: std.sync.Atomic<bool>| {
+        flag.store(true, std.sync.Ordering.Release)
+    })
+    c.waker.wake()
+}
+
+/// Releases the linear `ProxyControl` resources.
+pub fn ProxyControl.release(move c: ProxyControl) {
+    let ProxyControl { port: _, has_v6: _, is_tls: _, stop_flag, waker } = move c
+    std.sys.Waker.release(move waker)
+    std.sync.Shared.release_atomic<bool>(move stop_flag)
+}
+
+/// Synchronously bound dual-stack loopback proxy ready to enter its non-blocking poller loop.
+pub linear struct BoundProxy {
+    priv config: ProxyConfig,
+    priv port: u16,
+    priv v4_listener: std.os.Fd,
+    priv v6_listener: Option<std.os.Fd>,
+    priv poller: std.sys.Poller,
+    priv tls_server: Option<tls.TlsServer>,
+    priv stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+pub fn BoundProxy.port(p: BoundProxy) -> u16 { p.port }
+pub fn BoundProxy.has_v6(p: BoundProxy) -> bool { p.v6_listener is .Some(_) }
+pub fn BoundProxy.is_tls(p: BoundProxy) -> bool { p.tls_server is .Some(_) }
+
+priv fn close_opt_fd(move opt: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move opt {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+priv fn close_opt_tls(move opt: Option<tls.TlsServer>) {
+    match move opt {
+        .Some(srv) => srv.close(),
+        .None => (),
+    }
+}
+
+/// Closes a `BoundProxy` without running its loop.
+pub fn BoundProxy.close(move p: BoundProxy) needs { std.sys.Net, std.sys.Poll } {
+    let BoundProxy { config: _, port: _, v4_listener, v6_listener, poller, tls_server, stop_flag } = move p
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move v4_listener)
+    close_opt_fd(move v6_listener)
+    close_opt_tls(move tls_server)
+    std.sync.Shared.release_atomic<bool>(move stop_flag)
+}
+
+priv struct BoundListeners {
+    port: u16,
+    v4_fd: std.os.Fd,
+    v6_fd: Option<std.os.Fd>,
+}
+
+/// Synchronously binds `127.0.0.1:<port>` and (when `config.bind_ipv6` is true) `[::1]:<port>`
+/// on the same port, registers both listeners on a fresh `std.sys.Poller`, and returns
+/// `(BoundProxy, ProxyControl)`.
+pub fn BoundProxy.bind(
+    config: ProxyConfig,
+    move tls_server: Option<tls.TlsServer>,
+) -> (BoundProxy, ProxyControl) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let BoundListeners { port, v4_fd, v6_fd } = try {
+        bind_dual_loopback(config.bind_port, config.bind_ipv6)?
+    } catch {
+        err => {
+            close_opt_tls(move tls_server)
+            fail err
+        },
+    }
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move v4_fd)
+            close_opt_fd(move v6_fd)
+            close_opt_tls(move tls_server)
+            fail err
+        },
+    }
+
+    let setup_err: Option<std.sys.IoError> = try {
+        std.sys.Poll.register(
+            mut poller,
+            v4_fd.borrow().raw_fd(),
+            std.sys.Token { raw: TOKEN_LISTENER_V4 },
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+        )?
+        if v6_fd is .Some(v6) {
+            std.sys.Poll.register(
+                mut poller,
+                v6.borrow().raw_fd(),
+                std.sys.Token { raw: TOKEN_LISTENER_V6 },
+                std.sys.Interest.of(std.sys.InterestFlag.Readable),
+            )?
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if setup_err is .Some(err) {
+        std.sys.Poll.close(mut poller) ?? ()
+        std.sys.Net.close_quiet(move v4_fd)
+        close_opt_fd(move v6_fd)
+        close_opt_tls(move tls_server)
+        fail err
+    }
+
+    let waker = try {
+        poller.waker(std.sys.Token { raw: TOKEN_WAKE })?
+    } catch {
+        err => {
+            std.sys.Poll.close(mut poller) ?? ()
+            std.sys.Net.close_quiet(move v4_fd)
+            close_opt_fd(move v6_fd)
+            close_opt_tls(move tls_server)
+            fail err
+        },
+    }
+
+    let has_v6 = v6_fd is .Some(_)
+    let is_tls = tls_server is .Some(_)
+    let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+    let ctrl_flag = stop_flag.share()
+    let proxy = BoundProxy {
+        config: config.clone(),
+        port,
+        v4_listener: move v4_fd,
+        v6_listener: move v6_fd,
+        poller,
+        tls_server: move tls_server,
+        stop_flag: move stop_flag,
+    }
+    let control = ProxyControl {
+        port,
+        has_v6,
+        is_tls,
+        stop_flag: move ctrl_flag,
+        waker: move waker,
+    }
+    (move proxy, move control)
+}
+
+priv fn bind_dual_loopback(
+    requested_port: u16,
+    bind_ipv6: bool,
+) -> BoundListeners needs { std.sys.Net } fails { std.sys.IoError } {
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32 }
+    let max_attempts: u64 = if requested_port == 0u16 && bind_ipv6 { EPHEMERAL_DUAL_BIND_ATTEMPTS } else { 1u64 }
+    let last_err: Option<std.sys.IoError> = .None
+
+    for _ in 0u64..max_attempts {
+        let v4_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(requested_port), opts)?
+        let v4_setup: Result<u16, std.sys.IoError> = try {
+            std.sys.Net.set_nonblocking(v4_fd, true)?
+            Result.Ok(std.sys.Net.local_port(v4_fd)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let port = match v4_setup {
+            .Ok(p) => p,
+            .Err(err) => {
+                std.sys.Net.close_quiet(move v4_fd)
+                fail err
+            },
+        }
+        if !bind_ipv6 {
+            return BoundListeners { port, v4_fd: move v4_fd, v6_fd: .None }
+        }
+        let v6_res: Result<std.os.Fd, std.sys.IoError> = try {
+            let fd6 = std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(port), opts)?
+            let nb_err: Option<std.sys.IoError> = try {
+                std.sys.Net.set_nonblocking(fd6, true)?
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            if nb_err is .Some(err) {
+                std.sys.Net.close_quiet(move fd6)
+                fail err
+            }
+            Result.Ok(move fd6)
+        } catch {
+            err => Result.Err(err),
+        }
+        match move v6_res {
+            .Ok(v6_fd) => return BoundListeners { port, v4_fd: move v4_fd, v6_fd: .Some(move v6_fd) },
+            .Err(err) => {
+                if is_ipv6_unsupported(err) {
+                    return BoundListeners { port, v4_fd: move v4_fd, v6_fd: .None }
+                }
+                std.sys.Net.close_quiet(move v4_fd)
+                if requested_port != 0u16 || !is_addr_in_use(err) {
+                    fail err
+                }
+                last_err = .Some(err)
+            },
+        }
+    }
+    match last_err {
+        .Some(err) => fail err,
+        .None => fail std.sys.io(std.sys.IoKind.Other { code: std.os.EADDRINUSE }, "dual-stack loopback bind failed"),
+    }
+}
+
+priv fn is_addr_in_use(err: std.sys.IoError) -> bool {
+    match err.kind {
+        std.sys.IoKind.Other { code } => code == std.os.EADDRINUSE,
+        _ => false,
+    }
+}
+
+priv fn is_ipv6_unsupported(err: std.sys.IoError) -> bool {
+    match err.kind {
+        std.sys.IoKind.Other { code } => {
+            code == std.os.EAFNOSUPPORT || code == std.os.EPROTONOSUPPORT || code == std.os.EADDRNOTAVAIL
+        },
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal per-connection state machine
+// ---------------------------------------------------------------------------
+
+priv enum ClientSide {
+    Closed,
+    Handshake { hs: tls.io.Handshake, deadline_ns: u64 },
+    Open { duplex: http.Duplex },
+}
+
+priv enum UpstreamSide {
+    None,
+    Connecting { fd: std.os.Fd, deadline_ns: u64 },
+    Open { duplex: http.Duplex },
+}
+
+@derive(Copy, Eq, Show)
+priv enum ExchangeStage {
+    ReadingRequestHead,
+    UpstreamConnecting,
+    Proxying,
+    Tunneling,
+    DrainingError,
+    Closing,
+}
+
+@derive(Copy)
+priv enum ReqBodyMode {
+    Empty,
+    Sized { remaining: u64 },
+    Chunked { decoder: http.ChunkedDecoder },
+    Upgrade,
+}
+
+@derive(Copy)
+priv enum RespPhase {
+    ReadingHead,
+    Sized { remaining: u64 },
+    Chunked { decoder: http.ChunkedDecoder },
+    UntilClose,
+    Done,
+}
+
+priv struct ProxyConn {
+    conn_idx: u32,
+    conn_id: http.ConnId,
+    is_tls: bool,
+    is_ipv6: bool,
+    client_slot: u32,
+    upstream_slot: u32,
+    client: ClientSide,
+    upstream: UpstreamSide,
+    stage: ExchangeStage,
+    request_id: str,
+    route_preview_id: str,
+    route_generation: u64,
+    route_has_linkage: bool,
+    route_ws_policy: WebSocketClassificationPolicy,
+    write_phase: WritePhase,
+    pending_outcome: TerminalOutcome,
+    req_keep_alive: bool,
+    req_is_head: bool,
+    req_is_ws_upgrade: bool,
+    expected_ws_accept: str,
+    ws_protocols: Vec<str>,
+    req_target: str,
+    req_body_mode: ReqBodyMode,
+    resp_phase: RespPhase,
+    downstream_keep_alive: bool,
+    req_rx: std.bytes.Bytes,
+    req_scan: u64,
+    resp_rx: std.bytes.Bytes,
+    resp_scan: u64,
+    client_post_upgrade: std.bytes.Bytes,
+    c2u: LegBuf,
+    u2c: LegBuf,
+    client_read_eof: bool,
+    upstream_read_eof: bool,
+    upstream_write_shutdown: bool,
+    client_write_shutdown: bool,
+    tls_half_close_deadline_ns: u64,
+    closing_deadline_ns: u64,
+    bytes_to_upstream: u64,
+    bytes_to_client: u64,
+    exchange_active: bool,
+}
+
+priv enum ConnSlot {
+    Empty,
+    Live { conn: ProxyConn },
+}
+
+@derive(Copy)
+priv struct RescheduleItem {
+    conn_idx: u32,
+    conn_gen: u32,
+}
+
+priv struct Engine {
+    config: ProxyConfig,
+    public_port: u16,
+    poller: std.sys.Poller,
+    poll_table: PollTable,
+    conns: Vec<ConnSlot>,
+    conn_free: Vec<u32>,
+    pending_reschedule: Vec<RescheduleItem>,
+    next_conn_gen: u32,
+    engine_nonce: str,
+    next_request_id: u64,
+    tls_server: Option<tls.TlsServer>,
+    chunk_scratch: std.bytes.Bytes,
+}
+
+/// Runs the non-blocking poller loop until `ProxyControl.stop()` is called or `Poll.wait` fails.
+pub fn BoundProxy.run<R: RouteResolver + ?Discard, O: RequestObserver + ?Discard>(
+    move proxy: BoundProxy,
+    mut resolver: R,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let BoundProxy { config, port, v4_listener, v6_listener, poller, tls_server, stop_flag } = move proxy
+    let public_port = config.public_port ?? port
+    let engine_nonce = generate_engine_nonce()
+    let eng = Engine {
+        config,
+        public_port,
+        poller,
+        poll_table: PollTable.new(),
+        conns: Vec.new_linear<ConnSlot>(),
+        conn_free: Vec.new<u32>(),
+        pending_reschedule: Vec.new<RescheduleItem>(),
+        next_conn_gen: 1u32,
+        engine_nonce,
+        next_request_id: 1u64,
+        tls_server: move tls_server,
+        chunk_scratch: std.bytes.Bytes.new(),
+    }
+
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    let run_err: Option<std.sys.IoError> = .None
+
+    loop {
+        let should_stop = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop_flag, |f: std.sync.Atomic<bool>| -> bool {
+            f.load(std.sync.Ordering.Acquire)
+        })
+        if should_stop {
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        let timeout_ns: Option<u64> = if eng.pending_reschedule.len() > 0u64 {
+            .Some(0u64)
+        } else {
+            engine_next_timeout_ns(eng, now_ns)
+        }
+        let wait_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Poll.wait(mut eng.poller, mut ready, timeout_ns)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match wait_res {
+            .Err(err) => {
+                if is_retryable_poll_err(err) {
+                    continue
+                }
+                run_err = .Some(err)
+                break
+            },
+            .Ok(_) => (),
+        }
+
+        let after_ns = std.sys.Clock.now()
+        for i in 0u64..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == TOKEN_WAKE {
+                continue
+            } else if ev.token.raw == TOKEN_LISTENER_V4 {
+                engine_accept_all<R, O>(mut eng, v4_listener, false, after_ns, mut resolver, mut observer)
+            } else if ev.token.raw == TOKEN_LISTENER_V6 {
+                if v6_listener is .Some(v6) {
+                    engine_accept_all<R, O>(mut eng, v6, true, after_ns, mut resolver, mut observer)
+                }
+            } else {
+                match eng.poll_table.resolve(ev.token) {
+                    ResolvedPollEvent.Stale => (),
+                    ResolvedPollEvent.Active { slot_idx: _, role, conn_idx } => {
+                        engine_on_event<R, O>(mut eng, conn_idx, role, ev, after_ns, mut resolver, mut observer)
+                    },
+                }
+            }
+        }
+        if eng.pending_reschedule.len() > 0u64 {
+            let batch = std.mem.replace<Vec<RescheduleItem>>(mut eng.pending_reschedule, Vec.new<RescheduleItem>())
+            for i in 0u64..batch.len() {
+                let item = batch[i]
+                engine_drive_rescheduled<R, O>(mut eng, item.conn_idx, item.conn_gen, after_ns, mut resolver, mut observer)
+            }
+        }
+        engine_sweep_deadlines<O>(mut eng, after_ns, mut observer)
+    }
+
+    // Clean teardown of every active connection, listeners, TLS server, and poller.
+    engine_close_all<O>(mut eng, mut observer)
+    std.sys.Poll.deregister(mut eng.poller, v4_listener.borrow().raw_fd()) ?? ()
+    if v6_listener is .Some(v6) {
+        std.sys.Poll.deregister(mut eng.poller, v6.borrow().raw_fd()) ?? ()
+    }
+    close_opt_fd(move v6_listener)
+    std.sys.Net.close_quiet(move v4_listener)
+    std.sys.Poll.close(mut eng.poller) ?? ()
+    let Engine { conns, tls_server: ts_opt, .. } = move eng
+    std.Vec.drain_with<ConnSlot>(move conns) { move slot =>
+        match move slot {
+            ConnSlot.Empty => (),
+            ConnSlot.Live { conn } => close_conn_resources(move conn),
+        }
+    }
+    close_opt_tls(move ts_opt)
+    std.sync.Shared.release_atomic<bool>(move stop_flag)
+
+    if run_err is .Some(err) {
+        fail err
+    }
+}
+
+priv fn is_retryable_poll_err(err: std.sys.IoError) -> bool {
+    match err.kind {
+        std.sys.IoKind.WouldBlock => true,
+        std.sys.IoKind.Other { code } => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn take_conn(mut eng: Engine, idx: u32) -> Option<ProxyConn> {
+    if idx.to_u64() >= eng.conns.len_linear() {
+        return .None
+    }
+    let old = std.mem.replace<ConnSlot>(mut eng.conns[idx.to_u64()], ConnSlot.Empty)
+    match move old {
+        ConnSlot.Empty => .None,
+        ConnSlot.Live { conn } => .Some(move conn),
+    }
+}
+
+priv fn put_conn(mut eng: Engine, move conn: ProxyConn) needs { std.sys.Net } {
+    let idx = conn.conn_idx.to_u64()
+    let old = std.mem.replace<ConnSlot>(mut eng.conns[idx], ConnSlot.Live { conn: move conn })
+    match move old {
+        ConnSlot.Empty => (),
+        ConnSlot.Live { conn: prev } => close_conn_resources(move prev),
+    }
+}
+
+priv fn alloc_conn_slot(mut eng: Engine) -> (u32, http.ConnId) {
+    let idx: u32 = if (try eng.conn_free.pop()).ok() is .Some(reused) {
+        reused
+    } else {
+        let n = eng.conns.len_linear().to_u32()
+        eng.conns.push_linear(ConnSlot.Empty)
+        n
+    }
+    let gen = eng.next_conn_gen
+    eng.next_conn_gen = if gen >= 0xffff_fffeu32 { 1u32 } else { gen + 1u32 }
+    (idx, http.ConnId { slot: idx, gen })
+}
+
+priv fn close_client_side(move c: ClientSide) needs { std.sys.Net } {
+    match move c {
+        ClientSide.Closed => (),
+        ClientSide.Handshake { hs, deadline_ns: _ } => hs.close(),
+        ClientSide.Open { duplex } => duplex.close(),
+    }
+}
+
+priv fn close_upstream_side(move u: UpstreamSide) needs { std.sys.Net } {
+    match move u {
+        UpstreamSide.None => (),
+        UpstreamSide.Connecting { fd, deadline_ns: _ } => std.sys.Net.close_quiet(move fd),
+        UpstreamSide.Open { duplex } => duplex.close(),
+    }
+}
+
+priv fn set_client_side(mut conn: ProxyConn, move next: ClientSide) needs { std.sys.Net } {
+    let prev = std.mem.replace<ClientSide>(mut conn.client, move next)
+    close_client_side(move prev)
+}
+
+priv fn set_upstream_side(mut conn: ProxyConn, move next: UpstreamSide) needs { std.sys.Net } {
+    let prev = std.mem.replace<UpstreamSide>(mut conn.upstream, move next)
+    close_upstream_side(move prev)
+}
+
+priv fn close_conn_resources(move conn: ProxyConn) needs { std.sys.Net } {
+    let ProxyConn { client, upstream, .. } = move conn
+    close_upstream_side(move upstream)
+    close_client_side(move client)
+}
+
+priv fn close_upstream_only(mut eng: Engine, mut conn: ProxyConn) needs { std.sys.Net, std.sys.Poll } {
+    let slot = conn.upstream_slot
+    conn.upstream_slot = INVALID_POLL_SLOT
+    if slot != INVALID_POLL_SLOT {
+        eng.poll_table.deregister(mut eng.poller, slot, true)
+    }
+    let old_up = std.mem.replace<UpstreamSide>(mut conn.upstream, UpstreamSide.None)
+    match move old_up {
+        UpstreamSide.None => (),
+        UpstreamSide.Connecting { fd, deadline_ns: _ } => std.sys.Net.close_quiet(move fd),
+        UpstreamSide.Open { duplex } => duplex.close(),
+    }
+}
+
+priv fn teardown_conn<O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    move conn: ProxyConn,
+    client_still_open: bool,
+    outcome: TerminalOutcome,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll } {
+    emit_exchange_closed<O>(mut conn, outcome, mut observer)
+    if conn.upstream_slot != INVALID_POLL_SLOT {
+        eng.poll_table.deregister(mut eng.poller, conn.upstream_slot, true)
+        conn.upstream_slot = INVALID_POLL_SLOT
+    }
+    if conn.client_slot != INVALID_POLL_SLOT {
+        eng.poll_table.deregister(mut eng.poller, conn.client_slot, client_still_open)
+        conn.client_slot = INVALID_POLL_SLOT
+    }
+    let idx = conn.conn_idx
+    close_conn_resources(move conn)
+    eng.conn_free.push(idx)
+}
+
+priv fn engine_close_all<O: RequestObserver + ?Discard>(mut eng: Engine, mut observer: O) needs { std.sys.Net, std.sys.Poll } {
+    let n = eng.conns.len_linear()
+    for i in 0u64..n {
+        if take_conn(mut eng, i.to_u32()) is .Some(conn) {
+            teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
+        }
+    }
+}
+
+priv fn engine_next_timeout_ns(eng: Engine, now_ns: u64) -> Option<u64> {
+    let min_dl: u64 = std.u64.MAX
+    let has_dl: bool = false
+    let slots = eng.conns.view_linear()
+    for i in 0u64..slots.len {
+        match slots[i] {
+            ConnSlot.Empty => (),
+            ConnSlot.Live { conn } => {
+                match conn.client {
+                    ClientSide.Handshake { hs: _, deadline_ns } => {
+                        if deadline_ns < min_dl { min_dl = deadline_ns; has_dl = true }
+                    },
+                    _ => (),
+                }
+                match conn.upstream {
+                    UpstreamSide.Connecting { fd: _, deadline_ns } => {
+                        if deadline_ns < min_dl { min_dl = deadline_ns; has_dl = true }
+                    },
+                    _ => (),
+                }
+                if conn.tls_half_close_deadline_ns > 0u64 && conn.tls_half_close_deadline_ns < min_dl {
+                    min_dl = conn.tls_half_close_deadline_ns
+                    has_dl = true
+                }
+                if conn.closing_deadline_ns > 0u64 && conn.closing_deadline_ns < min_dl {
+                    min_dl = conn.closing_deadline_ns
+                    has_dl = true
+                }
+            },
+        }
+    }
+    if !has_dl {
+        // Notice: idle SSE and quiet WebSocket connections carry NO deadline -> indefinite Poll.wait!
+        return .None
+    }
+    if min_dl <= now_ns {
+        .Some(1000000u64)
+    } else {
+        .Some(min_dl - now_ns)
+    }
+}
+
+priv fn engine_sweep_deadlines<O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    now_ns: u64,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll } {
+    let n = eng.conns.len_linear()
+    for i in 0u64..n {
+        let expired: bool = match eng.conns.view_linear()[i] {
+            ConnSlot.Empty => false,
+            ConnSlot.Live { conn } => {
+                let c_exp = match conn.client {
+                    ClientSide.Handshake { hs: _, deadline_ns } => now_ns >= deadline_ns,
+                    _ => false,
+                }
+                let u_exp = match conn.upstream {
+                    UpstreamSide.Connecting { fd: _, deadline_ns } => now_ns >= deadline_ns,
+                    _ => false,
+                }
+                let hc_exp = conn.tls_half_close_deadline_ns > 0u64 && now_ns >= conn.tls_half_close_deadline_ns
+                let cl_exp = conn.closing_deadline_ns > 0u64 && now_ns >= conn.closing_deadline_ns
+                c_exp || u_exp || hc_exp || cl_exp
+            },
+        }
+        if !expired {
+            continue
+        }
+        let .Some(conn) = take_conn(mut eng, i.to_u32()) else { continue }
+        if conn.client is ClientSide.Handshake { .. } || (conn.closing_deadline_ns > 0u64 && now_ns >= conn.closing_deadline_ns) {
+            teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.TimedOut, mut observer)
+        } else if conn.upstream is UpstreamSide.Connecting { .. } {
+            let req_id = conn.request_id.clone()
+            let preview_id = conn.route_preview_id.clone()
+            let generation = conn.route_generation
+            let has_link = conn.route_has_linkage
+            close_upstream_only(mut eng, mut conn)
+            queue_error_and_drain<O>(
+                mut eng,
+                move conn,
+                ProxyErrorMeta {
+                    status: 504u16,
+                    request_id: req_id,
+                    preview_id,
+                    generation,
+                    include_route_linkage: has_link,
+                    include_commit_headers: true,
+                    request_committed: false,
+                    retry_blocked: false,
+                },
+                "upstream-connect-timeout",
+                "timed out connecting to upstream",
+                TerminalOutcome.TimedOut,
+                mut observer,
+            )
+        } else if conn.tls_half_close_deadline_ns > 0u64 && now_ns >= conn.tls_half_close_deadline_ns {
+            conn.tls_half_close_deadline_ns = 0u64
+            begin_graceful_client_close<O>(mut eng, move conn, now_ns, TerminalOutcome.TimedOut, mut observer)
+        } else {
+            put_conn(mut eng, move conn)
+        }
+    }
+}
+
+priv fn engine_accept_all<R: RouteResolver + ?Discard, O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    listener: std.os.Fd,
+    is_ipv6: bool,
+    now_ns: u64,
+    mut resolver: R,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    loop {
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        let .Some(client_fd) = move next else { break }
+        let raw_fd = client_fd.borrow().raw_fd()
+        let (conn_idx, conn_id) = alloc_conn_slot(mut eng)
+
+        let is_tls = eng.tls_server is .Some(_)
+        let role = if is_tls { PollRole.ClientHandshake } else { PollRole.ClientOpen }
+        let slot_res: Result<u32, std.sys.IoError> = try {
+            Result.Ok(eng.poll_table.register(
+                mut eng.poller,
+                raw_fd,
+                role,
+                conn_idx,
+                std.sys.Interest.of(std.sys.InterestFlag.Readable),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let client_slot = match slot_res {
+            .Ok(s) => s,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move client_fd)
+                eng.conn_free.push(conn_idx)
+                continue
+            },
+        }
+
+        let client_side: ClientSide = match eng.tls_server {
+            .Some(srv) => {
+                let seed = random_seed_32()
+                let hs = tls.io.Handshake.server_manual(srv, move client_fd, seed)
+                ClientSide.Handshake {
+                    hs: move hs,
+                    deadline_ns: now_ns + eng.config.tls_handshake_timeout_ms * NS_PER_MS,
+                }
+            },
+            .None => {
+                let duplex = http.Duplex.from_fd(conn_id, move client_fd, std.bytes.Bytes.new())
+                ClientSide.Open { duplex: move duplex }
+            },
+        }
+
+        let conn = ProxyConn {
+            conn_idx,
+            conn_id,
+            is_tls,
+            is_ipv6,
+            client_slot,
+            upstream_slot: INVALID_POLL_SLOT,
+            client: move client_side,
+            upstream: UpstreamSide.None,
+            stage: ExchangeStage.ReadingRequestHead,
+            request_id: "",
+            route_preview_id: "",
+            route_generation: 0u64,
+            route_has_linkage: false,
+            route_ws_policy: WebSocketClassificationPolicy {},
+            write_phase: WritePhase.PreCommit,
+            pending_outcome: TerminalOutcome.Aborted,
+            req_keep_alive: true,
+            req_is_head: false,
+            req_is_ws_upgrade: false,
+            expected_ws_accept: "",
+            ws_protocols: Vec.new<str>(),
+            req_target: "",
+            req_body_mode: ReqBodyMode.Empty,
+            resp_phase: RespPhase.ReadingHead,
+            downstream_keep_alive: false,
+            req_rx: std.bytes.Bytes.new(),
+            req_scan: 0u64,
+            resp_rx: std.bytes.Bytes.new(),
+            resp_scan: 0u64,
+            client_post_upgrade: std.bytes.Bytes.new(),
+            c2u: LegBuf.new(eng.config.leg_buffer_bytes, eng.config.max_head_bytes),
+            u2c: LegBuf.new(eng.config.leg_buffer_bytes, eng.config.max_head_bytes),
+            client_read_eof: false,
+            upstream_read_eof: false,
+            upstream_write_shutdown: false,
+            client_write_shutdown: false,
+            tls_half_close_deadline_ns: 0u64,
+            closing_deadline_ns: 0u64,
+            bytes_to_upstream: 0u64,
+            bytes_to_client: 0u64,
+            exchange_active: false,
+        }
+
+        if is_tls {
+            drive_tls_handshake<R, O>(mut eng, move conn, now_ns, mut resolver, mut observer)
+        } else {
+            drive_reading_head<R, O>(mut eng, move conn, now_ns, mut resolver, mut observer)
+        }
+    }
+}
+
+priv fn engine_on_event<R: RouteResolver + ?Discard, O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    conn_idx: u32,
+    role: PollRole,
+    ev: std.sys.PollEvent,
+    now_ns: u64,
+    mut resolver: R,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(conn) = take_conn(mut eng, conn_idx) else { return }
+    match role {
+        PollRole.ClientHandshake => {
+            drive_tls_handshake<R, O>(mut eng, move conn, now_ns, mut resolver, mut observer)
+        },
+        PollRole.UpstreamConnecting => {
+            drive_upstream_connecting<R, O>(mut eng, move conn, ev, now_ns, mut resolver, mut observer)
+        },
+        PollRole.ClientOpen | PollRole.UpstreamOpen => {
+            match conn.stage {
+                ExchangeStage.ReadingRequestHead => {
+                    drive_reading_head<R, O>(mut eng, move conn, now_ns, mut resolver, mut observer)
+                },
+                ExchangeStage.UpstreamConnecting => {
+                    if ev.hangup || ev.error {
+                        teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
+                    } else {
+                        sync_interests(mut eng, conn)
+                        put_conn(mut eng, move conn)
+                    }
+                },
+                ExchangeStage.Proxying => {
+                    drive_proxying<R, O>(mut eng, move conn, now_ns, mut resolver, mut observer)
+                },
+                ExchangeStage.Tunneling => {
+                    drive_tunneling<O>(mut eng, move conn, now_ns, mut observer)
+                },
+                ExchangeStage.DrainingError => {
+                    drive_draining_error<O>(mut eng, move conn, now_ns, mut observer)
+                },
+                ExchangeStage.Closing => {
+                    let out = conn.pending_outcome
+                    begin_graceful_client_close<O>(mut eng, move conn, now_ns, out, mut observer)
+                },
+            }
+        },
+        PollRole.Unused => {
+            put_conn(mut eng, move conn)
+        },
+    }
+}
+
+priv fn schedule_reschedule(mut eng: Engine, conn_idx: u32, conn_gen: u32) {
+    for item in eng.pending_reschedule {
+        if item.conn_idx == conn_idx && item.conn_gen == conn_gen {
+            return
+        }
+    }
+    eng.pending_reschedule.push(RescheduleItem { conn_idx, conn_gen })
+}
+
+priv fn engine_drive_rescheduled<R: RouteResolver + ?Discard, O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    conn_idx: u32,
+    conn_gen: u32,
+    now_ns: u64,
+    mut resolver: R,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(conn) = take_conn(mut eng, conn_idx) else { return }
+    if conn.conn_id.gen != conn_gen {
+        put_conn(mut eng, move conn)
+        return
+    }
+    match conn.stage {
+        ExchangeStage.Proxying => {
+            drive_proxying<R, O>(mut eng, move conn, now_ns, mut resolver, mut observer)
+        },
+        ExchangeStage.Tunneling => {
+            drive_tunneling<O>(mut eng, move conn, now_ns, mut observer)
+        },
+        ExchangeStage.ReadingRequestHead => {
+            drive_reading_head<R, O>(mut eng, move conn, now_ns, mut resolver, mut observer)
+        },
+        _ => put_conn(mut eng, move conn),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 1: Non-blocking TLS 1.3 handshake (`tls.io.Handshake`)
+// ---------------------------------------------------------------------------
+
+priv fn drive_tls_handshake<R: RouteResolver + ?Discard, O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    move conn: ProxyConn,
+    now_ns: u64,
+    mut resolver: R,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let old_client = std.mem.replace<ClientSide>(mut conn.client, ClientSide.Closed)
+    match move old_client {
+        ClientSide.Handshake { hs, deadline_ns } => {
+            if now_ns >= deadline_ns {
+                set_client_side(mut conn, ClientSide.Handshake { hs: move hs, deadline_ns })
+                teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.TimedOut, mut observer)
+                return
+            }
+            let adv: Result<tls.io.Drive, tls.Error> = try {
+                Result.Ok(hs.advance()?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match move adv {
+                .Err(_) => {
+                    // `Handshake.advance` closed the underlying socket on failure.
+                    teardown_conn<O>(mut eng, move conn, false, TerminalOutcome.Aborted, mut observer)
+                },
+                .Ok(tls.io.Drive.Waiting { hs: next_hs }) => {
+                    let want_w = next_hs.wants_write()
+                    let interest = interest_rw(!want_w, want_w)
+                    set_client_side(mut conn, ClientSide.Handshake { hs: move next_hs, deadline_ns })
+                    let ok = eng.poll_table.update(mut eng.poller, conn.client_slot, PollRole.ClientHandshake, interest)
+                    if !ok {
+                        teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
+                    } else {
+                        put_conn(mut eng, move conn)
+                    }
+                },
+                .Ok(tls.io.Drive.Open { stream }) => {
+                    // Enforce ALPN http/1.1 (or omitted ALPN for raw TLS clients).
+                    let alpn_ok = match stream.alpn() {
+                        .None => true,
+                        .Some(proto) => proto == "http/1.1",
+                    }
+                    if !alpn_ok {
+                        stream.close()
+                        teardown_conn<O>(mut eng, move conn, false, TerminalOutcome.Aborted, mut observer)
+                        return
+                    }
+                    let duplex = http.Duplex.from_tls(conn.conn_id, move stream, std.bytes.Bytes.new())
+                    set_client_side(mut conn, ClientSide.Open { duplex: move duplex })
+                    let ok = eng.poll_table.update(
+                        mut eng.poller,
+                        conn.client_slot,
+                        PollRole.ClientOpen,
+                        interest_rw(true, false),
+                    )
+                    if !ok {
+                        teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
+                        return
+                    }
+                    drive_reading_head<R, O>(mut eng, move conn, now_ns, mut resolver, mut observer)
+                },
+            }
+        },
+        other => {
+            set_client_side(mut conn, move other)
+            teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: Reading and validating client HTTP/1.1 request head
+// ---------------------------------------------------------------------------
+
+priv fn drive_reading_head<R: RouteResolver + ?Discard, O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    move conn: ProxyConn,
+    now_ns: u64,
+    mut resolver: R,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let max_head_buf = eng.config.max_head_bytes + 4u64
+    let old_client = std.mem.replace<ClientSide>(mut conn.client, ClientSide.Closed)
+    let read_status = match move old_client {
+        ClientSide.Open { duplex } => {
+            let read_res: (http.Duplex, ReadPumpStatus) = loop (d: http.Duplex = move duplex) {
+                let already = try {
+                    let _ = http.scan_head(conn.req_rx.view_of(), mut conn.req_scan)?
+                    true
+                } catch {
+                    std.NotFound {} => false,
+                }
+                if already || conn.req_rx.len() >= max_head_buf {
+                    break (move d, ReadPumpStatus.Ok)
+                }
+                let space = max_head_buf - conn.req_rx.len()
+                let (d2, flow) = d.read(mut conn.req_rx, space)
+                match flow {
+                    http.DuplexFlow.Moved { n } => {
+                        if n == 0u64 && d2.needs_recv() {
+                            break (move d2, ReadPumpStatus.Ok)
+                        }
+                        continue(move d2)
+                    },
+                    http.DuplexFlow.Blocked => break (move d2, ReadPumpStatus.Ok),
+                    http.DuplexFlow.Ended => break (move d2, ReadPumpStatus.Eof),
+                    http.DuplexFlow.Failed { .. } => break (move d2, ReadPumpStatus.Failed),
+                }
+            }
+            set_client_side(mut conn, ClientSide.Open { duplex: move read_res.0 })
+            read_res.1
+        },
+        other => {
+            set_client_side(mut conn, move other)
+            teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
+            return
+        },
+    }
+
+    let head_end_opt: Option<u64> = try {
+        .Some(http.scan_head(conn.req_rx.view_of(), mut conn.req_scan)?)
+    } catch {
+        std.NotFound {} => .None,
+    }
+    let .Some(head_end) = head_end_opt else {
+        if conn.req_rx.len() >= max_head_buf {
+            queue_error_and_drain<O>(
+                mut eng,
+                move conn,
+                ProxyErrorMeta {
+                    status: 431u16,
+                    request_id: "",
+                    include_commit_headers: false,
+                    request_committed: false,
+                    retry_blocked: false,
+                },
+                "header-too-large",
+                "request head exceeded configured limit",
+                TerminalOutcome.Aborted,
+                mut observer,
+            )
+            return
+        }
+        match read_status {
+            ReadPumpStatus.Eof => {
+                if conn.req_rx.len() == 0u64 {
+                    begin_graceful_client_close<O>(mut eng, move conn, now_ns, TerminalOutcome.Clean, mut observer)
+                } else {
+                    teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
+                }
+            },
+            ReadPumpStatus.Failed => teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer),
+            ReadPumpStatus.Ok => {
+                sync_interests(mut eng, conn)
+                put_conn(mut eng, move conn)
+            },
+        }
+        return
+    }
+
+    if head_end > eng.config.max_head_bytes {
+        queue_error_and_drain<O>(
+            mut eng,
+            move conn,
+            ProxyErrorMeta {
+                status: 431u16,
+                request_id: "",
+                include_commit_headers: false,
+                request_committed: false,
+                retry_blocked: false,
+            },
+            "header-too-large",
+            "request head exceeded max_head_bytes",
+            TerminalOutcome.Aborted,
+            mut observer,
+        )
+        return
+    }
+
+    let limits = http.ConnLimits {
+        max_head: eng.config.max_head_bytes,
+        max_headers: eng.config.max_headers,
+        max_body: 0u64,
+    }
+    let parsed_res: Result<ParsedRequestHead, RequestHeadError> = try {
+        Result.Ok(parse_client_request_head(conn.req_rx.view_of(), head_end, limits)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let parsed = match parsed_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            queue_error_and_drain<O>(
+                mut eng,
+                move conn,
+                ProxyErrorMeta {
+                    status: err.status,
+                    request_id: "",
+                    include_commit_headers: false,
+                    request_committed: false,
+                    retry_blocked: false,
+                },
+                err.code,
+                err.message,
+                TerminalOutcome.Aborted,
+                mut observer,
+            )
+            return
+        },
+    }
+
+    let req_seq = eng.next_request_id
+    eng.next_request_id += 1u64
+    let request_id = "req_${eng.engine_nonce}_$req_seq"
+    let traceparent = resolve_traceparent(parsed.inbound_traceparent.clone())
+
+    conn.request_id = request_id.clone()
+    conn.route_preview_id = ""
+    conn.route_generation = 0u64
+    conn.route_has_linkage = false
+    conn.route_ws_policy = WebSocketClassificationPolicy {}
+    conn.write_phase = WritePhase.PreCommit
+    conn.pending_outcome = TerminalOutcome.Aborted
+    conn.req_keep_alive = parsed.head.keep_alive
+    conn.req_is_head = parsed.head.method is http.Method.Head
+    conn.req_is_ws_upgrade = parsed.is_ws_upgrade
+    conn.expected_ws_accept = parsed.expected_ws_accept.clone()
+    conn.ws_protocols = parsed.ws_protocols.clone()
+    conn.req_target = parsed.target.clone()
+    conn.resp_phase = RespPhase.ReadingHead
+    conn.downstream_keep_alive = false
+    conn.client_read_eof = read_status is ReadPumpStatus.Eof
+    conn.upstream_read_eof = false
+    conn.upstream_write_shutdown = false
+    conn.client_write_shutdown = false
+    conn.tls_half_close_deadline_ns = 0u64
+    conn.closing_deadline_ns = 0u64
+    conn.bytes_to_upstream = 0u64
+    conn.bytes_to_client = 0u64
+    conn.c2u.clear()
+    conn.u2c.clear()
+    conn.resp_rx.clear()
+    conn.resp_scan = 0u64
+    conn.client_post_upgrade.clear()
+    conn.exchange_active = true
+
+    observer.on_event(RequestEvent.RequestStarted {
+        request_id: request_id.clone(),
+        traceparent: traceparent.clone(),
+        host: parsed.host.clone(),
+        method: parsed.head.method,
+        target: parsed.target.clone(),
+        is_tls: conn.is_tls,
+        is_ipv6: conn.is_ipv6,
+    })
+
+    let route_req = RouteRequest {
+        host: parsed.host.clone(),
+        hostname: parsed.hostname.clone(),
+        method: parsed.head.method,
+        target: parsed.target.clone(),
+        scheme: if conn.is_tls { "https" } else { "http" },
+        is_upgrade: parsed.is_ws_upgrade,
+        upgrade_protocol: parsed.upgrade_protocol.clone(),
+        ws_protocols: parsed.ws_protocols.clone(),
+    }
+    let decision = resolver.resolve(route_req)
+    let target = match decision {
+        RouteDecision.Forward { target } => target,
+        RouteDecision.Reject { status, code, message } => {
+            queue_error_and_drain<O>(
+                mut eng,
+                move conn,
+                ProxyErrorMeta {
+                    status,
+                    request_id,
+                    include_commit_headers: false,
+                    request_committed: false,
+                    retry_blocked: false,
+                },
+                code,
+                message,
+                TerminalOutcome.Aborted,
+                mut observer,
+            )
+            return
+        },
+    }
+    conn.route_preview_id = target.linkage.preview_id.clone()
+    conn.route_generation = target.linkage.generation
+    conn.route_has_linkage = true
+    conn.route_ws_policy = target.ws_policy.clone()
+    let tracestate = build_tracestate(parsed.inbound_tracestate.clone(), target.linkage, request_id)
+    observer.on_event(RequestEvent.RouteResolved {
+        request_id: request_id.clone(),
+        target: RouteTarget {
+            addr: target.addr,
+            linkage: target.linkage.clone(),
+            ws_policy: target.ws_policy.clone(),
+        },
+    })
+
+    let rewritten_req_head = std.bytes.Bytes.new()
+    write_upstream_request_head(
+        conn.req_rx.view_of(),
+        parsed,
+        RouteTarget {
+            addr: target.addr,
+            linkage: target.linkage.clone(),
+            ws_policy: target.ws_policy.clone(),
+        },
+        UpstreamRequestMeta {
+            request_id: request_id.clone(),
+            is_tls: conn.is_tls,
+            is_ipv6: conn.is_ipv6,
+            public_port: eng.public_port,
+        },
+        traceparent,
+        tracestate,
+        mut rewritten_req_head,
+    )
+    if rewritten_req_head.len() > eng.config.max_head_bytes || !conn.c2u.try_push_head(rewritten_req_head.view_of()) {
+        let preview_id = conn.route_preview_id.clone()
+        let generation = conn.route_generation
+        queue_error_and_drain<O>(
+            mut eng,
+            move conn,
+            ProxyErrorMeta {
+                status: 431u16,
+                request_id,
+                preview_id,
+                generation,
+                include_route_linkage: true,
+                include_commit_headers: true,
+                request_committed: false,
+                retry_blocked: false,
+            },
+            "request-head-too-large",
+            "rewritten request head exceeded max_head_bytes",
+            TerminalOutcome.Aborted,
+            mut observer,
+        )
+        return
+    }
+    conn.req_rx.consume(head_end)
+    conn.req_scan = 0u64
+
+    if conn.req_is_ws_upgrade {
+        conn.req_body_mode = ReqBodyMode.Upgrade
+        if conn.req_rx.len() > 0u64 {
+            conn.client_post_upgrade.push_bytes(conn.req_rx.view_of())
+            conn.req_rx.clear()
+        }
+    } else if parsed.head.chunked {
+        conn.req_body_mode = ReqBodyMode.Chunked { decoder: http.ChunkedDecoder.new() }
+    } else if parsed.head.content_length > 0u64 {
+        conn.req_body_mode = ReqBodyMode.Sized { remaining: parsed.head.content_length }
+    } else {
+        conn.req_body_mode = ReqBodyMode.Empty
+    }
+
+    let dial_res: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.connect_start(target.addr)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match move dial_res {
+        .Err(_) => {
+            let preview_id = conn.route_preview_id.clone()
+            let generation = conn.route_generation
+            queue_error_and_drain<O>(
+                mut eng,
+                move conn,
+                ProxyErrorMeta {
+                    status: 502u16,
+                    request_id,
+                    preview_id,
+                    generation,
+                    include_route_linkage: true,
+                    include_commit_headers: true,
+                    request_committed: false,
+                    retry_blocked: false,
+                },
+                "upstream-connect-failed",
+                "failed to connect to upstream loopback target",
+                TerminalOutcome.Aborted,
+                mut observer,
+            )
+        },
+        .Ok(std.os.TcpConnectStart.InProgress { fd }) => {
+            let up_raw = fd.borrow().raw_fd()
+            let up_slot_res: Result<u32, std.sys.IoError> = try {
+                Result.Ok(eng.poll_table.register(
+                    mut eng.poller,
+                    up_raw,
+                    PollRole.UpstreamConnecting,
+                    conn.conn_idx,
+                    std.sys.Interest.of(std.sys.InterestFlag.Writable),
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match up_slot_res {
+                .Err(_) => {
+                    let preview_id = conn.route_preview_id.clone()
+                    let generation = conn.route_generation
+                    std.sys.Net.close_quiet(move fd)
+                    queue_error_and_drain<O>(
+                        mut eng,
+                        move conn,
+                        ProxyErrorMeta {
+                            status: 502u16,
+                            request_id,
+                            preview_id,
+                            generation,
+                            include_route_linkage: true,
+                            include_commit_headers: true,
+                            request_committed: false,
+                            retry_blocked: false,
+                        },
+                        "upstream-poll-register-failed",
+                        "failed to register upstream socket",
+                        TerminalOutcome.Aborted,
+                        mut observer,
+                    )
+                },
+                .Ok(slot) => {
+                    conn.upstream_slot = slot
+                    set_upstream_side(mut conn, UpstreamSide.Connecting {
+                        fd: move fd,
+                        deadline_ns: now_ns + eng.config.upstream_connect_timeout_ms * NS_PER_MS,
+                    })
+                    conn.stage = ExchangeStage.UpstreamConnecting
+                    sync_interests(mut eng, conn)
+                    put_conn(mut eng, move conn)
+                },
+            }
+        },
+        .Ok(std.os.TcpConnectStart.Connected { fd }) => {
+            let up_raw = fd.borrow().raw_fd()
+            let up_slot_res: Result<u32, std.sys.IoError> = try {
+                Result.Ok(eng.poll_table.register(
+                    mut eng.poller,
+                    up_raw,
+                    PollRole.UpstreamOpen,
+                    conn.conn_idx,
+                    interest_rw(true, true),
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match up_slot_res {
+                .Err(_) => {
+                    let preview_id = conn.route_preview_id.clone()
+                    let generation = conn.route_generation
+                    std.sys.Net.close_quiet(move fd)
+                    queue_error_and_drain<O>(
+                        mut eng,
+                        move conn,
+                        ProxyErrorMeta {
+                            status: 502u16,
+                            request_id,
+                            preview_id,
+                            generation,
+                            include_route_linkage: true,
+                            include_commit_headers: true,
+                            request_committed: false,
+                            retry_blocked: false,
+                        },
+                        "upstream-poll-register-failed",
+                        "failed to register upstream socket",
+                        TerminalOutcome.Aborted,
+                        mut observer,
+                    )
+                },
+                .Ok(slot) => {
+                    conn.upstream_slot = slot
+                    let up_duplex = http.Duplex.from_fd(conn.conn_id, move fd, std.bytes.Bytes.new())
+                    set_upstream_side(mut conn, UpstreamSide.Open { duplex: move up_duplex })
+                    conn.stage = ExchangeStage.Proxying
+                    drive_proxying<R, O>(mut eng, move conn, now_ns, mut resolver, mut observer)
+                },
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3: Completing non-blocking upstream TCP connect
+// ---------------------------------------------------------------------------
+
+priv fn drive_upstream_connecting<R: RouteResolver + ?Discard, O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    move conn: ProxyConn,
+    _ev: std.sys.PollEvent,
+    now_ns: u64,
+    mut resolver: R,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let old_up = std.mem.replace<UpstreamSide>(mut conn.upstream, UpstreamSide.None)
+    match move old_up {
+        UpstreamSide.Connecting { fd, deadline_ns: _ } => {
+            let fin_err: Option<std.sys.IoError> = try {
+                std.sys.Net.connect_finish(fd)?
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            if fin_err is .Some(_) {
+                let req_id = conn.request_id.clone()
+                let preview_id = conn.route_preview_id.clone()
+                let generation = conn.route_generation
+                let has_link = conn.route_has_linkage
+                if conn.upstream_slot != INVALID_POLL_SLOT {
+                    eng.poll_table.deregister(mut eng.poller, conn.upstream_slot, true)
+                    conn.upstream_slot = INVALID_POLL_SLOT
+                }
+                std.sys.Net.close_quiet(move fd)
+                queue_error_and_drain<O>(
+                    mut eng,
+                    move conn,
+                    ProxyErrorMeta {
+                        status: 502u16,
+                        request_id: req_id,
+                        preview_id,
+                        generation,
+                        include_route_linkage: has_link,
+                        include_commit_headers: true,
+                        request_committed: false,
+                        retry_blocked: false,
+                    },
+                    "upstream-connect-failed",
+                    "upstream TCP connection failed before request commit",
+                    TerminalOutcome.Aborted,
+                    mut observer,
+                )
+                return
+            }
+            let up_duplex = http.Duplex.from_fd(conn.conn_id, move fd, std.bytes.Bytes.new())
+            set_upstream_side(mut conn, UpstreamSide.Open { duplex: move up_duplex })
+            let ok = eng.poll_table.update(mut eng.poller, conn.upstream_slot, PollRole.UpstreamOpen, interest_rw(true, true))
+            if !ok {
+                let req_id = conn.request_id.clone()
+                let preview_id = conn.route_preview_id.clone()
+                let generation = conn.route_generation
+                let has_link = conn.route_has_linkage
+                close_upstream_only(mut eng, mut conn)
+                queue_error_and_drain<O>(
+                    mut eng,
+                    move conn,
+                    ProxyErrorMeta {
+                        status: 502u16,
+                        request_id: req_id,
+                        preview_id,
+                        generation,
+                        include_route_linkage: has_link,
+                        include_commit_headers: true,
+                        request_committed: false,
+                        retry_blocked: false,
+                    },
+                    "upstream-poll-modify-failed",
+                    "failed to activate upstream poll slot",
+                    TerminalOutcome.Aborted,
+                    mut observer,
+                )
+                return
+            }
+            conn.stage = ExchangeStage.Proxying
+            drive_proxying<R, O>(mut eng, move conn, now_ns, mut resolver, mut observer)
+        },
+        other => {
+            set_upstream_side(mut conn, move other)
+            teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 4: Streaming HTTP/1.1 & SSE proxy exchange (bounded buffers, zero-delay flush)
+// ---------------------------------------------------------------------------
+
+priv enum ProxyStepOutcome {
+    Continue,
+    Park,
+    SwitchedToTunnel,
+    FinishedKeepAlive,
+    FinishedClose,
+    UpstreamWriteFailed,
+    UpstreamReadFailed,
+    UpstreamPrematureEof,
+    BadUpstreamResponse { detail: str },
+    BadClientBody,
+    ClientDisconnected,
+}
+
+priv fn response_head_accepted(phase: RespPhase) -> bool {
+    !(phase is RespPhase.ReadingHead)
+}
+
+priv fn drive_proxying<R: RouteResolver + ?Discard, O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    move conn: ProxyConn,
+    now_ns: u64,
+    mut resolver: R,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let steps: u64 = 0u64
+    let outcome = loop {
+        if steps >= MAX_MICRO_STEPS {
+            break ProxyStepOutcome.Continue
+        }
+        steps += 1u64
+        let step_out = proxy_micro_step<O>(mut eng, mut conn, mut observer)
+        match step_out {
+            ProxyStepOutcome.Continue => continue,
+            other => break other,
+        }
+    }
+
+    match outcome {
+        ProxyStepOutcome.Continue => {
+            schedule_reschedule(mut eng, conn.conn_idx, conn.conn_id.gen)
+            sync_interests(mut eng, conn)
+            put_conn(mut eng, move conn)
+        },
+        ProxyStepOutcome.Park => {
+            sync_interests(mut eng, conn)
+            put_conn(mut eng, move conn)
+        },
+        ProxyStepOutcome.SwitchedToTunnel => {
+            drive_tunneling<O>(mut eng, move conn, now_ns, mut observer)
+        },
+        ProxyStepOutcome.FinishedKeepAlive => {
+            close_upstream_only(mut eng, mut conn)
+            transition_write_phase<O>(mut conn, WritePhase.Complete, mut observer)
+            emit_exchange_closed<O>(mut conn, TerminalOutcome.Clean, mut observer)
+            conn.stage = ExchangeStage.ReadingRequestHead
+            conn.req_scan = 0u64
+            conn.resp_rx.clear()
+            conn.resp_scan = 0u64
+            conn.c2u.clear()
+            conn.u2c.clear()
+            conn.c2u.peak = 0u64
+            conn.u2c.peak = 0u64
+            conn.c2u.stream_peak = 0u64
+            conn.u2c.stream_peak = 0u64
+            drive_reading_head<R, O>(mut eng, move conn, now_ns, mut resolver, mut observer)
+        },
+        ProxyStepOutcome.FinishedClose => {
+            close_upstream_only(mut eng, mut conn)
+            transition_write_phase<O>(mut conn, WritePhase.Complete, mut observer)
+            begin_graceful_client_close<O>(mut eng, move conn, now_ns, TerminalOutcome.Clean, mut observer)
+        },
+        ProxyStepOutcome.UpstreamWriteFailed => {
+            if conn.resp_phase is RespPhase.ReadingHead {
+                let rescued = try_rescue_early_response<O>(mut eng, mut conn, mut observer)
+                if rescued {
+                    drive_proxying<R, O>(mut eng, move conn, now_ns, mut resolver, mut observer)
+                    return
+                }
+            }
+            handle_upstream_failure<O>(mut eng, move conn, "upstream reset connection while sending request", mut observer)
+        },
+        ProxyStepOutcome.UpstreamReadFailed => {
+            handle_upstream_failure<O>(mut eng, move conn, "upstream connection reset before response headers", mut observer)
+        },
+        ProxyStepOutcome.UpstreamPrematureEof => {
+            handle_upstream_failure<O>(mut eng, move conn, "upstream closed connection before response headers", mut observer)
+        },
+        ProxyStepOutcome.BadUpstreamResponse { detail } => {
+            let req_id = conn.request_id.clone()
+            let preview_id = conn.route_preview_id.clone()
+            let generation = conn.route_generation
+            let has_link = conn.route_has_linkage
+            close_upstream_only(mut eng, mut conn)
+            if conn.write_phase is WritePhase.ResponseStarted {
+                teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
+            } else {
+                let committed = conn.write_phase is WritePhase.Committed
+                queue_error_and_drain<O>(
+                    mut eng,
+                    move conn,
+                    ProxyErrorMeta {
+                        status: 502u16,
+                        request_id: req_id,
+                        preview_id,
+                        generation,
+                        include_route_linkage: has_link,
+                        include_commit_headers: true,
+                        request_committed: committed,
+                        retry_blocked: committed,
+                    },
+                    "bad-upstream-response",
+                    detail,
+                    TerminalOutcome.Aborted,
+                    mut observer,
+                )
+            }
+        },
+        ProxyStepOutcome.BadClientBody | ProxyStepOutcome.ClientDisconnected => {
+            teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
+        },
+    }
+}
+
+priv fn proxy_micro_step<O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    mut conn: ProxyConn,
+    mut observer: O,
+) -> ProxyStepOutcome needs { std.sys.Net, std.sys.Poll } {
+    let made_progress: bool = false
+
+    // 1. Drain c2u -> upstream (crossing PreCommit -> Committed on first byte written!).
+    // Once a final upstream response head has been accepted (e.g. early 413 rejection), stop
+    // uploading so request-side write failures never tear down the response relay.
+    if !response_head_accepted(conn.resp_phase) && conn.c2u.pending() > 0u64 && (conn.upstream is UpstreamSide.Open { .. }) {
+        let old_up = std.mem.replace<UpstreamSide>(mut conn.upstream, UpstreamSide.None)
+        let (drain_st, moved) = match move old_up {
+            UpstreamSide.Open { duplex: up_d } => {
+                let (up_d2, st, m) = duplex_drain_buf(move up_d, mut conn.c2u)
+                set_upstream_side(mut conn, UpstreamSide.Open { duplex: move up_d2 })
+                (st, m)
+            },
+            other => {
+                set_upstream_side(mut conn, move other)
+                return ProxyStepOutcome.UpstreamWriteFailed
+            },
+        }
+        if moved > 0u64 {
+            conn.bytes_to_upstream += moved
+            made_progress = true
+            if conn.write_phase is WritePhase.PreCommit {
+                transition_write_phase<O>(mut conn, WritePhase.Committed, mut observer)
+            }
+        }
+        if drain_st is DrainStatus.Failed {
+            return ProxyStepOutcome.UpstreamWriteFailed
+        }
+    }
+
+    // 2. Pump client request body -> c2u (strictly bounded by c2u.available(), stopped after final response head).
+    if !response_head_accepted(conn.resp_phase) && req_body_needs_more(conn.req_body_mode) && conn.c2u.available() > 0u64 {
+        let body_res = pump_client_request_body(mut eng, mut conn)
+        match body_res {
+            ReqBodyPumpResult.Moved => made_progress = true,
+            ReqBodyPumpResult.Idle => (),
+            ReqBodyPumpResult.Bad => return ProxyStepOutcome.BadClientBody,
+        }
+    }
+
+    // 3. Pump upstream -> resp_rx / u2c (bounded by u2c.available()).
+    if !(conn.resp_phase is RespPhase.Done) && (conn.upstream is UpstreamSide.Open { .. }) {
+        match conn.resp_phase {
+            RespPhase.ReadingHead => {
+                let h_res = pump_upstream_response_head<O>(mut eng, mut conn, mut observer)
+                match h_res {
+                    RespHeadPumpResult.Idle => (),
+                    RespHeadPumpResult.Progress => made_progress = true,
+                    RespHeadPumpResult.UpgradedToTunnel => return ProxyStepOutcome.SwitchedToTunnel,
+                    RespHeadPumpResult.Eof => return ProxyStepOutcome.UpstreamPrematureEof,
+                    RespHeadPumpResult.Failed => return ProxyStepOutcome.UpstreamReadFailed,
+                    RespHeadPumpResult.Bad { detail } => return ProxyStepOutcome.BadUpstreamResponse { detail },
+                }
+            },
+            _ => {
+                let b_res = pump_upstream_response_body(mut eng, mut conn)
+                match b_res {
+                    RespBodyPumpResult.Moved => made_progress = true,
+                    RespBodyPumpResult.Idle => (),
+                    RespBodyPumpResult.PrematureEof => return ProxyStepOutcome.UpstreamPrematureEof,
+                    RespBodyPumpResult.Failed => return ProxyStepOutcome.UpstreamReadFailed,
+                    RespBodyPumpResult.Bad { detail } => return ProxyStepOutcome.BadUpstreamResponse { detail },
+                }
+            },
+        }
+    }
+
+    // 4. Immediately drain u2c -> client (zero buffering delay for SSE and streaming!).
+    let client_wants_w = match conn.client {
+        ClientSide.Open { duplex } => duplex.wants_write(),
+        _ => false,
+    }
+    if conn.u2c.pending() > 0u64 || client_wants_w {
+        let old_cl = std.mem.replace<ClientSide>(mut conn.client, ClientSide.Closed)
+        let (drain_st, moved) = match move old_cl {
+            ClientSide.Open { duplex: cl_d } => {
+                let (cl_d2, st, m) = duplex_drain_buf(move cl_d, mut conn.u2c)
+                set_client_side(mut conn, ClientSide.Open { duplex: move cl_d2 })
+                (st, m)
+            },
+            other => {
+                set_client_side(mut conn, move other)
+                return ProxyStepOutcome.ClientDisconnected
+            },
+        }
+        if moved > 0u64 {
+            conn.bytes_to_client += moved
+            made_progress = true
+        }
+        if drain_st is DrainStatus.Failed {
+            return ProxyStepOutcome.ClientDisconnected
+        }
+    }
+
+    // 5. Check completion of the HTTP response.
+    if conn.resp_phase is RespPhase.Done {
+        if !(conn.upstream is UpstreamSide.None) {
+            close_upstream_only(mut eng, mut conn)
+        }
+        let client_flushed = match conn.client {
+            ClientSide.Open { duplex } => !duplex.wants_write(),
+            _ => true,
+        }
+        if conn.u2c.is_empty() && client_flushed {
+            let can_keep_alive = conn.downstream_keep_alive
+                && !req_body_needs_more(conn.req_body_mode)
+                && !conn.client_read_eof
+            if can_keep_alive {
+                return ProxyStepOutcome.FinishedKeepAlive
+            } else {
+                return ProxyStepOutcome.FinishedClose
+            }
+        }
+    }
+
+    if made_progress {
+        ProxyStepOutcome.Continue
+    } else {
+        ProxyStepOutcome.Park
+    }
+}
+
+priv fn req_body_needs_more(mode: ReqBodyMode) -> bool {
+    match mode {
+        ReqBodyMode.Empty | ReqBodyMode.Upgrade => false,
+        ReqBodyMode.Sized { remaining } => remaining > 0u64,
+        ReqBodyMode.Chunked { decoder } => !decoder.is_done(),
+    }
+}
+
+@derive(Copy)
+priv enum ReqBodyPumpResult {
+    Moved,
+    Idle,
+    Bad,
+}
+
+priv fn pump_client_request_body(
+    mut eng: Engine,
+    mut conn: ProxyConn,
+) -> ReqBodyPumpResult needs { std.sys.Net } {
+    let moved_any: bool = false
+    match conn.req_body_mode {
+        ReqBodyMode.Empty | ReqBodyMode.Upgrade => return ReqBodyPumpResult.Idle,
+        ReqBodyMode.Sized { remaining } => {
+            let rem = remaining
+            if conn.req_rx.len() > 0u64 && rem > 0u64 && conn.c2u.available() > 0u64 {
+                let avail = conn.c2u.available()
+                let n1 = if rem < avail { rem } else { avail }
+                let take = if conn.req_rx.len() < n1 { conn.req_rx.len() } else { n1 }
+                if take > 0u64 && conn.c2u.push_bytes(conn.req_rx.view_range(0u64, take)) {
+                    conn.req_rx.consume(take)
+                    rem -= take
+                    conn.req_body_mode = ReqBodyMode.Sized { remaining: rem }
+                    moved_any = true
+                }
+            }
+            if conn.req_rx.len() == 0u64 && rem > 0u64 && conn.c2u.available() > 0u64 && !conn.client_read_eof {
+                let old_cl = std.mem.replace<ClientSide>(mut conn.client, ClientSide.Closed)
+                let (st, got) = match move old_cl {
+                    ClientSide.Open { duplex: cl_d } => {
+                        let (cl_d2, s, g) = duplex_pump_read_bounded(move cl_d, mut conn.c2u, rem)
+                        set_client_side(mut conn, ClientSide.Open { duplex: move cl_d2 })
+                        (s, g)
+                    },
+                    other => {
+                        set_client_side(mut conn, move other)
+                        return ReqBodyPumpResult.Bad
+                    },
+                }
+                if got > 0u64 {
+                    rem -= got
+                    conn.req_body_mode = ReqBodyMode.Sized { remaining: rem }
+                    moved_any = true
+                }
+                match st {
+                    ReadPumpStatus.Ok => (),
+                    ReadPumpStatus.Eof => {
+                        conn.client_read_eof = true
+                        if rem > 0u64 {
+                            return ReqBodyPumpResult.Bad
+                        }
+                    },
+                    ReadPumpStatus.Failed => return ReqBodyPumpResult.Bad,
+                }
+            }
+            if moved_any { ReqBodyPumpResult.Moved } else { ReqBodyPumpResult.Idle }
+        },
+        ReqBodyMode.Chunked { decoder } => {
+            let dec = decoder
+            if conn.req_rx.len() == 0u64 && !dec.is_done() && conn.c2u.available() > 0u64 && !conn.client_read_eof {
+                let cap = conn.c2u.available()
+                let old_cl = std.mem.replace<ClientSide>(mut conn.client, ClientSide.Closed)
+                let flow = match move old_cl {
+                    ClientSide.Open { duplex: cl_d } => {
+                        let (cl_d2, f) = cl_d.read(mut conn.req_rx, cap)
+                        set_client_side(mut conn, ClientSide.Open { duplex: move cl_d2 })
+                        f
+                    },
+                    other => {
+                        set_client_side(mut conn, move other)
+                        return ReqBodyPumpResult.Bad
+                    },
+                }
+                match flow {
+                    http.DuplexFlow.Moved { n: _ } | http.DuplexFlow.Blocked => (),
+                    http.DuplexFlow.Ended => conn.client_read_eof = true,
+                    http.DuplexFlow.Failed { .. } => return ReqBodyPumpResult.Bad,
+                }
+            }
+            if conn.req_rx.len() > 0u64 && !dec.is_done() && conn.c2u.available() > 0u64 {
+                let avail = conn.c2u.available()
+                let slice_len = if conn.req_rx.len() < avail { conn.req_rx.len() } else { avail }
+                eng.chunk_scratch.clear()
+                let consumed_res: Result<u64, http.BadReply> = try {
+                    Result.Ok(dec.feed(conn.req_rx.view_range(0u64, slice_len), mut eng.chunk_scratch)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                eng.chunk_scratch.clear()
+                match consumed_res {
+                    .Err(_) => return ReqBodyPumpResult.Bad,
+                    .Ok(consumed) => {
+                        if consumed > 0u64 && conn.c2u.push_bytes(conn.req_rx.view_range(0u64, consumed)) {
+                            conn.req_rx.consume(consumed)
+                            moved_any = true
+                        }
+                        conn.req_body_mode = ReqBodyMode.Chunked { decoder: dec }
+                    },
+                }
+            }
+            if conn.client_read_eof && !dec.is_done() && conn.req_rx.len() == 0u64 {
+                return ReqBodyPumpResult.Bad
+            }
+            if moved_any { ReqBodyPumpResult.Moved } else { ReqBodyPumpResult.Idle }
+        },
+    }
+}
+
+priv enum RespHeadPumpResult {
+    Idle,
+    Progress,
+    UpgradedToTunnel,
+    Eof,
+    Failed,
+    Bad { detail: str },
+}
+
+priv fn pump_upstream_response_head<O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    mut conn: ProxyConn,
+    mut observer: O,
+) -> RespHeadPumpResult needs { std.sys.Net } {
+    let max_head_buf = eng.config.max_head_bytes + 4u64
+    let read_status = ReadPumpStatus.Ok
+    let got_any: bool = false
+
+    if conn.u2c.available() > 0u64 && conn.resp_rx.len() < max_head_buf {
+        let old_up = std.mem.replace<UpstreamSide>(mut conn.upstream, UpstreamSide.None)
+        let space = max_head_buf - conn.resp_rx.len()
+        let flow = match move old_up {
+            UpstreamSide.Open { duplex: up_d } => {
+                let (up_d2, f) = up_d.read(mut conn.resp_rx, space)
+                set_upstream_side(mut conn, UpstreamSide.Open { duplex: move up_d2 })
+                f
+            },
+            other => {
+                set_upstream_side(mut conn, move other)
+                return RespHeadPumpResult.Failed
+            },
+        }
+        match flow {
+            http.DuplexFlow.Moved { n } => if n > 0u64 { got_any = true },
+            http.DuplexFlow.Blocked => (),
+            http.DuplexFlow.Ended => read_status = ReadPumpStatus.Eof,
+            http.DuplexFlow.Failed { .. } => read_status = ReadPumpStatus.Failed,
+        }
+    }
+
+    let progress = got_any
+    loop {
+        if conn.u2c.pending() > 0u64 && conn.u2c.available() == 0u64 {
+            return if progress { RespHeadPumpResult.Progress } else { RespHeadPumpResult.Idle }
+        }
+        let end_opt: Option<u64> = try {
+            .Some(http.scan_head(conn.resp_rx.view_of(), mut conn.resp_scan)?)
+        } catch {
+            std.NotFound {} => .None,
+        }
+        let .Some(head_end) = end_opt else {
+            if conn.resp_rx.len() >= max_head_buf {
+                return RespHeadPumpResult.Bad { detail: "upstream response head exceeded limit" }
+            }
+            match read_status {
+                ReadPumpStatus.Eof => return RespHeadPumpResult.Eof,
+                ReadPumpStatus.Failed => return RespHeadPumpResult.Failed,
+                ReadPumpStatus.Ok => {
+                    return if progress { RespHeadPumpResult.Progress } else { RespHeadPumpResult.Idle }
+                },
+            }
+        }
+
+        if head_end > eng.config.max_head_bytes {
+            return RespHeadPumpResult.Bad { detail: "upstream response head exceeded max_head_bytes" }
+        }
+
+        let span_res: Result<http.ReplyHeadSpan, http.BadReply> = try {
+            Result.Ok(http.parse_reply_head_span(conn.resp_rx.view_range(0u64, head_end), conn.req_is_head)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let span = match span_res {
+            .Ok(s) => s,
+            .Err(_) => return RespHeadPumpResult.Bad { detail: "malformed upstream HTTP response head" },
+        }
+
+        // Case A: Interim 1xx (e.g. 100 Continue, 102 Processing, 103 Early Hints).
+        // Enforce both max_head_bytes (for any single head) and downstream u2c backpressure
+        // (so repeated informational heads cannot exceed the streaming leg bound).
+        if span.status >= 100u16 && span.status < 200u16 && span.status != 101u16 {
+            if conn.u2c.pending() > 0u64 && head_end > conn.u2c.available() {
+                return if progress { RespHeadPumpResult.Progress } else { RespHeadPumpResult.Idle }
+            }
+            if !conn.u2c.try_push_head(conn.resp_rx.view_range(0u64, head_end)) {
+                return RespHeadPumpResult.Bad { detail: "interim response head exceeded max_head_bytes" }
+            }
+            conn.resp_rx.consume(head_end)
+            conn.resp_scan = 0u64
+            progress = true
+            if conn.u2c.available() == 0u64 {
+                return RespHeadPumpResult.Progress
+            }
+            continue
+        }
+
+        // Case B: 101 Switching Protocols -> validate WebSocket accept + RFC 6455 subprotocol and enter Duplex tunnel!
+        if span.status == 101u16 {
+            let head_buf = std.bytes.Bytes.new()
+            let rw_res: Result<RewrittenResponseHead, ResponseRewriteError> = try {
+                Result.Ok(write_downstream_response_head(
+                    conn.resp_rx.view_range(0u64, head_end),
+                    span,
+                    DownstreamResponseMeta {
+                        is_ws_upgrade_req: conn.req_is_ws_upgrade,
+                        keep_alive_downstream: false,
+                        request_id: conn.request_id.clone(),
+                        strip_parent_cookies: eng.config.strip_parent_domain_cookies,
+                    },
+                    conn.expected_ws_accept,
+                    conn.ws_protocols.view_of(),
+                    eng.config.parent_domain,
+                    mut head_buf,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let rw = match rw_res {
+                .Ok(r) => r,
+                .Err(ResponseRewriteError.BadWebSocketHandshake { detail }) => {
+                    return RespHeadPumpResult.Bad { detail }
+                },
+            }
+            if head_buf.len() > eng.config.max_head_bytes {
+                return RespHeadPumpResult.Bad { detail: "rewritten 101 response head exceeded max_head_bytes" }
+            }
+            if conn.u2c.pending() > 0u64 && head_buf.len() > conn.u2c.available() {
+                return if progress { RespHeadPumpResult.Progress } else { RespHeadPumpResult.Idle }
+            }
+            if !conn.u2c.try_push_head(head_buf.view_of()) {
+                return RespHeadPumpResult.Bad { detail: "rewritten 101 response head exceeded max_head_bytes" }
+            }
+            conn.resp_rx.consume(head_end)
+            conn.resp_scan = 0u64
+            // Keep any post-101 trailing bytes in `conn.resp_rx` and `conn.client_post_upgrade`
+            // so `drive_tunneling` drains them strictly within `leg_buffer_bytes`!
+            transition_write_phase<O>(mut conn, WritePhase.ResponseStarted, mut observer)
+            observer.on_event(RequestEvent.UpstreamResponseHead {
+                request_id: conn.request_id.clone(),
+                status: 101u16,
+                parent_cookie_stripped: rw.parent_cookie_stripped,
+            })
+            let kind = classify_websocket_kind(
+                conn.route_ws_policy,
+                conn.req_target,
+                rw.negotiated_ws_protocol.clone(),
+            )
+            observer.on_event(RequestEvent.WebSocketUpgraded {
+                request_id: conn.request_id.clone(),
+                kind,
+                protocol: rw.negotiated_ws_protocol,
+            })
+            conn.stage = ExchangeStage.Tunneling
+            return RespHeadPumpResult.UpgradedToTunnel
+        }
+
+        // Case C: Final HTTP response (status >= 200).
+        let body_unknown_or_incomplete = (span.framing is http.BodyFraming.UntilClose)
+            || conn.req_is_ws_upgrade
+            || req_body_needs_more(conn.req_body_mode)
+            || conn.c2u.pending() > 0u64
+        let next_keep_alive = conn.req_keep_alive && !body_unknown_or_incomplete
+        let head_buf = std.bytes.Bytes.new()
+        let empty_ws: Vec<str> = Vec.new<str>()
+        let rw_res: Result<RewrittenResponseHead, ResponseRewriteError> = try {
+            Result.Ok(write_downstream_response_head(
+                conn.resp_rx.view_range(0u64, head_end),
+                span,
+                DownstreamResponseMeta {
+                    is_ws_upgrade_req: false,
+                    keep_alive_downstream: next_keep_alive,
+                    request_id: conn.request_id.clone(),
+                    strip_parent_cookies: eng.config.strip_parent_domain_cookies,
+                },
+                "",
+                empty_ws.view_of(),
+                eng.config.parent_domain,
+                mut head_buf,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let rw = match rw_res {
+            .Ok(r) => r,
+            .Err(ResponseRewriteError.BadWebSocketHandshake { detail }) => {
+                return RespHeadPumpResult.Bad { detail }
+            },
+        }
+        if head_buf.len() > eng.config.max_head_bytes {
+            return RespHeadPumpResult.Bad { detail: "rewritten upstream response head exceeded max_head_bytes" }
+        }
+        if conn.u2c.pending() > 0u64 && head_buf.len() > conn.u2c.available() {
+            return if progress { RespHeadPumpResult.Progress } else { RespHeadPumpResult.Idle }
+        }
+        if !conn.u2c.try_push_head(head_buf.view_of()) {
+            return RespHeadPumpResult.Bad { detail: "rewritten upstream response head exceeded max_head_bytes" }
+        }
+        conn.downstream_keep_alive = next_keep_alive
+        // Stop forwarding any queued client upload bytes once a final upstream response arrives.
+        conn.c2u.clear()
+        if conn.req_is_ws_upgrade {
+            observer.on_event(RequestEvent.WebSocketRejected {
+                request_id: conn.request_id.clone(),
+                status: span.status,
+            })
+        }
+        conn.resp_rx.consume(head_end)
+        conn.resp_scan = 0u64
+
+        transition_write_phase<O>(mut conn, WritePhase.ResponseStarted, mut observer)
+        observer.on_event(RequestEvent.UpstreamResponseHead {
+            request_id: conn.request_id.clone(),
+            status: rw.status,
+            parent_cookie_stripped: rw.parent_cookie_stripped,
+        })
+
+        match rw.framing {
+            http.BodyFraming.Empty => conn.resp_phase = RespPhase.Done,
+            http.BodyFraming.Sized { len } => {
+                conn.resp_phase = if len == 0u64 { RespPhase.Done } else { RespPhase.Sized { remaining: len } }
+            },
+            http.BodyFraming.Chunked => {
+                conn.resp_phase = RespPhase.Chunked { decoder: http.ChunkedDecoder.new() }
+            },
+            http.BodyFraming.UntilClose => conn.resp_phase = RespPhase.UntilClose,
+        }
+        if read_status is ReadPumpStatus.Eof {
+            conn.upstream_read_eof = true
+        }
+        if !(conn.resp_phase is RespPhase.Done) && conn.resp_rx.len() > 0u64 {
+            match drain_resp_rx_into_u2c(mut eng, mut conn) {
+                RespBodyPumpResult.Bad { detail } => return RespHeadPumpResult.Bad { detail },
+                _ => (),
+            }
+        }
+        if conn.upstream_read_eof && conn.resp_rx.len() == 0u64 {
+            match conn.resp_phase {
+                RespPhase.UntilClose => conn.resp_phase = RespPhase.Done,
+                RespPhase.Sized { remaining } if remaining > 0u64 => return RespHeadPumpResult.Eof,
+                RespPhase.Chunked { decoder } if !decoder.is_done() => return RespHeadPumpResult.Eof,
+                _ => (),
+            }
+        }
+        return RespHeadPumpResult.Progress
+    }
+}
+
+priv fn try_rescue_early_response<O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    mut conn: ProxyConn,
+    mut observer: O,
+) -> bool needs { std.sys.Net } {
+    if !(conn.upstream is UpstreamSide.Open { .. }) {
+        return false
+    }
+    let res = pump_upstream_response_head<O>(mut eng, mut conn, mut observer)
+    match res {
+        RespHeadPumpResult.Progress | RespHeadPumpResult.UpgradedToTunnel => {
+            conn.write_phase is WritePhase.ResponseStarted
+        },
+        _ => false,
+    }
+}
+
+priv enum RespBodyPumpResult {
+    Moved,
+    Idle,
+    PrematureEof,
+    Failed,
+    Bad { detail: str },
+}
+
+priv fn drain_resp_rx_into_u2c(mut eng: Engine, mut conn: ProxyConn) -> RespBodyPumpResult {
+    if conn.resp_rx.len() == 0u64 || conn.u2c.available() == 0u64 {
+        return RespBodyPumpResult.Idle
+    }
+    match conn.resp_phase {
+        RespPhase.Sized { remaining } => {
+            let rem = remaining
+            let avail = conn.u2c.available()
+            let cap = if rem < avail { rem } else { avail }
+            let take = if conn.resp_rx.len() < cap { conn.resp_rx.len() } else { cap }
+            if take > 0u64 && conn.u2c.push_bytes(conn.resp_rx.view_range(0u64, take)) {
+                conn.resp_rx.consume(take)
+                rem -= take
+                conn.resp_phase = if rem == 0u64 { RespPhase.Done } else { RespPhase.Sized { remaining: rem } }
+                return RespBodyPumpResult.Moved
+            }
+            RespBodyPumpResult.Idle
+        },
+        RespPhase.Chunked { decoder } => {
+            let dec = decoder
+            let avail = conn.u2c.available()
+            let take = if conn.resp_rx.len() < avail { conn.resp_rx.len() } else { avail }
+            eng.chunk_scratch.clear()
+            let res: Result<u64, http.BadReply> = try {
+                Result.Ok(dec.feed(conn.resp_rx.view_range(0u64, take), mut eng.chunk_scratch)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            eng.chunk_scratch.clear()
+            match res {
+                .Err(_) => RespBodyPumpResult.Bad { detail: "invalid chunked encoding from upstream" },
+                .Ok(consumed) => {
+                    let pushed = consumed > 0u64 && conn.u2c.push_bytes(conn.resp_rx.view_range(0u64, consumed))
+                    if pushed {
+                        conn.resp_rx.consume(consumed)
+                    }
+                    conn.resp_phase = if dec.is_done() { RespPhase.Done } else { RespPhase.Chunked { decoder: dec } }
+                    if pushed { RespBodyPumpResult.Moved } else { RespBodyPumpResult.Idle }
+                },
+            }
+        },
+        RespPhase.UntilClose => {
+            let avail = conn.u2c.available()
+            let take = if conn.resp_rx.len() < avail { conn.resp_rx.len() } else { avail }
+            if take > 0u64 && conn.u2c.push_bytes(conn.resp_rx.view_range(0u64, take)) {
+                conn.resp_rx.consume(take)
+                return RespBodyPumpResult.Moved
+            }
+            RespBodyPumpResult.Idle
+        },
+        _ => RespBodyPumpResult.Idle,
+    }
+}
+
+priv fn pump_upstream_response_body(
+    mut eng: Engine,
+    mut conn: ProxyConn,
+) -> RespBodyPumpResult needs { std.sys.Net } {
+    if conn.resp_rx.len() > 0u64 {
+        let r = drain_resp_rx_into_u2c(mut eng, mut conn)
+        if !(r is RespBodyPumpResult.Idle) {
+            return r
+        }
+    }
+    if conn.upstream_read_eof {
+        match conn.resp_phase {
+            RespPhase.UntilClose => {
+                conn.resp_phase = RespPhase.Done
+                return RespBodyPumpResult.Moved
+            },
+            RespPhase.Sized { remaining } if remaining > 0u64 => return RespBodyPumpResult.PrematureEof,
+            RespPhase.Chunked { decoder } if !decoder.is_done() => return RespBodyPumpResult.PrematureEof,
+            _ => return RespBodyPumpResult.Idle,
+        }
+    }
+    let avail = conn.u2c.available()
+    if avail == 0u64 {
+        return RespBodyPumpResult.Idle
+    }
+
+    match conn.resp_phase {
+        RespPhase.Sized { remaining } => {
+            let rem = remaining
+            let old_up = std.mem.replace<UpstreamSide>(mut conn.upstream, UpstreamSide.None)
+            let (st, got) = match move old_up {
+                UpstreamSide.Open { duplex: up_d } => {
+                    let (up_d2, s, g) = duplex_pump_read_bounded(move up_d, mut conn.u2c, rem)
+                    set_upstream_side(mut conn, UpstreamSide.Open { duplex: move up_d2 })
+                    (s, g)
+                },
+                other => {
+                    set_upstream_side(mut conn, move other)
+                    return RespBodyPumpResult.Failed
+                },
+            }
+            if got > 0u64 {
+                rem -= got
+                conn.resp_phase = if rem == 0u64 { RespPhase.Done } else { RespPhase.Sized { remaining: rem } }
+            }
+            match st {
+                ReadPumpStatus.Ok => if got > 0u64 { RespBodyPumpResult.Moved } else { RespBodyPumpResult.Idle },
+                ReadPumpStatus.Eof => {
+                    conn.upstream_read_eof = true
+                    if rem > 0u64 { RespBodyPumpResult.PrematureEof } else { RespBodyPumpResult.Moved }
+                },
+                ReadPumpStatus.Failed => RespBodyPumpResult.Failed,
+            }
+        },
+        RespPhase.UntilClose => {
+            let old_up = std.mem.replace<UpstreamSide>(mut conn.upstream, UpstreamSide.None)
+            let (st, got) = match move old_up {
+                UpstreamSide.Open { duplex: up_d } => {
+                    let (up_d2, s, g) = duplex_pump_read_bounded(move up_d, mut conn.u2c, avail)
+                    set_upstream_side(mut conn, UpstreamSide.Open { duplex: move up_d2 })
+                    (s, g)
+                },
+                other => {
+                    set_upstream_side(mut conn, move other)
+                    return RespBodyPumpResult.Failed
+                },
+            }
+            match st {
+                ReadPumpStatus.Ok => if got > 0u64 { RespBodyPumpResult.Moved } else { RespBodyPumpResult.Idle },
+                ReadPumpStatus.Eof => {
+                    conn.upstream_read_eof = true
+                    conn.resp_phase = RespPhase.Done
+                    RespBodyPumpResult.Moved
+                },
+                ReadPumpStatus.Failed => RespBodyPumpResult.Failed,
+            }
+        },
+        RespPhase.Chunked { decoder: _ } => {
+            let old_up = std.mem.replace<UpstreamSide>(mut conn.upstream, UpstreamSide.None)
+            let flow = match move old_up {
+                UpstreamSide.Open { duplex: up_d } => {
+                    let (up_d2, f) = up_d.read(mut conn.resp_rx, avail)
+                    set_upstream_side(mut conn, UpstreamSide.Open { duplex: move up_d2 })
+                    f
+                },
+                other => {
+                    set_upstream_side(mut conn, move other)
+                    return RespBodyPumpResult.Failed
+                },
+            }
+            match flow {
+                http.DuplexFlow.Moved { n } => {
+                    if n == 0u64 {
+                        return RespBodyPumpResult.Idle
+                    }
+                    drain_resp_rx_into_u2c(mut eng, mut conn)
+                },
+                http.DuplexFlow.Blocked => RespBodyPumpResult.Idle,
+                http.DuplexFlow.Ended => {
+                    conn.upstream_read_eof = true
+                    RespBodyPumpResult.PrematureEof
+                },
+                http.DuplexFlow.Failed { .. } => RespBodyPumpResult.Failed,
+            }
+        },
+        _ => RespBodyPumpResult.Idle,
+    }
+}
+
+priv fn handle_upstream_failure<O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    move conn: ProxyConn,
+    detail: str,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll } {
+    let req_id = conn.request_id.clone()
+    let preview_id = conn.route_preview_id.clone()
+    let generation = conn.route_generation
+    let has_link = conn.route_has_linkage
+    close_upstream_only(mut eng, mut conn)
+    match conn.write_phase {
+        WritePhase.ResponseStarted => {
+            // Response headers already started flowing to the client: abort downstream without
+            // TLS close_notify so the client never treats truncated data as complete.
+            teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
+        },
+        WritePhase.Committed => {
+            transition_write_phase<O>(mut conn, WritePhase.Ambiguous, mut observer)
+            observer.on_event(RequestEvent.AmbiguousFailure {
+                request_id: req_id.clone(),
+                detail: detail.clone(),
+            })
+            queue_error_and_drain<O>(
+                mut eng,
+                move conn,
+                ProxyErrorMeta {
+                    status: 502u16,
+                    request_id: req_id,
+                    preview_id,
+                    generation,
+                    include_route_linkage: has_link,
+                    include_commit_headers: true,
+                    request_committed: true,
+                    retry_blocked: true,
+                },
+                "ambiguous-upstream-failure",
+                detail,
+                TerminalOutcome.Aborted,
+                mut observer,
+            )
+        },
+        _ => {
+            queue_error_and_drain<O>(
+                mut eng,
+                move conn,
+                ProxyErrorMeta {
+                    status: 502u16,
+                    request_id: req_id,
+                    preview_id,
+                    generation,
+                    include_route_linkage: has_link,
+                    include_commit_headers: true,
+                    request_committed: false,
+                    retry_blocked: false,
+                },
+                "upstream-closed-pre-commit",
+                detail,
+                TerminalOutcome.Aborted,
+                mut observer,
+            )
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 5: Upgraded WebSocket opaque bidirectional Duplex tunnel (`ws://` & `wss://`)
+// ---------------------------------------------------------------------------
+
+priv fn duplex_plain_half_close(move d: http.Duplex) -> http.Duplex needs { std.sys.Net } {
+    let id = d.id()
+    let (fd, rem) = http.Duplex.into_fd(move d)
+    std.sys.Net.shutdown_write(fd) ?? ()
+    http.Duplex.from_fd(id, move fd, move rem)
+}
+
+/// Sends a TCP FIN (`shutdown_write`) and performs a bounded non-blocking drain of any unread
+/// inbound bytes already queued in the kernel receive buffer so closing the descriptor emits a
+/// clean FIN instead of a TCP RST that can truncate an early rejection response (RFC 9112 §9.6).
+priv fn duplex_plain_shutdown_and_drain(move d: http.Duplex) -> http.Duplex needs { std.sys.Net } {
+    let id = d.id()
+    let (fd, rem) = http.Duplex.into_fd(move d)
+    std.sys.Net.shutdown_write(fd) ?? ()
+    let sink = std.bytes.Bytes.with_capacity(8192u64)
+    let drained: u64 = 0u64
+    while drained < 65536u64 {
+        sink.clear()
+        let n: u64 = try {
+            std.sys.Net.recv_upto(fd, mut sink, 8192u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n == 0u64 {
+            break
+        }
+        drained += n
+    }
+    http.Duplex.from_fd(id, move fd, move rem)
+}
+
+priv fn drive_tunneling<O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    move conn: ProxyConn,
+    now_ns: u64,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll } {
+    let steps: u64 = 0u64
+    let should_close_clean: bool = false
+    let should_abort: bool = false
+    let hit_step_limit: bool = false
+
+    loop {
+        if steps >= MAX_MICRO_STEPS {
+            hit_step_limit = true
+            break
+        }
+        steps += 1u64
+        let progress: bool = false
+
+        // 1. Drain c2u -> upstream. A failed write on an active tunnel ALWAYS aborts (never Clean).
+        if !conn.upstream_write_shutdown && conn.c2u.pending() > 0u64 && (conn.upstream is UpstreamSide.Open { .. }) {
+            let old_up = std.mem.replace<UpstreamSide>(mut conn.upstream, UpstreamSide.None)
+            let (st, moved) = match move old_up {
+                UpstreamSide.Open { duplex: up_d } => {
+                    let (up_d2, s, m) = duplex_drain_buf(move up_d, mut conn.c2u)
+                    set_upstream_side(mut conn, UpstreamSide.Open { duplex: move up_d2 })
+                    (s, m)
+                },
+                other => {
+                    set_upstream_side(mut conn, move other)
+                    should_abort = true
+                    break
+                },
+            }
+            if moved > 0u64 {
+                conn.bytes_to_upstream += moved
+                progress = true
+            }
+            if st is DrainStatus.Failed {
+                should_abort = true
+                break
+            }
+        }
+
+        // 2a. Drain any pipelined post-upgrade client bytes into c2u strictly within leg_buffer_bytes.
+        if !conn.upstream_write_shutdown && conn.client_post_upgrade.len() > 0u64 && conn.c2u.available() > 0u64 {
+            let avail = conn.c2u.available()
+            let take = if conn.client_post_upgrade.len() < avail { conn.client_post_upgrade.len() } else { avail }
+            if take > 0u64 && conn.c2u.push_bytes(conn.client_post_upgrade.view_range(0u64, take)) {
+                conn.client_post_upgrade.consume(take)
+                progress = true
+            }
+        }
+
+        // 2b. Pump client -> c2u (strictly respecting leg_buffer_bytes backpressure bound).
+        if conn.client_post_upgrade.len() == 0u64 && !conn.client_read_eof && !conn.upstream_write_shutdown && conn.c2u.available() > 0u64 {
+            let old_cl = std.mem.replace<ClientSide>(mut conn.client, ClientSide.Closed)
+            let avail = conn.c2u.available()
+            let (st, got) = match move old_cl {
+                ClientSide.Open { duplex: cl_d } => {
+                    let (cl_d2, s, g) = duplex_pump_read_bounded(move cl_d, mut conn.c2u, avail)
+                    set_client_side(mut conn, ClientSide.Open { duplex: move cl_d2 })
+                    (s, g)
+                },
+                other => {
+                    set_client_side(mut conn, move other)
+                    should_abort = true
+                    break
+                },
+            }
+            if got > 0u64 {
+                progress = true
+            }
+            match st {
+                ReadPumpStatus.Ok => (),
+                ReadPumpStatus.Eof => {
+                    conn.client_read_eof = true
+                    progress = true
+                },
+                ReadPumpStatus.Failed => {
+                    should_abort = true
+                    break
+                },
+            }
+        }
+
+        // 3. Propagate client EOF as upstream cleartext write half-close once c2u drained.
+        if conn.client_read_eof && conn.client_post_upgrade.len() == 0u64 && conn.c2u.is_empty() && !conn.upstream_write_shutdown {
+            let old_up = std.mem.replace<UpstreamSide>(mut conn.upstream, UpstreamSide.None)
+            match move old_up {
+                UpstreamSide.Open { duplex: up_d } => {
+                    set_upstream_side(mut conn, UpstreamSide.Open { duplex: duplex_plain_half_close(move up_d) })
+                },
+                other => set_upstream_side(mut conn, move other),
+            }
+            conn.upstream_write_shutdown = true
+            progress = true
+        }
+
+        // 4a. Drain any post-101 trailing upstream bytes into u2c strictly within leg_buffer_bytes.
+        if conn.resp_rx.len() > 0u64 && conn.u2c.available() > 0u64 {
+            let avail = conn.u2c.available()
+            let take = if conn.resp_rx.len() < avail { conn.resp_rx.len() } else { avail }
+            if take > 0u64 && conn.u2c.push_bytes(conn.resp_rx.view_range(0u64, take)) {
+                conn.resp_rx.consume(take)
+                progress = true
+            }
+        }
+
+        // 4b. Pump upstream -> u2c (strictly respecting leg_buffer_bytes backpressure bound).
+        if conn.resp_rx.len() == 0u64 && !conn.upstream_read_eof && conn.u2c.available() > 0u64 && (conn.upstream is UpstreamSide.Open { .. }) {
+            let old_up = std.mem.replace<UpstreamSide>(mut conn.upstream, UpstreamSide.None)
+            let avail = conn.u2c.available()
+            let (st, got) = match move old_up {
+                UpstreamSide.Open { duplex: up_d } => {
+                    let (up_d2, s, g) = duplex_pump_read_bounded(move up_d, mut conn.u2c, avail)
+                    set_upstream_side(mut conn, UpstreamSide.Open { duplex: move up_d2 })
+                    (s, g)
+                },
+                other => {
+                    set_upstream_side(mut conn, move other)
+                    should_abort = true
+                    break
+                },
+            }
+            if got > 0u64 {
+                progress = true
+            }
+            match st {
+                ReadPumpStatus.Ok => (),
+                ReadPumpStatus.Eof => {
+                    conn.upstream_read_eof = true
+                    progress = true
+                },
+                ReadPumpStatus.Failed => {
+                    should_abort = true
+                    break
+                },
+            }
+        }
+
+        // 5. Drain u2c -> client (including TLS ciphertext flush).
+        let cl_wants_w = match conn.client {
+            ClientSide.Open { duplex } => duplex.wants_write(),
+            _ => false,
+        }
+        if conn.u2c.pending() > 0u64 || cl_wants_w {
+            let old_cl = std.mem.replace<ClientSide>(mut conn.client, ClientSide.Closed)
+            let (st, moved) = match move old_cl {
+                ClientSide.Open { duplex: cl_d } => {
+                    let (cl_d2, s, m) = duplex_drain_buf(move cl_d, mut conn.u2c)
+                    set_client_side(mut conn, ClientSide.Open { duplex: move cl_d2 })
+                    (s, m)
+                },
+                other => {
+                    set_client_side(mut conn, move other)
+                    should_abort = true
+                    break
+                },
+            }
+            if moved > 0u64 {
+                conn.bytes_to_client += moved
+                progress = true
+            }
+            if st is DrainStatus.Failed {
+                should_abort = true
+                break
+            }
+        }
+
+        // 6. Clean tunnel shutdown checks (preserving unread TLS plaintext, queued ciphertext,
+        // and any queued client-to-upstream bytes / write half-close before closing!).
+        let cl_flushed = match conn.client {
+            ClientSide.Open { duplex } => !duplex.wants_write(),
+            _ => true,
+        }
+        let c2u_finished = conn.client_post_upgrade.len() == 0u64 && conn.c2u.is_empty() && conn.upstream_write_shutdown
+        if conn.upstream_read_eof && conn.resp_rx.len() == 0u64 && conn.u2c.is_empty() && cl_flushed {
+            if !conn.is_tls {
+                if !conn.client_write_shutdown {
+                    let old_cl = std.mem.replace<ClientSide>(mut conn.client, ClientSide.Closed)
+                    match move old_cl {
+                        ClientSide.Open { duplex: cl_d } => {
+                            set_client_side(mut conn, ClientSide.Open { duplex: duplex_plain_half_close(move cl_d) })
+                        },
+                        other => set_client_side(mut conn, move other),
+                    }
+                    conn.client_write_shutdown = true
+                }
+                if c2u_finished {
+                    should_close_clean = true
+                    break
+                }
+            } else {
+                // On TLS, NEVER call `shutdown_write` while unread buffered plaintext remains
+                // or while client-to-upstream bytes and upstream half-close are still pending.
+                let has_buffered_plain = match conn.client {
+                    ClientSide.Open { duplex } => !duplex.needs_recv(),
+                    _ => false,
+                }
+                if has_buffered_plain && !conn.client_read_eof && !conn.upstream_write_shutdown && conn.c2u.available() > 0u64 {
+                    progress = true
+                } else if c2u_finished {
+                    should_close_clean = true
+                    break
+                } else if conn.tls_half_close_deadline_ns == 0u64 {
+                    conn.tls_half_close_deadline_ns = now_ns + eng.config.tls_close_timeout_ms * NS_PER_MS
+                }
+            }
+        }
+
+        if !progress {
+            break
+        }
+    }
+
+    if should_abort {
+        teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
+    } else if should_close_clean {
+        close_upstream_only(mut eng, mut conn)
+        transition_write_phase<O>(mut conn, WritePhase.Complete, mut observer)
+        begin_graceful_client_close<O>(mut eng, move conn, now_ns, TerminalOutcome.Clean, mut observer)
+    } else {
+        if hit_step_limit {
+            schedule_reschedule(mut eng, conn.conn_idx, conn.conn_id.gen)
+        }
+        sync_interests(mut eng, conn)
+        put_conn(mut eng, move conn)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 6: Draining proxy error responses and clean TLS `close_notify` shutdown
+// ---------------------------------------------------------------------------
+
+priv fn queue_error_and_drain<O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    move conn: ProxyConn,
+    meta: ProxyErrorMeta,
+    code: str,
+    detail: str,
+    outcome: TerminalOutcome,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll } {
+    close_upstream_only(mut eng, mut conn)
+    conn.u2c.clear()
+    conn.pending_outcome = outcome
+    let err_buf = std.bytes.Bytes.new()
+    write_proxy_error_response(meta, code, detail, mut err_buf)
+    let pushed = conn.u2c.try_push_head(err_buf.view_of())
+    if !pushed {
+        // Error responses are compact JSON payloads; if a caller sets an unusually tiny
+        // `max_head_bytes` smaller than the JSON response, abort cleanly rather than hanging.
+        teardown_conn<O>(mut eng, move conn, true, outcome, mut observer)
+        return
+    }
+    conn.stage = ExchangeStage.DrainingError
+    drive_draining_error<O>(mut eng, move conn, 0u64, mut observer)
+}
+
+priv fn drive_draining_error<O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    move conn: ProxyConn,
+    now_ns: u64,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll } {
+    let old_cl = std.mem.replace<ClientSide>(mut conn.client, ClientSide.Closed)
+    let (st, moved) = match move old_cl {
+        ClientSide.Open { duplex: cl_d } => {
+            let (cl_d2, s, m) = duplex_drain_buf(move cl_d, mut conn.u2c)
+            set_client_side(mut conn, ClientSide.Open { duplex: move cl_d2 })
+            (s, m)
+        },
+        other => {
+            set_client_side(mut conn, move other)
+            teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
+            return
+        },
+    }
+    if moved > 0u64 {
+        conn.bytes_to_client += moved
+    }
+    match st {
+        DrainStatus.Drained => {
+            let out = conn.pending_outcome
+            begin_graceful_client_close<O>(mut eng, move conn, now_ns, out, mut observer)
+        },
+        DrainStatus.Blocked => {
+            sync_interests(mut eng, conn)
+            put_conn(mut eng, move conn)
+        },
+        DrainStatus.Failed => {
+            teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
+        },
+    }
+}
+
+/// Cleanly shuts down the client `Duplex`:
+/// - Drains any queued outbound TLS application ciphertext first (parking in `ExchangeStage.Closing`
+///   on `.Writable` with `closing_deadline_ns` if `Duplex.flush` returns `Pending`; expiry reports
+///   `TerminalOutcome.TimedOut`, write failure reports `TerminalOutcome.Aborted`).
+/// - Drains any unread buffered TLS plaintext before invoking `Duplex.shutdown_write`.
+/// - Blood `0.0.23` limitation: `http.DuplexShutdown` is a package-sealed `linear enum` inside
+///   `pkg/http`, so external callers cannot match `TlsPending` to re-poll `.Writable` if the
+///   `close_notify` alert record itself encounters `EWOULDBLOCK` inside `shutdown_write()`.
+///   Because `Duplex.flush()` has already drained all application ciphertext, application data is
+///   preserved, while `http.DuplexShutdown.close(...)` may discard unsent `close_notify` ciphertext
+///   under kernel send-buffer saturation.
+priv fn begin_graceful_client_close<O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    move conn: ProxyConn,
+    now_ns: u64,
+    outcome: TerminalOutcome,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll } {
+    close_upstream_only(mut eng, mut conn)
+    conn.pending_outcome = outcome
+    let old_cl = std.mem.replace<ClientSide>(mut conn.client, ClientSide.Closed)
+    match move old_cl {
+        ClientSide.Open { duplex } => {
+            let (d1, fl) = duplex.flush()
+            match fl {
+                http.DuplexFlush.Pending => {
+                    set_client_side(mut conn, ClientSide.Open { duplex: move d1 })
+                    conn.stage = ExchangeStage.Closing
+                    if conn.closing_deadline_ns == 0u64 && now_ns > 0u64 {
+                        conn.closing_deadline_ns = now_ns + eng.config.tls_close_timeout_ms * NS_PER_MS
+                    }
+                    sync_interests(mut eng, conn)
+                    put_conn(mut eng, move conn)
+                    return
+                },
+                http.DuplexFlush.Failed { .. } => {
+                    set_client_side(mut conn, ClientSide.Open { duplex: move d1 })
+                    teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
+                    return
+                },
+                http.DuplexFlush.Done => (),
+            }
+
+            // Drain any unread buffered plaintext before invoking `shutdown_write`.
+            let drained_plain = std.bytes.Bytes.new()
+            let (d2, _) = duplex_drain_buffered_plaintext(move d1, mut drained_plain, 65536u64)
+            drained_plain.zeroize()
+
+            if d2.is_tls() {
+                // Deregister poll slot before `Duplex.shutdown_write` closes the TLS socket.
+                if conn.client_slot != INVALID_POLL_SLOT {
+                    eng.poll_table.deregister(mut eng.poller, conn.client_slot, true)
+                    conn.client_slot = INVALID_POLL_SLOT
+                }
+                http.DuplexShutdown.close(d2.shutdown_write())
+                teardown_conn<O>(mut eng, move conn, false, outcome, mut observer)
+            } else {
+                let d3 = duplex_plain_shutdown_and_drain(move d2)
+                set_client_side(mut conn, ClientSide.Open { duplex: move d3 })
+                teardown_conn<O>(mut eng, move conn, true, outcome, mut observer)
+            }
+        },
+        other => {
+            set_client_side(mut conn, move other)
+            teardown_conn<O>(mut eng, move conn, true, outcome, mut observer)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Poll interest synchronization & observer helpers
+// ---------------------------------------------------------------------------
+
+priv fn sync_interests(mut eng: Engine, conn: ProxyConn) needs { std.sys.Poll } {
+    if conn.client_slot != INVALID_POLL_SLOT {
+        match conn.client {
+            ClientSide.Open { duplex } => {
+                let want_read = match conn.stage {
+                    ExchangeStage.ReadingRequestHead => conn.req_rx.len() < eng.config.max_head_bytes + 4u64,
+                    ExchangeStage.UpstreamConnecting => false,
+                    ExchangeStage.Proxying => {
+                        !conn.client_read_eof
+                            && !response_head_accepted(conn.resp_phase)
+                            && req_body_needs_more(conn.req_body_mode)
+                            && conn.req_rx.len() == 0u64
+                            && conn.c2u.available() > 0u64
+                    },
+                    ExchangeStage.Tunneling => {
+                        conn.client_post_upgrade.len() == 0u64
+                            && !conn.client_read_eof
+                            && !conn.upstream_write_shutdown
+                            && conn.c2u.available() > 0u64
+                    },
+                    ExchangeStage.DrainingError | ExchangeStage.Closing => false,
+                }
+                let want_write = conn.u2c.pending() > 0u64 || duplex.wants_write()
+                let _ = eng.poll_table.update(
+                    mut eng.poller,
+                    conn.client_slot,
+                    PollRole.ClientOpen,
+                    interest_rw(want_read, want_write),
+                )
+            },
+            _ => (),
+        }
+    }
+
+    if conn.upstream_slot != INVALID_POLL_SLOT {
+        match conn.upstream {
+            UpstreamSide.Open { duplex } => {
+                let want_read = match conn.stage {
+                    ExchangeStage.Proxying => match conn.resp_phase {
+                        RespPhase.ReadingHead => {
+                            conn.u2c.available() > 0u64 && conn.resp_rx.len() < eng.config.max_head_bytes + 4u64
+                        },
+                        RespPhase.Done => false,
+                        _ => !conn.upstream_read_eof && conn.resp_rx.len() == 0u64 && conn.u2c.available() > 0u64,
+                    },
+                    ExchangeStage.Tunneling => conn.resp_rx.len() == 0u64 && !conn.upstream_read_eof && conn.u2c.available() > 0u64,
+                    _ => false,
+                }
+                let stop_up_write = (conn.stage is ExchangeStage.Proxying) && response_head_accepted(conn.resp_phase)
+                let want_write = !conn.upstream_write_shutdown && !stop_up_write && (conn.c2u.pending() > 0u64 || duplex.wants_write())
+                let _ = eng.poll_table.update(
+                    mut eng.poller,
+                    conn.upstream_slot,
+                    PollRole.UpstreamOpen,
+                    interest_rw(want_read, want_write),
+                )
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn transition_write_phase<O: RequestObserver + ?Discard>(
+    mut conn: ProxyConn,
+    next: WritePhase,
+    mut observer: O,
+) {
+    if conn.write_phase == next {
+        return
+    }
+    let prev = conn.write_phase
+    conn.write_phase = next
+    observer.on_event(RequestEvent.WritePhaseChanged {
+        request_id: conn.request_id.clone(),
+        from: prev,
+        to: next,
+    })
+}
+
+priv fn emit_exchange_closed<O: RequestObserver + ?Discard>(
+    mut conn: ProxyConn,
+    outcome: TerminalOutcome,
+    mut observer: O,
+) {
+    if !conn.exchange_active {
+        return
+    }
+    conn.exchange_active = false
+    observer.on_event(RequestEvent.ExchangeClosed {
+        request_id: conn.request_id.clone(),
+        phase: conn.write_phase,
+        outcome,
+        bytes_to_upstream: conn.bytes_to_upstream,
+        bytes_to_client: conn.bytes_to_client,
+        peak_c2u_buf: conn.c2u.peak,
+        peak_u2c_buf: conn.u2c.peak,
+        peak_stream_c2u_buf: conn.c2u.stream_peak,
+        peak_stream_u2c_buf: conn.u2c.stream_peak,
+    })
+}
+
+priv fn generate_engine_nonce() -> str needs { std.sys.Random, std.sys.Clock } {
+    let raw: Option<Vec<u8>> = try {
+        .Some(std.sys.Random.bytes(6u64)?)
+    } catch {
+        std.os.Errno { code: _ } => .None,
+    }
+    let hex: str = ""
+    if raw is .Some(v) && v.len() == 6u64 {
+        std.enc.push_hex(mut hex, v.view_of(), 6u64)
+        return hex
+    }
+    let now = std.sys.Clock.now()
+    let fallback: [u8; 6] = [
+        ((now >> 40u64) & 0xffu64).to_u8(),
+        ((now >> 32u64) & 0xffu64).to_u8(),
+        ((now >> 24u64) & 0xffu64).to_u8(),
+        ((now >> 16u64) & 0xffu64).to_u8(),
+        ((now >> 8u64) & 0xffu64).to_u8(),
+        (now & 0xffu64).to_u8(),
+    ]
+    std.enc.push_hex(mut hex, fallback, 6u64)
+    hex
+}
+
+priv fn random_seed_32() -> [u8; 32] needs { std.sys.Random } {
+    let seed: [u8; 32] = [0u8; 32]
+    let raw: Option<Vec<u8>> = try {
+        .Some(std.sys.Random.bytes(32u64)?)
+    } catch {
+        std.os.Errno { code: _ } => .None,
+    }
+    if raw is .Some(v) && v.len() == 32u64 {
+        for i in 0u64..32u64 {
+            seed[i] = v[i]
+        }
+        std.crypto.Wipe.wipe_in_place(mut v)
+    } else {
+        seed[0] = 0x5au8
+        seed[31] = 0xa5u8
+    }
+    seed
+}
