@@ -1,0 +1,806 @@
+/// Peer-UID-verified Unix domain control socket binding, long-path `/tmp/bdev-<uid>-<12hex>`
+/// fallback resolution, safe stale-socket replacement (strictly gated on holding `Lock`),
+/// reusable HTTP/1.1 control-plane request/response framing, and blocking IPC client transport.
+namespace bdev.daemon
+
+priv const SOCK_MODE_0600: u32 = 384u32
+priv const SOCK_STAT_TYPE_MASK: u16 = 61440u16
+priv const SOCK_STAT_SOCK_TYPE: u16 = 49152u16
+priv const MAX_HTTP_HEAD_BYTES: u64 = 16_384u64
+priv const MAX_HTTP_BODY_BYTES: u64 = 1_048_576u64
+priv const UNIX_STAGE_EXTRA_BYTES: u64 = 14u64
+
+/// Resolved control socket path and whether the long-path `/tmp` fallback was selected.
+@derive(std.Eq)
+pub struct ControlSocketSpec {
+    pub socket_dir: str,
+    pub socket_path: str,
+    pub is_fallback: bool,
+    pub euid: u32,
+}
+
+/// Computes the deterministic 12-hex SHA-256 hash prefix of `canonical_state_dir`.
+pub fn hash_state_home_12hex(canonical_state_dir: str) -> str {
+    let raw = std.bytes.of_str(canonical_state_dir)
+    let digest = std.crypto.sha256(raw.view_of())
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    for i in 0u64..6u64 {
+        let b = digest[i].to_u64()
+        out.push_byte(digits.byte((b >> 4u64) & 15u64))
+        out.push_byte(digits.byte(b & 15u64))
+    }
+    out.to_str() ?? "000000000000"
+}
+
+/// Resolves the Unix domain control socket path for `verified_state`:
+/// - Uses `<state_home>/ctl.sock` when its length is `<= 96` bytes AND its atomic staging
+///   path fits within `std.os.UNIX_PATH_MAX` (macOS 103 bytes, Linux 107 bytes).
+/// - Otherwise falls back to `/tmp/bdev-<uid>-<12hex>/ctl.sock` namespaced by BOTH effective
+///   UID and the SHA-256 hash of canonical `BLOOD_LOCALHOST_HOME` so isolated test and user
+///   instances never collide.
+pub fn resolve_control_socket_spec(verified_state: VerifiedStateDir) -> ControlSocketSpec {
+    let default_path = std.path.join(verified_state.path, CONTROL_SOCKET_NAME)
+    let stage_len = verified_state.path.len() + UNIX_STAGE_EXTRA_BYTES
+    let max_unix = if std.os.UNIX_PATH_MAX == 0u64 { 103u64 } else { std.os.UNIX_PATH_MAX }
+
+    if default_path.len() <= SOCKET_FALLBACK_MAX_PATH && stage_len <= max_unix {
+        ControlSocketSpec {
+            socket_dir: verified_state.path.clone(),
+            socket_path: default_path,
+            is_fallback: false,
+            euid: verified_state.euid,
+        }
+    } else {
+        let hash12 = hash_state_home_12hex(verified_state.canonical_path)
+        let fallback_dir = "/tmp/bdev-${verified_state.euid}-${hash12}"
+        let fallback_sock = std.path.join(fallback_dir, CONTROL_SOCKET_NAME)
+        ControlSocketSpec {
+            socket_dir: fallback_dir,
+            socket_path: fallback_sock,
+            is_fallback: true,
+            euid: verified_state.euid,
+        }
+    }
+}
+
+/// Pure peer-UID authorization check (fail-closed on any mismatch).
+pub fn authorize_peer_uid(observed_uid: u32, expected_uid: u32) fails { Error } {
+    if observed_uid != expected_uid {
+        fail Error.PeerAuthRejected {
+            expected_uid,
+            observed_uid: .Some(observed_uid),
+        }
+    }
+}
+
+/// Pluggable peer-UID authentication service over connected Unix domain sockets.
+/// Production uses `PeerAuth.Live` (`getpeereid` on macOS, `SO_PEERCRED` on Linux, zero `.Unsafe`).
+pub shareable service PeerAuth default PeerAuth.Live {
+    fn peer_uid(fd: std.os.Fd) -> u32 fails { Error };
+}
+
+pub layer PeerAuth.Live: PeerAuth needs { std.os.Libc } {
+    fn peer_uid(fd: std.os.Fd) -> u32 fails { Error } {
+        let peer = try {
+            std.os.unix_peer(fd)?
+        } catch {
+            std.os.Errno { code } => fail Error.PeerAuthRejected {
+                expected_uid: std.os.current_euid() ?? 0u32,
+                observed_uid: .None,
+            },
+        }
+        peer.uid()
+    }
+}
+
+/// Verifies that the connected Unix-socket peer has `uid == expected_uid` BEFORE reading
+/// or writing any request bytes.
+pub fn verify_connected_peer(
+    fd: std.os.Fd,
+    expected_uid: u32,
+) -> u32 needs { PeerAuth } fails { Error } {
+    let observed = PeerAuth.peer_uid(fd)?
+    authorize_peer_uid(observed, expected_uid)?
+    observed
+}
+
+/// Safely replaces any stale Unix socket at `spec.socket_path` and atomically binds a
+/// non-blocking `0600` listening socket (`FD_CLOEXEC`).
+///
+/// Requires a borrow of the live exclusive `Lock` so stale-socket unlinking is impossible
+/// until AFTER `daemon.lock` is held!
+pub fn bind_control_socket(
+    lock: Lock,
+    spec: ControlSocketSpec,
+) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let expected_uid = lock.euid()
+    if spec.is_fallback {
+        let _ = ensure_verified_fallback_dir(spec.socket_dir)?
+    } else {
+        let _ = ensure_verified_state_dir(spec.socket_dir)?
+    }
+
+    // Safely unlink a stale socket ONLY when it is a real socket owned by `expected_uid`.
+    let lstat_res: Result<std.sys.CStat, i32> = try {
+        Result.Ok(std.os.lstat(spec.socket_path)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    match lstat_res {
+        Result.Ok(st) => {
+            let mode = std.sys.stat_mode(st)
+            let ftype = mode & SOCK_STAT_TYPE_MASK
+            if ftype != SOCK_STAT_SOCK_TYPE {
+                fail Error.InsecureLayout {
+                    path: spec.socket_path.clone(),
+                    reason: "refusing to replace non-socket entry at control socket path",
+                }
+            }
+            let owner = std.sys.stat_uid(st)
+            if owner != expected_uid {
+                fail Error.InsecureLayout {
+                    path: spec.socket_path.clone(),
+                    reason: "refusing to replace control socket owned by UID ${owner}",
+                }
+            }
+            let _removed_stale = try {
+                let _ = std.os.Libc.unlink(spec.socket_path)?
+                true
+            } catch {
+                std.os.Errno { code } if code == std.os.ENOENT => false,
+                std.os.Errno { code } => fail Error.IpcError {
+                    socket_path: spec.socket_path.clone(),
+                    detail: "failed removing stale control socket (errno ${code})",
+                },
+            }
+        },
+        Result.Err(code) if code == std.os.ENOENT => (),
+        Result.Err(code) => fail Error.IpcError {
+            socket_path: spec.socket_path.clone(),
+            detail: "lstat failed on control socket path (errno ${code})",
+        },
+    }
+
+    let listener = try {
+        std.os.unix_listen_with_mode(spec.socket_path, 64i32, SOCK_MODE_0600)?
+    } catch {
+        std.os.Errno { code } => fail Error.IpcError {
+            socket_path: spec.socket_path.clone(),
+            detail: "failed binding 0600 Unix control socket (errno ${code})",
+        },
+    }
+
+    let nb_res: Result<(), Error> = try {
+        try {
+            let _ = std.os.Libc.fcntl(listener.borrow().raw_fd(), std.os.F_SETFD, std.os.FD_CLOEXEC)?
+            std.os.set_nonblocking(listener)?
+        } catch {
+            std.os.Errno { code } => fail Error.IpcError {
+                socket_path: spec.socket_path.clone(),
+                detail: "failed configuring non-blocking/CLOEXEC on control socket (errno ${code})",
+            },
+        }
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if nb_res is Result.Err(err) {
+        std.os.close_quiet(move listener)
+        fail err
+    }
+
+    move listener
+}
+
+/// Checks whether the bound control socket path still exists on disk (detecting `/tmp`
+/// cleanup removal so the daemon can recreate the fallback directory and socket).
+pub fn control_socket_exists(socket_path: str) -> bool needs { std.os.Libc } {
+    let res: Result<std.sys.CStat, i32> = try {
+        Result.Ok(std.os.lstat(socket_path)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    match res {
+        Result.Ok(st) => (std.sys.stat_mode(st) & SOCK_STAT_TYPE_MASK) == SOCK_STAT_SOCK_TYPE,
+        Result.Err(_) => false,
+    }
+}
+
+/// Safely removes `socket_path` during graceful daemon shutdown (refusing non-sockets or
+/// foreign-owned entries).
+pub fn unlink_control_socket_quiet(socket_path: str, expected_uid: u32) needs { std.os.Libc } {
+    let res: Result<std.sys.CStat, i32> = try {
+        Result.Ok(std.os.lstat(socket_path)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    if res is Result.Ok(st) {
+        let ftype = std.sys.stat_mode(st) & SOCK_STAT_TYPE_MASK
+        if ftype == SOCK_STAT_SOCK_TYPE && std.sys.stat_uid(st) == expected_uid {
+            let _ = try { let _ = std.os.Libc.unlink(socket_path)?; true } catch { std.os.Errno { .. } => false }
+        }
+    }
+}
+
+/// Removes an empty owned long-path fallback directory after unlinking `ctl.sock`.
+pub fn remove_fallback_socket_dir_quiet(
+    spec: ControlSocketSpec,
+    expected_uid: u32,
+) needs { std.sys.Fs, std.os.Libc } {
+    if !spec.is_fallback {
+        return
+    }
+    let res: Result<std.sys.CStat, i32> = try {
+        Result.Ok(std.os.lstat(spec.socket_dir)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    if res is Result.Ok(st) {
+        let ftype = std.sys.stat_mode(st) & SOCK_STAT_TYPE_MASK
+        if ftype == 16384u16 && std.sys.stat_uid(st) == expected_uid {
+            let _ = try { std.sys.Fs.remove(spec.socket_dir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reusable HTTP/1.1 control-plane request/response framing (shared by Unix-socket and loopback HTTP control APIs)
+// ---------------------------------------------------------------------------
+
+/// Parsed control-plane HTTP/1.1 request (reusable over both Unix sockets and loopback HTTP).
+@derive(std.Eq)
+pub struct ControlRequest {
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    pub headers: Vec<(str, str)>,
+    pub body: str,
+}
+
+pub fn ControlRequest.header_value(req: ControlRequest, name_lower: str) -> Option<str> {
+    for i in 0u64..req.headers.len() {
+        if ascii_to_lower(req.headers[i].0) == name_lower {
+            return .Some(req.headers[i].1.clone())
+        }
+    }
+    .None
+}
+
+pub fn ControlRequest.query_param(req: ControlRequest, key: str) -> Option<str> {
+    if req.query.is_empty() {
+        return .None
+    }
+    let pairs = req.query.split("&")
+    for i in 0u64..pairs.len() {
+        let pair = pairs[i]
+        if pair.is_empty() {
+            continue
+        }
+        let eq_opt: Option<u64> = try { .Some(pair.find("=")?) } catch { std.NotFound {} => .None }
+        match eq_opt {
+            .Some(pos) => {
+                if pair[0u64..pos] == key {
+                    return .Some(pair[pos + 1u64..pair.len()].clone())
+                }
+            },
+            .None => {
+                if pair == key {
+                    return .Some("")
+                }
+            },
+        }
+    }
+    .None
+}
+
+/// Control-plane HTTP/1.1 response produced by the reusable API dispatcher.
+@derive(std.Eq)
+pub enum ControlResponse {
+    Json {
+        status: u16,
+        reason: str,
+        body: str,
+        triggers_shutdown: bool,
+    },
+    SseStream {
+        since_cursor: u64,
+        follow: bool,
+    },
+}
+
+/// Incremental HTTP/1.1 request parse result for non-blocking socket reads.
+@derive(std.Eq)
+pub enum HttpRequestParse {
+    Incomplete,
+    Complete { req: ControlRequest },
+    Malformed { status: u16, code: str, message: str },
+}
+
+/// Parses a single HTTP/1.1 request with optional `Content-Length` body from `raw`.
+pub fn parse_http1_request(raw: [u8]) -> HttpRequestParse {
+    let head_end_opt = find_crlf_crlf(raw)
+    let .Some(head_end) = head_end_opt else {
+        if raw.len > MAX_HTTP_HEAD_BYTES {
+            return HttpRequestParse.Malformed {
+                status: 431u16,
+                code: "HEADERS_TOO_LARGE",
+                message: "HTTP request header exceeds maximum allowed size.",
+            }
+        }
+        return HttpRequestParse.Incomplete
+    }
+    if head_end > MAX_HTTP_HEAD_BYTES {
+        return HttpRequestParse.Malformed {
+            status: 431u16,
+            code: "HEADERS_TOO_LARGE",
+            message: "HTTP request header exceeds maximum allowed size.",
+        }
+    }
+    let head_str_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(raw[0u64..head_end])?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(head_str) = head_str_opt else {
+        return HttpRequestParse.Malformed {
+            status: 400u16,
+            code: "INVALID_HTTP_ENCODING",
+            message: "HTTP request header contains invalid UTF-8.",
+        }
+    }
+
+    let lines = head_str.split("\r\n")
+    if lines.is_empty() || lines[0u64].is_empty() {
+        return HttpRequestParse.Malformed {
+            status: 400u16,
+            code: "EMPTY_REQUEST_LINE",
+            message: "Missing HTTP request line.",
+        }
+    }
+    let parts = lines[0u64].split(" ")
+    if parts.len() != 3u64 || !parts[2u64].starts_with("HTTP/1.") {
+        return HttpRequestParse.Malformed {
+            status: 400u16,
+            code: "MALFORMED_REQUEST_LINE",
+            message: "Expected HTTP/1.x request line.",
+        }
+    }
+    let method = parts[0u64].clone()
+    let target = parts[1u64].clone()
+    if !target.starts_with("/") {
+        return HttpRequestParse.Malformed {
+            status: 400u16,
+            code: "INVALID_REQUEST_TARGET",
+            message: "Control API target must be an origin-form path starting with '/'.",
+        }
+    }
+
+    let qopt: Option<u64> = try { Option.Some(target.find("?")?) } catch { std.NotFound {} => Option.None }
+    let (path, query): (str, str) = match qopt {
+        .Some(qpos) => (target[0u64..qpos].clone(), target[qpos + 1u64..target.len()].clone()),
+        .None => (target, ""),
+    }
+
+    let headers: Vec<(str, str)> = []
+    let content_length: u64 = 0u64
+    let saw_cl = false
+
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        if line.is_empty() {
+            continue
+        }
+        let colon_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound {} => .None }
+        let .Some(cpos) = colon_opt else {
+            return HttpRequestParse.Malformed {
+                status: 400u16,
+                code: "MALFORMED_HEADER",
+                message: "Malformed HTTP header line.",
+            }
+        }
+        let name = line[0u64..cpos].trim()
+        let val = line[cpos + 1u64..line.len()].trim()
+        let lower = ascii_to_lower(name)
+        if lower == "transfer-encoding" {
+            return HttpRequestParse.Malformed {
+                status: 400u16,
+                code: "UNSUPPORTED_TRANSFER_ENCODING",
+                message: "Chunked request bodies are not supported on the local control API; send Content-Length.",
+            }
+        }
+        if lower == "content-length" {
+            let parsed_cl: Option<u64> = try {
+                .Some(std.num.parse_u64(val)?)
+            } catch {
+                std.Malformed { .. } | std.Overflow {} => .None,
+            }
+            let .Some(cl) = parsed_cl else {
+                return HttpRequestParse.Malformed {
+                    status: 400u16,
+                    code: "INVALID_CONTENT_LENGTH",
+                    message: "Invalid Content-Length header.",
+                }
+            }
+            if saw_cl && cl != content_length {
+                return HttpRequestParse.Malformed {
+                    status: 400u16,
+                    code: "CONFLICTING_CONTENT_LENGTH",
+                    message: "Conflicting Content-Length headers.",
+                }
+            }
+            if cl > MAX_HTTP_BODY_BYTES {
+                return HttpRequestParse.Malformed {
+                    status: 413u16,
+                    code: "PAYLOAD_TOO_LARGE",
+                    message: "Request body exceeds maximum control API payload size.",
+                }
+            }
+            content_length = cl
+            saw_cl = true
+        }
+        headers.push((name, val))
+    }
+
+    let body_start = head_end + 4u64
+    let available = if raw.len >= body_start { raw.len - body_start } else { 0u64 }
+    if available < content_length {
+        return HttpRequestParse.Incomplete
+    }
+
+    let body = if content_length == 0u64 {
+        ""
+    } else {
+        let b_opt: Option<str> = try {
+            .Some(std.text.from_utf8_slice(raw[body_start..body_start + content_length])?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        let .Some(b) = b_opt else {
+            return HttpRequestParse.Malformed {
+                status: 400u16,
+                code: "INVALID_BODY_UTF8",
+                message: "Request body must be valid UTF-8 JSON.",
+            }
+        }
+        b
+    }
+
+    HttpRequestParse.Complete {
+        req: ControlRequest {
+            method,
+            path,
+            query,
+            headers,
+            body,
+        },
+    }
+}
+
+/// Formats a complete HTTP/1.1 JSON response with exact `Content-Length` and `Connection: close`.
+pub fn format_http1_json_response(status: u16, reason: str, body: str) -> str {
+    "HTTP/1.1 ${status} ${reason}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n${body}"
+}
+
+/// Formats the HTTP/1.1 response head for `GET /v1/events` (`text/event-stream`).
+pub fn format_http1_sse_head(follow: bool) -> str {
+    let conn = if follow { "keep-alive" } else { "close" }
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: ${conn}\r\n\r\n"
+}
+
+pub fn http_status_reason(status: u16) -> str {
+    if status == 200u16 {
+        "OK"
+    } else if status == 400u16 {
+        "Bad Request"
+    } else if status == 403u16 {
+        "Forbidden"
+    } else if status == 404u16 {
+        "Not Found"
+    } else if status == 405u16 {
+        "Method Not Allowed"
+    } else if status == 409u16 {
+        "Conflict"
+    } else if status == 410u16 {
+        "Gone"
+    } else if status == 413u16 {
+        "Payload Too Large"
+    } else if status == 431u16 {
+        "Request Header Fields Too Large"
+    } else if status == 502u16 {
+        "Bad Gateway"
+    } else if status == 503u16 {
+        "Service Unavailable"
+    } else {
+        "Internal Server Error"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blocking Unix-socket HTTP/1.1 client (with mutual peer-UID verification!)
+// ---------------------------------------------------------------------------
+
+/// Decoded HTTP/1.1 response returned by `send_unix_http_request`.
+@derive(std.Eq)
+pub struct HttpReply {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    pub body: str,
+}
+
+/// Sends one HTTP/1.1 request over the Unix domain socket at `socket_path`, verifying that
+/// the remote server peer UID == `geteuid()` BEFORE sending any bytes.
+pub fn send_unix_http_request(
+    socket_path: str,
+    method: str,
+    target: str,
+    extra_headers: Vec<(str, str)>,
+    body: str,
+    timeout_ms: u64,
+) -> HttpReply needs {
+    std.os.Libc,
+    std.sys.Poll,
+    std.sys.Clock,
+    PeerAuth,
+} fails { Error } {
+    let .Some(my_euid) = std.os.current_euid() else {
+        fail Error.InsecureLayout {
+            path: socket_path.clone(),
+            reason: "unable to determine effective UID for IPC client",
+        }
+    }
+    let fd = try {
+        std.os.unix_connect(socket_path)?
+    } catch {
+        std.os.Errno { code } => fail Error.IpcError {
+            socket_path: socket_path.clone(),
+            detail: "failed connecting to Unix control socket (errno ${code})",
+        },
+    }
+    defer std.os.close_quiet(move fd)
+
+    // Mutual peer-UID check BEFORE transmitting any request bytes!
+    let _ = verify_connected_peer(fd, my_euid)?
+
+    try {
+        std.os.set_nonblocking(fd)?
+    } catch {
+        std.os.Errno { code } => fail Error.IpcError {
+            socket_path: socket_path.clone(),
+            detail: "failed setting IPC client socket non-blocking (errno ${code})",
+        },
+    }
+
+    let req_buf = std.bytes.Bytes.new()
+    req_buf.push_str("${method} ${target} HTTP/1.1\r\nHost: bdev.localhost\r\nConnection: close\r\n")
+    for i in 0u64..extra_headers.len() {
+        req_buf.push_str("${extra_headers[i].0}: ${extra_headers[i].1}\r\n")
+    }
+    if !body.is_empty() {
+        req_buf.push_str("Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n")
+    } else if method == "POST" {
+        req_buf.push_str("Content-Length: 0\r\n")
+    }
+    req_buf.push_str("\r\n")
+    if !body.is_empty() {
+        req_buf.push_str(body)
+    }
+
+    let budget_ms = if timeout_ms == 0u64 { 5_000u64 } else { timeout_ms }
+    let deadline_ns = std.sys.Clock.now() + budget_ms * 1_000_000u64
+    let raw_fd = fd.borrow().raw_fd()
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => fail Error.IpcError {
+            socket_path: socket_path.clone(),
+            detail: "failed opening poller for IPC request",
+        },
+    }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+
+    let tok = std.sys.Token { raw: 1u64 }
+    try {
+        std.sys.Poll.register(mut poller, raw_fd, tok, std.sys.Interest.of(std.sys.InterestFlag.Writable))?
+    } catch {
+        std.sys.IoError { .. } => fail Error.IpcError {
+            socket_path: socket_path.clone(),
+            detail: "failed registering IPC socket for write",
+        },
+    }
+    defer { std.sys.Poll.deregister(mut poller, raw_fd) ?? () }
+
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let tx_slice = req_buf.view_of()
+    let written: u64 = 0u64
+    while written < tx_slice.len {
+        let wr_res: Result<u64, i32> = try {
+            Result.Ok(std.os.send(fd, tx_slice[written..tx_slice.len])?)
+        } catch {
+            std.os.Errno { code } => Result.Err(code),
+        }
+        match wr_res {
+            Result.Ok(n) if n > 0u64 => { written += n },
+            Result.Ok(_) => fail Error.IpcError {
+                socket_path: socket_path.clone(),
+                detail: "unexpected zero write on control socket",
+            },
+            Result.Err(code) if code == std.os.EINTR => continue,
+            Result.Err(code) if code == std.os.EAGAIN || code == 35i32 => {
+                let now = std.sys.Clock.now()
+                if now >= deadline_ns {
+                    fail Error.IpcError {
+                        socket_path: socket_path.clone(),
+                        detail: "timed out writing request to control socket",
+                    }
+                }
+                ready.clear()
+                let _ = try {
+                    std.sys.Poll.wait(mut poller, mut ready, .Some(deadline_ns - now))?
+                } catch {
+                    std.sys.IoError { .. } => 0u64,
+                }
+            },
+            Result.Err(code) => fail Error.IpcError {
+                socket_path: socket_path.clone(),
+                detail: "write failed on control socket (errno ${code})",
+            },
+        }
+    }
+
+    try {
+        std.sys.Poll.modify(mut poller, raw_fd, tok, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+    } catch {
+        std.sys.IoError { .. } => fail Error.IpcError {
+            socket_path: socket_path.clone(),
+            detail: "failed switching IPC socket to readable",
+        },
+    }
+
+    let rx = std.bytes.Bytes.new()
+    let scratch: Vec<u8> = Vec.filled<u8>(4_096u64, 0u8)
+    loop {
+        let rd_res: Result<i64, i32> = try {
+            Result.Ok(std.os.Libc.read(raw_fd, mut scratch.items.slice_mut(0u64, 4_096u64))?)
+        } catch {
+            std.os.Errno { code } => Result.Err(code),
+        }
+        match rd_res {
+            Result.Ok(0i64) => break,
+            Result.Ok(n) if n > 0i64 => {
+                rx.push_bytes(scratch.view_of()[0u64..n.to_u64()])
+                if rx.len() > MAX_HTTP_BODY_BYTES + MAX_HTTP_HEAD_BYTES {
+                    fail Error.IpcError {
+                        socket_path: socket_path.clone(),
+                        detail: "IPC response exceeded maximum buffer size",
+                    }
+                }
+            },
+            Result.Ok(_) => break,
+            Result.Err(code) if code == std.os.EINTR => continue,
+            Result.Err(code) if code == std.os.EAGAIN || code == 35i32 => {
+                let now = std.sys.Clock.now()
+                if now >= deadline_ns {
+                    fail Error.IpcError {
+                        socket_path: socket_path.clone(),
+                        detail: "timed out reading response from control socket",
+                    }
+                }
+                ready.clear()
+                let _ = try {
+                    std.sys.Poll.wait(mut poller, mut ready, .Some(deadline_ns - now))?
+                } catch {
+                    std.sys.IoError { .. } => 0u64,
+                }
+            },
+            Result.Err(code) => fail Error.IpcError {
+                socket_path: socket_path.clone(),
+                detail: "read failed on control socket (errno ${code})",
+            },
+        }
+    }
+
+    parse_http1_response(socket_path, rx.view_of())?
+}
+
+/// Parses an HTTP/1.1 response received over a Unix domain socket.
+pub fn parse_http1_response(socket_path: str, raw: [u8]) -> HttpReply fails { Error } {
+    let .Some(head_end) = find_crlf_crlf(raw) else {
+        fail Error.IpcError {
+            socket_path: socket_path.clone(),
+            detail: "incomplete or empty HTTP response from control socket",
+        }
+    }
+    let head_str = try {
+        std.text.from_utf8_slice(raw[0u64..head_end])?
+    } catch {
+        std.Malformed { .. } => fail Error.IpcError {
+            socket_path: socket_path.clone(),
+            detail: "invalid UTF-8 in HTTP response headers",
+        },
+    }
+    let lines = head_str.split("\r\n")
+    if lines.is_empty() {
+        fail Error.IpcError {
+            socket_path: socket_path.clone(),
+            detail: "empty HTTP response status line",
+        }
+    }
+    let status_parts = lines[0u64].split(" ")
+    if status_parts.len() < 2u64 || !status_parts[0u64].starts_with("HTTP/1.") {
+        fail Error.IpcError {
+            socket_path: socket_path.clone(),
+            detail: "malformed HTTP response status line",
+        }
+    }
+    let status_u64 = try {
+        std.num.parse_u64(status_parts[1u64])?
+    } catch {
+        std.Malformed { .. } | std.Overflow {} => fail Error.IpcError {
+            socket_path: socket_path.clone(),
+            detail: "invalid HTTP status code in control response",
+        },
+    }
+    if status_u64 < 100u64 || status_u64 > 599u64 {
+        fail Error.IpcError {
+            socket_path: socket_path.clone(),
+            detail: "out-of-range HTTP status code ${status_u64}",
+        }
+    }
+    let headers: Vec<(str, str)> = []
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        if line.is_empty() {
+            continue
+        }
+        let copt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound {} => .None }
+        if copt is .Some(cpos) {
+            headers.push((line[0u64..cpos].trim(), line[cpos + 1u64..line.len()].trim()))
+        }
+    }
+    let body_start = head_end + 4u64
+    let body = if raw.len <= body_start {
+        ""
+    } else {
+        try {
+            std.text.from_utf8_slice(raw[body_start..raw.len])?
+        } catch {
+            std.Malformed { .. } => fail Error.IpcError {
+                socket_path: socket_path.clone(),
+                detail: "invalid UTF-8 in HTTP response body",
+            },
+        }
+    }
+    HttpReply {
+        status: status_u64.to_u16(),
+        headers,
+        body,
+    }
+}
+
+priv fn find_crlf_crlf(raw: [u8]) -> Option<u64> {
+    if raw.len < 4u64 {
+        return .None
+    }
+    let limit = raw.len - 3u64
+    for i in 0u64..limit {
+        if raw[i] == 13u8 && raw[i + 1u64] == 10u8 && raw[i + 2u64] == 13u8 && raw[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ascii_to_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}

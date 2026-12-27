@@ -1,0 +1,236 @@
+/// Pointer-only `discovery.json` atomic writer, strict `blood-localhost/v1` contract
+/// validator, clean shutdown remover, and stale-discovery detector.
+namespace bdev.daemon
+
+priv const DISCOVERY_MODE_0600: u32 = 384u32
+priv const DISCOVERY_STAT_TYPE_MASK: u16 = 61440u16
+priv const DISCOVERY_STAT_LNK_TYPE: u16 = 40960u16
+
+/// Outcome of reading and liveness-verifying `<state_home>/discovery.json`.
+@derive(std.Eq)
+pub enum DiscoveryProbe {
+    Live {
+        doc: bdev.contract.DiscoveryDocument,
+        lock_record: LockRecord,
+    },
+    Missing,
+    Stale {
+        reason: str,
+    },
+}
+
+/// Constructs and strictly validates a pointer-only `DiscoveryDocument` against
+/// `contracts/localhost-v1.schema.json`.
+pub fn build_discovery_document(
+    daemon_id: str,
+    control_socket: str,
+    ui_url: str,
+    caps: Vec<str>,
+) -> bdev.contract.DiscoveryDocument fails { Error } {
+    if !bdev.contract.is_opaque_token(daemon_id) {
+        fail Error.ContractViolation {
+            field: "daemon_id",
+            message: "daemon_id must satisfy opaque token grammar",
+        }
+    }
+    if control_socket.trim().is_empty() {
+        fail Error.ContractViolation {
+            field: "control_socket",
+            message: "control_socket must not be empty",
+        }
+    }
+    if !(ui_url.starts_with("http://bdev.localhost") || ui_url.starts_with("https://bdev.localhost")) {
+        fail Error.ContractViolation {
+            field: "ui_url",
+            message: "ui_url must target bdev.localhost",
+        }
+    }
+    let seen = Set.new<str>()
+    for cap in caps {
+        if cap.is_empty() || !seen.insert(cap.clone()) {
+            fail Error.ContractViolation {
+                field: "capabilities",
+                message: "capabilities must be non-empty unique strings",
+            }
+        }
+    }
+    bdev.contract.DiscoveryDocument {
+        schema: bdev.contract.SCHEMA_VERSION,
+        daemon_id: daemon_id.clone(),
+        version: bdev.contract.PACKAGE_VERSION,
+        control_socket: control_socket.clone(),
+        ui_url: ui_url.clone(),
+        capabilities: caps.clone(),
+    }
+}
+
+/// Atomically writes pointer-only `<state_home>/discovery.json` (`0600`) with `Synced`
+/// durability and parent directory `fsync`.
+pub fn write_discovery_document(
+    state_dir: str,
+    doc: bdev.contract.DiscoveryDocument,
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let verified = ensure_verified_state_dir(state_dir)?
+    let _ = build_discovery_document(doc.daemon_id, doc.control_socket, doc.ui_url, doc.capabilities)?
+    let path = std.path.join(verified.path, DISCOVERY_FILE_NAME)
+
+    let lstat_res: Result<std.sys.CStat, i32> = try {
+        Result.Ok(std.os.lstat(path)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    if lstat_res is Result.Ok(st) {
+        if (std.sys.stat_mode(st) & DISCOVERY_STAT_TYPE_MASK) == DISCOVERY_STAT_LNK_TYPE {
+            fail Error.InsecureLayout {
+                path,
+                reason: "refusing symlink at discovery.json",
+            }
+        }
+    }
+
+    let encoded = "${std.json.encode_pretty(doc)}\n"
+    try {
+        std.os.save_atomic(path, encoded)?
+        let fd = std.os.open(path, std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC, DISCOVERY_MODE_0600)?
+        defer std.os.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), DISCOVERY_MODE_0600)?
+        std.os.sync_dir(verified.path)?
+    } catch {
+        std.os.Errno { code } => fail Error.StoreIo {
+            path,
+            detail: "atomic discovery.json write failed (errno ${code})",
+        },
+    }
+}
+
+/// Removes `<state_home>/discovery.json` cleanly on graceful daemon shutdown and syncs
+/// the parent directory. Returns `true` if removed, `false` if already absent.
+pub fn remove_discovery_document(
+    state_dir: str,
+) -> bool needs { std.os.Libc } fails { Error } {
+    let path = std.path.join(state_dir, DISCOVERY_FILE_NAME)
+    let lstat_res: Result<std.sys.CStat, i32> = try {
+        Result.Ok(std.os.lstat(path)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    match lstat_res {
+        Result.Err(code) if code == std.os.ENOENT => return false,
+        Result.Err(code) => fail Error.StoreIo {
+            path,
+            detail: "lstat failed before removing discovery.json (errno ${code})",
+        },
+        Result.Ok(st) => {
+            if (std.sys.stat_mode(st) & DISCOVERY_STAT_TYPE_MASK) == DISCOVERY_STAT_LNK_TYPE {
+                fail Error.InsecureLayout {
+                    path,
+                    reason: "refusing to unlink symlink at discovery.json",
+                }
+            }
+        },
+    }
+    try {
+        let _ = std.os.Libc.unlink(path)?
+        std.os.sync_dir(state_dir)?
+        true
+    } catch {
+        std.os.Errno { code } if code == std.os.ENOENT => false,
+        std.os.Errno { code } => fail Error.StoreIo {
+            path,
+            detail: "failed removing discovery.json (errno ${code})",
+        },
+    }
+}
+
+/// Reads `<state_home>/discovery.json` and verifies it against the live `daemon.lock` holder
+/// and OS process start identity. Returns `DiscoveryProbe.Stale` (never trusting stale files)
+/// if the lock is unheld or the recorded daemon PID/start timestamp is dead or recycled.
+pub fn read_live_discovery(
+    state_dir: str,
+) -> DiscoveryProbe needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.os.Libc,
+    bdev.runtime.OsProcSys,
+} fails { Error } {
+    let path = std.path.join(state_dir, DISCOVERY_FILE_NAME)
+    let lstat_res: Result<std.sys.CStat, i32> = try {
+        Result.Ok(std.os.lstat(path)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    match lstat_res {
+        Result.Err(code) if code == std.os.ENOENT => return DiscoveryProbe.Missing,
+        Result.Err(code) => fail Error.StoreIo {
+            path,
+            detail: "lstat failed reading discovery.json (errno ${code})",
+        },
+        Result.Ok(st) => {
+            if (std.sys.stat_mode(st) & DISCOVERY_STAT_TYPE_MASK) == DISCOVERY_STAT_LNK_TYPE {
+                fail Error.InsecureLayout {
+                    path,
+                    reason: "refusing symlink at discovery.json",
+                }
+            }
+        },
+    }
+
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return DiscoveryProbe.Missing,
+        std.sys.IoError { .. } => fail Error.StoreIo {
+            path,
+            detail: "failed reading discovery.json",
+        },
+        std.Malformed { .. } => return DiscoveryProbe.Stale {
+            reason: "discovery.json contains invalid UTF-8",
+        },
+    }
+
+    let doc = try {
+        std.json.decode<bdev.contract.DiscoveryDocument>(raw)?
+    } catch {
+        std.json.Bad { .. } => return DiscoveryProbe.Stale {
+            reason: "discovery.json is malformed or does not conform to DiscoveryDocument",
+        },
+    }
+    if doc.schema != bdev.contract.SCHEMA_VERSION
+        || !bdev.contract.is_opaque_token(doc.daemon_id)
+        || doc.control_socket.trim().is_empty()
+    {
+        return DiscoveryProbe.Stale {
+            reason: "discovery.json failed blood-localhost/v1 contract validation",
+        }
+    }
+
+    match probe_lock(state_dir)? {
+        LockProbe.NotHeld => DiscoveryProbe.Stale {
+            reason: "daemon.lock is not held by any running daemon",
+        },
+        LockProbe.HeldTransient => DiscoveryProbe.Stale {
+            reason: "daemon.lock is held by a transient CLI writer rather than a resident daemon",
+        },
+        LockProbe.HeldByResident { record } => {
+            if record.daemon_id != doc.daemon_id {
+                return DiscoveryProbe.Stale {
+                    reason: "discovery.json daemon_id does not match active daemon.lock holder",
+                }
+            }
+            if record.control_socket != doc.control_socket {
+                return DiscoveryProbe.Stale {
+                    reason: "discovery.json control_socket does not match active daemon.lock holder",
+                }
+            }
+            match bdev.runtime.is_process_identity_alive(record.pid, record.start_unix, record.start_usec) {
+                .Some(true) => DiscoveryProbe.Live { doc, lock_record: record },
+                .Some(false) => DiscoveryProbe.Stale {
+                    reason: "recorded daemon PID/start identity is no longer alive",
+                },
+                .None => DiscoveryProbe.Stale {
+                    reason: "unable to verify daemon process liveness",
+                },
+            }
+        },
+    }
+}

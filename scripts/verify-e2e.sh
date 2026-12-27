@@ -23,7 +23,16 @@ esac
 mkdir -p "${SCRATCH_DIR}/state" "${SCRATCH_DIR}/repos" "${EVIDENCE_DIR}"
 : > "${SCENARIOS_LOG}"
 
+DAEMON_STATE_DIR="${SCRATCH_DIR}/daemon-state"
+DAEMON_FALLBACK_SOCKET_DIR=""
+
 cleanup_scratch() {
+  if [[ -n "${BDEV_BIN:-}" && -x "${BDEV_BIN}" && -d "${DAEMON_STATE_DIR}" ]]; then
+    "${BDEV_BIN}" daemon stop --state-dir "${DAEMON_STATE_DIR}" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${DAEMON_FALLBACK_SOCKET_DIR}" && -d "${DAEMON_FALLBACK_SOCKET_DIR}" ]]; then
+    rm -rf -- "${DAEMON_FALLBACK_SOCKET_DIR}" 2>/dev/null || true
+  fi
   if [[ -d "${SCRATCH_DIR}/repos" ]]; then
     chmod -R u+rwx "${SCRATCH_DIR}/repos" 2>/dev/null || true
   fi
@@ -204,7 +213,7 @@ init_repo() {
   git -C "${dir}" commit -q -m "initial commit"
 }
 
-echo "==> [drive 1/9] Two independent clones at identical commit, anchor proof, and ambiguous branch resolve"
+echo "==> [drive 1/11] Two independent clones at identical commit, anchor proof, and ambiguous branch resolve"
 ORIGIN_REPO="${SCRATCH_DIR}/repos/origin"
 CLONE_A="${SCRATCH_DIR}/repos/clone-a"
 CLONE_B="${SCRATCH_DIR}/repos/clone-b"
@@ -258,7 +267,7 @@ PY
 record_scenario "drive-1-ambiguous-branch" "bdev resolve main --json" "${LAST_FAIL_RC}" "passed" \
   "05-ambiguous-branch.stdout.txt" "05-ambiguous-branch.stderr.txt"
 
-echo "==> [drive 2/9] Linked worktree, named service, anchor proof, and git worktree move relocation"
+echo "==> [drive 2/11] Linked worktree, named service, anchor proof, and git worktree move relocation"
 WT_A="${SCRATCH_DIR}/repos/wt-a"
 WT_B="${SCRATCH_DIR}/repos/wt-b"
 git -C "${CLONE_A}" worktree add -q -b feat/linked "${WT_A}"
@@ -289,7 +298,7 @@ record_scenario "drive-2-linked-and-move" "bdev register --path wt-a --service a
   "06-register-linked.stdout.txt" "06-register-linked.stderr.txt" "06-linked-anchor.txt" \
   "07-resolved-moved.stdout.txt" "07-resolved-moved.stderr.txt"
 
-echo "==> [drive 3/9] Branch switch, rename, dirty state, detached HEAD, and unborn branch"
+echo "==> [drive 3/11] Branch switch, rename, dirty state, detached HEAD, and unborn branch"
 CLONE_A_PREVIEW_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["preview_id"])' "${EVIDENCE_DIR}/03-register-clone-a.stdout.txt")"
 git -C "${CLONE_A}" checkout -q -b feat/live-switch
 git -C "${CLONE_A}" branch -m feat/live-renamed
@@ -333,7 +342,7 @@ record_scenario "drive-3-git-revisions" "bdev resolve <preview_id> --json (switc
   "09-detached.stdout.txt" "09-detached.stderr.txt" \
   "10-unborn.stdout.txt" "10-unborn.stderr.txt"
 
-echo "==> [drive 4/9] Copy protection (cp -R) and read-only repo register + resolve while read-only"
+echo "==> [drive 4/11] Copy protection (cp -R) and read-only repo register + resolve while read-only"
 COPY_REPO="${SCRATCH_DIR}/repos/clone-b-copy"
 cp -R "${CLONE_B}" "${COPY_REPO}"
 run_bdev_ok "11-cp-copy" register --path "${COPY_REPO}" --json
@@ -379,7 +388,7 @@ record_scenario "drive-4-copy-and-readonly" "bdev register --path clone-b-copy -
   "12a-readonly-register.stdout.txt" "12a-readonly-register.stderr.txt" \
   "12b-readonly-resolve.stdout.txt" "12b-readonly-resolve.stderr.txt"
 
-echo "==> [drive 5/9] Deleted nested worktree inside parent repo and permanent non-resurrection"
+echo "==> [drive 5/11] Deleted nested worktree inside parent repo and permanent non-resurrection"
 PARENT_REPO="${SCRATCH_DIR}/repos/parent"
 NESTED_REPO="${PARENT_REPO}/nested"
 init_repo "${PARENT_REPO}" "parent-main"
@@ -432,7 +441,7 @@ record_scenario "drive-5-nested-non-resurrection" "bdev register --path parent/n
   "15b-nested-old-still-removed.stdout.txt" "15b-nested-old-still-removed.stderr.txt" \
   "15c-nested-new-resolve.stdout.txt" "15c-nested-new-resolve.stderr.txt"
 
-echo "==> [drive 6/9] Concurrent multi-process registration and list verification"
+echo "==> [drive 6/11] Concurrent multi-process registration and list verification"
 CONC_REPO="${SCRATCH_DIR}/repos/concurrent"
 init_repo "${CONC_REPO}" "conc-main"
 pids=()
@@ -464,7 +473,7 @@ run_bdev_ok "17-list-all" list --json
 run_validate_contract --payload-only --payload "${EVIDENCE_DIR}/17-list-all.stdout.txt"
 record_scenario "drive-6-list-all" "bdev list --json" 0 "passed" "17-list-all.stdout.txt" "17-list-all.stderr.txt"
 
-echo "==> [drive 7/9] Strict CLI negative checks"
+echo "==> [drive 7/11] Strict CLI negative checks"
 check_cli_reject() {
   local label="$1"
   shift
@@ -483,8 +492,10 @@ check_cli_reject "bare-no-args"
 check_cli_reject "bogus-json" --bogus --json
 run_validate_contract --payload-only --payload "${EVIDENCE_DIR}/18-cli-bogus-json.stderr.txt"
 check_cli_reject "log-writer-bogus" __log-writer --bogus
+check_cli_reject "daemon-bogus" daemon bogus
+check_cli_reject "daemon-start-both" daemon start --foreground --background
 
-echo "==> [drive 8/9] Compiled bdev __log-writer segmented rotation, 0700/0600 modes, and DecimalU64 metadata"
+echo "==> [drive 8/11] Compiled bdev __log-writer segmented rotation, 0700/0600 modes, and DecimalU64 metadata"
 LOG_WRITER_DIR="${SCRATCH_DIR}/log-writer-proof"
 LOG_WRITER_OUT="${EVIDENCE_DIR}/19-log-writer.stdout.txt"
 LOG_WRITER_ERR="${EVIDENCE_DIR}/19-log-writer.stderr.txt"
@@ -530,7 +541,7 @@ PY
 record_scenario "drive-8-log-writer" "bdev __log-writer --dir <dir> --max-segment-bytes 128 --max-segments 3 --max-total-bytes 384" 0 "passed" \
   "19-log-writer.stdout.txt" "19-log-writer.stderr.txt" "19-log-writer.meta.json"
 
-echo "==> [drive 9/9] Compiled adapter probe and own-group supervisor + detached bdev __log-writer E2E"
+echo "==> [drive 9/11] Compiled adapter probe and own-group supervisor + detached bdev __log-writer E2E"
 ADAPTERS_PROBE_BIN="${SCRATCH_DIR}/bdev-adapters-probe"
 RUNTIME_PROBE_BIN="${SCRATCH_DIR}/bdev-runtime-probe"
 SUP_SCRATCH="${SCRATCH_DIR}/sup-e2e"
@@ -565,6 +576,200 @@ cp "${SUP_SCRATCH}/e2e-daemon-kill-logs/log.meta" "${EVIDENCE_DIR}/22-supervisor
 (cd "${REPO_ROOT}" && BDEV_E2E_BIN="${BDEV_BIN}" BDEV_E2E_REQUIRE_COMPILED_WRITER=1 BLOOD_NO_VERDICT_CACHE=1 blood test -k "supervisor survives daemon SIGKILL") >"${EVIDENCE_DIR}/23-compiled-daemon-kill-test.stdout.txt" 2>"${EVIDENCE_DIR}/23-compiled-daemon-kill-test.stderr.txt"
 record_scenario "drive-9-supervisor-e2e" "bdev-runtime-probe --supervisor-e2e --bdev bdev --scratch <dir> + compiled bdev __log-writer daemon-kill test" 0 "passed" \
   "21-runtime-probe.stdout.txt" "21-runtime-probe.stderr.txt" "22-supervisor-e2e.stdout.txt" "22-supervisor-e2e.stderr.txt" "22-supervisor-e2e.log-meta.json" "22-supervisor-e2e.daemon-kill-log-meta.json" "23-compiled-daemon-kill-test.stdout.txt" "23-compiled-daemon-kill-test.stderr.txt"
+
+echo "==> [drive 10/11] Resident daemon election, Draft 2020-12 discovery.json, peer-UID IPC, single-writer CLI routing, and SIGKILL recovery"
+DAEMON_REPO="${SCRATCH_DIR}/repos/daemon-app"
+init_repo "${DAEMON_REPO}" "feat/daemon-e2e"
+IGNORED_XDG_DIR="${SCRATCH_DIR}/ignored-xdg"
+
+XDG_STATE_HOME="${IGNORED_XDG_DIR}" BLOOD_LOCALHOST_HOME="${DAEMON_STATE_DIR}" \
+  "${BDEV_BIN}" daemon start --json >"${EVIDENCE_DIR}/24-daemon-start.json" 2>"${EVIDENCE_DIR}/24-daemon-start.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/24-daemon-start.stderr.txt" ]] || { echo "error: unexpected stderr starting daemon" >&2; exit 1; }
+[[ ! -e "${IGNORED_XDG_DIR}" ]] || { echo "error: daemon touched XDG_STATE_HOME instead of BLOOD_LOCALHOST_HOME" >&2; exit 1; }
+
+check_mode_0700 "${DAEMON_STATE_DIR}"
+check_mode_0600 "${DAEMON_STATE_DIR}/daemon.lock"
+check_mode_0600 "${DAEMON_STATE_DIR}/discovery.json"
+check_mode_0600 "${DAEMON_STATE_DIR}/state.json"
+check_mode_0600 "${DAEMON_STATE_DIR}/journal.jsonl"
+cp "${DAEMON_STATE_DIR}/discovery.json" "${EVIDENCE_DIR}/24-discovery.json"
+
+DAEMON_CTL_SOCK="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["control_socket"])' "${DAEMON_STATE_DIR}/discovery.json")"
+case "${DAEMON_CTL_SOCK}" in
+  "${DAEMON_STATE_DIR}/"*) ;;
+  /tmp/bdev-*) DAEMON_FALLBACK_SOCKET_DIR="$(dirname "${DAEMON_CTL_SOCK}")" ;;
+esac
+check_mode_0600 "${DAEMON_CTL_SOCK}"
+
+run_validate_contract --payload-only \
+  --payload "${EVIDENCE_DIR}/24-daemon-start.json" \
+  --payload "${EVIDENCE_DIR}/24-discovery.json"
+
+# Duplicate daemon start must fail closed with DAEMON_ALREADY_RUNNING without disturbing live daemon.
+set +e
+BLOOD_LOCALHOST_HOME="${DAEMON_STATE_DIR}" "${BDEV_BIN}" daemon start --json \
+  >"${EVIDENCE_DIR}/25-daemon-duplicate.stdout.txt" 2>"${EVIDENCE_DIR}/25-daemon-duplicate.stderr.json"
+dup_rc=$?
+set -e
+[[ "${dup_rc}" -ne 0 ]] || { echo "error: duplicate daemon start unexpectedly exited 0" >&2; exit 1; }
+[[ ! -s "${EVIDENCE_DIR}/25-daemon-duplicate.stdout.txt" ]] || { echo "error: duplicate daemon start polluted stdout" >&2; exit 1; }
+run_validate_contract --payload-only --payload "${EVIDENCE_DIR}/25-daemon-duplicate.stderr.json"
+python3 - "${EVIDENCE_DIR}/25-daemon-duplicate.stderr.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc["error"]["code"] == "DAEMON_ALREADY_RUNNING", doc
+PY
+
+# Live daemon status + single-writer CLI register/list/resolve/status routed through ctl.sock.
+BLOOD_LOCALHOST_HOME="${DAEMON_STATE_DIR}" "${BDEV_BIN}" daemon status --json >"${EVIDENCE_DIR}/26-daemon-status.json" 2>"${EVIDENCE_DIR}/26-daemon-status.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/26-daemon-status.stderr.txt" ]] || { echo "error: unexpected stderr on daemon status" >&2; exit 1; }
+BLOOD_LOCALHOST_HOME="${DAEMON_STATE_DIR}" "${BDEV_BIN}" register --path "${DAEMON_REPO}" --json >"${EVIDENCE_DIR}/27-daemon-register.json" 2>"${EVIDENCE_DIR}/27-daemon-register.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/27-daemon-register.stderr.txt" ]] || { echo "error: unexpected stderr on daemon-routed register" >&2; exit 1; }
+DAEMON_PREVIEW_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["preview_id"])' "${EVIDENCE_DIR}/27-daemon-register.json")"
+BLOOD_LOCALHOST_HOME="${DAEMON_STATE_DIR}" "${BDEV_BIN}" status --json >"${EVIDENCE_DIR}/28-status.json" 2>"${EVIDENCE_DIR}/28-status.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/28-status.stderr.txt" ]] || { echo "error: unexpected stderr on bdev status" >&2; exit 1; }
+BLOOD_LOCALHOST_HOME="${DAEMON_STATE_DIR}" "${BDEV_BIN}" list --json >"${EVIDENCE_DIR}/29-daemon-list.json" 2>"${EVIDENCE_DIR}/29-daemon-list.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/29-daemon-list.stderr.txt" ]] || { echo "error: unexpected stderr on daemon-routed list" >&2; exit 1; }
+BLOOD_LOCALHOST_HOME="${DAEMON_STATE_DIR}" "${BDEV_BIN}" resolve "${DAEMON_PREVIEW_ID}" --json >"${EVIDENCE_DIR}/30-daemon-resolve.json" 2>"${EVIDENCE_DIR}/30-daemon-resolve.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/30-daemon-resolve.stderr.txt" ]] || { echo "error: unexpected stderr on daemon-routed resolve" >&2; exit 1; }
+
+run_validate_contract --payload-only \
+  --payload "${EVIDENCE_DIR}/26-daemon-status.json" \
+  --payload "${EVIDENCE_DIR}/27-daemon-register.json" \
+  --payload "${EVIDENCE_DIR}/28-status.json" \
+  --payload "${EVIDENCE_DIR}/29-daemon-list.json" \
+  --payload "${EVIDENCE_DIR}/30-daemon-resolve.json"
+
+# Direct peer-UID Unix socket HTTP/1.1 checks (/v1/health, /v1/contract, /v1/state, /v1/events, 409 conflict guard).
+python3 - "${DAEMON_CTL_SOCK}" "${DAEMON_PREVIEW_ID}" "${EVIDENCE_DIR}/24-discovery.json" <<'PY'
+import json, socket, sys
+
+sock_path, preview_id, disc_path = sys.argv[1:4]
+disc = json.load(open(disc_path, encoding="utf-8"))
+
+def req(method, target, body=None):
+    payload = b"" if body is None else json.dumps(body).encode("utf-8")
+    headers = [f"{method} {target} HTTP/1.1", "Host: bdev.localhost", "Connection: close"]
+    if body is not None:
+        headers.append("Content-Type: application/json")
+        headers.append(f"Content-Length: {len(payload)}")
+    raw = ("\r\n".join(headers) + "\r\n\r\n").encode("utf-8") + payload
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(5.0)
+        s.connect(sock_path)
+        s.sendall(raw)
+        chunks = []
+        while True:
+            part = s.recv(65536)
+            if not part:
+                break
+            chunks.append(part)
+    resp = b"".join(chunks)
+    head, _, resp_body = resp.partition(b"\r\n\r\n")
+    status_line = head.decode("utf-8").split("\r\n", 1)[0]
+    status = int(status_line.split(" ")[1])
+    return status, resp_body.decode("utf-8")
+
+st_h, body_h = req("GET", "/v1/health")
+assert st_h == 200, (st_h, body_h)
+health = json.loads(body_h)
+assert health["ready"] is True and health["daemon_id"] == disc["daemon_id"], health
+
+st_c, body_c = req("GET", "/v1/contract")
+assert st_c == 200 and json.loads(body_c)["schema"] == "blood-localhost/v1"
+
+st_s, body_s = req("GET", "/v1/state")
+assert st_s == 200, (st_s, body_s)
+assert "launch_nonce" not in body_s and "writer_nonce" not in body_s, "nonce leaked in /v1/state"
+state_doc = json.loads(body_s)
+assert len(state_doc["services"]) == 1 and state_doc["services"][0]["preview_id"] == preview_id, state_doc
+
+st_e, body_e = req("GET", "/v1/events?since=0&follow=false")
+assert st_e == 200, (st_e, body_e)
+assert "event: worktree.registered" in body_e and preview_id in body_e, body_e
+assert "launch_nonce" not in body_e and "writer_nonce" not in body_e, "nonce leaked in /v1/events"
+
+st_g, body_g = req("POST", "/v1/services/stop", {"target": preview_id, "expected_generation": 999999})
+assert st_g == 409 and json.loads(body_g)["error"]["code"] == "GENERATION_CONFLICT", (st_g, body_g)
+PY
+
+# Conflict guard on daemon stop (--process-id mismatch -> 409 PROCESS_ID_CONFLICT, daemon stays alive).
+set +e
+BLOOD_LOCALHOST_HOME="${DAEMON_STATE_DIR}" "${BDEV_BIN}" daemon stop --process-id 999999 --json \
+  >"${EVIDENCE_DIR}/31-daemon-stop-conflict.stdout.txt" 2>"${EVIDENCE_DIR}/31-daemon-stop-conflict.stderr.json"
+conflict_rc=$?
+set -e
+[[ "${conflict_rc}" -ne 0 ]] || { echo "error: daemon stop with wrong --process-id unexpectedly exited 0" >&2; exit 1; }
+[[ ! -s "${EVIDENCE_DIR}/31-daemon-stop-conflict.stdout.txt" ]] || { echo "error: daemon stop conflict polluted stdout" >&2; exit 1; }
+run_validate_contract --payload-only --payload "${EVIDENCE_DIR}/31-daemon-stop-conflict.stderr.json"
+python3 - "${EVIDENCE_DIR}/31-daemon-stop-conflict.stderr.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc["error"]["code"] == "PROCESS_ID_CONFLICT", doc
+PY
+
+# Real SIGKILL daemon crash proof: kill live daemon PID, confirm stale discovery.json is ignored,
+# restart daemon cleanly, verify worktree persisted across crash, then stop cleanly.
+DAEMON_PID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' "${DAEMON_STATE_DIR}/daemon.lock")"
+kill -9 "${DAEMON_PID}"
+python3 - "${DAEMON_PID}" <<'PY'
+import os, sys, time
+pid = int(sys.argv[1])
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        sys.exit(0)
+    time.sleep(0.02)
+sys.exit(1)
+PY
+
+set +e
+BLOOD_LOCALHOST_HOME="${DAEMON_STATE_DIR}" "${BDEV_BIN}" daemon status --json \
+  >"${EVIDENCE_DIR}/32-stale-discovery.stdout.txt" 2>"${EVIDENCE_DIR}/32-stale-discovery.stderr.json"
+stale_rc=$?
+set -e
+[[ "${stale_rc}" -ne 0 ]] || { echo "error: stale discovery.json after SIGKILL unexpectedly reported daemon running" >&2; exit 1; }
+[[ ! -s "${EVIDENCE_DIR}/32-stale-discovery.stdout.txt" ]] || { echo "error: stale discovery status polluted stdout" >&2; exit 1; }
+run_validate_contract --payload-only --payload "${EVIDENCE_DIR}/32-stale-discovery.stderr.json"
+python3 - "${EVIDENCE_DIR}/32-stale-discovery.stderr.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc["error"]["code"] == "DAEMON_NOT_RUNNING", doc
+PY
+
+# Restart daemon cleanly over stale discovery/socket and confirm registered worktree survived.
+BLOOD_LOCALHOST_HOME="${DAEMON_STATE_DIR}" "${BDEV_BIN}" daemon start --json >"${EVIDENCE_DIR}/33-daemon-restart.json" 2>"${EVIDENCE_DIR}/33-daemon-restart.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/33-daemon-restart.stderr.txt" ]] || { echo "error: unexpected stderr restarting daemon after SIGKILL" >&2; exit 1; }
+BLOOD_LOCALHOST_HOME="${DAEMON_STATE_DIR}" "${BDEV_BIN}" status --json >"${EVIDENCE_DIR}/34-status-after-restart.json" 2>"${EVIDENCE_DIR}/34-status-after-restart.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/34-status-after-restart.stderr.txt" ]] || { echo "error: unexpected stderr on status after daemon restart" >&2; exit 1; }
+run_validate_contract --payload-only \
+  --payload "${EVIDENCE_DIR}/33-daemon-restart.json" \
+  --payload "${EVIDENCE_DIR}/34-status-after-restart.json"
+python3 - "${EVIDENCE_DIR}/34-status-after-restart.json" "${DAEMON_PREVIEW_ID}" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert len(doc["services"]) == 1 and doc["services"][0]["preview_id"] == sys.argv[2], doc
+PY
+
+# Graceful daemon stop must remove discovery.json and ctl.sock cleanly.
+BLOOD_LOCALHOST_HOME="${DAEMON_STATE_DIR}" "${BDEV_BIN}" daemon stop --json >"${EVIDENCE_DIR}/35-daemon-stop.json" 2>"${EVIDENCE_DIR}/35-daemon-stop.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/35-daemon-stop.stderr.txt" ]] || { echo "error: unexpected stderr on daemon stop" >&2; exit 1; }
+run_validate_contract --payload-only --payload "${EVIDENCE_DIR}/35-daemon-stop.json"
+[[ ! -e "${DAEMON_STATE_DIR}/discovery.json" ]] || { echo "error: discovery.json survived graceful daemon stop" >&2; exit 1; }
+[[ ! -e "${DAEMON_CTL_SOCK}" ]] || { echo "error: ctl.sock survived graceful daemon stop" >&2; exit 1; }
+record_scenario "drive-10-daemon-election-ipc-sigkill" "bdev daemon start/status/register/list/resolve/status/SIGKILL/restart/stop + Draft 2020-12 discovery.json + Unix IPC" 0 "passed" \
+  "24-daemon-start.json" "24-discovery.json" "25-daemon-duplicate.stderr.json" "26-daemon-status.json" "27-daemon-register.json" "28-status.json" "29-daemon-list.json" "30-daemon-resolve.json" "31-daemon-stop-conflict.stderr.json" "32-stale-discovery.stderr.json" "33-daemon-restart.json" "34-status-after-restart.json" "35-daemon-stop.json"
+
+echo "==> [drive 11/11] Compiled bdev-daemon-probe live adoption, pre-spawn intent, and control API proof"
+DAEMON_PROBE_BIN="${SCRATCH_DIR}/bdev-daemon-probe"
+DAEMON_PROBE_SCRATCH="${SCRATCH_DIR}/daemon-probe"
+mkdir -p "${DAEMON_PROBE_SCRATCH}"
+(cd "${REPO_ROOT}" && blood build bdev.daemon.probe.main -o "${DAEMON_PROBE_BIN}")
+"${DAEMON_PROBE_BIN}" --bdev "${BDEV_BIN}" --scratch "${DAEMON_PROBE_SCRATCH}" >"${EVIDENCE_DIR}/36-daemon-probe.stdout.txt" 2>"${EVIDENCE_DIR}/36-daemon-probe.stderr.txt"
+record_scenario "drive-11-daemon-probe" "bdev-daemon-probe --bdev bdev --scratch <dir>" 0 "passed" \
+  "36-daemon-probe.stdout.txt" "36-daemon-probe.stderr.txt"
 
 python3 - "${EVIDENCE_DIR}" "${RUN_ID}" "${SCENARIOS_LOG}" <<'PY'
 import json, pathlib, sys

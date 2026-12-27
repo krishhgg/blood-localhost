@@ -1,0 +1,965 @@
+/// Authoritative pre-spawn launch protocol and 6-boundary crash-recovery engine.
+namespace bdev.daemon
+
+/// Caller-prepared durable launch bundle ready to spawn via `spawn_prepared_launch_with_options`.
+pub struct PreparedLaunchBundle {
+    pub intent: bdev.identity.PersistedLaunchIntent,
+    pub prepared: bdev.runtime.PreparedLaunch,
+    pub app_nonce: u64,
+    pub writer_nonce: u64,
+}
+
+/// Optional deterministic crash-boundary fault injection for testing the 6 crash boundaries.
+@derive(Copy, std.Eq, std.Show)
+pub enum LaunchCrashFault {
+    None,
+    /// Boundary 1: abort before persisting `LaunchIntent`.
+    BeforeIntentPersist,
+    /// Boundary 2: abort immediately after persisting `LaunchIntent` (+ `fsync`), before spawn.
+    AfterIntentBeforeSpawn,
+    /// Boundary 3: spawn real child + detached writer, then abort BEFORE persisting `LaunchRecorded`.
+    AfterSpawnBeforeRecord,
+}
+
+/// Per-service startup recovery disposition.
+@derive(std.Eq, std.Show)
+pub enum RecoveryAction {
+    IntentClearedNoProcess {
+        service_id: str,
+        incarnation: u64,
+        port: u16,
+    },
+    IntentRecoveredUnpublished {
+        service_id: str,
+        incarnation: u64,
+        root_pid: u32,
+        writer_pid: Option<u32>,
+        port: u16,
+    },
+    IntentQuarantinedAmbiguous {
+        service_id: str,
+        incarnation: u64,
+        port: u16,
+        reason: str,
+    },
+    RecordAdoptedUnpublished {
+        service_id: str,
+        incarnation: u64,
+        root_pid: u32,
+        port: u16,
+    },
+    RecordAlreadyExitedCleared {
+        service_id: str,
+        incarnation: u64,
+        port: u16,
+    },
+    RecordShutdownCompleted {
+        service_id: str,
+        incarnation: u64,
+        port: u16,
+    },
+    RecordShutdownRetained {
+        service_id: str,
+        incarnation: u64,
+        port: u16,
+        reason: str,
+    },
+    RecordOrphanedQuarantined {
+        service_id: str,
+        incarnation: u64,
+        port: u16,
+        reason: str,
+    },
+}
+
+/// Complete summary of startup crash reconciliation across all intents and launch records.
+@derive(std.Eq)
+pub struct RecoveryReport {
+    pub actions: Vec<RecoveryAction>,
+    pub adopted_service_ids: Vec<str>,
+    pub quarantined_ports: Vec<u16>,
+    pub pending_cleanup_count: u64,
+}
+
+/// Executes Step 1 of the authoritative launch protocol:
+/// reserves a dual-stack loopback port, generates BOTH CSPRNG nonces (`app_nonce` and
+/// distinct `writer_nonce`), and durably persists + `fsync`s `PersistedLaunchIntent`
+/// BEFORE spawning either process!
+pub fn prepare_and_persist_launch_intent(
+    mut store: StateStore,
+    mut alloc: bdev.runtime.PortAllocator,
+    service_id: str,
+    generation: u64,
+    spec: bdev.adapters.LaunchSpec,
+    log_dir: str,
+    now_tick: u64,
+    fault: LaunchCrashFault,
+) -> PreparedLaunchBundle needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Net,
+} fails { Error } {
+    if fault is LaunchCrashFault.BeforeIntentPersist {
+        fail Error.SupervisorFailed {
+            code: "SIMULATED_CRASH_BEFORE_INTENT",
+            message: "simulated crash before persisting LaunchIntent",
+        }
+    }
+
+    let numeric_id = store.allocate_numeric_service_id(service_id)
+    let incarnation_val = store.next_incarnation_for(service_id)
+    let sid = bdev.kernel.ServiceId { value: numeric_id }
+    let inc = bdev.kernel.Incarnation { value: incarnation_val }
+
+    let port = try {
+        if spec.port > 0u16 {
+            alloc.reserve_specific_port(sid, inc, spec.port, now_tick)?
+        } else {
+            alloc.reserve_port(sid, inc, now_tick)?
+        }
+    } catch {
+        err => fail Error.SupervisorFailed {
+            code: "PORT_RESERVATION_FAILED",
+            message: "failed reserving loopback port: ${err}",
+        },
+    }
+
+    let app_nonce_res: Result<u64, bdev.runtime.Error> = try {
+        Result.Ok(bdev.runtime.generate_launch_nonce()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let app_nonce = match app_nonce_res {
+        Result.Ok(n) => n,
+        Result.Err(err) => {
+            let _ = alloc.release(sid, inc, port)
+            fail Error.SupervisorFailed {
+                code: "ENTROPY_UNAVAILABLE",
+                message: "failed generating app launch nonce: ${err}",
+            }
+        },
+    }
+
+    let writer_nonce_res: Result<u64, bdev.runtime.Error> = try {
+        Result.Ok(bdev.runtime.generate_auxiliary_nonce(app_nonce)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let writer_nonce = match writer_nonce_res {
+        Result.Ok(n) => n,
+        Result.Err(err) => {
+            let _ = alloc.release(sid, inc, port)
+            fail Error.SupervisorFailed {
+                code: "ENTROPY_UNAVAILABLE",
+                message: "failed generating writer launch nonce: ${err}",
+            }
+        },
+    }
+
+    let eff_id = bdev.kernel.EffectId { value: store.last_seq() + 1u64 }
+    let prep_res: Result<bdev.runtime.PreparedLaunch, bdev.runtime.Error> = try {
+        Result.Ok(bdev.runtime.PreparedLaunch.from_spawn_effect(
+            alloc,
+            bdev.kernel.Effect.SpawnProcess {
+                service_id: sid,
+                incarnation: inc,
+                effect_id: eff_id,
+                port,
+                launch_nonce: app_nonce,
+            },
+            1u32,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let prepared = match prep_res {
+        Result.Ok(p) => p,
+        Result.Err(err) => {
+            let _ = alloc.release(sid, inc, port)
+            fail Error.SupervisorFailed {
+                code: "LAUNCH_PREPARE_FAILED",
+                message: "failed binding prepared launch: ${err}",
+            }
+        },
+    }
+
+    let intent = bdev.identity.PersistedLaunchIntent {
+        service_id: service_id.clone(),
+        numeric_service_id: numeric_id,
+        generation,
+        incarnation: incarnation_val,
+        attempt: 1u32,
+        port,
+        app_nonce_hex: bdev.runtime.format_launch_nonce_value(app_nonce),
+        writer_nonce_hex: bdev.runtime.format_launch_nonce_value(writer_nonce),
+        log_dir: log_dir.clone(),
+        adapter: spec.adapter.wire_name(),
+        program: spec.program.clone(),
+        args: spec.args.clone(),
+        cwd: spec.cwd.clone(),
+        redacted_command: spec.redacted_command(),
+        readiness_path: spec.readiness.path.clone(),
+        startup_timeout_ms: spec.readiness.startup_timeout_ms,
+        created_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+    }
+
+    let persist_res: Result<(), Error> = try {
+        store.persist_launch_intent(intent)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if persist_res is Result.Err(err) {
+        let _ = alloc.release(sid, inc, port)
+        fail err
+    }
+
+    PreparedLaunchBundle {
+        intent,
+        prepared,
+        app_nonce,
+        writer_nonce,
+    }
+}
+
+/// Executes Steps 2 & 3 of the authoritative launch protocol:
+/// spawns the detached log writer (with pre-persisted `writer_nonce`) and app child (with
+/// pre-persisted `app_nonce`), then immediately persists `RecordLaunchStarted` (+ `fsync`)
+/// clearing the matching intent.
+pub fn spawn_and_record_launch(
+    mut store: StateStore,
+    mut alloc: bdev.runtime.PortAllocator,
+    prep: PreparedLaunchBundle,
+    spec: bdev.adapters.LaunchSpec,
+    sup_cfg: bdev.runtime.SupervisorConfig,
+    fault: LaunchCrashFault,
+) -> bdev.runtime.SupervisedLaunch needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.os.Libc,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} fails { Error } {
+    if fault is LaunchCrashFault.AfterIntentBeforeSpawn {
+        fail Error.SupervisorFailed {
+            code: "SIMULATED_CRASH_AFTER_INTENT",
+            message: "simulated crash after LaunchIntent fsync, before spawn",
+        }
+    }
+
+    let eff_spec = bdev.adapters.LaunchSpec {
+        port: prep.intent.port,
+        ..spec.clone()
+    }
+
+    let spawn_res: Result<bdev.runtime.SupervisedLaunch, bdev.runtime.SupervisorError> = try {
+        Result.Ok(bdev.runtime.spawn_prepared_launch_with_options(
+            prep.prepared,
+            eff_spec,
+            prep.intent.log_dir,
+            sup_cfg,
+            bdev.runtime.LaunchOptions { writer_nonce: .Some(prep.writer_nonce) },
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let handle = match spawn_res {
+        Result.Ok(h) => h,
+        Result.Err(err) => {
+            match err {
+                bdev.runtime.SupervisorError.IdentityCaptureFailed { unresolved_cleanup: .Some(rec), .. }
+                | bdev.runtime.SupervisorError.LogWriterSpawnFailed { unresolved_cleanup: .Some(rec), .. } => {
+                    bdev.runtime.quarantine_cleanup_port(mut alloc, rec)
+                    let orphan_rec = launch_record_from_handle(
+                        prep.intent.service_id,
+                        prep.intent.generation,
+                        prep.intent.cwd,
+                        prep.intent.readiness_path,
+                        prep.intent.startup_timeout_ms,
+                        rec.handle,
+                        bdev.identity.PersistedLaunchPhase.Orphaned,
+                        rec.quarantined_port,
+                    )
+                    store.persist_launch_started(orphan_rec)?
+                },
+                _ => {
+                    let _ = alloc.release(prep.prepared.service_id, prep.prepared.incarnation, prep.intent.port)
+                    store.clear_launch_intent(
+                        prep.intent.service_id,
+                        prep.intent.incarnation,
+                        prep.intent.attempt,
+                    )?
+                },
+            }
+            fail Error.SupervisorFailed {
+                code: "LAUNCH_SPAWN_FAILED",
+                message: "supervised launch failed before LaunchRecorded",
+            }
+        },
+    }
+
+    if fault is LaunchCrashFault.AfterSpawnBeforeRecord {
+        return handle
+    }
+
+    let record = launch_record_from_handle(
+        prep.intent.service_id,
+        prep.intent.generation,
+        prep.intent.cwd,
+        prep.intent.readiness_path,
+        prep.intent.startup_timeout_ms,
+        handle,
+        bdev.identity.PersistedLaunchPhase.Starting,
+        .None,
+    )
+    store.persist_launch_started(record)?
+    let _ = alloc.mark_bound(handle.service_id, handle.incarnation, handle.port)
+    handle
+}
+
+/// Persists `Draining` or `Stopping` phase durably BEFORE issuing termination signals so a
+/// crash during shutdown (Boundary 5) preserves full cleanup responsibility!
+pub fn persist_shutdown_phase(
+    mut store: StateStore,
+    service_id: str,
+    handle: bdev.runtime.SupervisedLaunch,
+    phase: bdev.identity.PersistedLaunchPhase,
+    generation: u64,
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    store.persist_launch_phase(
+        service_id,
+        handle.incarnation.value,
+        phase,
+        generation,
+        if handle.port > 0u16 { .Some(handle.port) } else { .None },
+        to_persisted_descendants(handle.known_descendants),
+    )?
+}
+
+/// Completes a shutdown cleanly in durable state: clears `PersistedLaunchRecord` and releases
+/// the port ONLY on confirmed full execution-tree exit; otherwise persists `Orphaned` and
+/// quarantines the port.
+pub fn finalize_shutdown_in_store(
+    mut store: StateStore,
+    mut alloc: bdev.runtime.PortAllocator,
+    service_id: str,
+    handle: bdev.runtime.SupervisedLaunch,
+    outcome: bdev.runtime.ShutdownOutcome,
+    generation: u64,
+    final_state: bdev.contract.LifecycleState,
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    match outcome {
+        bdev.runtime.ShutdownOutcome.AlreadyExited { .. }
+        | bdev.runtime.ShutdownOutcome.GracefulExit { .. }
+        | bdev.runtime.ShutdownOutcome.KilledAfterGrace { .. } => {
+            let safe_final = if final_state == bdev.contract.LifecycleState.Ready {
+                bdev.contract.LifecycleState.Stopped
+            } else {
+                final_state
+            }
+            store.clear_launch_record(
+                service_id,
+                handle.incarnation.value,
+                safe_final,
+                generation,
+                .None,
+            )?
+            let _ = alloc.release(handle.service_id, handle.incarnation, handle.port)
+        },
+        bdev.runtime.ShutdownOutcome.Orphaned { .. } => {
+            if handle.port > 0u16 {
+                alloc.quarantine(handle.service_id, handle.incarnation, handle.port)
+            }
+            store.persist_launch_phase(
+                service_id,
+                handle.incarnation.value,
+                bdev.identity.PersistedLaunchPhase.Orphaned,
+                generation,
+                if handle.port > 0u16 { .Some(handle.port) } else { .None },
+                to_persisted_descendants(handle.known_descendants),
+            )?
+        },
+    }
+}
+
+/// Reconciles every durable `PersistedLaunchRecord` and leftover `PersistedLaunchIntent`
+/// against the live OS during daemon startup (covering all 6 crash boundaries).
+pub fn recover_state(
+    mut store: StateStore,
+    mut sup: bdev.runtime.ServiceSupervisor,
+    mut alloc: bdev.runtime.PortAllocator,
+    sup_cfg: bdev.runtime.SupervisorConfig,
+) -> RecoveryReport needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.os.Libc,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} fails { Error } {
+    let actions: Vec<RecoveryAction> = []
+    let adopted_service_ids: Vec<str> = []
+    let quarantined_ports: Vec<u16> = []
+
+    let snap = store.snapshot()
+
+    // Phase 1: Reconcile all persisted post-spawn LaunchRecords (Boundaries 4 & 5).
+    for i in 0u64..snap.launch_records.len() {
+        let rec = snap.launch_records[i].clone()
+        let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
+        let inc = bdev.kernel.Incarnation { value: rec.incarnation }
+
+        if rec.root_pid == 0u32 && (rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned) {
+            if rec.port > 0u16 {
+                alloc.quarantine(sid, inc, rec.port)
+                push_unique_u16(mut quarantined_ports, rec.port)
+            }
+            actions.push(RecoveryAction.RecordOrphanedQuarantined {
+                service_id: rec.service_id.clone(),
+                incarnation: rec.incarnation,
+                port: rec.port,
+                reason: "retained previously quarantined ambiguous launch without signaling unverified PIDs",
+            })
+            continue
+        }
+
+        let persisted_handle = to_runtime_persisted_handle(rec)
+        let adopt_out = bdev.runtime.adopt_persisted_launch(persisted_handle)
+        let is_shutting_down = rec.phase is bdev.identity.PersistedLaunchPhase.Draining
+            || rec.phase is bdev.identity.PersistedLaunchPhase.Stopping
+
+        match adopt_out {
+            bdev.runtime.AdoptOutcome.Adopted { handle, .. } => {
+                if is_shutting_down || (rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned) {
+                    if rec.port > 0u16 {
+                        alloc.quarantine(sid, inc, rec.port)
+                    }
+                    let shut = bdev.runtime.terminate_execution_tree(
+                        mut handle,
+                        sup_cfg.graceful_shutdown_ms,
+                        sup_cfg.kill_reap_timeout_ms,
+                        sup_cfg.poll_interval_ms,
+                    )
+                    match shut {
+                        bdev.runtime.ShutdownOutcome.AlreadyExited { .. }
+                        | bdev.runtime.ShutdownOutcome.GracefulExit { .. }
+                        | bdev.runtime.ShutdownOutcome.KilledAfterGrace { .. } => {
+                            store.clear_launch_record(
+                                rec.service_id,
+                                rec.incarnation,
+                                bdev.contract.LifecycleState.Stopped,
+                                rec.generation,
+                                .None,
+                            )?
+                            actions.push(RecoveryAction.RecordShutdownCompleted {
+                                service_id: rec.service_id.clone(),
+                                incarnation: rec.incarnation,
+                                port: rec.port,
+                            })
+                        },
+                        bdev.runtime.ShutdownOutcome.Orphaned { reason } => {
+                            let qport: Option<u16> = if rec.port > 0u16 { .Some(rec.port) } else { .None }
+                            if rec.port > 0u16 {
+                                push_unique_u16(mut quarantined_ports, rec.port)
+                            }
+                            sup.retain_unresolved_cleanup(bdev.runtime.CleanupRecord {
+                                handle: handle.clone(),
+                                quarantined_port: qport,
+                                reason: "recovered shutdown did not reach confirmed exit: ${reason}",
+                                last_outcome: shut.clone(),
+                            })
+                            store.persist_launch_phase(
+                                rec.service_id,
+                                rec.incarnation,
+                                bdev.identity.PersistedLaunchPhase.Orphaned,
+                                rec.generation,
+                                qport,
+                                to_persisted_descendants(handle.known_descendants),
+                            )?
+                            actions.push(RecoveryAction.RecordShutdownRetained {
+                                service_id: rec.service_id.clone(),
+                                incarnation: rec.incarnation,
+                                port: rec.port,
+                                reason: reason.clone(),
+                            })
+                        },
+                    }
+                } else {
+                    let root_pid = handle.root_process.pid
+                    let _ = alloc.adopt_port(sid, inc, rec.port)
+                    let reg_res: Result<(), bdev.runtime.SupervisorError> = try {
+                        sup.register_launch(handle)?
+                        Result.Ok(())
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    if reg_res is Result.Err(_) {
+                        if rec.port > 0u16 {
+                            alloc.quarantine(sid, inc, rec.port)
+                            push_unique_u16(mut quarantined_ports, rec.port)
+                        }
+                        actions.push(RecoveryAction.RecordOrphanedQuarantined {
+                            service_id: rec.service_id.clone(),
+                            incarnation: rec.incarnation,
+                            port: rec.port,
+                            reason: "incarnation conflict while registering adopted launch",
+                        })
+                    } else {
+                        adopted_service_ids.push(rec.service_id.clone())
+                        actions.push(RecoveryAction.RecordAdoptedUnpublished {
+                            service_id: rec.service_id.clone(),
+                            incarnation: rec.incarnation,
+                            root_pid,
+                            port: rec.port,
+                        })
+                    }
+                }
+            },
+            bdev.runtime.AdoptOutcome.AlreadyExited => {
+                store.clear_launch_record(
+                    rec.service_id,
+                    rec.incarnation,
+                    bdev.contract.LifecycleState.Stopped,
+                    rec.generation,
+                    .None,
+                )?
+                if is_shutting_down {
+                    actions.push(RecoveryAction.RecordShutdownCompleted {
+                        service_id: rec.service_id.clone(),
+                        incarnation: rec.incarnation,
+                        port: rec.port,
+                    })
+                } else {
+                    actions.push(RecoveryAction.RecordAlreadyExitedCleared {
+                        service_id: rec.service_id.clone(),
+                        incarnation: rec.incarnation,
+                        port: rec.port,
+                    })
+                }
+            },
+            bdev.runtime.AdoptOutcome.Orphaned { reason } => {
+                if rec.port > 0u16 {
+                    alloc.quarantine(sid, inc, rec.port)
+                    push_unique_u16(mut quarantined_ports, rec.port)
+                }
+                let qport: Option<u16> = if rec.port > 0u16 { .Some(rec.port) } else { .None }
+                store.persist_launch_phase(
+                    rec.service_id,
+                    rec.incarnation,
+                    bdev.identity.PersistedLaunchPhase.Orphaned,
+                    rec.generation,
+                    qport,
+                    rec.known_descendants,
+                )?
+                actions.push(RecoveryAction.RecordOrphanedQuarantined {
+                    service_id: rec.service_id.clone(),
+                    incarnation: rec.incarnation,
+                    port: rec.port,
+                    reason: reason.clone(),
+                })
+            },
+        }
+    }
+
+    // Phase 2: Reconcile all leftover pre-spawn LaunchIntents without LaunchRecorded (Boundaries 2 & 3).
+    let snap2 = store.snapshot()
+    for i in 0u64..snap2.launch_intents.len() {
+        let intent = snap2.launch_intents[i].clone()
+        let sid = bdev.kernel.ServiceId { value: intent.numeric_service_id }
+        let inc = bdev.kernel.Incarnation { value: intent.incarnation }
+
+        let .Some(app_nonce) = bdev.runtime.parse_launch_nonce_value(intent.app_nonce_hex) else {
+            quarantine_ambiguous_intent(
+                mut store,
+                mut alloc,
+                mut quarantined_ports,
+                mut actions,
+                intent,
+                "invalid persisted app_nonce in LaunchIntent",
+            )?
+            continue
+        }
+        let .Some(writer_nonce) = bdev.runtime.parse_launch_nonce_value(intent.writer_nonce_hex) else {
+            quarantine_ambiguous_intent(
+                mut store,
+                mut alloc,
+                mut quarantined_ports,
+                mut actions,
+                intent,
+                "invalid persisted writer_nonce in LaunchIntent",
+            )?
+            continue
+        }
+
+        let app_scan = bdev.runtime.scan_processes_by_launch_nonce(app_nonce)
+        let writer_scan = bdev.runtime.scan_processes_by_launch_nonce(writer_nonce)
+
+        match (app_scan, writer_scan) {
+            (
+                bdev.runtime.NonceProcessScan.Found { roots: app_roots, descendants: app_descs },
+                bdev.runtime.NonceProcessScan.Found { roots: writer_roots, descendants: writer_descs },
+            ) => {
+                if app_roots.is_empty() && app_descs.is_empty() {
+                    let writer_still_live = !writer_roots.is_empty() || !writer_descs.is_empty()
+                    if writer_still_live {
+                        std.sys.Clock.sleep(std.time.millis(150i64))
+                        let writer_recheck = bdev.runtime.scan_processes_by_launch_nonce(writer_nonce)
+                        let still_live_after = match writer_recheck {
+                            bdev.runtime.NonceProcessScan.Found { roots: wr2, descendants: wd2 } => {
+                                !wr2.is_empty() || !wd2.is_empty()
+                            },
+                            bdev.runtime.NonceProcessScan.ScanUnavailable => true,
+                        }
+                        if still_live_after {
+                            quarantine_ambiguous_intent(
+                                mut store,
+                                mut alloc,
+                                mut quarantined_ports,
+                                mut actions,
+                                intent,
+                                "detached log writer still alive without matching app process",
+                            )?
+                            continue
+                        }
+                    }
+                    store.clear_launch_intent(intent.service_id, intent.incarnation, intent.attempt)?
+                    actions.push(RecoveryAction.IntentClearedNoProcess {
+                        service_id: intent.service_id.clone(),
+                        incarnation: intent.incarnation,
+                        port: intent.port,
+                    })
+                } else if app_roots.len() == 1u64 {
+                    let root_ev = app_roots[0u64]
+                    let all_descs_owned = for d_idx in 0u64..app_descs.len() {
+                        let d = app_descs[d_idx]
+                        if d.pgid != root_ev.pid && d.ppid != root_ev.pid {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    let writer_ambiguous = writer_roots.len() > 1u64 || !writer_descs.is_empty()
+                    if !all_descs_owned || writer_ambiguous {
+                        quarantine_ambiguous_intent(
+                            mut store,
+                            mut alloc,
+                            mut quarantined_ports,
+                            mut actions,
+                            intent,
+                            "ambiguous nonce matches across unrelated process groups",
+                        )?
+                        continue
+                    }
+
+                    let (w_ev, w_pid_opt): (bdev.kernel.ProcessEvidence, Option<u32>) = if writer_roots.len() == 1u64 {
+                        let we = writer_roots[0u64]
+                        (we, .Some(we.pid))
+                    } else {
+                        (
+                            bdev.kernel.ProcessEvidence {
+                                pid: 0u32,
+                                pgid: 0u32,
+                                start_unix: 0i64,
+                                start_usec: 0u32,
+                                launch_nonce: writer_nonce,
+                                control_capable: false,
+                            },
+                            .None,
+                        )
+                    }
+
+                    let rec = bdev.identity.PersistedLaunchRecord {
+                        service_id: intent.service_id.clone(),
+                        numeric_service_id: intent.numeric_service_id,
+                        generation: intent.generation,
+                        incarnation: intent.incarnation,
+                        attempt: intent.attempt,
+                        port: intent.port,
+                        app_nonce_hex: intent.app_nonce_hex.clone(),
+                        writer_nonce_hex: intent.writer_nonce_hex.clone(),
+                        log_dir: intent.log_dir.clone(),
+                        adapter: intent.adapter.clone(),
+                        program: intent.program.clone(),
+                        args: intent.args.clone(),
+                        cwd: intent.cwd.clone(),
+                        redacted_command: intent.redacted_command.clone(),
+                        readiness_path: intent.readiness_path.clone(),
+                        startup_timeout_ms: intent.startup_timeout_ms,
+                        root_pid: root_ev.pid,
+                        root_pgid: root_ev.pgid,
+                        root_start_unix: root_ev.start_unix,
+                        root_start_usec: root_ev.start_usec,
+                        writer_pid: w_ev.pid,
+                        writer_pgid: w_ev.pgid,
+                        writer_start_unix: w_ev.start_unix,
+                        writer_start_usec: w_ev.start_usec,
+                        known_descendants: to_persisted_descendants(app_descs),
+                        phase: bdev.identity.PersistedLaunchPhase.Starting,
+                        quarantined_port: .None,
+                    }
+
+                    match bdev.runtime.adopt_persisted_launch(to_runtime_persisted_handle(rec)) {
+                        bdev.runtime.AdoptOutcome.Adopted { handle: recovered_handle, .. } => {
+                            let rec_root_pid = recovered_handle.root_process.pid
+                            let final_rec = launch_record_from_handle(
+                                intent.service_id,
+                                intent.generation,
+                                intent.cwd,
+                                intent.readiness_path,
+                                intent.startup_timeout_ms,
+                                recovered_handle,
+                                bdev.identity.PersistedLaunchPhase.Starting,
+                                .None,
+                            )
+                            store.persist_launch_started(final_rec)?
+                            let _ = alloc.adopt_port(sid, inc, intent.port)
+                            let reg_res: Result<(), bdev.runtime.SupervisorError> = try {
+                                sup.register_launch(recovered_handle)?
+                                Result.Ok(())
+                            } catch {
+                                err => Result.Err(err),
+                            }
+                            if reg_res is Result.Err(_) {
+                                if intent.port > 0u16 {
+                                    alloc.quarantine(sid, inc, intent.port)
+                                    push_unique_u16(mut quarantined_ports, intent.port)
+                                }
+                                actions.push(RecoveryAction.IntentQuarantinedAmbiguous {
+                                    service_id: intent.service_id.clone(),
+                                    incarnation: intent.incarnation,
+                                    port: intent.port,
+                                    reason: "incarnation conflict while registering intent-recovered launch",
+                                })
+                            } else {
+                                adopted_service_ids.push(intent.service_id.clone())
+                                actions.push(RecoveryAction.IntentRecoveredUnpublished {
+                                    service_id: intent.service_id.clone(),
+                                    incarnation: intent.incarnation,
+                                    root_pid: rec_root_pid,
+                                    writer_pid: w_pid_opt,
+                                    port: intent.port,
+                                })
+                            }
+                        },
+                        bdev.runtime.AdoptOutcome.AlreadyExited => {
+                            store.clear_launch_intent(intent.service_id, intent.incarnation, intent.attempt)?
+                            actions.push(RecoveryAction.IntentClearedNoProcess {
+                                service_id: intent.service_id.clone(),
+                                incarnation: intent.incarnation,
+                                port: intent.port,
+                            })
+                        },
+                        bdev.runtime.AdoptOutcome.Orphaned { reason } => {
+                            quarantine_ambiguous_intent(
+                                mut store,
+                                mut alloc,
+                                mut quarantined_ports,
+                                mut actions,
+                                intent,
+                                reason,
+                            )?
+                        },
+                    }
+                } else {
+                    quarantine_ambiguous_intent(
+                        mut store,
+                        mut alloc,
+                        mut quarantined_ports,
+                        mut actions,
+                        intent,
+                        "multiple or non-root processes matched pre-spawn launch_nonce; quarantining without signaling",
+                    )?
+                }
+            },
+            _ => {
+                quarantine_ambiguous_intent(
+                    mut store,
+                    mut alloc,
+                    mut quarantined_ports,
+                    mut actions,
+                    intent,
+                    "OS process scan was unavailable/incomplete while reconciling LaunchIntent",
+                )?
+            },
+        }
+    }
+
+    RecoveryReport {
+        actions,
+        adopted_service_ids,
+        quarantined_ports,
+        pending_cleanup_count: sup.pending_cleanup_count(),
+    }
+}
+
+priv fn quarantine_ambiguous_intent(
+    mut store: StateStore,
+    mut alloc: bdev.runtime.PortAllocator,
+    mut quarantined_ports: Vec<u16>,
+    mut actions: Vec<RecoveryAction>,
+    intent: bdev.identity.PersistedLaunchIntent,
+    reason: str,
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let sid = bdev.kernel.ServiceId { value: intent.numeric_service_id }
+    let inc = bdev.kernel.Incarnation { value: intent.incarnation }
+    let qport: Option<u16> = if intent.port > 0u16 {
+        alloc.quarantine(sid, inc, intent.port)
+        push_unique_u16(mut quarantined_ports, intent.port)
+        .Some(intent.port)
+    } else {
+        .None
+    }
+    let orphan_rec = bdev.identity.PersistedLaunchRecord {
+        service_id: intent.service_id.clone(),
+        numeric_service_id: intent.numeric_service_id,
+        generation: intent.generation,
+        incarnation: intent.incarnation,
+        attempt: intent.attempt,
+        port: intent.port,
+        app_nonce_hex: intent.app_nonce_hex.clone(),
+        writer_nonce_hex: intent.writer_nonce_hex.clone(),
+        log_dir: intent.log_dir.clone(),
+        adapter: intent.adapter.clone(),
+        program: intent.program.clone(),
+        args: intent.args.clone(),
+        cwd: intent.cwd.clone(),
+        redacted_command: intent.redacted_command.clone(),
+        readiness_path: intent.readiness_path.clone(),
+        startup_timeout_ms: intent.startup_timeout_ms,
+        root_pid: 0u32,
+        root_pgid: 0u32,
+        root_start_unix: 0i64,
+        root_start_usec: 0u32,
+        writer_pid: 0u32,
+        writer_pgid: 0u32,
+        writer_start_unix: 0i64,
+        writer_start_usec: 0u32,
+        known_descendants: [],
+        phase: bdev.identity.PersistedLaunchPhase.Orphaned,
+        quarantined_port: qport,
+    }
+    store.persist_launch_started(orphan_rec)?
+    actions.push(RecoveryAction.IntentQuarantinedAmbiguous {
+        service_id: intent.service_id.clone(),
+        incarnation: intent.incarnation,
+        port: intent.port,
+        reason: reason.clone(),
+    })
+}
+
+pub fn launch_record_from_handle(
+    service_id: str,
+    generation: u64,
+    cwd: str,
+    readiness_path: str,
+    startup_timeout_ms: u64,
+    handle: bdev.runtime.SupervisedLaunch,
+    phase: bdev.identity.PersistedLaunchPhase,
+    quarantined_port: Option<u16>,
+) -> bdev.identity.PersistedLaunchRecord {
+    bdev.identity.PersistedLaunchRecord {
+        service_id: service_id.clone(),
+        numeric_service_id: handle.service_id.value,
+        generation,
+        incarnation: handle.incarnation.value,
+        attempt: handle.launch_attempt,
+        port: handle.port,
+        app_nonce_hex: bdev.runtime.format_launch_nonce_value(handle.root_process.launch_nonce),
+        writer_nonce_hex: bdev.runtime.format_launch_nonce_value(handle.log_writer_process.launch_nonce),
+        log_dir: handle.log_dir.clone(),
+        adapter: handle.adapter.wire_name(),
+        program: handle.program.clone(),
+        args: handle.args.clone(),
+        cwd: cwd.clone(),
+        redacted_command: handle.redacted_command.clone(),
+        readiness_path: readiness_path.clone(),
+        startup_timeout_ms,
+        root_pid: handle.root_process.pid,
+        root_pgid: handle.root_process.pgid,
+        root_start_unix: handle.root_process.start_unix,
+        root_start_usec: handle.root_process.start_usec,
+        writer_pid: handle.log_writer_process.pid,
+        writer_pgid: handle.log_writer_process.pgid,
+        writer_start_unix: handle.log_writer_process.start_unix,
+        writer_start_usec: handle.log_writer_process.start_usec,
+        known_descendants: to_persisted_descendants(handle.known_descendants),
+        phase,
+        quarantined_port,
+    }
+}
+
+priv fn to_runtime_persisted_handle(
+    rec: bdev.identity.PersistedLaunchRecord,
+) -> bdev.runtime.PersistedLaunchHandle {
+    let descs: Vec<bdev.runtime.TrackedDescendant> = []
+    for i in 0u64..rec.known_descendants.len() {
+        let d = rec.known_descendants[i]
+        descs.push(bdev.runtime.TrackedDescendant {
+            pid: d.pid,
+            ppid: d.ppid,
+            pgid: d.pgid,
+            start_unix: d.start_unix,
+            start_usec: d.start_usec,
+            nonce_verified: d.nonce_verified,
+        })
+    }
+    bdev.runtime.PersistedLaunchHandle {
+        schema: bdev.runtime.LAUNCH_HANDLE_SCHEMA,
+        service_id: rec.numeric_service_id,
+        incarnation: rec.incarnation,
+        launch_attempt: rec.attempt,
+        spawn_effect_id: .None,
+        adapter: rec.adapter.clone(),
+        program: rec.program.clone(),
+        args: rec.args.clone(),
+        redacted_command: rec.redacted_command.clone(),
+        port: rec.port,
+        published_endpoint_family: .None,
+        published_endpoint_port: .None,
+        root_pid: rec.root_pid,
+        root_pgid: rec.root_pgid,
+        root_start_unix: rec.root_start_unix,
+        root_start_usec: rec.root_start_usec,
+        launch_nonce_hex: rec.app_nonce_hex.clone(),
+        known_descendants: descs,
+        log_dir: rec.log_dir.clone(),
+        log_writer_pid: rec.writer_pid,
+        log_writer_pgid: rec.writer_pgid,
+        log_writer_start_unix: rec.writer_start_unix,
+        log_writer_start_usec: rec.writer_start_usec,
+        log_writer_nonce_hex: rec.writer_nonce_hex.clone(),
+    }
+}
+
+priv fn to_persisted_descendants(
+    descs: Vec<bdev.runtime.TrackedDescendant>,
+) -> Vec<bdev.identity.PersistedDescendant> {
+    let out: Vec<bdev.identity.PersistedDescendant> = []
+    for i in 0u64..descs.len() {
+        let d = descs[i]
+        out.push(bdev.identity.PersistedDescendant {
+            pid: d.pid,
+            ppid: d.ppid,
+            pgid: d.pgid,
+            start_unix: d.start_unix,
+            start_usec: d.start_usec,
+            nonce_verified: d.nonce_verified,
+        })
+    }
+    out
+}
+
+priv fn push_unique_u16(mut xs: Vec<u16>, val: u16) {
+    for i in 0u64..xs.len() {
+        if xs[i] == val {
+            return
+        }
+    }
+    xs.push(val)
+}

@@ -1,0 +1,2160 @@
+/// Comprehensive test suite for the resident per-user Blood Localhost daemon:
+/// - Daemon election & IPC: single-writer election (`daemon.lock` + `FD_CLOEXEC`), owner/symlink/mode layout
+///   enforcement, XDG-immune home resolution, pointer-only `discovery.json` lifecycle &
+///   stale detection, UID+canonical-home-hash long-path Unix socket fallback & resurrection,
+///   peer-UID authentication (live + mismatch rejection before read), full HTTP/1.1 control
+///   API with conflict guards, and resumable SSE `/v1/events`.
+/// - Durable store & recovery: snapshot + framed journal replay, compaction, torn EOF vs interior
+///   corruption fail-closed preservation, and ALL SIX deterministic crash-recovery boundaries
+///   against real OS processes with zero leaked child processes or sockets.
+namespace bdev.daemon
+
+// ---------------------------------------------------------------------------
+// Test helpers (real git repos, real Python log-writer/HTTP fixtures, cleanup)
+// ---------------------------------------------------------------------------
+
+priv fn test_run_cmd(argv: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let prog = if argv.is_empty() { "" } else { argv[0].clone() }
+    let cmd = std.sys.command(prog)
+    for i in 1u64..argv.len() {
+        std.sys.arg(mut cmd, argv[i].clone())
+    }
+    let out = std.sys.Process.run(cmd)?
+    out.stdout.trim()
+}
+
+priv fn init_test_git_repo(dir: str, branch: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir)?
+    let _ = test_run_cmd(["git", "init", "-q", "-b", branch.clone(), dir.clone()])?
+    let _ = test_run_cmd(["git", "-C", dir.clone(), "config", "user.email", "daemon-test@blood-localhost.invalid"])?
+    let _ = test_run_cmd(["git", "-C", dir.clone(), "config", "user.name", "Daemon Test"])?
+    std.sys.write_text(std.path.join(dir, "README.md"), "daemon test\n")?
+    let _ = test_run_cmd(["git", "-C", dir.clone(), "add", "README.md"])?
+    let _ = test_run_cmd(["git", "-C", dir.clone(), "commit", "-q", "-m", "init"])?
+}
+
+priv fn prepare_daemon_test_log_writer(
+    root_dir: str,
+) -> bdev.runtime.LogWriterExecutable needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script = std.path.join(root_dir, "test_log_writer.py")
+    let py = "import os, sys\nargs = sys.argv[1:]\nready_fd = None\ndir_path = None\ni = 0\nwhile i < len(args):\n    if args[i] == '--ready-fd' and i + 1 < len(args):\n        ready_fd = int(args[i + 1]); i += 2\n    elif args[i] == '--dir' and i + 1 < len(args):\n        dir_path = args[i + 1]; i += 2\n    else:\n        i += 1\nif dir_path:\n    os.makedirs(dir_path, mode=0o700, exist_ok=True)\nif ready_fd is not None:\n    os.write(ready_fd, b'READY\\n')\n    os.close(ready_fd)\nwhile True:\n    chunk = os.read(0, 4096)\n    if not chunk:\n        break\n"
+    std.sys.write_text(script, py)?
+    bdev.runtime.LogWriterExecutable {
+        program: "python3",
+        prefix_args: ["-u", script],
+    }
+}
+
+priv fn pick_free_test_port() -> u16 needs { std.sys.Net } fails { bdev.runtime.Error } {
+    let probe = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+    let sid = bdev.kernel.ServiceId { value: 99_999u64 }
+    let inc = bdev.kernel.Incarnation { value: 1u64 }
+    let p = probe.reserve_port(sid, inc, 1u64)?
+    let _ = probe.release(sid, inc, p)
+    p
+}
+
+priv fn make_http_fixture_spec(
+    root_dir: str,
+    port: u16,
+    ready_file: str,
+) -> bdev.adapters.LaunchSpec fails { bdev.adapters.AdapterError } {
+    let py = "import http.server, os, socketserver, sys\nport = int(sys.argv[1])\nmarker = sys.argv[2]\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(b'OK')\n    def log_message(self, *a):\n        pass\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1', port), H) as srv:\n    tmp = marker + '.tmp'\n    with open(tmp, 'w') as f: f.write(str(os.getpid()))\n    os.replace(tmp, marker)\n    srv.serve_forever()\n"
+    bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+        command: ["python3", "-u", "-c", py, "${port}", ready_file.clone()],
+        cwd: root_dir.clone(),
+        expected_port: port,
+        readiness: bdev.adapters.HttpReadinessContract {
+            path: "/",
+            startup_timeout_ms: 5_000u64,
+            probe_timeout_ms: 1_000u64,
+        },
+    })?
+}
+
+priv struct TestFail {
+    msg: str,
+}
+
+priv fn wait_file_present(path: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            return true
+        }
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(15i64))
+    }
+}
+
+priv fn wait_socket_recreated_and_healthy(
+    socket_path: str,
+    client: Client,
+    timeout_ms: u64,
+) -> bool needs { std.os.Libc, std.sys.Poll, std.sys.Clock, PeerAuth } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if control_socket_exists(socket_path) {
+            let h_res: Result<HealthResponse, Error> = try {
+                Result.Ok(client.health()?)
+            } catch {
+                err => Result.Err(err),
+            }
+            if h_res is Result.Ok(h) && h.ready {
+                return true
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(30i64))
+    }
+    false
+}
+
+priv fn assert_file_mode(path: str, expected_mode: u16) needs { std.os.Libc, std.test.Asserts } {
+    let st_res: Result<std.sys.CStat, i32> = try {
+        Result.Ok(std.os.lstat(path)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    match st_res {
+        Result.Ok(st) => {
+            let perms = std.sys.stat_mode(st) & 511u16
+            assert perms == expected_mode
+        },
+        Result.Err(code) => std.test.fail_msg("lstat failed for ${path} (errno ${code})"),
+    }
+}
+
+priv fn is_insecure_layout_err(res: Result<VerifiedStateDir, Error>) -> bool {
+    res is Result.Err(Error.InsecureLayout { .. })
+}
+
+priv fn stop_and_release_server_ctrl(move ctrl: ServerControl) {
+    ctrl.stop()
+    ctrl.release()
+}
+
+priv fn recv_server_ctrl(ch: std.sync.Channel<ServerControl>) -> Option<ServerControl> {
+    try {
+        .Some(ch.recv()?)
+    } catch {
+        std.sync.ChannelClosed {} => .None,
+    }
+}
+
+priv fn send_server_ctrl(ch: std.sync.Channel<ServerControl>, move ctrl: ServerControl) {
+    match ch.try_send(move ctrl) {
+        .Ok(_) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => item.release(),
+    }
+}
+
+priv fn close_server_ctrl_ch(move ch: std.sync.Channel<ServerControl>) {
+    std.sync.Channel.close_drain<ServerControl>(move ch) { move c => c.release() }
+}
+
+priv fn kill_verified_handle_quiet(
+    mut handle: bdev.runtime.SupervisedLaunch,
+) needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.os.Libc,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    let _ = bdev.runtime.terminate_execution_tree(mut handle, 400u64, 1_500u64, 15u64)
+}
+
+priv layer RejectingPeerAuth: PeerAuth {
+    fn peer_uid(_fd: std.os.Fd) -> u32 fails { Error } {
+        let my_uid = std.os.current_euid() ?? 1000u32
+        my_uid + 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. State home resolution, owner/symlink/mode checks, and FD_CLOEXEC
+// ---------------------------------------------------------------------------
+
+test "daemon state home enforces real 0700 owned directory, rejects symlinks and group/world writable dirs, and sets FD_CLOEXEC" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-dmn-layout-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        // 1. Explicit override and default home resolution (never XDG).
+        let explicit = resolve_state_home(.Some(std.path.join(root, "explicit")))?
+        assert explicit.ends_with("explicit")
+        let default_home = resolve_state_home(.None)?
+        assert !default_home.is_empty()
+
+        // 2. Reject symlink as state home.
+        let real_target = std.path.join(root, "real-target")
+        std.sys.Fs.make_dir_all(real_target)?
+        let sym_state = std.path.join(root, "sym-state")
+        let _ = test_run_cmd(["ln", "-s", real_target.clone(), sym_state.clone()])?
+        let sym_res: Result<VerifiedStateDir, Error> = try { Result.Ok(ensure_verified_state_dir(sym_state)?) } catch { e => Result.Err(e) }
+        assert is_insecure_layout_err(sym_res)
+
+        // 3. Reject regular file as state home.
+        let file_state = std.path.join(root, "file-state")
+        std.sys.write_text(file_state, "not a dir\n")?
+        let file_res: Result<VerifiedStateDir, Error> = try { Result.Ok(ensure_verified_state_dir(file_state)?) } catch { e => Result.Err(e) }
+        assert is_insecure_layout_err(file_res)
+
+        // 4. Reject pre-existing group/world writable state directory (0770 & 0777).
+        let gw_dir = std.path.join(root, "gw-writable")
+        std.sys.Fs.make_dir_all(gw_dir)?
+        let _ = test_run_cmd(["chmod", "0770", gw_dir.clone()])?
+        let gw_res: Result<VerifiedStateDir, Error> = try { Result.Ok(ensure_verified_state_dir(gw_dir)?) } catch { e => Result.Err(e) }
+        assert is_insecure_layout_err(gw_res)
+
+        let ww_dir = std.path.join(root, "ww-writable")
+        std.sys.Fs.make_dir_all(ww_dir)?
+        let _ = test_run_cmd(["chmod", "0777", ww_dir.clone()])?
+        let ww_res: Result<VerifiedStateDir, Error> = try { Result.Ok(ensure_verified_state_dir(ww_dir)?) } catch { e => Result.Err(e) }
+        assert is_insecure_layout_err(ww_res)
+
+        // 5. Tighten owned 0755 dir cleanly to 0700.
+        let owned_755 = std.path.join(root, "owned-755")
+        std.sys.Fs.make_dir_all(owned_755)?
+        let _ = test_run_cmd(["chmod", "0755", owned_755.clone()])?
+        let verified = ensure_verified_state_dir(owned_755)?
+        assert_file_mode(verified.path, 448u16)
+
+        // 6. Acquire daemon.lock -> mode 0600, FD_CLOEXEC verified in-process AND via spawned child!
+        let lock = Lock.acquire(owned_755, "dmn_testcloexec01", std.path.join(owned_755, "ctl.sock"))?
+        defer lock.release()
+        let lock_fd_num = lock.raw_fd()
+        assert is_fd_cloexec(lock_fd_num)
+        assert_file_mode(lock.lock_path(), 384u16)
+
+        // Spawn a real child process and prove `lock_fd_num` is closed (`EBADF`) across exec!
+        let child_out = test_run_cmd([
+            "python3",
+            "-c",
+            "import errno, os, sys\nfd = int(sys.argv[1])\ntry:\n    os.fstat(fd)\n    print('INHERITED')\nexcept OSError as e:\n    print('CLOSED' if e.errno == errno.EBADF else f'ERR:{e.errno}')\n",
+            "${lock_fd_num}",
+        ])?
+        assert child_out == "CLOSED"
+
+        // 7. Reject symlink at daemon.lock.
+        let sym_lock_dir = std.path.join(root, "sym-lock-dir")
+        std.sys.Fs.make_dir_all(sym_lock_dir)?
+        let _ = test_run_cmd(["chmod", "0700", sym_lock_dir.clone()])?
+        let decoy = std.path.join(root, "decoy.txt")
+        std.sys.write_text(decoy, "decoy")?
+        let _ = test_run_cmd(["ln", "-s", decoy, std.path.join(sym_lock_dir, LOCK_FILE_NAME)])?
+        let lock_sym_res: Result<(), Error> = try {
+            let lk = Lock.acquire(sym_lock_dir, "dmn_bad", "/tmp/unused.sock")?
+            lk.release()
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        assert lock_sym_res is Result.Err(Error.InsecureLayout { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Single-writer election, duplicate refusal, pointer-only discovery,
+//    control API endpoints, conflict guards, and resumable SSE /v1/events
+// ---------------------------------------------------------------------------
+
+test "daemon single-writer election refuses duplicates, publishes pointer-only discovery, serves control API + SSE, and cleans up on shutdown" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-dmn-e2e-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo")
+        init_test_git_repo(repo, "feat/daemon")?
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+
+        let dup_rejected = false
+        let live_after_dup = false
+        let contract_matches = false
+        let registered_id = ""
+        let state_no_nonce = false
+        let guard_conflict_ok = false
+        let shutdown_guard_conflict_ok = false
+        let sse_has_events = false
+        let removed_410 = false
+        let discovery_only_pointer = false
+        let client_ok = false
+
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let client_res: Result<bool, TestFail> = try {
+                        let disc_path = std.path.join(state_dir, DISCOVERY_FILE_NAME)
+                        assert_file_mode(disc_path, 384u16)
+                        assert_file_mode(ctrl.control_socket(), 384u16)
+                        assert_file_mode(std.path.join(state_dir, LOCK_FILE_NAME), 384u16)
+
+                        // Pointer-only discovery.json check (exact DiscoveryDocument, zero service state/nonces).
+                        let raw_disc = try {
+                            std.sys.Fs.read_text(disc_path)?
+                        } catch {
+                            std.sys.IoError { .. } => fail TestFail { msg: "io error reading discovery" },
+                            std.Malformed { .. } => fail TestFail { msg: "invalid utf8 in discovery" },
+                        }
+                        let parsed_disc = try { std.json.decode<bdev.contract.DiscoveryDocument>(raw_disc)? } catch { e => fail TestFail { msg: "${e}" } }
+                        discovery_only_pointer = parsed_disc.schema == bdev.contract.SCHEMA_VERSION
+                            && parsed_disc.daemon_id == ctrl.daemon_id()
+                            && parsed_disc.control_socket == ctrl.control_socket()
+                            && !raw_disc.contains("services")
+                            && !raw_disc.contains("launch_nonce")
+
+                        // Second concurrent daemon MUST fail closed with AlreadyRunning without disturbing live daemon!
+                        let dup_res: Result<(), Error> = try {
+                            let (srv2, ctrl2) = Server.bind(ServerConfig {
+                                state_dir: state_dir.clone(),
+                                install_signals: false,
+                            })?
+                            ctrl2.stop()
+                            ctrl2.release()
+                            srv2.run(.None)
+                            Result.Ok(())
+                        } catch {
+                            e => Result.Err(e),
+                        }
+                        dup_rejected = match dup_res {
+                            Result.Err(Error.AlreadyRunning { daemon_id, pid, control_socket, .. }) => {
+                                daemon_id == .Some(ctrl.daemon_id())
+                                    && pid == .Some(std.sys.Process.pid())
+                                    && control_socket == .Some(ctrl.control_socket())
+                            },
+                            _ => false,
+                        }
+
+                        // Live daemon MUST still be healthy & untouched after duplicate refusal!
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+                        let health = try { client.health()? } catch { e => fail TestFail { msg: e.message() } }
+                        live_after_dup = health.ready
+                            && health.daemon_id == ctrl.daemon_id()
+                            && health.pid == std.sys.Process.pid()
+
+                        // GET /v1/contract parity
+                        let desc = try { client.contract(.None)? } catch { e => fail TestFail { msg: e.message() } }
+                        contract_matches = desc == bdev.contract.descriptor()
+
+                        // POST /v1/worktrees/register + GET /v1/state + POST /v1/worktrees/resolve
+                        let snap = try { client.register_worktree(repo, "default")? } catch { e => fail TestFail { msg: e.message() } }
+                        registered_id = snap.preview_id.clone()
+                        assert snap.host.starts_with("p-")
+                        assert snap.host.ends_with(".bdev.localhost")
+
+                        let listed = try { client.state()? } catch { e => fail TestFail { msg: e.message() } }
+                        let state_json = std.json.encode(listed)
+                        state_no_nonce = listed.services.len() == 1u64
+                            && listed.services[0u64].preview_id == snap.preview_id
+                            && !state_json.contains("launch_nonce")
+                            && !state_json.contains("writer_nonce")
+
+                        let resolved = try { client.resolve_worktree(snap.host)? } catch { e => fail TestFail { msg: e.message() } }
+                        assert resolved.preview_id == snap.preview_id
+
+                        // POST /v1/services/stop conflict guard (wrong generation & wrong PID -> 409)
+                        let bad_gen_res: Result<bdev.contract.ServiceSnapshot, Error> = try {
+                            Result.Ok(client.stop_service(StopServiceRequest {
+                                target: snap.preview_id.clone(),
+                                expected_generation: .Some(snap.generation + 99u64),
+                            })?)
+                        } catch {
+                            e => Result.Err(e),
+                        }
+                        let bad_pid_res: Result<bdev.contract.ServiceSnapshot, Error> = try {
+                            Result.Ok(client.stop_service(StopServiceRequest {
+                                target: snap.preview_id.clone(),
+                                expected_process_id: .Some(999_999u32),
+                            })?)
+                        } catch {
+                            e => Result.Err(e),
+                        }
+                        let bad_gen_stop = bad_gen_res is Result.Err(Error.Conflict { code, .. }) && code == "GENERATION_CONFLICT"
+                        let bad_pid_stop = bad_pid_res is Result.Err(Error.Conflict { code, .. }) && code == "PROCESS_ID_CONFLICT"
+                        guard_conflict_ok = bad_gen_stop && bad_pid_stop
+
+                        // POST /v1/worktrees/remove enforces expected_generation guard, then tombstones cleanly!
+                        let bad_rm_res: Result<bdev.contract.ServiceSnapshot, Error> = try {
+                            Result.Ok(client.remove_worktree(RemoveWorktreeRequest {
+                                target: snap.preview_id.clone(),
+                                expected_generation: .Some(999u64),
+                            })?)
+                        } catch {
+                            e => Result.Err(e),
+                        }
+                        assert bad_rm_res is Result.Err(Error.Conflict { code, .. }) && code == "GENERATION_CONFLICT"
+
+                        let removed = try {
+                            client.remove_worktree(RemoveWorktreeRequest {
+                                target: snap.preview_id.clone(),
+                                expected_generation: .Some(snap.generation),
+                            })?
+                        } catch {
+                            e => fail TestFail { msg: e.message() },
+                        }
+                        assert removed.state == bdev.contract.LifecycleState.Removed
+
+                        let rem_res: Result<bdev.contract.ServiceSnapshot, Error> = try {
+                            Result.Ok(client.resolve_worktree(snap.preview_id)?)
+                        } catch {
+                            e => Result.Err(e),
+                        }
+                        removed_410 = rem_res is Result.Err(Error.Conflict { code, .. }) && code == "WORKTREE_REMOVED"
+
+                        // GET /v1/events resumable SSE replay carries monotonic cursors & both events!
+                        let sse_body = try { client.events_once(0u64)? } catch { e => fail TestFail { msg: e.message() } }
+                        sse_has_events = sse_body.contains("event: worktree.registered")
+                            && sse_body.contains("event: worktree.removed")
+                            && sse_body.contains("id: ")
+                            && !sse_body.contains("launch_nonce")
+
+                        // POST /v1/daemon/shutdown enforces conflict guard first, then shuts down cleanly!
+                        let bad_shut_res: Result<ShutdownResponse, Error> = try {
+                            Result.Ok(client.shutdown(ShutdownRequest {
+                                expected_process_id: .Some(std.sys.Process.pid() + 1u32),
+                            })?)
+                        } catch {
+                            e => Result.Err(e),
+                        }
+                        shutdown_guard_conflict_ok = bad_shut_res is Result.Err(Error.Conflict { code, .. }) && code == "PROCESS_ID_CONFLICT"
+
+                        let shut_resp = try {
+                            client.shutdown(ShutdownRequest {
+                                expected_daemon_id: .Some(ctrl.daemon_id()),
+                                expected_process_id: .Some(std.sys.Process.pid()),
+                            })?
+                        } catch {
+                            e => fail TestFail { msg: e.message() },
+                        }
+                        Result.Ok(shut_resp.shutting_down)
+                    } catch {
+                        err_val => Result.Err(err_val),
+                    }
+                    client_ok = client_res is Result.Ok(true)
+                },
+            }
+
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        assert client_ok
+        assert discovery_only_pointer
+        assert dup_rejected
+        assert live_after_dup
+        assert contract_matches
+        assert !registered_id.is_empty()
+        assert state_no_nonce
+        assert guard_conflict_ok
+        assert removed_410
+        assert sse_has_events
+        assert shutdown_guard_conflict_ok
+
+        // Verify graceful shutdown removed discovery.json, unlinked ctl.sock, and released daemon.lock!
+        assert !(std.sys.Fs.exists(std.path.join(state_dir, DISCOVERY_FILE_NAME))?)
+        assert !(std.sys.Fs.exists(std.path.join(state_dir, CONTROL_SOCKET_NAME))?)
+        assert probe_lock(state_dir)? is LockProbe.NotHeld
+
+        // Stale discovery.json (when daemon is not running) MUST be ignored cleanly!
+        let stale_doc = build_discovery_document(
+            "dmn_staledaemon01",
+            std.path.join(state_dir, CONTROL_SOCKET_NAME),
+            DEFAULT_UI_URL,
+            capabilities(),
+        )?
+        write_discovery_document(state_dir, stale_doc)?
+        assert read_live_discovery(state_dir)? is DiscoveryProbe.Stale { .. }
+        let stale_res: Result<Client, Error> = try { Result.Ok(Client.discover_live(state_dir)?) } catch { e => Result.Err(e) }
+        assert stale_res is Result.Err(Error.NotRunning { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Long-path fallback namespacing (>96 bytes) & socket resurrection
+// ---------------------------------------------------------------------------
+
+test "long-path Unix socket fallback namespaces by UID and canonical home hash, rejects insecure fallback dir, and recreates removed socket" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-longpath-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let deep_base = std.path.join(
+            tmp.path(),
+            "nested-long-directory-segment-alpha-0123456789/nested-long-directory-segment-beta-0123456789",
+        )
+        let home_a = std.path.join(deep_base, "instance-alpha")
+        let home_b = std.path.join(deep_base, "instance-beta")
+        let v_a = ensure_verified_state_dir(home_a)?
+        let v_b = ensure_verified_state_dir(home_b)?
+
+        let spec_a = resolve_control_socket_spec(v_a)
+        let spec_b = resolve_control_socket_spec(v_b)
+        assert spec_a.is_fallback && spec_b.is_fallback
+        assert spec_a.socket_path.len() <= SOCKET_FALLBACK_MAX_PATH
+        assert spec_b.socket_path.len() <= SOCKET_FALLBACK_MAX_PATH
+        assert spec_a.socket_dir != spec_b.socket_dir
+        assert spec_a.socket_path != spec_b.socket_path
+
+        // Reject an insecure pre-existing fallback directory (0755).
+        std.sys.Fs.make_dir_all(spec_b.socket_dir)?
+        let _ = test_run_cmd(["chmod", "0755", spec_b.socket_dir.clone()])?
+        let fb_res: Result<VerifiedStateDir, Error> = try { Result.Ok(ensure_verified_fallback_dir(spec_b.socket_dir)?) } catch { e => Result.Err(e) }
+        let _ = try { std.sys.Fs.remove_tree(spec_b.socket_dir)?; true } catch { std.sys.IoError { .. } => false }
+        assert is_insecure_layout_err(fb_res)
+
+        // Start live daemon with deep home_a -> binds fallback socket, answers health, recreates after unlink!
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        let recreated_ok = false
+
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: home_a.clone(),
+                    install_signals: false,
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let fb_run: Result<bool, TestFail> = try {
+                        assert ctrl.control_socket() == spec_a.socket_path
+                        assert_file_mode(spec_a.socket_dir, 448u16)
+                        assert_file_mode(spec_a.socket_path, 384u16)
+
+                        let c1 = try { Client.discover_live(home_a)? } catch { e => fail TestFail { msg: e.message() } }
+                        let h1 = try { c1.health()? } catch { e => fail TestFail { msg: e.message() } }
+                        assert h1.ready
+
+                        // Simulate OS /tmp cleanup unlinking ctl.sock while daemon is alive!
+                        let _ = try { std.os.Libc.unlink(spec_a.socket_path)? } catch { std.os.Errno { code } => fail TestFail { msg: "unlink errno ${code}" } }
+                        Result.Ok(wait_socket_recreated_and_healthy(spec_a.socket_path, c1, 2_000u64))
+                    } catch {
+                        err_val => Result.Err(err_val),
+                    }
+                    recreated_ok = fb_run is Result.Ok(true)
+                },
+            }
+
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        let _ = try { std.sys.Fs.remove_tree(spec_a.socket_dir)?; true } catch { std.sys.IoError { .. } => false }
+        assert recreated_ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Peer-UID mismatch rejected immediately before reading request
+// ---------------------------------------------------------------------------
+
+test "Unix control socket rejects peer UID mismatch immediately before reading any HTTP request" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+    } {
+        let my_uid = std.os.current_euid() ?? 1000u32
+        let pure_res: Result<(), Error> = try {
+            authorize_peer_uid(my_uid + 1u32, my_uid)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        assert match pure_res {
+            Result.Err(Error.PeerAuthRejected { expected_uid, observed_uid }) => {
+                expected_uid == my_uid && observed_uid == .Some(my_uid + 1u32)
+            },
+            _ => false,
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("bdev-peeruid-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let state_dir = std.path.join(tmp.path(), "state")
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        let server_closed_immediately = false
+
+        scope {
+            let srv_task = fork {
+                provide { RejectingPeerAuth } {
+                    let (srv, ctrl) = Server.bind(ServerConfig {
+                        state_dir: state_dir.clone(),
+                        install_signals: false,
+                    })?
+                    send_server_ctrl(ctrl_ch, move ctrl)
+                    srv.run(.None)
+                }
+            }
+
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let sock = ctrl.control_socket()
+                    let req_res: Result<HttpReply, Error> = try {
+                        Result.Ok(send_unix_http_request(sock, "GET", "/v1/health", [], "", 2_000u64)?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    server_closed_immediately = req_res is Result.Err(Error.IpcError { .. })
+                },
+            }
+
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        assert server_closed_immediately
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. 6-Boundary Crash-Recovery Test Suite (Real Processes + Disk Store)
+// ---------------------------------------------------------------------------
+
+test "crash recovery boundaries 1 and 2: pre-intent crash leaves clean state and post-intent pre-spawn crash clears intent without duplicate launch" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-crash-b12-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let writer_exe = prepare_daemon_test_log_writer(root)?
+        let sup_cfg = bdev.runtime.SupervisorConfig { log_writer: writer_exe }
+
+        let (store, _) = StateStore.open(state_dir)?
+        let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let free_port = pick_free_test_port()?
+        let spec_raw = make_http_fixture_spec(root, free_port, std.path.join(root, "b12.ready"))?
+
+        // Boundary 1: crash BEFORE persisting LaunchIntent -> zero intents, zero records!
+        let b1_res: Result<PreparedLaunchBundle, Error> = try {
+            Result.Ok(prepare_and_persist_launch_intent(
+                mut store,
+                mut alloc,
+                "svc_b1",
+                1u64,
+                spec_raw,
+                std.path.join(root, "b1-logs"),
+                1u64,
+                LaunchCrashFault.BeforeIntentPersist,
+            )?)
+        } catch {
+            e => Result.Err(e),
+        }
+        assert b1_res is Result.Err(Error.SupervisorFailed { code, .. }) && code == "SIMULATED_CRASH_BEFORE_INTENT"
+        let (reopened_b1, _) = StateStore.open(state_dir)?
+        assert reopened_b1.snapshot().launch_intents.is_empty()
+        assert reopened_b1.snapshot().launch_records.is_empty()
+        assert alloc.active_reservation_count() == 0u64
+
+        // Boundary 2: persist LaunchIntent (BOTH app_nonce & writer_nonce fsynced!) then crash BEFORE spawn!
+        let prep = prepare_and_persist_launch_intent(
+            mut store,
+            mut alloc,
+            "svc_b2",
+            1u64,
+            spec_raw,
+            std.path.join(root, "b2-logs"),
+            2u64,
+            LaunchCrashFault.None,
+        )?
+        assert prep.app_nonce != 0u64
+        assert prep.writer_nonce != 0u64
+        assert prep.app_nonce != prep.writer_nonce
+        let reserved_port = prep.intent.port
+
+        let b2_res: Result<bdev.runtime.SupervisedLaunch, Error> = try {
+            Result.Ok(spawn_and_record_launch(
+                mut store,
+                mut alloc,
+                prep,
+                spec_raw,
+                sup_cfg,
+                LaunchCrashFault.AfterIntentBeforeSpawn,
+            )?)
+        } catch {
+            e => Result.Err(e),
+        }
+        assert b2_res is Result.Err(Error.SupervisorFailed { code, .. }) && code == "SIMULATED_CRASH_AFTER_INTENT"
+
+        // Verify journal.jsonl durably persisted BOTH nonces before spawn!
+        let journal_text = std.sys.Fs.read_text(std.path.join(state_dir, bdev.identity.JOURNAL_FILE_NAME))?
+        assert journal_text.contains(bdev.runtime.format_launch_nonce_value(prep.app_nonce))
+        assert journal_text.contains(bdev.runtime.format_launch_nonce_value(prep.writer_nonce))
+
+        // Restart fresh daemon recovery -> clears intent cleanly, zero duplicate launch, releases port!
+        let (store_rec, _) = StateStore.open(state_dir)?
+        assert store_rec.snapshot().launch_intents.len() == 1u64
+        let sup_rec = bdev.runtime.ServiceSupervisor.new(sup_cfg)
+        let alloc_rec = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let report = recover_state(mut store_rec, mut sup_rec, mut alloc_rec, sup_cfg)?
+
+        assert report.actions.len() == 1u64
+        assert report.actions[0u64] is RecoveryAction.IntentClearedNoProcess { .. }
+        assert report.adopted_service_ids.is_empty()
+        assert report.quarantined_ports.is_empty()
+        assert store_rec.snapshot().launch_intents.is_empty()
+        assert store_rec.snapshot().launch_records.is_empty()
+        assert !alloc_rec.is_reserved_or_quarantined(reserved_port)
+    }
+}
+
+test "crash recovery boundary 3: post-spawn pre-record crash recovers live child via private nonces unpublished or quarantines ambiguity" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-crash-b3-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state-3a")
+        let writer_exe = prepare_daemon_test_log_writer(root)?
+        let sup_cfg = bdev.runtime.SupervisorConfig { log_writer: writer_exe }
+
+        // Subcase 3a: Unambiguous real child + detached writer running, LaunchRecorded NOT yet written!
+        let (store, _) = StateStore.open(state_dir)?
+        let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let ready_file = std.path.join(root, "b3a.ready")
+        let port_3a = pick_free_test_port()?
+        let spec_3a = make_http_fixture_spec(root, port_3a, ready_file)?
+
+        let prep = prepare_and_persist_launch_intent(
+            mut store,
+            mut alloc,
+            "svc_b3a",
+            1u64,
+            spec_3a,
+            std.path.join(root, "b3a-logs"),
+            1u64,
+            LaunchCrashFault.None,
+        )?
+        let live_h = spawn_and_record_launch(
+            mut store,
+            mut alloc,
+            prep,
+            spec_3a,
+            sup_cfg,
+            LaunchCrashFault.AfterSpawnBeforeRecord,
+        )?
+        let expected_root_pid = live_h.root_process.pid
+        let expected_writer_pid = live_h.log_writer_process.pid
+        let ready_started = wait_file_present(ready_file, 4_000u64)
+
+        // Restart fresh daemon state from disk (intent present, LaunchRecord absent!).
+        let (store_rec, _) = StateStore.open(state_dir)?
+        let had_intent_no_rec = store_rec.snapshot().launch_intents.len() == 1u64
+            && store_rec.snapshot().launch_records.is_empty()
+        let sup_rec = bdev.runtime.ServiceSupervisor.new(sup_cfg)
+        let alloc_rec = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let report = recover_state(mut store_rec, mut sup_rec, mut alloc_rec, sup_cfg)?
+
+        let recovered_ok = report.actions.len() == 1u64
+            && match report.actions[0u64] {
+                RecoveryAction.IntentRecoveredUnpublished { root_pid, writer_pid, .. } => {
+                    root_pid == expected_root_pid && writer_pid == .Some(expected_writer_pid)
+                },
+                _ => false,
+            }
+
+        let sid_3a = bdev.kernel.ServiceId { value: prep.intent.numeric_service_id }
+        let inc_3a = bdev.kernel.Incarnation { value: prep.intent.incarnation }
+        let adopted_h = sup_rec.get_launch(sid_3a, inc_3a)?
+        let restored_unpublished = !adopted_h.ready_published && adopted_h.published_endpoint.is_none()
+
+        // Fresh ownership + HTTP readiness probe promotes adopted launch to ready!
+        let probe_out = bdev.runtime.verify_adopted_launch_ready(
+            mut adopted_h,
+            bdev.adapters.HttpReadinessContract { path: "/", startup_timeout_ms: 4_000u64, probe_timeout_ms: 1_000u64 },
+        )
+        let fresh_ready_passed = probe_out is bdev.runtime.ReadinessProbeOutcome.Passed { status: 200u16 }
+            && adopted_h.ready_published
+
+        // Cleanly terminate real child + writer BEFORE asserting!
+        kill_verified_handle_quiet(mut adopted_h)
+
+        assert ready_started
+        assert had_intent_no_rec
+        assert recovered_ok
+        assert restored_unpublished
+        assert fresh_ready_passed
+        assert store_rec.snapshot().launch_intents.is_empty()
+        assert store_rec.snapshot().launch_records.len() == 1u64
+
+        // Subcase 3b: Ambiguous duplicate own-pgid processes carrying the same app_nonce ->
+        // MUST quarantine ambiguity without signaling unverified PIDs or spawning a duplicate!
+        let state_dir_b = std.path.join(root, "state-3b")
+        let (store_b, _) = StateStore.open(state_dir_b)?
+        let alloc_b = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let port_3b = pick_free_test_port()?
+        let spec_b = bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+            command: ["python3", "-u", "-c", "import time; time.sleep(30)"],
+            cwd: root.clone(),
+            expected_port: port_3b,
+            readiness: bdev.adapters.HttpReadinessContract { path: "/" },
+        })?
+        let prep_b = prepare_and_persist_launch_intent(
+            mut store_b,
+            mut alloc_b,
+            "svc_b3b",
+            1u64,
+            spec_b,
+            std.path.join(root, "b3b-logs-1"),
+            2u64,
+            LaunchCrashFault.None,
+        )?
+        // Spawn TWO distinct own-pgid processes with the exact same app_nonce!
+        let h1 = bdev.runtime.spawn_prepared_launch_with_options(
+            prep_b.prepared,
+            spec_b,
+            std.path.join(root, "b3b-logs-1"),
+            sup_cfg,
+            bdev.runtime.LaunchOptions { writer_nonce: .Some(prep_b.writer_nonce) },
+        )?
+        let aux2 = bdev.runtime.generate_auxiliary_nonce(prep_b.app_nonce)?
+        let h2 = bdev.runtime.spawn_prepared_launch_with_options(
+            prep_b.prepared,
+            spec_b,
+            std.path.join(root, "b3b-logs-2"),
+            sup_cfg,
+            bdev.runtime.LaunchOptions { writer_nonce: .Some(aux2) },
+        )?
+
+        let (store_rec_b, _) = StateStore.open(state_dir_b)?
+        let sup_rec_b = bdev.runtime.ServiceSupervisor.new(sup_cfg)
+        let alloc_rec_b = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let report_b = recover_state(mut store_rec_b, mut sup_rec_b, mut alloc_rec_b, sup_cfg)?
+
+        // Verify BOTH processes remained untouched (NOT signaled!) during quarantine!
+        let p1_untouched = bdev.runtime.is_process_identity_alive(
+            h1.root_process.pid,
+            h1.root_process.start_unix,
+            h1.root_process.start_usec,
+        ) == .Some(true)
+        let p2_untouched = bdev.runtime.is_process_identity_alive(
+            h2.root_process.pid,
+            h2.root_process.start_unix,
+            h2.root_process.start_usec,
+        ) == .Some(true)
+        let port_quarantined = alloc_rec_b.is_reserved_or_quarantined(prep_b.intent.port)
+            && alloc_rec_b.quarantined_count() == 1u64
+
+        // Cleanly terminate BOTH test fixtures BEFORE asserting!
+        kill_verified_handle_quiet(mut h1)
+        kill_verified_handle_quiet(mut h2)
+
+        assert report_b.actions.len() == 1u64
+        assert report_b.actions[0u64] is RecoveryAction.IntentQuarantinedAmbiguous { .. }
+        assert report_b.adopted_service_ids.is_empty()
+        assert port_quarantined
+        assert p1_untouched
+        assert p2_untouched
+    }
+}
+
+test "crash recovery boundary 4: post-LaunchRecorded pre-readiness crash adopts live child unpublished and passes fresh readiness" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-crash-b4-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let writer_exe = prepare_daemon_test_log_writer(root)?
+        let sup_cfg = bdev.runtime.SupervisorConfig { log_writer: writer_exe }
+
+        let (store, _) = StateStore.open(state_dir)?
+        let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let ready_file = std.path.join(root, "b4.ready")
+        let port_4 = pick_free_test_port()?
+        let spec = make_http_fixture_spec(root, port_4, ready_file)?
+
+        let prep = prepare_and_persist_launch_intent(
+            mut store,
+            mut alloc,
+            "svc_b4",
+            1u64,
+            spec,
+            std.path.join(root, "b4-logs"),
+            1u64,
+            LaunchCrashFault.None,
+        )?
+        let spawned = spawn_and_record_launch(
+            mut store,
+            mut alloc,
+            prep,
+            spec,
+            sup_cfg,
+            LaunchCrashFault.None,
+        )?
+        store.compact()?
+        let ready_started = wait_file_present(ready_file, 4_000u64)
+
+        // Confirm state.json NEVER persists `"ready": true`!
+        let raw_state = std.sys.Fs.read_text(std.path.join(state_dir, bdev.identity.STATE_FILE_NAME))?
+        let no_persisted_ready = !raw_state.contains("\"ready\": true") && !raw_state.contains("\"ready\":true")
+
+        // Simulate daemon restart: open fresh store/supervisor/allocator and recover!
+        let (store_rec, _) = StateStore.open(state_dir)?
+        let sup_rec = bdev.runtime.ServiceSupervisor.new(sup_cfg)
+        let alloc_rec = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let report = recover_state(mut store_rec, mut sup_rec, mut alloc_rec, sup_cfg)?
+
+        let sid = bdev.kernel.ServiceId { value: prep.intent.numeric_service_id }
+        let inc = bdev.kernel.Incarnation { value: prep.intent.incarnation }
+        let adopted = sup_rec.get_launch(sid, inc)?
+        let unpublished_on_adopt = !adopted.ready_published && adopted.published_endpoint.is_none()
+
+        let probe_out = bdev.runtime.verify_adopted_launch_ready(
+            mut adopted,
+            bdev.adapters.HttpReadinessContract { path: "/", startup_timeout_ms: 4_000u64, probe_timeout_ms: 1_000u64 },
+        )
+        let ready_after_probe = probe_out is bdev.runtime.ReadinessProbeOutcome.Passed { status: 200u16 }
+            && adopted.ready_published
+            && adopted.published_endpoint.is_some()
+
+        // Cleanly terminate adopted process tree BEFORE asserting!
+        kill_verified_handle_quiet(mut adopted)
+
+        assert ready_started
+        assert no_persisted_ready
+        assert report.actions.len() == 1u64
+        assert report.actions[0u64] is RecoveryAction.RecordAdoptedUnpublished { root_pid, .. } && root_pid == spawned.root_process.pid
+        assert unpublished_on_adopt
+        assert ready_after_probe
+    }
+}
+
+test "crash recovery boundary 5: crash during Draining/Stopping preserves cleanup responsibility until full execution tree exits" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-crash-b5-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let writer_exe = prepare_daemon_test_log_writer(root)?
+        let sup_cfg = bdev.runtime.SupervisorConfig {
+            log_writer: writer_exe,
+            graceful_shutdown_ms: 400u64,
+            kill_reap_timeout_ms: 1_500u64,
+        }
+
+        let (store, _) = StateStore.open(state_dir)?
+        let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let desc_file = std.path.join(root, "b5-desc.pid")
+        let port_5 = pick_free_test_port()?
+        let tree_py = "import os, subprocess, sys, time\nc = subprocess.Popen([sys.executable, '-u', '-c', 'import time; time.sleep(30)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\ntmp = sys.argv[1] + '.tmp'\nwith open(tmp, 'w') as f: f.write(str(c.pid))\nos.replace(tmp, sys.argv[1])\ntime.sleep(30)\n"
+        let spec = bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+            command: ["python3", "-u", "-c", tree_py, desc_file.clone()],
+            cwd: root.clone(),
+            expected_port: port_5,
+            readiness: bdev.adapters.HttpReadinessContract { path: "/" },
+        })?
+
+        let prep = prepare_and_persist_launch_intent(
+            mut store,
+            mut alloc,
+            "svc_b5",
+            1u64,
+            spec,
+            std.path.join(root, "b5-logs"),
+            1u64,
+            LaunchCrashFault.None,
+        )?
+        let spawned = spawn_and_record_launch(
+            mut store,
+            mut alloc,
+            prep,
+            spec,
+            sup_cfg,
+            LaunchCrashFault.None,
+        )?
+        let desc_ready = wait_file_present(desc_file, 3_000u64)
+        let desc_pid_u32: u32 = if desc_ready {
+            let txt = std.sys.Fs.read_text(desc_file)?
+            (try { std.num.parse_u64(txt.trim())? } catch { std.Malformed { .. } | std.Overflow {} => 0u64 }).to_u32()
+        } else {
+            0u32
+        }
+        let desc_start = bdev.runtime.read_process_start_identity(desc_pid_u32)
+
+        // Inspect execution tree so known_descendants includes the child worker, then persist Stopping BEFORE crash!
+        let _ = bdev.runtime.inspect_execution_tree(mut spawned)
+        persist_shutdown_phase(
+            mut store,
+            "svc_b5",
+            spawned,
+            bdev.identity.PersistedLaunchPhase.Stopping,
+            2u64,
+        )?
+
+        // Simulate crash during Stopping: fresh daemon starts up and MUST finish cleaning up BOTH root & descendant!
+        let (store_rec, _) = StateStore.open(state_dir)?
+        let sup_rec = bdev.runtime.ServiceSupervisor.new(sup_cfg)
+        let alloc_rec = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let report = recover_state(mut store_rec, mut sup_rec, mut alloc_rec, sup_cfg)?
+
+        // Reap direct child from our test process so zombie disappears immediately.
+        let st = std.sys.SpawnStatus { value: 0i32 }
+        let _ = try { std.sys.ProcSys.wait(spawned.root_process.pid.to_i32(), mut st, std.sys.WNOHANG)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+        let _ = try { std.sys.ProcSys.wait(spawned.log_writer_process.pid.to_i32(), mut st, std.sys.WNOHANG)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+
+        let root_dead = bdev.runtime.is_process_identity_alive(
+            spawned.root_process.pid,
+            spawned.root_process.start_unix,
+            spawned.root_process.start_usec,
+        ) == .Some(false)
+        let desc_dead = match desc_start {
+            .Some(di) => bdev.runtime.is_process_identity_alive(di.pid, di.start_unix, di.start_usec) == .Some(false),
+            .None => false,
+        }
+
+        if !root_dead || !desc_dead {
+            kill_verified_handle_quiet(mut spawned)
+        }
+
+        assert desc_ready
+        assert desc_pid_u32 > 0u32
+        assert report.actions.len() == 1u64
+        assert report.actions[0u64] is RecoveryAction.RecordShutdownCompleted { .. }
+        assert root_dead
+        assert desc_dead
+        assert store_rec.snapshot().launch_records.is_empty()
+    }
+}
+
+test "crash recovery boundary 6: torn EOF tail and interrupted temp snapshot recover cleanly while interior corruption fails closed preserving disk file" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-crash-b6-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+
+        let (store, _) = StateStore.open(state_dir)?
+        store.set_service_policy("svc_one", ServicePolicy { pinned: true, restartable: true })?
+        let seq_after_snap = store.last_seq()
+
+        // Append two journal-only ops AFTER snapshot watermark!
+        store.commit_op(
+            bdev.identity.JournalOp.SetServicePolicy {
+                service_id: "svc_two",
+                pinned: false,
+                restartable: true,
+                event_cursor: store.event_cursor() + 1u64,
+            },
+            false,
+        )?
+        store.commit_op(
+            bdev.identity.JournalOp.SetServicePolicy {
+                service_id: "svc_three",
+                pinned: true,
+                restartable: false,
+                event_cursor: store.event_cursor() + 1u64,
+            },
+            false,
+        )?
+        let expected_committed_seq = store.last_seq()
+        assert expected_committed_seq == seq_after_snap + 2u64
+
+        // Simulate interrupted temp snapshot file left beside state.json AND torn partial EOF frame in journal.jsonl!
+        let orphan_tmp = std.path.join(state_dir, ".state.json.blood-tmp-99999-1")
+        std.sys.write_text(orphan_tmp, "{\"schema\":\"blood-localhost/state/v1\",\"truncated")?
+        let journal_path = std.path.join(state_dir, bdev.identity.JOURNAL_FILE_NAME)
+        let good_journal = std.sys.Fs.read_text(journal_path)?
+        std.sys.write_text(journal_path, "${good_journal}{\"seq\":999,\"len\":42,\"crc32c\":\"deadbeef\",\"op\":{\"op\":\"set_")?
+
+        // Recover exact committed prefix cleanly!
+        let (rec_store, summary) = StateStore.open(state_dir)?
+        assert summary.dropped_torn_tail
+        assert summary.snapshot_last_seq == seq_after_snap
+        assert summary.replayed_last_seq == expected_committed_seq
+        assert rec_store.find_service_spec("svc_one").is_some()
+        assert rec_store.find_service_spec("svc_two").is_some()
+        assert rec_store.find_service_spec("svc_three").is_some()
+
+        // Compact cleanly -> state.json updated, journal.jsonl emptied, orphan temp cleaned, reload exact!
+        rec_store.compact()?
+        assert !(std.sys.Fs.exists(orphan_tmp)?)
+        assert std.sys.Fs.read_text(journal_path)?.is_empty()
+        let (post_compact, _) = StateStore.open(state_dir)?
+        assert post_compact.last_seq() == expected_committed_seq
+        assert post_compact.find_service_spec("svc_three").is_some()
+
+        // Write 3 fresh journal frames so line 2 is strictly an INTERIOR record.
+        post_compact.commit_op(
+            bdev.identity.JournalOp.SetServicePolicy { service_id: "svc_a", pinned: false, restartable: true, event_cursor: post_compact.event_cursor() + 1u64 },
+            false,
+        )?
+        post_compact.commit_op(
+            bdev.identity.JournalOp.SetServicePolicy { service_id: "svc_b", pinned: false, restartable: true, event_cursor: post_compact.event_cursor() + 1u64 },
+            false,
+        )?
+        post_compact.commit_op(
+            bdev.identity.JournalOp.SetServicePolicy { service_id: "svc_c", pinned: false, restartable: true, event_cursor: post_compact.event_cursor() + 1u64 },
+            false,
+        )?
+        let clean_3_lines = std.sys.Fs.read_text(journal_path)?
+        let lines = clean_3_lines.lines()
+        assert lines.len() == 3u64
+
+        // Case 6a: Interior checksum corruption -> MUST fail closed AND leave journal.jsonl untouched!
+        let bad_crc_line = lines[1u64].replace("\"pinned\":false", "\"pinned\":true ")
+        let bad_crc_journal = "${lines[0u64]}\n${bad_crc_line}\n${lines[2u64]}\n"
+        std.sys.write_text(journal_path, bad_crc_journal)?
+        let crc_res: Result<(StateStore, StoreLoadSummary), Error> = try { Result.Ok(StateStore.open(state_dir)?) } catch { e => Result.Err(e) }
+        assert match crc_res {
+            Result.Err(Error.StoreCorrupt { line, reason, .. }) => line == .Some(2u64) && reason.contains("checksum"),
+            _ => false,
+        }
+        assert std.sys.Fs.read_text(journal_path)? == bad_crc_journal
+
+        // Case 6b: Interior length mismatch -> MUST fail closed AND leave journal.jsonl untouched!
+        let bad_len_line = lines[1u64].replace("\"svc_b\"", "\"svc_b_longer\"")
+        let bad_len_journal = "${lines[0u64]}\n${bad_len_line}\n${lines[2u64]}\n"
+        std.sys.write_text(journal_path, bad_len_journal)?
+        let len_res: Result<(StateStore, StoreLoadSummary), Error> = try { Result.Ok(StateStore.open(state_dir)?) } catch { e => Result.Err(e) }
+        assert match len_res {
+            Result.Err(Error.StoreCorrupt { line, reason, .. }) => line == .Some(2u64) && reason.contains("length"),
+            _ => false,
+        }
+        assert std.sys.Fs.read_text(journal_path)? == bad_len_journal
+
+        // Case 6c: Sequence discontinuity (drop line 2 so seq jumps from +1 to +3) -> MUST fail closed!
+        let gap_journal = "${lines[0u64]}\n${lines[2u64]}\n"
+        std.sys.write_text(journal_path, gap_journal)?
+        let gap_res: Result<(StateStore, StoreLoadSummary), Error> = try { Result.Ok(StateStore.open(state_dir)?) } catch { e => Result.Err(e) }
+        assert match gap_res {
+            Result.Err(Error.StoreCorrupt { line, reason, .. }) => line == .Some(2u64) && reason.contains("sequence discontinuity"),
+            _ => false,
+        }
+        assert std.sys.Fs.read_text(journal_path)? == gap_journal
+
+        // Case 6d: Restore clean journal and verify persisting LifecycleState.Ready is strictly rejected!
+        std.sys.write_text(journal_path, clean_3_lines)?
+        let (clean_store, _) = StateStore.open(state_dir)?
+        let ready_res: Result<(), Error> = try {
+            clean_store.clear_launch_record("svc_a", 1u64, bdev.contract.LifecycleState.Ready, 2u64, .None)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        assert ready_res is Result.Err(Error.ContractViolation { .. })
+    }
+}
+
+priv layer XdgOnlyEnv: std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "HOME" {
+            .Some("/Users/example-fixed-home")
+        } else if name == "XDG_STATE_HOME" || name == "XDG_RUNTIME_DIR" || name == "XDG_CONFIG_HOME" {
+            .Some("/tmp/must-never-use-xdg")
+        } else {
+            .None
+        }
+    }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "localhost" }
+}
+
+priv layer ExplicitHomeAndXdgEnv: std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "HOME" {
+            .Some("/Users/example-fixed-home")
+        } else if name == "XDG_STATE_HOME" || name == "XDG_RUNTIME_DIR" {
+            .Some("/tmp/must-never-use-xdg")
+        } else if name == "BLOOD_LOCALHOST_HOME" {
+            .Some("/tmp/blood-localhost-explicit-override")
+        } else {
+            .None
+        }
+    }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "localhost" }
+}
+
+priv fn read_fd_until_contains(
+    raw_fd: i32,
+    mut acc: std.bytes.Bytes,
+    needle: str,
+    timeout_ms: u64,
+) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let scratch: Vec<u8> = Vec.filled<u8>(4_096u64, 0u8)
+    while std.sys.Clock.now() < deadline {
+        let txt = acc.to_str() ?? ""
+        if txt.contains(needle) {
+            return true
+        }
+        let rd_res: Result<i64, i32> = try {
+            Result.Ok(std.os.Libc.read(raw_fd, mut scratch.items.slice_mut(0u64, 4_096u64))?)
+        } catch {
+            std.os.Errno { code } => Result.Err(code),
+        }
+        match rd_res {
+            Result.Ok(n) if n > 0i64 => {
+                acc.push_bytes(scratch.view_of()[0u64..n.to_u64()])
+            },
+            Result.Ok(_) => break,
+            Result.Err(code) if code == std.os.EINTR => continue,
+            Result.Err(code) if code == std.os.EAGAIN || code == 35i32 => {
+                std.sys.Clock.sleep(std.time.millis(15i64))
+            },
+            Result.Err(_) => break,
+        }
+    }
+    let final_txt = acc.to_str() ?? ""
+    final_txt.contains(needle)
+}
+
+priv fn extract_last_sse_id(sse_text: str) -> Option<str> {
+    let lines = sse_text.lines()
+    let found: Option<str> = .None
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("id: ") {
+            found = .Some(line[4u64..line.len()].trim())
+        }
+    }
+    found
+}
+
+priv fn run_cli_captured(args: Vec<str>) -> (u8, str, str) needs {
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    bdev.runtime.OsProcSys,
+    PeerAuth,
+    bdev.identity.Store,
+} fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = bdev.cli.run(args)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        (code, out, err)
+    }
+}
+
+test "state home resolution ignores XDG_STATE_HOME and honors only BLOOD_LOCALHOST_HOME or explicit override" {
+    provide { XdgOnlyEnv } {
+        let resolved = resolve_state_home(.None)?
+        assert resolved == "/Users/example-fixed-home/.local/state/blood-localhost"
+        assert !resolved.contains("must-never-use-xdg")
+    }
+    provide { ExplicitHomeAndXdgEnv } {
+        let resolved = resolve_state_home(.None)?
+        assert resolved == "/tmp/blood-localhost-explicit-override"
+        assert !resolved.contains("must-never-use-xdg")
+        let explicit = resolve_state_home(.Some("/tmp/cli-override"))?
+        assert explicit == "/tmp/cli-override"
+    }
+}
+
+test "SSE /v1/events streams live events to open subscribers and resumes strictly after Last-Event-ID" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-sse-live-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo_a = std.path.join(root, "repo-a")
+        let repo_b = std.path.join(root, "repo-b")
+        init_test_git_repo(repo_a, "feat/sse-a")?
+        init_test_git_repo(repo_b, "feat/sse-b")?
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+
+        let live_stream_ok = false
+        let resume_after_cursor_ok = false
+
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let sse_res: Result<bool, TestFail> = try {
+                        let sock = ctrl.control_socket()
+                        let sse_fd = try {
+                            std.os.unix_connect(sock)?
+                        } catch {
+                            std.os.Errno { code } => fail TestFail { msg: "unix_connect failed (${code})" },
+                        }
+                        defer std.os.close_quiet(move sse_fd)
+                        let _ = try {
+                            std.os.set_nonblocking(sse_fd)?
+                        } catch {
+                            std.os.Errno { code } => fail TestFail { msg: "set_nonblocking failed (${code})" },
+                        }
+                        let raw_sse_fd = sse_fd.borrow().raw_fd()
+                        let req_bytes = std.bytes.Bytes.new()
+                        req_bytes.push_str("GET /v1/events HTTP/1.1\r\nHost: bdev.localhost\r\nAccept: text/event-stream\r\n\r\n")
+                        let _ = try {
+                            std.os.send(sse_fd, req_bytes.view_of())?
+                        } catch {
+                            std.os.Errno { code } => fail TestFail { msg: "send failed (${code})" },
+                        }
+
+                        // Wait for initial HTTP 200 text/event-stream snapshot frame!
+                        let acc = std.bytes.Bytes.new()
+                        let got_head = read_fd_until_contains(raw_sse_fd, mut acc, "event: snapshot", 2_000u64)
+                        assert got_head
+
+                        // Register repo_a through a second connection -> live subscriber MUST receive push immediately!
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+                        let snap_a = try { client.register_worktree(repo_a, "default")? } catch { e => fail TestFail { msg: e.message() } }
+                        let got_live_a = read_fd_until_contains(raw_sse_fd, mut acc, snap_a.preview_id, 2_000u64)
+                        let live_txt = acc.to_str() ?? ""
+                        live_stream_ok = got_live_a
+                            && live_txt.contains("Content-Type: text/event-stream")
+                            && live_txt.contains("event: worktree.registered")
+                            && !live_txt.contains("launch_nonce")
+
+                        let cursor_a = match extract_last_sse_id(live_txt) {
+                            .Some(c) => c,
+                            .None => fail TestFail { msg: "missing SSE id cursor" },
+                        }
+
+                        // Register repo_b, then resume using HTTP Last-Event-ID header!
+                        let snap_b = try { client.register_worktree(repo_b, "default")? } catch { e => fail TestFail { msg: e.message() } }
+                        let replay = try {
+                            send_unix_http_request(
+                                sock,
+                                "GET",
+                                "/v1/events?follow=false",
+                                [("Last-Event-ID", cursor_a.clone())],
+                                "",
+                                2_000u64,
+                            )?
+                        } catch {
+                            e => fail TestFail { msg: e.message() },
+                        }
+                        resume_after_cursor_ok = replay.status == 200u16
+                            && replay.body.contains(snap_b.preview_id)
+                            && !replay.body.contains(snap_a.preview_id)
+                            && !replay.body.contains("launch_nonce")
+                        Result.Ok(true)
+                    } catch {
+                        err_val => Result.Err(err_val),
+                    }
+                    assert sse_res is Result.Ok(true)
+                },
+            }
+
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        assert live_stream_ok
+        assert resume_after_cursor_ok
+    }
+}
+
+test "single-writer CLI register, list, resolve, and status route through ctl.sock while resident daemon holds daemon.lock" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-cli-route-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "app")
+        init_test_git_repo(repo, "main")?
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+
+        let cli_routed_ok = false
+
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let route_res: Result<bool, TestFail> = try {
+                        let (rc_reg, out_reg, err_reg) = try {
+                            run_cli_captured(["register", "--path", repo.clone(), "--state-dir", state_dir.clone(), "--json"])?
+                        } catch {
+                            std.Malformed {} => fail TestFail { msg: "malformed utf8 in register" },
+                        }
+                        assert rc_reg == 0u8 && err_reg.is_empty()
+                        let snap = try { std.json.decode<bdev.contract.ServiceSnapshot>(out_reg)? } catch { e => fail TestFail { msg: "${e}" } }
+
+                        let (rc_list, out_list, err_list) = try {
+                            run_cli_captured(["list", "--state-dir", state_dir.clone(), "--json"])?
+                        } catch {
+                            std.Malformed {} => fail TestFail { msg: "malformed utf8 in list" },
+                        }
+                        assert rc_list == 0u8 && err_list.is_empty()
+                        let listed = try { std.json.decode<bdev.contract.ServiceList>(out_list)? } catch { e => fail TestFail { msg: "${e}" } }
+                        assert listed.services.len() == 1u64 && listed.services[0u64].preview_id == snap.preview_id
+
+                        let (rc_res, out_res, err_res) = try {
+                            run_cli_captured(["resolve", snap.preview_id.clone(), "--state-dir", state_dir.clone(), "--json"])?
+                        } catch {
+                            std.Malformed {} => fail TestFail { msg: "malformed utf8 in resolve" },
+                        }
+                        assert rc_res == 0u8 && err_res.is_empty()
+                        let resolved = try { std.json.decode<bdev.contract.ServiceSnapshot>(out_res)? } catch { e => fail TestFail { msg: "${e}" } }
+                        assert resolved.preview_id == snap.preview_id
+
+                        let (rc_st, out_st, err_st) = try {
+                            run_cli_captured(["status", "--state-dir", state_dir.clone(), "--json"])?
+                        } catch {
+                            std.Malformed {} => fail TestFail { msg: "malformed utf8 in status" },
+                        }
+                        assert rc_st == 0u8 && err_st.is_empty()
+                        let status_list = try { std.json.decode<bdev.contract.ServiceList>(out_st)? } catch { e => fail TestFail { msg: "${e}" } }
+                        assert status_list.services.len() == 1u64
+
+                        // Confirm the resident daemon itself emitted the worktree.registered event (proving
+                        // CLI routed through ctl.sock rather than bypassing the daemon!).
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+                        let events_txt = try { client.events_once(0u64)? } catch { e => fail TestFail { msg: e.message() } }
+                        Result.Ok(events_txt.contains("event: worktree.registered") && events_txt.contains(snap.preview_id))
+                    } catch {
+                        err_val => Result.Err(err_val),
+                    }
+                    cli_routed_ok = route_res is Result.Ok(true)
+                },
+            }
+
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        assert cli_routed_ok
+    }
+}
+
+test "crash recovery boundary 5b: identity-mismatched Stopping record quarantines port without signaling unverified PID" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-crash-b5b-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let writer_exe = prepare_daemon_test_log_writer(root)?
+        let sup_cfg = bdev.runtime.SupervisorConfig { log_writer: writer_exe }
+
+        let (store, _) = StateStore.open(state_dir)?
+        let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let port_5b = pick_free_test_port()?
+        let spec = bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+            command: ["python3", "-u", "-c", "import time; time.sleep(30)"],
+            cwd: root.clone(),
+            expected_port: port_5b,
+            readiness: bdev.adapters.HttpReadinessContract { path: "/" },
+        })?
+        let prep = prepare_and_persist_launch_intent(
+            mut store,
+            mut alloc,
+            "svc_b5b",
+            1u64,
+            spec,
+            std.path.join(root, "b5b-logs"),
+            1u64,
+            LaunchCrashFault.None,
+        )?
+        let spawned = spawn_and_record_launch(
+            mut store,
+            mut alloc,
+            prep,
+            spec,
+            sup_cfg,
+            LaunchCrashFault.None,
+        )?
+        persist_shutdown_phase(
+            mut store,
+            "svc_b5b",
+            spawned,
+            bdev.identity.PersistedLaunchPhase.Stopping,
+            2u64,
+        )?
+        store.compact()?
+
+        // Tamper root_start_unix in state.json to simulate PID reuse after crash during Stopping!
+        let state_path = std.path.join(state_dir, bdev.identity.STATE_FILE_NAME)
+        let raw_state = std.sys.Fs.read_text(state_path)?
+        let orig_start = "\"root_start_unix\": ${spawned.root_process.start_unix}"
+        let tampered_start = "\"root_start_unix\": ${spawned.root_process.start_unix + 12345i64}"
+        let tampered = raw_state.replace(orig_start, tampered_start)
+        assert tampered != raw_state
+        std.sys.write_text(state_path, tampered)?
+
+        let (store_rec, _) = StateStore.open(state_dir)?
+        let sup_rec = bdev.runtime.ServiceSupervisor.new(sup_cfg)
+        let alloc_rec = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let report = recover_state(mut store_rec, mut sup_rec, mut alloc_rec, sup_cfg)?
+
+        // Unverified PID MUST NOT have been signaled; port MUST be quarantined!
+        let child_still_alive = bdev.runtime.is_process_identity_alive(
+            spawned.root_process.pid,
+            spawned.root_process.start_unix,
+            spawned.root_process.start_usec,
+        ) == .Some(true)
+        let port_quarantined = alloc_rec.is_reserved_or_quarantined(prep.intent.port)
+            && alloc_rec.quarantined_count() == 1u64
+
+        // Cleanly terminate our test fixture BEFORE asserting!
+        kill_verified_handle_quiet(mut spawned)
+
+        assert report.actions.len() == 1u64
+        assert report.actions[0u64] is RecoveryAction.RecordOrphanedQuarantined { .. }
+        assert child_still_alive
+        assert port_quarantined
+    }
+}
+
+priv fn wait_service_snapshot_matching(
+    client: Client,
+    preview_id: str,
+    target_state: bdev.contract.LifecycleState,
+    timeout_ms: u64,
+) -> Option<bdev.contract.ServiceSnapshot> needs {
+    std.os.Libc,
+    std.sys.Poll,
+    std.sys.Clock,
+    PeerAuth,
+} {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let list_res: Result<bdev.contract.ServiceList, Error> = try {
+            Result.Ok(client.state()?)
+        } catch {
+            e => Result.Err(e),
+        }
+        if list_res is Result.Ok(listed) {
+            for i in 0u64..listed.services.len() {
+                let s = listed.services[i]
+                if s.preview_id == preview_id && s.state == target_state {
+                    return .Some(s.clone())
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(30i64))
+    }
+    .None
+}
+
+priv fn stat_size_and_mtime_ns(path: str) -> (u64, i64, u64) needs { std.sys.Fs } fails { TestFail } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => fail TestFail { msg: "stat(${path}) failed" },
+    }
+    (st.len, st.modified.ns, st.inode)
+}
+
+test "resident daemon automatically revalidates adopted launches from starting to ready and fails closed to orphaned with port quarantine on ownership timeout" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-adopt-reval-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo_ok = std.path.join(root, "app-healthy")
+        let repo_bad = std.path.join(root, "app-unready")
+        init_test_git_repo(repo_ok, "feat/adopt-ok")?
+        init_test_git_repo(repo_bad, "feat/adopt-bad")?
+        let writer_exe = prepare_daemon_test_log_writer(root)?
+        let sup_cfg = bdev.runtime.SupervisorConfig { log_writer: writer_exe.clone() }
+
+        // Register both worktrees so GET /v1/state projects full ServiceSnapshots for both!
+        let reg_ok = bdev.identity.register(state_dir, repo_ok, "default")?
+        let reg_bad = bdev.identity.register(state_dir, repo_bad, "default")?
+
+        let (store, _) = StateStore.open(state_dir)?
+        let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+
+        // Spawn 1: Real healthy HTTP server that survives daemon restart.
+        let ready_file = std.path.join(root, "adopt-ok.ready")
+        let port_ok = pick_free_test_port()?
+        let spec_ok = make_http_fixture_spec(root, port_ok, ready_file)?
+        let inc_ok = store.next_incarnation_for(reg_ok.service_id)
+        let prep_ok = prepare_and_persist_launch_intent(
+            mut store,
+            mut alloc,
+            reg_ok.service_id,
+            reg_ok.generation + 1u64,
+            spec_ok,
+            store.incarnation_log_dir(reg_ok.service_id, inc_ok),
+            1u64,
+            LaunchCrashFault.None,
+        )?
+        let spawned_ok = spawn_and_record_launch(
+            mut store,
+            mut alloc,
+            prep_ok,
+            spec_ok,
+            sup_cfg,
+            LaunchCrashFault.None,
+        )?
+        let expected_prun = "prun_${prep_ok.intent.numeric_service_id}_${prep_ok.intent.incarnation}"
+        let expected_pid = spawned_ok.root_process.pid
+        let expected_pgid = spawned_ok.root_process.pgid
+        let expected_start_unix = spawned_ok.root_process.start_unix
+        let expected_start_usec = spawned_ok.root_process.start_usec
+
+        // Spawn 2: Real surviving child that NEVER opens a listener (bounded 600ms timeout -> orphaned + quarantined!).
+        let port_bad = pick_free_test_port()?
+        let spec_bad = bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+            command: ["python3", "-u", "-c", "import time; time.sleep(30)"],
+            cwd: root.clone(),
+            expected_port: port_bad,
+            readiness: bdev.adapters.HttpReadinessContract {
+                path: "/",
+                startup_timeout_ms: 600u64,
+                probe_timeout_ms: 200u64,
+            },
+        })?
+        let inc_bad = store.next_incarnation_for(reg_bad.service_id)
+        let prep_bad = prepare_and_persist_launch_intent(
+            mut store,
+            mut alloc,
+            reg_bad.service_id,
+            reg_bad.generation + 1u64,
+            spec_bad,
+            store.incarnation_log_dir(reg_bad.service_id, inc_bad),
+            2u64,
+            LaunchCrashFault.None,
+        )?
+        let spawned_bad = spawn_and_record_launch(
+            mut store,
+            mut alloc,
+            prep_bad,
+            spec_bad,
+            sup_cfg,
+            LaunchCrashFault.None,
+        )?
+        store.compact()?
+
+        let http_up = wait_file_present(ready_file, 4_000u64)
+
+        // Boot a fresh resident Server WITHOUT ever calling verify_adopted_launch_ready() manually!
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+
+        let auto_ready_ok = false
+        let auto_orphaned_ok = false
+        let sse_ready_seen = false
+        let state_disk_never_ready = false
+        let bad_port_quarantined = false
+
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    log_writer: writer_exe.clone(),
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let check_res: Result<bool, TestFail> = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+
+                        // Healthy adopted process MUST automatically transition unpublished starting -> verified ready!
+                        let ready_snap_opt = wait_service_snapshot_matching(
+                            client,
+                            reg_ok.preview_id,
+                            bdev.contract.LifecycleState.Ready,
+                            5_000u64,
+                        )
+                        auto_ready_ok = match ready_snap_opt {
+                            .Some(s) => {
+                                let proc_matches = match s.process {
+                                    .Some(p) => p.pid == expected_pid
+                                        && p.pgid == expected_pgid
+                                        && p.start_unix == expected_start_unix
+                                        && p.start_usec == expected_start_usec,
+                                    .None => false,
+                                }
+                                let rd_ok = match s.readiness {
+                                    .Some(r) => r.process_verified && r.listener_verified && r.probe_passed,
+                                    .None => false,
+                                }
+                                s.ready && s.process_run_id == .Some(expected_prun) && proc_matches && rd_ok
+                            },
+                            .None => false,
+                        }
+
+                        // Unready adopted process MUST automatically fail closed to orphaned within bounded deadline!
+                        let orph_snap_opt = wait_service_snapshot_matching(
+                            client,
+                            reg_bad.preview_id,
+                            bdev.contract.LifecycleState.Orphaned,
+                            4_000u64,
+                        )
+                        auto_orphaned_ok = match orph_snap_opt {
+                            .Some(s) => {
+                                let fail_ok = match s.failure {
+                                    .Some(f) => f.code == "ADOPTED_OWNERSHIP_FAILED",
+                                    .None => false,
+                                }
+                                !s.ready && s.readiness.is_none() && fail_ok
+                            },
+                            .None => false,
+                        }
+
+                        let sse_txt = try { client.events_once(0u64)? } catch { e => fail TestFail { msg: e.message() } }
+                        sse_ready_seen = sse_txt.contains("event: service.ready")
+                            && sse_txt.contains("event: service.orphaned")
+                            && !sse_txt.contains("launch_nonce")
+
+                        let raw_state = try {
+                            std.sys.Fs.read_text(std.path.join(state_dir, bdev.identity.STATE_FILE_NAME))?
+                        } catch {
+                            std.sys.IoError { .. } | std.Malformed { .. } => fail TestFail { msg: "read state.json failed" },
+                        }
+                        state_disk_never_ready = !raw_state.contains("\"ready\": true") && !raw_state.contains("\"ready\":true")
+
+                        Result.Ok(true)
+                    } catch {
+                        err_val => Result.Err(err_val),
+                    }
+                    let _ = check_res
+                },
+            }
+
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        // Verify persisted launch record for the orphaned service retained its quarantined_port!
+        let (post_store, _) = StateStore.open(state_dir)?
+        bad_port_quarantined = match post_store.find_launch_record(reg_bad.service_id) {
+            .Some(rec) => rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned && rec.quarantined_port == .Some(port_bad),
+            .None => false,
+        }
+
+        // Always terminate BOTH real test processes cleanly BEFORE asserting!
+        kill_verified_handle_quiet(mut spawned_ok)
+        kill_verified_handle_quiet(mut spawned_bad)
+
+        assert http_up
+        assert auto_ready_ok
+        assert auto_orphaned_ok
+        assert sse_ready_seen
+        assert state_disk_never_ready
+        assert bad_port_quarantined
+    }
+}
+
+test "journal replay drops only torn final append without newline and fails closed on corrupted newline-terminated final frames" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-journal-nl-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let state_dir = std.path.join(tmp.path(), "state")
+
+        let (store, _) = StateStore.open(state_dir)?
+        store.set_service_policy("svc_seed", ServicePolicy { pinned: false, restartable: true })?
+        store.commit_op(
+            bdev.identity.JournalOp.SetServicePolicy {
+                service_id: "svc_committed",
+                pinned: true,
+                restartable: true,
+                event_cursor: store.event_cursor() + 1u64,
+            },
+            false,
+        )?
+        let committed_seq = store.last_seq()
+        let journal_path = std.path.join(state_dir, bdev.identity.JOURNAL_FILE_NAME)
+        let good_journal = std.sys.Fs.read_text(journal_path)?
+        let good_lines = good_journal.lines()
+        assert !good_lines.is_empty()
+        let last_good = good_lines[good_lines.len() - 1u64]
+
+        // (a) Partial final line WITHOUT trailing '\n' -> truncated and recovered cleanly!
+        let torn_no_nl = "${good_journal}{\"seq\":999,\"len\":42,\"crc32c\":\"deadbeef\",\"op\":{\"op\":\"set_"
+        std.sys.write_text(journal_path, torn_no_nl)?
+        let (rec_torn, sum_torn) = StateStore.open(state_dir)?
+        assert sum_torn.dropped_torn_tail
+        assert rec_torn.last_seq() == committed_seq
+        assert rec_torn.find_service_spec("svc_committed").is_some()
+
+        // (b1) Corrupted final line WITH trailing '\n' (invalid JSON) -> MUST fail closed and preserve file!
+        let bad_json_nl = "${good_journal}{\"seq\":999,\"truncated_with_nl\"\n"
+        std.sys.write_text(journal_path, bad_json_nl)?
+        let r_json: Result<(StateStore, StoreLoadSummary), Error> = try { Result.Ok(StateStore.open(state_dir)?) } catch { e => Result.Err(e) }
+        assert r_json is Result.Err(Error.StoreCorrupt { .. })
+        assert std.sys.Fs.read_text(journal_path)? == bad_json_nl
+
+        // (b2) Corrupted final line WITH trailing '\n' (bad length) -> MUST fail closed and preserve file!
+        let bad_len_final = last_good.replace("\"svc_committed\"", "\"svc_committed_extra\"")
+        let bad_len_nl = "${good_journal}${bad_len_final}\n"
+        std.sys.write_text(journal_path, bad_len_nl)?
+        let r_len: Result<(StateStore, StoreLoadSummary), Error> = try { Result.Ok(StateStore.open(state_dir)?) } catch { e => Result.Err(e) }
+        assert match r_len {
+            Result.Err(Error.StoreCorrupt { reason, .. }) => reason.contains("length"),
+            _ => false,
+        }
+        assert std.sys.Fs.read_text(journal_path)? == bad_len_nl
+
+        // (b3) Corrupted final line WITH trailing '\n' (exact-length CRC32C flip) -> MUST fail closed and preserve file!
+        let flip_crc = last_good.replace("\"svc_committed\"", "\"svc_committeX\"")
+        let bad_exact_crc_nl = "${good_journal}${flip_crc}\n"
+        std.sys.write_text(journal_path, bad_exact_crc_nl)?
+        let r_exact_crc: Result<(StateStore, StoreLoadSummary), Error> = try { Result.Ok(StateStore.open(state_dir)?) } catch { e => Result.Err(e) }
+        assert match r_exact_crc {
+            Result.Err(Error.StoreCorrupt { reason, .. }) => reason.contains("checksum"),
+            _ => false,
+        }
+        assert std.sys.Fs.read_text(journal_path)? == bad_exact_crc_nl
+
+        // (b4) Corrupted final line WITH trailing '\n' (sequence discontinuity on final line) -> MUST fail closed!
+        let bad_seq_op = bdev.identity.JournalOp.SetServicePolicy {
+            service_id: "svc_gap",
+            pinned: false,
+            restartable: true,
+            event_cursor: store.event_cursor() + 5u64,
+        }
+        let bad_seq_frame = bdev.identity.frame_journal_record(committed_seq + 5u64, bad_seq_op)
+        let bad_seq_nl = "${good_journal}${bad_seq_frame}"
+        std.sys.write_text(journal_path, bad_seq_nl)?
+        let r_seq: Result<(StateStore, StoreLoadSummary), Error> = try { Result.Ok(StateStore.open(state_dir)?) } catch { e => Result.Err(e) }
+        assert match r_seq {
+            Result.Err(Error.StoreCorrupt { reason, .. }) => reason.contains("sequence discontinuity"),
+            _ => false,
+        }
+        assert std.sys.Fs.read_text(journal_path)? == bad_seq_nl
+    }
+}
+
+test "monotonic per-service incarnation counter persists across stop and daemon restart without reusing process_run_id or log dir" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-mono-inc-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let writer_exe = prepare_daemon_test_log_writer(root)?
+        let sup_cfg = bdev.runtime.SupervisorConfig {
+            log_writer: writer_exe,
+            graceful_shutdown_ms: 400u64,
+            kill_reap_timeout_ms: 1_500u64,
+        }
+
+        // Launch #1
+        let (store1, _) = StateStore.open(state_dir)?
+        let alloc1 = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let port1 = pick_free_test_port()?
+        let spec1 = bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+            command: ["python3", "-u", "-c", "import time; time.sleep(30)"],
+            cwd: root.clone(),
+            expected_port: port1,
+            readiness: bdev.adapters.HttpReadinessContract { path: "/" },
+        })?
+        let inc1_preview = store1.next_incarnation_for("svc_monotonic")
+        let log_dir1 = store1.incarnation_log_dir("svc_monotonic", inc1_preview)
+        let prep1 = prepare_and_persist_launch_intent(
+            mut store1,
+            mut alloc1,
+            "svc_monotonic",
+            1u64,
+            spec1,
+            log_dir1,
+            1u64,
+            LaunchCrashFault.None,
+        )?
+        let spawned1 = spawn_and_record_launch(
+            mut store1,
+            mut alloc1,
+            prep1,
+            spec1,
+            sup_cfg,
+            LaunchCrashFault.None,
+        )?
+        let prun1 = "prun_${prep1.intent.numeric_service_id}_${prep1.intent.incarnation}"
+
+        // Stop #1 cleanly, clearing live launch_records and compacting state.json!
+        let shut1 = bdev.runtime.terminate_execution_tree(mut spawned1, 400u64, 1_500u64, 15u64)
+        finalize_shutdown_in_store(
+            mut store1,
+            mut alloc1,
+            "svc_monotonic",
+            spawned1,
+            shut1,
+            2u64,
+            bdev.contract.LifecycleState.Stopped,
+        )?
+        store1.compact()?
+        assert store1.snapshot().launch_records.is_empty()
+        assert store1.snapshot().launch_intents.is_empty()
+
+        // Simulate daemon restart: open fresh StateStore + PortAllocator!
+        let (store2, _) = StateStore.open(state_dir)?
+        let alloc2 = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let port2 = pick_free_test_port()?
+        let spec2 = bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+            command: ["python3", "-u", "-c", "import time; time.sleep(30)"],
+            cwd: root.clone(),
+            expected_port: port2,
+            readiness: bdev.adapters.HttpReadinessContract { path: "/" },
+        })?
+        let inc2_preview = store2.next_incarnation_for("svc_monotonic")
+        let log_dir2 = store2.incarnation_log_dir("svc_monotonic", inc2_preview)
+        let prep2 = prepare_and_persist_launch_intent(
+            mut store2,
+            mut alloc2,
+            "svc_monotonic",
+            3u64,
+            spec2,
+            log_dir2,
+            2u64,
+            LaunchCrashFault.None,
+        )?
+        let spawned2 = spawn_and_record_launch(
+            mut store2,
+            mut alloc2,
+            prep2,
+            spec2,
+            sup_cfg,
+            LaunchCrashFault.None,
+        )?
+        let prun2 = "prun_${prep2.intent.numeric_service_id}_${prep2.intent.incarnation}"
+
+        // Cleanly terminate #2 BEFORE asserting!
+        kill_verified_handle_quiet(mut spawned2)
+
+        assert prep1.intent.incarnation == 1u64
+        assert prep2.intent.incarnation == 2u64
+        assert prep2.intent.incarnation > prep1.intent.incarnation
+        assert prep2.intent.numeric_service_id == prep1.intent.numeric_service_id
+        assert prun1 != prun2
+        assert log_dir1 != log_dir2
+        assert log_dir1.ends_with("inc-1")
+        assert log_dir2.ends_with("inc-2")
+
+        // Verify backward-compatible loading of an older state.json lacking `service_incarnations`.
+        let legacy_dir = std.path.join(root, "legacy-state")
+        let _ = ensure_verified_state_dir(legacy_dir)?
+        let legacy_json = "{\"schema\":\"blood-localhost/state/v1\",\"daemon_id\":\"dmn_legacy0001\",\"last_seq\":1,\"event_cursor\":1,\"projects\":[],\"entries\":[],\"service_specs\":[],\"launch_intents\":[],\"launch_records\":[]}\n"
+        std.sys.write_text(std.path.join(legacy_dir, bdev.identity.STATE_FILE_NAME), legacy_json)?
+        let (legacy_store, _) = StateStore.open(legacy_dir)?
+        assert legacy_store.daemon_id() == "dmn_legacy0001"
+        assert legacy_store.next_incarnation_for("svc_legacy") == 1u64
+    }
+}
+
+test "GET /v1/state and bdev list are strictly read-only even when worktrees move or disappear" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-readonly-state-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo_main = std.path.join(root, "repo-main")
+        let wt_before = std.path.join(root, "wt-before")
+        let wt_after = std.path.join(root, "wt-after")
+        let repo_gone = std.path.join(root, "repo-gone")
+        init_test_git_repo(repo_main, "main")?
+        let _ = test_run_cmd(["git", "-C", repo_main.clone(), "worktree", "add", "-q", "-b", "feat/reloc", wt_before.clone()])?
+        init_test_git_repo(repo_gone, "feat/gone")?
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+
+        let projected_ok = false
+        let disk_unchanged = false
+
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let ro_res: Result<bool, TestFail> = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+                        let s_move = try { client.register_worktree(wt_before, "default")? } catch { e => fail TestFail { msg: e.message() } }
+                        let s_gone = try { client.register_worktree(repo_gone, "default")? } catch { e => fail TestFail { msg: e.message() } }
+
+                        let state_path = std.path.join(state_dir, bdev.identity.STATE_FILE_NAME)
+                        let journal_path = std.path.join(state_dir, bdev.identity.JOURNAL_FILE_NAME)
+
+                        let state_meta_before = stat_size_and_mtime_ns(state_path)?
+                        let journal_meta_before = stat_size_and_mtime_ns(journal_path)?
+                        let state_bytes_before = try { std.sys.Fs.read_text(state_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail TestFail { msg: "read state before" } }
+                        let journal_bytes_before = try { std.sys.Fs.read_text(journal_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail TestFail { msg: "read journal before" } }
+
+                        // Relocate one worktree and delete the other OUTSIDE the daemon!
+                        let _ = try {
+                            test_run_cmd(["git", "-C", repo_main.clone(), "worktree", "move", wt_before.clone(), wt_after.clone()])?
+                        } catch {
+                            std.sys.IoError { .. } | std.sys.Nonzero { .. } => fail TestFail { msg: "git worktree move failed" },
+                        }
+                        let _ = try {
+                            std.sys.Fs.remove_tree(repo_gone)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => fail TestFail { msg: "remove_tree failed" },
+                        }
+                        let canon_after = try { std.sys.Fs.resolve(wt_after)? } catch { std.sys.IoError { .. } => wt_after.clone() }
+
+                        // Call GET /v1/state AND bdev list --json -> MUST project live relocation & removal WITHOUT mutating disk!
+                        let listed = try { client.state()? } catch { e => fail TestFail { msg: e.message() } }
+                        let (rc_cli, out_cli, err_cli) = try {
+                            run_cli_captured(["list", "--state-dir", state_dir.clone(), "--json"])?
+                        } catch {
+                            std.Malformed {} => fail TestFail { msg: "cli list malformed" },
+                        }
+                        assert rc_cli == 0u8 && err_cli.is_empty()
+                        let cli_list = try { std.json.decode<bdev.contract.ServiceList>(out_cli)? } catch { e => fail TestFail { msg: "${e}" } }
+
+                        let saw_moved = false
+                        let saw_gone = false
+                        for i in 0u64..listed.services.len() {
+                            let s = listed.services[i]
+                            if s.preview_id == s_move.preview_id && s.worktree_path == canon_after {
+                                saw_moved = true
+                            }
+                            if s.preview_id == s_gone.preview_id && s.state == bdev.contract.LifecycleState.Removed {
+                                saw_gone = true
+                            }
+                        }
+                        projected_ok = saw_moved && saw_gone && cli_list.services.len() == 2u64
+
+                        let state_meta_after = stat_size_and_mtime_ns(state_path)?
+                        let journal_meta_after = stat_size_and_mtime_ns(journal_path)?
+                        let state_bytes_after = try { std.sys.Fs.read_text(state_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail TestFail { msg: "read state after" } }
+                        let journal_bytes_after = try { std.sys.Fs.read_text(journal_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail TestFail { msg: "read journal after" } }
+
+                        disk_unchanged = state_meta_after == state_meta_before
+                            && journal_meta_after == journal_meta_before
+                            && state_bytes_after == state_bytes_before
+                            && journal_bytes_after == journal_bytes_before
+                        Result.Ok(true)
+                    } catch {
+                        err_val => Result.Err(err_val),
+                    }
+                    assert ro_res is Result.Ok(true)
+                },
+            }
+
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        assert projected_ok
+        assert disk_unchanged
+    }
+}
