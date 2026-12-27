@@ -1,0 +1,496 @@
+/// Collision-safe dual-stack loopback (`127.0.0.1` + `[::1]`) port allocator with
+/// explicit reservation lifetime tracking, bounded collision retry quarantine windows,
+/// and zero leaked reservations on cancellation, timeout, or failed spawn.
+namespace bdev.runtime
+
+/// Lifecycle state of a tracked port reservation slot inside `PortAllocator`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PortSlotState {
+    Reserved,
+    BoundByIncarnation,
+    CollisionRetry,
+    Quarantined,
+    Released,
+}
+
+/// Active or quarantined port reservation tracked per `(service_id, incarnation, port)`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PortLeaseRecord {
+    pub port: u16,
+    pub service_id: bdev.kernel.ServiceId,
+    pub incarnation: bdev.kernel.Incarnation,
+    pub state: PortSlotState,
+}
+
+/// Short-lived avoidance entry for a port that suffered a collision during startup handoff.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CollisionAvoidance {
+    pub port: u16,
+    pub expires_at: u64,
+}
+
+/// Configuration for `PortAllocator`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PortAllocatorConfig {
+    pub max_probe_attempts: u32 = 64u32,
+    pub collision_retry_window_ticks: u64 = 60u64,
+}
+
+/// Dual-stack loopback port allocator tracking active reservations and quarantined ports.
+@derive(Eq)
+pub struct PortAllocator {
+    priv config: PortAllocatorConfig,
+    priv slots: Vec<PortLeaseRecord>,
+    priv recent_collisions: Vec<CollisionAvoidance>,
+}
+
+pub fn PortAllocator.new(config: PortAllocatorConfig) -> PortAllocator {
+    PortAllocator {
+        config,
+        slots: [],
+        recent_collisions: [],
+    }
+}
+
+priv fn io_error_code(err: std.sys.IoError) -> i32 {
+    match err.kind {
+        std.sys.IoKind.Other { code } => code,
+        std.sys.IoKind.Denied => std.os.EACCES,
+        std.sys.IoKind.NotFound => std.os.ENOENT,
+        std.sys.IoKind.Invalid => std.os.EINVAL,
+        std.sys.IoKind.WouldBlock => std.os.EAGAIN,
+        std.sys.IoKind.TimedOut => std.os.ETIMEDOUT,
+        _ => std.os.EIO,
+    }
+}
+
+priv fn is_ipv6_unavailable_err(err: std.sys.IoError) -> bool {
+    let code = io_error_code(err)
+    code == std.os.EAFNOSUPPORT
+        || code == std.os.EPROTONOSUPPORT
+        || code == std.os.EADDRNOTAVAIL
+}
+
+priv fn is_addr_in_use_err(err: std.sys.IoError) -> bool {
+    io_error_code(err) == std.os.EADDRINUSE
+}
+
+/// Verifies whether `port` is simultaneously free on BOTH `127.0.0.1:<port>` and
+/// `[::1]:<port>` without enabling `SO_REUSEADDR` or `SO_REUSEPORT`, leaving unrelated
+/// foreign listeners undisturbed.
+///
+/// Closes probe sockets immediately after confirming availability.
+pub fn is_dual_stack_loopback_port_free(port: u16) -> bool needs { std.sys.Net } {
+    if port == 0u16 {
+        return false
+    }
+    let opts = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 1i32 }
+    let v4_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(port), opts)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let v4_fd = match move v4_res {
+        .Ok(fd) => move fd,
+        .Err(_) => return false,
+    }
+
+    // Keep v4_fd open while probing [::1]:port so both families are verified simultaneously.
+    let v6_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(port), opts)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match move v6_res {
+        .Ok(v6_fd) => {
+            std.sys.Net.close_quiet(move v6_fd)
+            std.sys.Net.close_quiet(move v4_fd)
+            true
+        },
+        .Err(err) => {
+            std.sys.Net.close_quiet(move v4_fd)
+            is_ipv6_unavailable_err(err)
+        },
+    }
+}
+
+/// Probes the OS for one free ephemeral port verified simultaneously on `127.0.0.1` and `[::1]`.
+priv fn probe_free_ephemeral_dual_stack() -> u16 needs { std.sys.Net } fails { Error } {
+    let opts = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 1i32 }
+    let v4_fd = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)?
+    } catch {
+        err => fail Error.NetFailed { code: io_error_code(err) },
+    }
+    let port_res: Result<u16, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.local_port(v4_fd)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let port = match port_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move v4_fd)
+            fail Error.NetFailed { code: io_error_code(err) }
+        },
+    }
+    if port == 0u16 {
+        std.sys.Net.close_quiet(move v4_fd)
+        fail Error.InvalidPort
+    }
+
+    let v6_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(port), opts)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match move v6_res {
+        .Ok(v6_fd) => {
+            std.sys.Net.close_quiet(move v6_fd)
+            std.sys.Net.close_quiet(move v4_fd)
+            port
+        },
+        .Err(err) => {
+            std.sys.Net.close_quiet(move v4_fd)
+            if is_ipv6_unavailable_err(err) {
+                port
+            } else if is_addr_in_use_err(err) {
+                fail Error.PortInUse { port }
+            } else {
+                fail Error.NetFailed { code: io_error_code(err) }
+            }
+        },
+    }
+}
+
+priv fn sweep_expired_collisions(mut alloc: PortAllocator, now_tick: u64) {
+    let kept: Vec<CollisionAvoidance> = []
+    for i in 0u64..alloc.recent_collisions.len() {
+        let item = alloc.recent_collisions[i]
+        if item.expires_at > now_tick {
+            kept.push(item)
+        }
+    }
+    alloc.recent_collisions = kept
+}
+
+priv fn is_port_unavailable_in_table(alloc: PortAllocator, port: u16, now_tick: u64) -> bool {
+    for i in 0u64..alloc.slots.len() {
+        let s = alloc.slots[i]
+        if s.port == port && !(s.state is PortSlotState.Released) {
+            return true
+        }
+    }
+    for i in 0u64..alloc.recent_collisions.len() {
+        let c = alloc.recent_collisions[i]
+        if c.port == port && c.expires_at > now_tick {
+            return true
+        }
+    }
+    false
+}
+
+/// Reserves a free ephemeral loopback port verified simultaneously on `127.0.0.1` and `[::1]`,
+/// skipping any port currently reserved, quarantined, or inside an active collision avoidance window.
+pub fn PortAllocator.reserve_port(
+    mut alloc: PortAllocator,
+    service_id: bdev.kernel.ServiceId,
+    incarnation: bdev.kernel.Incarnation,
+    now_tick: u64,
+) -> u16 needs { std.sys.Net } fails { Error } {
+    sweep_expired_collisions(mut alloc, now_tick)
+    let attempts = if alloc.config.max_probe_attempts == 0u32 { 1u32 } else { alloc.config.max_probe_attempts }
+    for _ in 0u32..attempts {
+        let cand: Result<u16, Error> = try {
+            Result.Ok(probe_free_ephemeral_dual_stack()?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match cand {
+            .Ok(port) => {
+                if is_port_unavailable_in_table(alloc, port, now_tick) {
+                    continue
+                }
+                alloc.slots.push(PortLeaseRecord {
+                    port,
+                    service_id,
+                    incarnation,
+                    state: PortSlotState.Reserved,
+                })
+                return port
+            },
+            .Err(Error.PortInUse { .. }) => continue,
+            .Err(err) => fail err,
+        }
+    }
+    fail Error.PortExhausted
+}
+
+/// Attempts to reserve a specific loopback `port` verified simultaneously on `127.0.0.1`
+/// and `[::1]`. Fails with `Error.PortInUse` if tracked, quarantined, in a collision retry
+/// window, or already occupied on either IPv4 or IPv6.
+pub fn PortAllocator.reserve_specific_port(
+    mut alloc: PortAllocator,
+    service_id: bdev.kernel.ServiceId,
+    incarnation: bdev.kernel.Incarnation,
+    port: u16,
+    now_tick: u64,
+) -> u16 needs { std.sys.Net } fails { Error } {
+    if port == 0u16 {
+        fail Error.InvalidPort
+    }
+    sweep_expired_collisions(mut alloc, now_tick)
+    if is_port_unavailable_in_table(alloc, port, now_tick) {
+        fail Error.PortInUse { port }
+    }
+    if !is_dual_stack_loopback_port_free(port) {
+        fail Error.PortInUse { port }
+    }
+    alloc.slots.push(PortLeaseRecord {
+        port,
+        service_id,
+        incarnation,
+        state: PortSlotState.Reserved,
+    })
+    port
+}
+
+/// Promotes a `Reserved` slot to `BoundByIncarnation` once readiness verifies listener ownership.
+pub fn PortAllocator.mark_bound(
+    mut alloc: PortAllocator,
+    service_id: bdev.kernel.ServiceId,
+    incarnation: bdev.kernel.Incarnation,
+    port: u16,
+) -> bool {
+    for i in 0u64..alloc.slots.len() {
+        let s = alloc.slots[i]
+        if s.port == port && s.service_id == service_id && s.incarnation == incarnation && (s.state is PortSlotState.Reserved) {
+            alloc.slots[i].state = PortSlotState.BoundByIncarnation
+            return true
+        }
+    }
+    false
+}
+
+/// Releases an active (`Reserved`, `BoundByIncarnation`, or `CollisionRetry`) slot owned by
+/// `(service_id, incarnation, port)`.
+///
+/// Never releases a `Quarantined` port or a live reservation belonging to a different owner.
+pub fn PortAllocator.release(
+    mut alloc: PortAllocator,
+    service_id: bdev.kernel.ServiceId,
+    incarnation: bdev.kernel.Incarnation,
+    port: u16,
+) -> bool {
+    let kept: Vec<PortLeaseRecord> = []
+    let released = false
+    for i in 0u64..alloc.slots.len() {
+        let s = alloc.slots[i]
+        if !released
+            && s.port == port
+            && s.service_id == service_id
+            && s.incarnation == incarnation
+            && !(s.state is PortSlotState.Quarantined)
+        {
+            released = true
+        } else {
+            kept.push(s)
+        }
+    }
+    alloc.slots = kept
+    released
+}
+
+/// Records a collision on `failed_port`, releasing the non-quarantined reservation slot (if
+/// present) and adding `failed_port` to the bounded avoidance window so retries select a fresh port.
+pub fn PortAllocator.mark_collision_retry(
+    mut alloc: PortAllocator,
+    service_id: bdev.kernel.ServiceId,
+    incarnation: bdev.kernel.Incarnation,
+    failed_port: u16,
+    now_tick: u64,
+) {
+    let _ = alloc.release(service_id, incarnation, failed_port)
+    let expires_at = try {
+        now_tick.checked_add(alloc.config.collision_retry_window_ticks)?
+    } catch {
+        std.Overflow {} => std.u64.MAX,
+    }
+    let updated = for i in 0u64..alloc.recent_collisions.len() {
+        if alloc.recent_collisions[i].port == failed_port {
+            if expires_at > alloc.recent_collisions[i].expires_at {
+                alloc.recent_collisions[i].expires_at = expires_at
+            }
+            break true
+        }
+    } else {
+        false
+    }
+    if !updated && failed_port > 0u16 {
+        alloc.recent_collisions.push(CollisionAvoidance {
+            port: failed_port,
+            expires_at,
+        })
+    }
+}
+
+/// Quarantines `port` permanently until explicit operator reset so an orphaned or unverifiable
+/// process's port is never returned to the free pool.
+pub fn PortAllocator.quarantine(
+    mut alloc: PortAllocator,
+    service_id: bdev.kernel.ServiceId,
+    incarnation: bdev.kernel.Incarnation,
+    port: u16,
+) {
+    if port == 0u16 {
+        return
+    }
+    for i in 0u64..alloc.slots.len() {
+        if alloc.slots[i].port == port {
+            alloc.slots[i].service_id = service_id
+            alloc.slots[i].incarnation = incarnation
+            alloc.slots[i].state = PortSlotState.Quarantined
+            return
+        }
+    }
+    alloc.slots.push(PortLeaseRecord {
+        port,
+        service_id,
+        incarnation,
+        state: PortSlotState.Quarantined,
+    })
+}
+
+/// Returns the number of active non-quarantined reservations (`Reserved` + `BoundByIncarnation`).
+pub fn PortAllocator.active_reservation_count(alloc: PortAllocator) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..alloc.slots.len() {
+        if alloc.slots[i].state is PortSlotState.Reserved | PortSlotState.BoundByIncarnation {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Returns the number of currently quarantined ports.
+pub fn PortAllocator.quarantined_count(alloc: PortAllocator) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..alloc.slots.len() {
+        if alloc.slots[i].state is PortSlotState.Quarantined {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Returns `true` when `port` is currently held (`Reserved`, `BoundByIncarnation`, or `Quarantined`).
+pub fn PortAllocator.is_reserved_or_quarantined(alloc: PortAllocator, port: u16) -> bool {
+    for i in 0u64..alloc.slots.len() {
+        let s = alloc.slots[i]
+        if s.port == port && !(s.state is PortSlotState.Released) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when `port` is inside an active collision-avoidance retry window at `now_tick`.
+pub fn PortAllocator.is_port_in_collision_window(alloc: PortAllocator, port: u16, now_tick: u64) -> bool {
+    for i in 0u64..alloc.recent_collisions.len() {
+        let c = alloc.recent_collisions[i]
+        if c.port == port && c.expires_at > now_tick {
+            return true
+        }
+    }
+    false
+}
+
+/// Looks up the active (`Reserved` or `BoundByIncarnation`) port reservation record owned by
+/// `(service_id, incarnation, port)`. Returns `.None` if absent, released, or quarantined.
+pub fn PortAllocator.active_reservation_for(
+    alloc: PortAllocator,
+    service_id: bdev.kernel.ServiceId,
+    incarnation: bdev.kernel.Incarnation,
+    port: u16,
+) -> Option<PortLeaseRecord> {
+    for i in 0u64..alloc.slots.len() {
+        let s = alloc.slots[i]
+        if s.port == port
+            && s.service_id == service_id
+            && s.incarnation == incarnation
+            && (s.state is PortSlotState.Reserved | PortSlotState.BoundByIncarnation)
+        {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// Authoritative runtime launch identity bound strictly to one kernel-committed
+/// `Effect.SpawnProcess` directive and its active `PortLeaseRecord`.
+///
+/// Runtime supervisors MUST launch the application process with `PreparedLaunch.launch_nonce`
+/// and `PreparedLaunch.port()` rather than generating a conflicting second nonce or unbound
+/// port. Auxiliary helper processes (such as log writers) MUST draw a distinct nonce via
+/// `generate_auxiliary_nonce(launch.launch_nonce)`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PreparedLaunch {
+    pub service_id: bdev.kernel.ServiceId,
+    pub incarnation: bdev.kernel.Incarnation,
+    pub effect_id: bdev.kernel.EffectId,
+    pub launch_attempt: u32,
+    pub launch_nonce: u64,
+    pub port_reservation: PortLeaseRecord,
+}
+
+/// Validates and binds an authoritative `PreparedLaunch` directly from a kernel-emitted
+/// `Effect.SpawnProcess` and its live `PortSlotState.Reserved` lease inside `alloc`.
+///
+/// Fails closed with `Error.InvalidLaunchIdentity` if the effect is not `SpawnProcess`,
+/// `launch_attempt == 0`, `launch_nonce == 0`, `port == 0`, or the port is not actively
+/// `Reserved` for `(service_id, incarnation)`.
+pub fn PreparedLaunch.from_spawn_effect(
+    alloc: PortAllocator,
+    spawn_effect: bdev.kernel.Effect,
+    launch_attempt: u32,
+) -> PreparedLaunch fails { Error } {
+    if launch_attempt == 0u32 {
+        fail Error.InvalidLaunchIdentity
+    }
+    match spawn_effect {
+        bdev.kernel.Effect.SpawnProcess {
+            service_id,
+            incarnation,
+            effect_id,
+            port,
+            launch_nonce,
+        } => {
+            if incarnation.value == 0u64 || port == 0u16 || launch_nonce == 0u64 {
+                fail Error.InvalidLaunchIdentity
+            }
+            let reservation = match alloc.active_reservation_for(service_id, incarnation, port) {
+                .Some(rec) if rec.state == PortSlotState.Reserved => rec,
+                _ => fail Error.InvalidLaunchIdentity,
+            }
+            PreparedLaunch {
+                service_id,
+                incarnation,
+                effect_id,
+                launch_attempt,
+                launch_nonce,
+                port_reservation: reservation,
+            }
+        },
+        _ => fail Error.InvalidLaunchIdentity,
+    }
+}
+
+/// Returns the reserved loopback port committed to this `PreparedLaunch`.
+pub fn PreparedLaunch.port(launch: PreparedLaunch) -> u16 {
+    launch.port_reservation.port
+}
+
+/// Returns the exact `BDEV_LAUNCH_NONCE=<16-hex>` environment entry for this `PreparedLaunch`.
+pub fn PreparedLaunch.env_entry(launch: PreparedLaunch) -> str {
+    format_launch_nonce_env_entry(launch.launch_nonce)
+}
