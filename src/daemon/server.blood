@@ -7,9 +7,22 @@ priv const TOKEN_WAKE: u64 = 2u64
 priv const TOKEN_SIGNAL: u64 = 3u64
 priv const TOKEN_CONN_BASE: u64 = 16u64
 priv const POLL_TICK_NS: u64 = 100_000_000u64
+priv const STORE_RECOVERY_RETRY_NS: u64 = 100_000_000u64
 priv const SPAWN_FLAG_SETSID: i16 = if std.os.linux() { 128i16 } else { 1024i16 }
 priv const FCNTL_F_DUPFD: i32 = 0i32
 priv const MAX_CLIENTS: u64 = 128u64
+
+/// Verified-exited launch whose port release is retained in memory until BOTH durable
+/// `ClearLaunchRecord` finalization (or replay confirming removal) AND allocator release succeed.
+@derive(std.Eq)
+pub struct PendingPortRelease {
+    pub service_id: str,
+    pub numeric_service_id: u64,
+    pub incarnation: u64,
+    pub generation: u64,
+    pub port: u16,
+    pub final_state: bdev.contract.LifecycleState,
+}
 
 /// Reusable in-memory daemon runtime state (shared between Unix control socket and
 /// loopback HTTP control APIs).
@@ -28,7 +41,21 @@ pub struct RuntimeState {
     pub ready: bool,
     pub shutdown_requested: bool,
     pub store_sync_degraded: bool = false,
+    pub next_store_recovery_ns: u64 = 0u64,
+    pub store_recovery_attempts: u64 = 0u64,
+    pub pending_port_releases: Vec<PendingPortRelease> = [],
     pub recovery_report: RecoveryReport,
+}
+
+/// Returns `true` whenever store synchronization or durable journal reconciliation is pending
+/// (suspending readiness publication, event cursor publication, and state mutations).
+pub fn RuntimeState.is_store_fenced(rt: RuntimeState) -> bool {
+    rt.store_sync_degraded || rt.store.needs_reconcile()
+}
+
+/// Returns `true` whenever the daemon needs scheduled store recovery or pending port release.
+pub fn RuntimeState.needs_store_recovery(rt: RuntimeState) -> bool {
+    rt.is_store_fenced() || !rt.pending_port_releases.is_empty()
 }
 
 pub fn RuntimeState.health(rt: RuntimeState) -> HealthResponse needs { std.sys.Clock } {
@@ -46,7 +73,7 @@ pub fn RuntimeState.health(rt: RuntimeState) -> HealthResponse needs { std.sys.C
         start_unix: rt.start_unix,
         start_usec: rt.start_usec,
         uptime_ms,
-        ready: rt.ready && !rt.shutdown_requested && !rt.store_sync_degraded && !rt.store.needs_reconcile(),
+        ready: rt.ready && !rt.shutdown_requested && !rt.is_store_fenced(),
         state_dir: rt.store.state_dir(),
         control_socket: rt.control_socket.clone(),
         ui_url: rt.ui_url.clone(),
@@ -117,6 +144,24 @@ pub fn dispatch_control_request(
     std.sys.ProcSys,
     bdev.runtime.OsProcSys,
 } {
+    provide { bdev.identity.Store.AlreadyLocked } {
+        dispatch_control_request_with_store(mut rt, req)
+    }
+}
+
+pub fn dispatch_control_request_with_store(
+    mut rt: RuntimeState,
+    req: ControlRequest,
+) -> (ControlResponse, Option<Event>) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+    bdev.identity.Store,
+} {
     if req.path == "/v1/health" {
         if req.method != "GET" {
             return (method_not_allowed_response("GET"), .None)
@@ -152,7 +197,7 @@ pub fn dispatch_control_request(
         if req.method != "GET" {
             return (method_not_allowed_response("GET"), .None)
         }
-        if !try_recover_degraded_store_sync(mut rt) {
+        if !try_recover_store_sync_with_store(mut rt) {
             return (error_json_response(store_sync_degraded_error(rt)), .None)
         }
         let list_res: Result<bdev.contract.ServiceList, Error> = try {
@@ -206,7 +251,7 @@ pub fn dispatch_control_request(
         if req.method != "POST" {
             return (method_not_allowed_response("POST"), .None)
         }
-        if !try_recover_degraded_store_sync(mut rt) {
+        if !try_recover_store_sync_with_store(mut rt) {
             return (error_json_response(store_sync_degraded_error(rt)), .None)
         }
         let parsed = try {
@@ -227,16 +272,16 @@ pub fn dispatch_control_request(
             }), .None)
         }
         let svc_name = parsed.service ?? bdev.identity.DEFAULT_SERVICE_NAME
-        let reg_res: Result<bdev.contract.ServiceSnapshot, Error> = provide { bdev.identity.Store.AlreadyLocked } {
-            try {
-                Result.Ok(bdev.identity.register(rt.store.state_dir(), reg_path, svc_name)?)
-            } catch {
-                err => Result.Err(map_identity_error(err)),
-            }
+        let reg_res: Result<bdev.contract.ServiceSnapshot, Error> = try {
+            Result.Ok(bdev.identity.register(rt.store.state_dir(), reg_path, svc_name)?)
+        } catch {
+            err => Result.Err(map_identity_error(err)),
         }
-        // Always sync in-memory StateStore and reconcile any newly tombstoned live launches,
-        // entering store_sync_degraded fail-closed mode if reload fails on ANY path.
-        let reload_res = sync_store_after_identity_op(mut rt)
+        // Any failed identity mutation may have left an unsynced complete frame or torn tail on
+        // disk: force durable reconciliation (never a plain reload!) and enter store_sync_degraded
+        // if durable sync or launch reconciliation fails.
+        let force_reconcile = reg_res is Result.Err(_)
+        let reload_res = sync_store_after_identity_op_with_store(mut rt, force_reconcile)
         if reload_res is Result.Err(r_err) && reg_res is Result.Ok(_) {
             return (error_json_response(r_err), .None)
         }
@@ -244,7 +289,7 @@ pub fn dispatch_control_request(
             Result.Ok(snap_base) => {
                 let snap = overlay_live_service_snapshot(snap_base, rt.store.snapshot(), rt.supervisor.launches_snapshot())
                 let encoded = "${std.json.encode_pretty(snap)}\n"
-                let ev_opt = try_publish_daemon_event(mut rt, "worktree.registered", std.json.encode(snap))
+                let ev_opt = try_publish_daemon_event_with_store(mut rt, "worktree.registered", std.json.encode(snap))
                 (json_ok_response(encoded, false), ev_opt)
             },
             Result.Err(err) => (error_json_response(err), .None),
@@ -255,7 +300,7 @@ pub fn dispatch_control_request(
         if req.method != "POST" {
             return (method_not_allowed_response("POST"), .None)
         }
-        if !try_recover_degraded_store_sync(mut rt) {
+        if !try_recover_store_sync_with_store(mut rt) {
             return (error_json_response(store_sync_degraded_error(rt)), .None)
         }
         let parsed = try {
@@ -268,16 +313,13 @@ pub fn dispatch_control_request(
                 }), .None)
             },
         }
-        let res: Result<bdev.contract.ServiceSnapshot, Error> = provide { bdev.identity.Store.AlreadyLocked } {
-            try {
-                Result.Ok(bdev.identity.resolve(rt.store.state_dir(), parsed.target)?)
-            } catch {
-                err => Result.Err(map_identity_error(err)),
-            }
+        let res: Result<bdev.contract.ServiceSnapshot, Error> = try {
+            Result.Ok(bdev.identity.resolve(rt.store.state_dir(), parsed.target)?)
+        } catch {
+            err => Result.Err(map_identity_error(err)),
         }
-        // Always reload in-memory StateStore and reconcile tombstoned launches, entering
-        // store_sync_degraded fail-closed mode if reload fails even when resolve errored.
-        let reload_res = sync_store_after_identity_op(mut rt)
+        let force_reconcile = res is Result.Err(_)
+        let reload_res = sync_store_after_identity_op_with_store(mut rt, force_reconcile)
         if reload_res is Result.Err(r_err) && res is Result.Ok(_) {
             return (error_json_response(r_err), .None)
         }
@@ -294,7 +336,7 @@ pub fn dispatch_control_request(
         if req.method != "POST" {
             return (method_not_allowed_response("POST"), .None)
         }
-        if !try_recover_degraded_store_sync(mut rt) {
+        if !try_recover_store_sync_with_store(mut rt) {
             return (error_json_response(store_sync_degraded_error(rt)), .None)
         }
         let parsed = try {
@@ -308,7 +350,7 @@ pub fn dispatch_control_request(
             },
         }
         let res: Result<bdev.contract.ServiceSnapshot, Error> = try {
-            let current = resolve_live_target(mut rt, parsed.target)?
+            let current = resolve_live_target_with_store(mut rt, parsed.target)?
             check_service_mutation_guard(
                 current,
                 parsed.expected_generation,
@@ -317,7 +359,7 @@ pub fn dispatch_control_request(
             )?
             // Stop the live service into `Stopped` first so `identity.remove` commits the
             // single authoritative `Removed` tombstone without failing with `WorktreeRemoved`.
-            stop_live_service_if_running(mut rt, current, bdev.contract.LifecycleState.Stopped)?
+            stop_live_service_if_running_with_store(mut rt, current, bdev.contract.LifecycleState.Stopped)?
             if rt.store.find_launch_record(current.service_id) is .Some(rem_rec) {
                 fail Error.Conflict {
                     code: "SERVICE_ORPHANED",
@@ -326,14 +368,13 @@ pub fn dispatch_control_request(
                 }
             }
             let reason = parsed.reason ?? "Removed via blood-localhost control API."
-            let rm_res: Result<bdev.contract.ServiceSnapshot, Error> = provide { bdev.identity.Store.AlreadyLocked } {
-                try {
-                    Result.Ok(bdev.identity.remove(rt.store.state_dir(), current.preview_id, reason)?)
-                } catch {
-                    err => Result.Err(map_identity_error(err)),
-                }
+            let rm_res: Result<bdev.contract.ServiceSnapshot, Error> = try {
+                Result.Ok(bdev.identity.remove(rt.store.state_dir(), current.preview_id, reason)?)
+            } catch {
+                err => Result.Err(map_identity_error(err)),
             }
-            let reload_res = sync_store_after_identity_op(mut rt)
+            let force_reconcile = rm_res is Result.Err(_)
+            let reload_res = sync_store_after_identity_op_with_store(mut rt, force_reconcile)
             match rm_res {
                 Result.Ok(tombstoned) => {
                     if reload_res is Result.Err(r_err) {
@@ -348,7 +389,7 @@ pub fn dispatch_control_request(
         }
         return match res {
             Result.Ok(snap) => {
-                let ev_opt = try_publish_daemon_event(mut rt, "worktree.removed", std.json.encode(snap))
+                let ev_opt = try_publish_daemon_event_with_store(mut rt, "worktree.removed", std.json.encode(snap))
                 (json_ok_response("${std.json.encode_pretty(snap)}\n", false), ev_opt)
             },
             Result.Err(err) => (error_json_response(err), .None),
@@ -359,7 +400,7 @@ pub fn dispatch_control_request(
         if req.method != "POST" {
             return (method_not_allowed_response("POST"), .None)
         }
-        if !try_recover_degraded_store_sync(mut rt) {
+        if !try_recover_store_sync_with_store(mut rt) {
             return (error_json_response(store_sync_degraded_error(rt)), .None)
         }
         let parsed = try {
@@ -373,22 +414,22 @@ pub fn dispatch_control_request(
             },
         }
         let res: Result<bdev.contract.ServiceSnapshot, Error> = try {
-            let current = resolve_live_target(mut rt, parsed.target)?
+            let current = resolve_live_target_with_store(mut rt, parsed.target)?
             check_service_mutation_guard(
                 current,
                 parsed.expected_generation,
                 parsed.expected_process_identity,
                 parsed.expected_process_id,
             )?
-            stop_live_service_if_running(mut rt, current, bdev.contract.LifecycleState.Stopped)?
-            let updated = resolve_live_target(mut rt, current.preview_id)?
+            stop_live_service_if_running_with_store(mut rt, current, bdev.contract.LifecycleState.Stopped)?
+            let updated = resolve_live_target_with_store(mut rt, current.preview_id)?
             Result.Ok(updated)
         } catch {
             err => Result.Err(err),
         }
         return match res {
             Result.Ok(snap) => {
-                let ev_opt = try_publish_daemon_event(mut rt, "service.stopped", std.json.encode(snap))
+                let ev_opt = try_publish_daemon_event_with_store(mut rt, "service.stopped", std.json.encode(snap))
                 (json_ok_response("${std.json.encode_pretty(snap)}\n", false), ev_opt)
             },
             Result.Err(err) => (error_json_response(err), .None),
@@ -457,7 +498,7 @@ pub fn dispatch_control_request(
             pid: rt.pid,
             shutting_down: true,
         }
-        let ev_opt = try_publish_daemon_event(mut rt, "daemon.shutdown", std.json.encode(resp))
+        let ev_opt = try_publish_daemon_event_with_store(mut rt, "daemon.shutdown", std.json.encode(resp))
         return (json_ok_response("${std.json.encode_pretty(resp)}\n", true), ev_opt)
     }
 
@@ -471,22 +512,21 @@ pub fn dispatch_control_request(
 /// in-memory SSE ring) BEFORE appending to `rt.events`. Propagates persistence errors without
 /// advancing the ring or returning an undurable event ID, and refuses publication while store
 /// sync is degraded or unreconciled.
-pub fn publish_daemon_event(
+pub fn publish_daemon_event_with_store(
     mut rt: RuntimeState,
     event_type: str,
     data_json: str,
-) -> Event needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    if rt.store_sync_degraded {
+) -> Event needs { bdev.identity.Store } fails { Error } {
+    if rt.is_store_fenced() {
         fail store_sync_degraded_error(rt)
     }
-    rt.store.ensure_reconciled()?
     let ring_last = rt.events.last_cursor()
     let store_cur = rt.store.event_cursor()
     let effective_cursor = if store_cur > ring_last {
         store_cur
     } else {
         let target = ring_last + 1u64
-        rt.store.advance_event_cursor(target)?
+        rt.store.advance_event_cursor_with_store(target)?
     }
     rt.events.push(effective_cursor, event_type, data_json)
 }
@@ -494,15 +534,20 @@ pub fn publish_daemon_event(
 priv fn store_sync_degraded_error(rt: RuntimeState) -> Error {
     Error.StoreIo {
         path: rt.store.state_dir(),
-        detail: "daemon store reload failed; mutations and readiness publication are suspended until store reconciliation succeeds",
+        detail: "daemon store reconciliation failed; mutations and readiness publication are suspended until store reconciliation succeeds",
     }
 }
 
-/// Reloads the daemon's in-memory `StateStore` from disk after any identity call and reconciles
-/// live launches for tombstoned (`Removed`) worktrees. Marks `rt.store_sync_degraded = true`
-/// whenever reloading fails so stale in-memory state can never publish readiness or overwrite disk.
-pub fn sync_store_after_identity_op(
+priv fn schedule_store_recovery_backoff(mut rt: RuntimeState) needs { std.sys.Clock } {
+    rt.next_store_recovery_ns = std.sys.Clock.now() + STORE_RECOVERY_RETRY_NS
+}
+
+/// Reloads or durably reconciles the daemon's in-memory `StateStore` after an identity call and
+/// reconciles all live launches and pending port releases against the resulting durable state.
+/// Enters `store_sync_degraded` with bounded backoff if durable reconciliation or launch cleanup fails.
+priv fn sync_store_after_identity_op_with_store(
     mut rt: RuntimeState,
+    force_durable_reconcile: bool,
 ) -> Result<(), Error> needs {
     std.sys.Fs,
     std.os.Libc,
@@ -510,29 +555,36 @@ pub fn sync_store_after_identity_op(
     std.sys.Process,
     std.sys.ProcSys,
     bdev.runtime.OsProcSys,
+    bdev.identity.Store,
 } {
-    let reload_res: Result<(), Error> = try {
-        rt.store.reload_from_disk()?
+    if force_durable_reconcile {
+        rt.store.mark_needs_reconcile()
+    }
+    let sync_res: Result<(), Error> = try {
+        rt.store.reload_from_disk_with_store()?
+        reconcile_live_launches_against_store_with_store(mut rt)?
         Result.Ok(())
     } catch {
         err => Result.Err(err),
     }
-    match reload_res {
+    match sync_res {
         Result.Ok(()) => {
             rt.store_sync_degraded = false
-            reconcile_tombstoned_live_launches(mut rt)
+            rt.next_store_recovery_ns = 0u64
             Result.Ok(())
         },
         Result.Err(err) => {
             rt.store_sync_degraded = true
+            schedule_store_recovery_backoff(mut rt)
             Result.Err(err)
         },
     }
 }
 
-/// Attempts to exit `store_sync_degraded` mode by reloading authoritative durable disk state and
-/// reconciling any tombstoned live launches. Returns `true` when synchronized, `false` if degraded.
-pub fn try_recover_degraded_store_sync(
+/// Attempts full store recovery: durably reconciles `state.json` + `journal.jsonl`, converges live
+/// launches against durable `Removed`/`Stopping`/`Draining`/`Orphaned` records, and drains any
+/// pending verified-exited port releases. Schedules bounded backoff on failure.
+priv fn try_recover_store_sync(
     mut rt: RuntimeState,
 ) -> bool needs {
     std.sys.Fs,
@@ -542,10 +594,47 @@ pub fn try_recover_degraded_store_sync(
     std.sys.ProcSys,
     bdev.runtime.OsProcSys,
 } {
-    if !rt.store_sync_degraded {
+    provide { bdev.identity.Store.AlreadyLocked } {
+        try_recover_store_sync_with_store(mut rt)
+    }
+}
+
+pub fn try_recover_store_sync_with_store(
+    mut rt: RuntimeState,
+) -> bool needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+    bdev.identity.Store,
+} {
+    if !rt.needs_store_recovery() {
         return true
     }
-    sync_store_after_identity_op(mut rt) is Result.Ok(())
+    rt.store_recovery_attempts += 1u64
+    let res: Result<(), Error> = try {
+        if rt.is_store_fenced() {
+            rt.store.reconcile_from_disk_with_store()?
+        }
+        reconcile_live_launches_against_store_with_store(mut rt)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        Result.Ok(()) => {
+            rt.store_sync_degraded = false
+            rt.next_store_recovery_ns = 0u64
+            true
+        },
+        Result.Err(_) => {
+            rt.store_sync_degraded = true
+            schedule_store_recovery_backoff(mut rt)
+            false
+        },
+    }
 }
 
 /// Attempts durable SSE event publication, suppressing ring advancement and broadcast whenever
@@ -554,9 +643,19 @@ priv fn try_publish_daemon_event(
     mut rt: RuntimeState,
     event_type: str,
     data_json: str,
-) -> Option<Event> needs { std.sys.Fs, std.os.Libc } {
+) -> Option<Event> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    provide { bdev.identity.Store.AlreadyLocked } {
+        try_publish_daemon_event_with_store(mut rt, event_type, data_json)
+    }
+}
+
+priv fn try_publish_daemon_event_with_store(
+    mut rt: RuntimeState,
+    event_type: str,
+    data_json: str,
+) -> Option<Event> needs { std.sys.Clock, bdev.identity.Store } {
     try {
-        .Some(publish_daemon_event(mut rt, event_type, data_json)?)
+        .Some(publish_daemon_event_with_store(mut rt, event_type, data_json)?)
     } catch {
         Error.StoreCorrupt { .. }
         | Error.StoreIo { .. }
@@ -571,7 +670,132 @@ priv fn try_publish_daemon_event(
         | Error.IdentityFailed { .. }
         | Error.Conflict { .. }
         | Error.SupervisorFailed { .. }
-        | Error.BadRequest { .. } => .None,
+        | Error.BadRequest { .. } => {
+            if rt.store.needs_reconcile() && rt.next_store_recovery_ns == 0u64 {
+                schedule_store_recovery_backoff(mut rt)
+            }
+            .None
+        },
+    }
+}
+
+priv fn record_pending_port_release(mut rt: RuntimeState, entry: PendingPortRelease) {
+    if entry.port == 0u16 {
+        return
+    }
+    for i in 0u64..rt.pending_port_releases.len() {
+        let cur = rt.pending_port_releases[i]
+        if cur.service_id == entry.service_id
+            && cur.incarnation == entry.incarnation
+            && cur.port == entry.port
+        {
+            rt.pending_port_releases[i] = entry.clone()
+            return
+        }
+    }
+    rt.pending_port_releases.push(entry.clone())
+}
+
+priv fn clear_pending_port_release(mut rt: RuntimeState, service_id: str, incarnation: u64, port: u16) {
+    let kept: Vec<PendingPortRelease> = []
+    for i in 0u64..rt.pending_port_releases.len() {
+        let cur = rt.pending_port_releases[i]
+        if !(cur.service_id == service_id && cur.incarnation == incarnation && cur.port == port) {
+            kept.push(cur.clone())
+        }
+    }
+    rt.pending_port_releases = kept
+}
+
+/// Finalizes a verified shutdown in `RuntimeState`: retains `PendingPortRelease` before durable
+/// `ClearLaunchRecord` so even an ambiguous sync failure after confirmed exit never leaks the
+/// port once journal replay removes the launch record.
+pub fn finalize_shutdown_for_runtime_with_store(
+    mut rt: RuntimeState,
+    service_id: str,
+    handle: bdev.runtime.SupervisedLaunch,
+    outcome: bdev.runtime.ShutdownOutcome,
+    generation: u64,
+    final_state: bdev.contract.LifecycleState,
+) needs { std.sys.Clock, bdev.identity.Store } fails { Error } {
+    let confirmed_exit = outcome is (
+        bdev.runtime.ShutdownOutcome.AlreadyExited { .. }
+        | bdev.runtime.ShutdownOutcome.GracefulExit { .. }
+        | bdev.runtime.ShutdownOutcome.KilledAfterGrace { .. }
+    )
+    if confirmed_exit {
+        let safe_final = if final_state == bdev.contract.LifecycleState.Ready {
+            bdev.contract.LifecycleState.Stopped
+        } else {
+            final_state
+        }
+        record_pending_port_release(mut rt, PendingPortRelease {
+            service_id: service_id.clone(),
+            numeric_service_id: handle.service_id.value,
+            incarnation: handle.incarnation.value,
+            generation,
+            port: handle.port,
+            final_state: safe_final,
+        })
+    }
+    let fin_res: Result<(), Error> = try {
+        finalize_shutdown_in_store_with_store(
+            mut rt.store,
+            mut rt.ports,
+            service_id,
+            handle,
+            outcome,
+            generation,
+            final_state,
+        )?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if fin_res is Result.Err(err) {
+        rt.store_sync_degraded = true
+        schedule_store_recovery_backoff(mut rt)
+        fail err
+    }
+    if confirmed_exit {
+        clear_pending_port_release(mut rt, service_id, handle.incarnation.value, handle.port)
+    }
+}
+
+priv fn reconcile_pending_port_releases_with_store(
+    mut rt: RuntimeState,
+) needs { std.sys.Clock, bdev.identity.Store } fails { Error } {
+    let pending = rt.pending_port_releases.clone()
+    for i in 0u64..pending.len() {
+        let p = pending[i].clone()
+        let sid = bdev.kernel.ServiceId { value: p.numeric_service_id }
+        let inc = bdev.kernel.Incarnation { value: p.incarnation }
+        let rec_still_present = match rt.store.find_launch_record(p.service_id) {
+            .Some(rec) => rec.incarnation == p.incarnation,
+            .None => false,
+        }
+        if rec_still_present {
+            let clr_res: Result<(), Error> = try {
+                rt.store.clear_launch_record_with_store(
+                    p.service_id,
+                    p.incarnation,
+                    p.final_state,
+                    p.generation,
+                    .None,
+                )?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            if clr_res is Result.Err(err) {
+                rt.store_sync_degraded = true
+                schedule_store_recovery_backoff(mut rt)
+                fail err
+            }
+        }
+        // Durable state now confirms the launch record is cleared; release the port cleanly!
+        let _ = rt.ports.release(sid, inc, p.port)
+        clear_pending_port_release(mut rt, p.service_id, p.incarnation, p.port)
     }
 }
 
@@ -585,11 +809,15 @@ priv fn is_service_removed_in_store(store: StateStore, service_id: str) -> bool 
     false
 }
 
-/// Immediately reconciles any live/adopted launches or retained launch records belonging to
-/// worktrees whose durable entry is `Removed`: revokes readiness, terminates verified owned
-/// processes (or retains verified cleanup + port quarantine on `Orphaned`), and clears the
-/// launch record so a tombstoned service can never remain running or regain readiness.
-priv fn reconcile_tombstoned_live_launches(
+/// Converges all live supervisor launches and pending verified-exited port releases against
+/// durable store state:
+/// - Terminates and finalizes any live launch whose durable entry is `Removed` OR whose durable
+///   launch record is `Stopping` / `Draining` (resuming interrupted or ambiguous stops!).
+/// - Preserves port quarantine for `Orphaned` records without signaling unverified PIDs.
+/// - Drains pending verified-exited port releases (including when replay already cleared the
+///   launch record after a prior ambiguous `ClearLaunchRecord` sync failure).
+/// Propagates durable write/sync failures cleanly so degraded-mode recovery retries automatically.
+pub fn reconcile_live_launches_against_store_with_store(
     mut rt: RuntimeState,
 ) needs {
     std.sys.Fs,
@@ -598,12 +826,17 @@ priv fn reconcile_tombstoned_live_launches(
     std.sys.Process,
     std.sys.ProcSys,
     bdev.runtime.OsProcSys,
-} {
+    bdev.identity.Store,
+} fails { Error } {
     let snap = rt.store.snapshot()
     let to_reconcile: Vec<bdev.identity.PersistedLaunchRecord> = []
     for i in 0u64..snap.launch_records.len() {
         let rec = snap.launch_records[i]
-        if is_service_removed_in_store(rt.store, rec.service_id) {
+        let is_removed = is_service_removed_in_store(rt.store, rec.service_id)
+        let is_stopping = rec.phase is bdev.identity.PersistedLaunchPhase.Stopping
+            | bdev.identity.PersistedLaunchPhase.Draining
+        let is_orphaned = rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned
+        if is_removed || is_stopping || is_orphaned {
             to_reconcile.push(rec.clone())
         }
     }
@@ -613,6 +846,22 @@ priv fn reconcile_tombstoned_live_launches(
         let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
         let inc = bdev.kernel.Incarnation { value: rec.incarnation }
         let next_gen = rec.generation + 1u64
+        let is_removed = is_service_removed_in_store(rt.store, rec.service_id)
+        let is_stopping = rec.phase is bdev.identity.PersistedLaunchPhase.Stopping
+            | bdev.identity.PersistedLaunchPhase.Draining
+        let is_orphaned = rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned
+        let target_final = if is_removed {
+            bdev.contract.LifecycleState.Removed
+        } else {
+            bdev.contract.LifecycleState.Stopped
+        }
+
+        if is_orphaned && !is_removed {
+            if rec.port > 0u16 {
+                rt.ports.quarantine(sid, inc, rec.port)
+            }
+            continue
+        }
 
         let handle_opt: Option<bdev.runtime.SupervisedLaunch> = try {
             .Some(rt.supervisor.get_launch(sid, inc)?)
@@ -629,82 +878,48 @@ priv fn reconcile_tombstoned_live_launches(
         }
 
         if handle_opt is .Some(handle) {
-            let _ = try {
-                persist_shutdown_phase(
+            if is_removed && !is_stopping {
+                persist_shutdown_phase_with_store(
                     mut rt.store,
                     rec.service_id,
                     handle,
                     bdev.identity.PersistedLaunchPhase.Stopping,
                     next_gen,
                 )?
-                true
+            }
+            let shut_out = try {
+                rt.supervisor.stop_incarnation(sid, inc)?
             } catch {
-                Error.StoreCorrupt { .. }
-                | Error.StoreIo { .. }
-                | Error.ContractViolation { .. }
-                | Error.InvalidStateDir { .. }
-                | Error.InsecureLayout { .. }
-                | Error.AlreadyRunning { .. }
-                | Error.NotRunning { .. }
-                | Error.Busy { .. }
-                | Error.PeerAuthRejected { .. }
-                | Error.IpcError { .. }
-                | Error.IdentityFailed { .. }
-                | Error.Conflict { .. }
-                | Error.SupervisorFailed { .. }
-                | Error.BadRequest { .. } => false,
+                err => fail Error.SupervisorFailed {
+                    code: "RECONCILE_STOP_FAILED",
+                    message: "failed stopping reconciled launch '${rec.service_id}': ${err}",
+                },
             }
-            let shut_res: Result<bdev.runtime.ShutdownOutcome, bdev.runtime.SupervisorError> = try {
-                Result.Ok(rt.supervisor.stop_incarnation(sid, inc)?)
+            let updated_handle: bdev.runtime.SupervisedLaunch = try {
+                rt.supervisor.get_launch(sid, inc)?
             } catch {
-                err => Result.Err(err),
+                bdev.runtime.SupervisorError.UnknownService { .. }
+                | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+                | bdev.runtime.SupervisorError.SpawnFailed { .. }
+                | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+                | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+                | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+                | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+                | bdev.runtime.SupervisorError.ReadinessUnauthorized { .. }
+                | bdev.runtime.SupervisorError.RuntimeFailed { .. } => handle.clone(),
             }
-            if shut_res is Result.Ok(shut_out) {
-                let updated_handle: bdev.runtime.SupervisedLaunch = try {
-                    rt.supervisor.get_launch(sid, inc)?
-                } catch {
-                    bdev.runtime.SupervisorError.UnknownService { .. }
-                    | bdev.runtime.SupervisorError.StaleIncarnation { .. }
-                    | bdev.runtime.SupervisorError.SpawnFailed { .. }
-                    | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
-                    | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
-                    | bdev.runtime.SupervisorError.PersistenceFailed { .. }
-                    | bdev.runtime.SupervisorError.AdapterInvalid { .. }
-                    | bdev.runtime.SupervisorError.ReadinessUnauthorized { .. }
-                    | bdev.runtime.SupervisorError.RuntimeFailed { .. } => handle.clone(),
-                }
-                let _ = try {
-                    finalize_shutdown_in_store(
-                        mut rt.store,
-                        mut rt.ports,
-                        rec.service_id,
-                        updated_handle,
-                        shut_out,
-                        next_gen,
-                        bdev.contract.LifecycleState.Removed,
-                    )?
-                    true
-                } catch {
-                    Error.StoreCorrupt { .. }
-                    | Error.StoreIo { .. }
-                    | Error.ContractViolation { .. }
-                    | Error.InvalidStateDir { .. }
-                    | Error.InsecureLayout { .. }
-                    | Error.AlreadyRunning { .. }
-                    | Error.NotRunning { .. }
-                    | Error.Busy { .. }
-                    | Error.PeerAuthRejected { .. }
-                    | Error.IpcError { .. }
-                    | Error.IdentityFailed { .. }
-                    | Error.Conflict { .. }
-                    | Error.SupervisorFailed { .. }
-                    | Error.BadRequest { .. } => false,
-                }
-            }
+            finalize_shutdown_for_runtime_with_store(
+                mut rt,
+                rec.service_id,
+                updated_handle,
+                shut_out,
+                next_gen,
+                target_final,
+            )?
             continue
         }
 
-        if rec.root_pid == 0u32 && (rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned) {
+        if rec.root_pid == 0u32 && is_orphaned {
             if rec.port > 0u16 {
                 rt.ports.quarantine(sid, inc, rec.port)
             }
@@ -717,30 +932,14 @@ priv fn reconcile_tombstoned_live_launches(
                 if rec.port > 0u16 {
                     let _ = rt.ports.adopt_port(sid, inc, rec.port)
                 }
-                let _ = try {
-                    persist_shutdown_phase(
+                if is_removed && !is_stopping {
+                    persist_shutdown_phase_with_store(
                         mut rt.store,
                         rec.service_id,
                         handle,
                         bdev.identity.PersistedLaunchPhase.Stopping,
                         next_gen,
                     )?
-                    true
-                } catch {
-                    Error.StoreCorrupt { .. }
-                    | Error.StoreIo { .. }
-                    | Error.ContractViolation { .. }
-                    | Error.InvalidStateDir { .. }
-                    | Error.InsecureLayout { .. }
-                    | Error.AlreadyRunning { .. }
-                    | Error.NotRunning { .. }
-                    | Error.Busy { .. }
-                    | Error.PeerAuthRejected { .. }
-                    | Error.IpcError { .. }
-                    | Error.IdentityFailed { .. }
-                    | Error.Conflict { .. }
-                    | Error.SupervisorFailed { .. }
-                    | Error.BadRequest { .. } => false,
                 }
                 let shut = bdev.runtime.terminate_execution_tree(
                     mut handle,
@@ -753,102 +952,58 @@ priv fn reconcile_tombstoned_live_launches(
                     rt.supervisor.retain_unresolved_cleanup(bdev.runtime.CleanupRecord {
                         handle: handle.clone(),
                         quarantined_port: qport,
-                        reason: "tombstoned service cleanup did not confirm exit: ${reason}",
+                        reason: "reconciled service cleanup did not confirm exit: ${reason}",
                         last_outcome: shut.clone(),
                     })
                 }
-                let _ = try {
-                    finalize_shutdown_in_store(
-                        mut rt.store,
-                        mut rt.ports,
-                        rec.service_id,
-                        handle,
-                        shut,
-                        next_gen,
-                        bdev.contract.LifecycleState.Removed,
-                    )?
-                    true
-                } catch {
-                    Error.StoreCorrupt { .. }
-                    | Error.StoreIo { .. }
-                    | Error.ContractViolation { .. }
-                    | Error.InvalidStateDir { .. }
-                    | Error.InsecureLayout { .. }
-                    | Error.AlreadyRunning { .. }
-                    | Error.NotRunning { .. }
-                    | Error.Busy { .. }
-                    | Error.PeerAuthRejected { .. }
-                    | Error.IpcError { .. }
-                    | Error.IdentityFailed { .. }
-                    | Error.Conflict { .. }
-                    | Error.SupervisorFailed { .. }
-                    | Error.BadRequest { .. } => false,
-                }
+                finalize_shutdown_for_runtime_with_store(
+                    mut rt,
+                    rec.service_id,
+                    handle,
+                    shut,
+                    next_gen,
+                    target_final,
+                )?
             },
             bdev.runtime.AdoptOutcome.AlreadyExited => {
-                let _ = try {
-                    rt.store.clear_launch_record(
-                        rec.service_id,
-                        rec.incarnation,
-                        bdev.contract.LifecycleState.Removed,
-                        next_gen,
-                        .None,
-                    )?
-                    true
-                } catch {
-                    Error.StoreCorrupt { .. }
-                    | Error.StoreIo { .. }
-                    | Error.ContractViolation { .. }
-                    | Error.InvalidStateDir { .. }
-                    | Error.InsecureLayout { .. }
-                    | Error.AlreadyRunning { .. }
-                    | Error.NotRunning { .. }
-                    | Error.Busy { .. }
-                    | Error.PeerAuthRejected { .. }
-                    | Error.IpcError { .. }
-                    | Error.IdentityFailed { .. }
-                    | Error.Conflict { .. }
-                    | Error.SupervisorFailed { .. }
-                    | Error.BadRequest { .. } => false,
-                }
+                record_pending_port_release(mut rt, PendingPortRelease {
+                    service_id: rec.service_id.clone(),
+                    numeric_service_id: rec.numeric_service_id,
+                    incarnation: rec.incarnation,
+                    generation: next_gen,
+                    port: rec.port,
+                    final_state: target_final,
+                })
+                rt.store.clear_launch_record_with_store(
+                    rec.service_id,
+                    rec.incarnation,
+                    target_final,
+                    next_gen,
+                    .None,
+                )?
                 let _ = rt.ports.release(sid, inc, rec.port)
+                clear_pending_port_release(mut rt, rec.service_id, rec.incarnation, rec.port)
             },
             bdev.runtime.AdoptOutcome.Orphaned { .. } => {
                 if rec.port > 0u16 {
                     rt.ports.quarantine(sid, inc, rec.port)
                 }
                 let qport: Option<u16> = if rec.port > 0u16 { .Some(rec.port) } else { .None }
-                let _ = try {
-                    rt.store.persist_launch_phase(
-                        rec.service_id,
-                        rec.incarnation,
-                        bdev.identity.PersistedLaunchPhase.Orphaned,
-                        next_gen,
-                        qport,
-                        rec.known_descendants,
-                    )?
-                    true
-                } catch {
-                    Error.StoreCorrupt { .. }
-                    | Error.StoreIo { .. }
-                    | Error.ContractViolation { .. }
-                    | Error.InvalidStateDir { .. }
-                    | Error.InsecureLayout { .. }
-                    | Error.AlreadyRunning { .. }
-                    | Error.NotRunning { .. }
-                    | Error.Busy { .. }
-                    | Error.PeerAuthRejected { .. }
-                    | Error.IpcError { .. }
-                    | Error.IdentityFailed { .. }
-                    | Error.Conflict { .. }
-                    | Error.SupervisorFailed { .. }
-                    | Error.BadRequest { .. } => false,
-                }
+                rt.store.persist_launch_phase_with_store(
+                    rec.service_id,
+                    rec.incarnation,
+                    bdev.identity.PersistedLaunchPhase.Orphaned,
+                    next_gen,
+                    qport,
+                    rec.known_descendants,
+                    .None,
+                )?
             },
         }
     }
 
-    // Also reconcile any active supervisor handles whose persisted service_id is now Removed.
+    // Reconcile any active supervisor handles whose persisted service is now Removed
+    // or whose durable launch record has already been cleared.
     let live_snap = rt.supervisor.launches_snapshot()
     let latest_state = rt.store.snapshot()
     for li in 0u64..live_snap.len() {
@@ -856,7 +1011,15 @@ priv fn reconcile_tombstoned_live_launches(
         if h.confirmed_exited {
             continue
         }
-        let mut_removed = for si in 0u64..latest_state.service_incarnations.len() {
+        let has_matching_record = for ri in 0u64..latest_state.launch_records.len() {
+            let r = latest_state.launch_records[ri]
+            if r.numeric_service_id == h.service_id.value && r.incarnation == h.incarnation.value {
+                break true
+            }
+        } else {
+            false
+        }
+        let is_removed_handle = for si in 0u64..latest_state.service_incarnations.len() {
             let ctr = latest_state.service_incarnations[si]
             if ctr.numeric_service_id == h.service_id.value
                 && is_service_removed_in_store(rt.store, ctr.service_id)
@@ -866,26 +1029,30 @@ priv fn reconcile_tombstoned_live_launches(
         } else {
             false
         }
-        if mut_removed {
-            let _ = try {
-                let _ = rt.supervisor.stop_incarnation(h.service_id, h.incarnation)?
-                true
+        if is_removed_handle || !has_matching_record {
+            let shut_res: Result<bdev.runtime.ShutdownOutcome, bdev.runtime.SupervisorError> = try {
+                Result.Ok(rt.supervisor.stop_incarnation(h.service_id, h.incarnation)?)
             } catch {
-                bdev.runtime.SupervisorError.UnknownService { .. }
-                | bdev.runtime.SupervisorError.StaleIncarnation { .. }
-                | bdev.runtime.SupervisorError.SpawnFailed { .. }
-                | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
-                | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
-                | bdev.runtime.SupervisorError.PersistenceFailed { .. }
-                | bdev.runtime.SupervisorError.AdapterInvalid { .. }
-                | bdev.runtime.SupervisorError.ReadinessUnauthorized { .. }
-                | bdev.runtime.SupervisorError.RuntimeFailed { .. } => false,
+                err => Result.Err(err),
+            }
+            if shut_res is Result.Ok(
+                bdev.runtime.ShutdownOutcome.AlreadyExited { .. }
+                | bdev.runtime.ShutdownOutcome.GracefulExit { .. }
+                | bdev.runtime.ShutdownOutcome.KilledAfterGrace { .. }
+            ) {
+                let _ = rt.ports.release(h.service_id, h.incarnation, h.port)
+            } else if shut_res is Result.Ok(bdev.runtime.ShutdownOutcome.Orphaned { .. }) {
+                if h.port > 0u16 {
+                    rt.ports.quarantine(h.service_id, h.incarnation, h.port)
+                }
             }
         }
     }
+
+    reconcile_pending_port_releases_with_store(mut rt)?
 }
 
-priv fn resolve_live_target(
+priv fn resolve_live_target_with_store(
     mut rt: RuntimeState,
     target: str,
 ) -> bdev.contract.ServiceSnapshot needs {
@@ -896,15 +1063,15 @@ priv fn resolve_live_target(
     std.sys.Process,
     std.sys.ProcSys,
     bdev.runtime.OsProcSys,
+    bdev.identity.Store,
 } fails { Error } {
-    let res: Result<bdev.contract.ServiceSnapshot, Error> = provide { bdev.identity.Store.AlreadyLocked } {
-        try {
-            Result.Ok(bdev.identity.resolve(rt.store.state_dir(), target)?)
-        } catch {
-            err => Result.Err(map_identity_error(err)),
-        }
+    let res: Result<bdev.contract.ServiceSnapshot, Error> = try {
+        Result.Ok(bdev.identity.resolve(rt.store.state_dir(), target)?)
+    } catch {
+        err => Result.Err(map_identity_error(err)),
     }
-    let reload_res = sync_store_after_identity_op(mut rt)
+    let force_reconcile = res is Result.Err(_)
+    let reload_res = sync_store_after_identity_op_with_store(mut rt, force_reconcile)
     match res {
         Result.Ok(snap) => {
             if reload_res is Result.Err(r_err) {
@@ -963,7 +1130,7 @@ priv fn check_service_mutation_guard(
     }
 }
 
-priv fn stop_live_service_if_running(
+priv fn stop_live_service_if_running_with_store(
     mut rt: RuntimeState,
     snap: bdev.contract.ServiceSnapshot,
     final_state: bdev.contract.LifecycleState,
@@ -974,6 +1141,7 @@ priv fn stop_live_service_if_running(
     std.sys.Process,
     std.sys.ProcSys,
     bdev.runtime.OsProcSys,
+    bdev.identity.Store,
 } fails { Error } {
     let rec_opt = rt.store.find_launch_record(snap.service_id)
     let .Some(rec) = rec_opt else { return }
@@ -1005,13 +1173,23 @@ priv fn stop_live_service_if_running(
     }
 
     let next_gen = snap.generation + 1u64
-    persist_shutdown_phase(
-        mut rt.store,
-        snap.service_id,
-        handle,
-        bdev.identity.PersistedLaunchPhase.Stopping,
-        next_gen,
-    )?
+    let persist_res: Result<(), Error> = try {
+        persist_shutdown_phase_with_store(
+            mut rt.store,
+            snap.service_id,
+            handle,
+            bdev.identity.PersistedLaunchPhase.Stopping,
+            next_gen,
+        )?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if persist_res is Result.Err(err) {
+        rt.store_sync_degraded = true
+        schedule_store_recovery_backoff(mut rt)
+        fail err
+    }
 
     let shut_out = try {
         rt.supervisor.stop_incarnation(sid, inc)?
@@ -1021,11 +1199,23 @@ priv fn stop_live_service_if_running(
             message: "failed stopping service '${snap.preview_id}': ${err}",
         },
     }
-    finalize_shutdown_in_store(
-        mut rt.store,
-        mut rt.ports,
+    let updated_handle: bdev.runtime.SupervisedLaunch = try {
+        rt.supervisor.get_launch(sid, inc)?
+    } catch {
+        bdev.runtime.SupervisorError.UnknownService { .. }
+        | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+        | bdev.runtime.SupervisorError.SpawnFailed { .. }
+        | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+        | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+        | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+        | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+        | bdev.runtime.SupervisorError.ReadinessUnauthorized { .. }
+        | bdev.runtime.SupervisorError.RuntimeFailed { .. } => handle.clone(),
+    }
+    finalize_shutdown_for_runtime_with_store(
+        mut rt,
         snap.service_id,
-        handle,
+        updated_handle,
         shut_out,
         next_gen,
         final_state,
@@ -1717,6 +1907,13 @@ pub fn Server.run(
             break
         }
 
+        // Run due store recovery on its bounded monotonic schedule before driving probes or polling.
+        if !shutdown_draining && runtime.needs_store_recovery() {
+            if std.sys.Clock.now() >= runtime.next_store_recovery_ns {
+                let _ = try_recover_store_sync(mut runtime)
+            }
+        }
+
         // Drive non-blocking adopted-launch revalidation before polling so newly adopted
         // launches begin bounded ownership + HTTP readiness checks promptly without stalling IPC.
         if !shutdown_draining && !adopted_tasks.is_empty() {
@@ -1730,13 +1927,13 @@ pub fn Server.run(
         }
 
         ready_events.clear()
-        let wait_ns: u64 = if shutdown_draining {
-            10_000_000u64
-        } else if !adopted_tasks.is_empty() {
-            compute_adopted_poll_wait_ns(adopted_tasks, std.sys.Clock.now(), ADOPTED_REVAL_POLL_TICK_NS)
-        } else {
-            POLL_TICK_NS
-        }
+        let wait_ns = compute_daemon_poll_wait_ns(
+            shutdown_draining,
+            runtime.needs_store_recovery(),
+            runtime.next_store_recovery_ns,
+            adopted_tasks,
+            std.sys.Clock.now(),
+        )
         let _ = try {
             std.sys.Poll.wait(mut poller, mut ready_events, .Some(wait_ns))?
         } catch {
@@ -1811,28 +2008,11 @@ pub fn Server.run(
             }
         }
 
-        // Periodic maintenance tick when active: retry degraded store sync, reconcile pending
-        // cleanups, advance adopted revalidations, and ensure fallback socket exists.
+        // Periodic maintenance tick when active: run bounded store recovery ONLY when due,
+        // reconcile pending cleanups, advance adopted revalidations, and ensure fallback socket exists.
         if !shutdown_draining {
-            if runtime.store_sync_degraded {
-                let _ = try_recover_degraded_store_sync(mut runtime)
-            } else if runtime.store.needs_reconcile() {
-                let _ = try { runtime.store.reconcile_from_disk()?; true } catch {
-                    Error.StoreCorrupt { .. }
-                    | Error.StoreIo { .. }
-                    | Error.ContractViolation { .. }
-                    | Error.InvalidStateDir { .. }
-                    | Error.InsecureLayout { .. }
-                    | Error.AlreadyRunning { .. }
-                    | Error.NotRunning { .. }
-                    | Error.Busy { .. }
-                    | Error.PeerAuthRejected { .. }
-                    | Error.IpcError { .. }
-                    | Error.IdentityFailed { .. }
-                    | Error.Conflict { .. }
-                    | Error.SupervisorFailed { .. }
-                    | Error.BadRequest { .. } => false,
-                }
+            if runtime.needs_store_recovery() && std.sys.Clock.now() >= runtime.next_store_recovery_ns {
+                let _ = try_recover_store_sync(mut runtime)
             }
             if !adopted_tasks.is_empty() {
                 advance_adopted_revalidations(
@@ -1919,7 +2099,7 @@ pub fn Server.run(
     std.sys.Poll.deregister(mut poller, listener.borrow().raw_fd()) ?? ()
     std.sys.Poll.close(mut poller) ?? ()
     // 3. Compact durable state cleanly before shutdown (skip if store sync remains degraded).
-    if try_recover_degraded_store_sync(mut runtime) {
+    if try_recover_store_sync(mut runtime) {
         let _ = try { runtime.store.compact()?; true } catch {
             Error.StoreCorrupt { .. }
             | Error.StoreIo { .. }
@@ -2124,6 +2304,36 @@ priv fn update_supervisor_launch_quiet(
     }
 }
 
+/// Computes the bounded poll wait timeout for `Server.run`.
+/// While store recovery is pending, waits strictly for the dedicated monotonic
+/// `next_store_recovery_ns` schedule (never busy-looping at 0ns for suspended overdue probes
+/// or expired startup deadlines).
+priv fn compute_daemon_poll_wait_ns(
+    shutdown_draining: bool,
+    store_recovery_pending: bool,
+    next_store_recovery_ns: u64,
+    tasks: Vec<AdoptedRevalidation>,
+    now_ns: u64,
+) -> u64 {
+    if shutdown_draining {
+        return 10_000_000u64
+    }
+    if store_recovery_pending {
+        if next_store_recovery_ns <= now_ns {
+            return STORE_RECOVERY_RETRY_NS
+        }
+        let rem = next_store_recovery_ns - now_ns
+        if rem < STORE_RECOVERY_RETRY_NS {
+            return rem
+        }
+        return STORE_RECOVERY_RETRY_NS
+    }
+    if !tasks.is_empty() {
+        return compute_adopted_poll_wait_ns(tasks, now_ns, ADOPTED_REVAL_POLL_TICK_NS)
+    }
+    POLL_TICK_NS
+}
+
 priv fn compute_adopted_poll_wait_ns(
     tasks: Vec<AdoptedRevalidation>,
     now_ns: u64,
@@ -2160,7 +2370,7 @@ priv fn correlate_adopted_handle(
     runtime: RuntimeState,
     task: AdoptedRevalidation,
 ) -> Option<bdev.runtime.SupervisedLaunch> {
-    if runtime.store_sync_degraded {
+    if runtime.is_store_fenced() {
         return .None
     }
     if is_service_removed_in_store(runtime.store, task.service_id) {
@@ -2266,12 +2476,19 @@ priv fn finalize_adopted_exited(
     mut tasks: Vec<AdoptedRevalidation>,
     idx: u64,
     handle: bdev.runtime.SupervisedLaunch,
-) needs { std.sys.Fs, std.os.Libc, std.sys.Poll } {
+) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Poll } {
     let task = tasks[idx].clone()
     let sid = bdev.kernel.ServiceId { value: task.numeric_service_id }
     let inc = bdev.kernel.Incarnation { value: task.incarnation }
-    let _ = runtime.ports.release(sid, inc, task.port)
     update_supervisor_launch_quiet(mut runtime.supervisor, handle)
+    record_pending_port_release(mut runtime, PendingPortRelease {
+        service_id: task.service_id.clone(),
+        numeric_service_id: task.numeric_service_id,
+        incarnation: task.incarnation,
+        generation: task.generation,
+        port: task.port,
+        final_state: bdev.contract.LifecycleState.Failed,
+    })
     let fail_detail = bdev.contract.FailureDetail {
         code: "ADOPTED_PROCESS_EXITED",
         stage: "revalidation",
@@ -2282,7 +2499,7 @@ priv fn finalize_adopted_exited(
         log_cursor: "0",
         log_tail: [],
     }
-    let _ = try {
+    let cleared_ok = try {
         runtime.store.clear_launch_record(
             task.service_id,
             task.incarnation,
@@ -2307,6 +2524,13 @@ priv fn finalize_adopted_exited(
         | Error.SupervisorFailed { .. }
         | Error.BadRequest { .. } => false,
     }
+    if cleared_ok {
+        let _ = runtime.ports.release(sid, inc, task.port)
+        clear_pending_port_release(mut runtime, task.service_id, task.incarnation, task.port)
+    } else {
+        runtime.store_sync_degraded = true
+        schedule_store_recovery_backoff(mut runtime)
+    }
     if try_publish_daemon_event(
         mut runtime,
         "service.failed",
@@ -2326,7 +2550,7 @@ priv fn finalize_adopted_orphaned(
     mut handle: bdev.runtime.SupervisedLaunch,
     code: str,
     message: str,
-) needs { std.sys.Fs, std.os.Libc, std.sys.Poll } {
+) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Poll } {
     let task = tasks[idx].clone()
     let sid = bdev.kernel.ServiceId { value: task.numeric_service_id }
     let inc = bdev.kernel.Incarnation { value: task.incarnation }
@@ -2348,7 +2572,7 @@ priv fn finalize_adopted_orphaned(
         log_cursor: "0",
         log_tail: [],
     }
-    let _ = try {
+    let persisted_ok = try {
         runtime.store.persist_launch_phase_with_failure(
             task.service_id,
             task.incarnation,
@@ -2374,6 +2598,10 @@ priv fn finalize_adopted_orphaned(
         | Error.Conflict { .. }
         | Error.SupervisorFailed { .. }
         | Error.BadRequest { .. } => false,
+    }
+    if !persisted_ok {
+        runtime.store_sync_degraded = true
+        schedule_store_recovery_backoff(mut runtime)
     }
     if try_publish_daemon_event(
         mut runtime,
@@ -2401,6 +2629,7 @@ priv fn finalize_adopted_timeout(
 ) needs {
     std.sys.Fs,
     std.os.Libc,
+    std.sys.Clock,
     std.sys.Process,
     std.sys.ProcSys,
     std.sys.Poll,
@@ -2463,17 +2692,15 @@ priv fn advance_adopted_revalidations(
     let idx: u64 = 0u64
     while idx < tasks.len() {
         let now = std.sys.Clock.now()
-        if runtime.store_sync_degraded {
-            if !try_recover_degraded_store_sync(mut runtime) {
-                // While store sync is degraded, suspend readiness probes/publication without
-                // dropping tasks prematurely until either recovery succeeds or deadline expires.
-                if !(tasks[idx].phase is AdoptedProbePhase.WaitingRetry) && now >= tasks[idx].attempt_deadline_ns {
-                    close_adopted_probe_fd(mut poller, mut tasks, idx)
-                    tasks[idx].next_attempt_ns = now + tasks[idx].retry_interval_ns
-                }
-                idx += 1u64
-                continue
+        if runtime.is_store_fenced() {
+            // While store sync/reconciliation is fenced, suspend all probe starts, completions,
+            // and deadline transitions (recovery is driven strictly by the bounded schedule).
+            if !(tasks[idx].phase is AdoptedProbePhase.WaitingRetry) && now >= tasks[idx].attempt_deadline_ns {
+                close_adopted_probe_fd(mut poller, mut tasks, idx)
+                tasks[idx].next_attempt_ns = now + tasks[idx].retry_interval_ns
             }
+            idx += 1u64
+            continue
         }
         let handle_opt = correlate_adopted_handle(runtime, tasks[idx])
         let .Some(handle) = handle_opt else {
@@ -2744,8 +2971,8 @@ priv fn drive_adopted_probe_event(
     if idx >= tasks.len() {
         return
     }
-    if runtime.store_sync_degraded && !try_recover_degraded_store_sync(mut runtime) {
-        // Suspend readiness completion while store sync is degraded!
+    if runtime.is_store_fenced() {
+        // Suspend readiness probe completion whenever store_sync_degraded OR needs_reconcile is set!
         close_adopted_probe_fd(mut poller, mut tasks, idx)
         tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
         return

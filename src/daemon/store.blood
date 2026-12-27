@@ -101,42 +101,62 @@ pub fn StateStore.needs_reconcile(store: StateStore) -> bool {
     store.needs_reconcile
 }
 
+/// Marks the store as needing durable disk reconciliation after an ambiguous external write
+/// (such as a failed `bdev.identity` mutation) so no subsequent reload, read, or event
+/// publication can expose unsynced frames or skip torn-tail repair.
+pub fn StateStore.mark_needs_reconcile(mut store: StateStore) {
+    store.needs_reconcile = true
+}
+
 pub fn StateStore.snapshot(store: StateStore) -> bdev.identity.PersistedState {
     store.state.clone()
 }
 
 /// Reloads in-memory `StateStore` from disk after an identity helper (`register`/`list`/`remove`)
 /// committed directly through `bdev.identity.Store.AlreadyLocked`.
-/// Marks the store `needs_reconcile` if loading fails.
+///
+/// NEVER clears `needs_reconcile` via a plain reload: if `needs_reconcile` is set or the on-disk
+/// journal needs repair, delegates to durable `reconcile_from_disk` (which repairs torn EOF
+/// tails or fsyncs complete frames + parent dir) before clearing `needs_reconcile`.
 pub fn StateStore.reload_from_disk(
     mut store: StateStore,
 ) needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    let loaded_res: Result<bdev.identity.LoadedState, Error> = provide { bdev.identity.Store.AlreadyLocked } {
-        try {
-            Result.Ok(bdev.identity.load_state(store.state_dir)?)
-        } catch {
-            err => Result.Err(map_identity_error(err)),
-        }
+    provide { bdev.identity.Store.AlreadyLocked } {
+        store.reload_from_disk_with_store()?
     }
-    let loaded = match loaded_res {
-        Result.Ok(v) => v,
-        Result.Err(err) => {
+}
+
+pub fn StateStore.reload_from_disk_with_store(
+    mut store: StateStore,
+) needs { bdev.identity.Store } fails { Error } {
+    if store.needs_reconcile {
+        store.reconcile_from_disk_with_store()?
+        return
+    }
+    let loaded = try {
+        bdev.identity.load_state(store.state_dir)?
+    } catch {
+        err => {
             store.needs_reconcile = true
-            fail err
+            fail map_identity_error(err)
         },
+    }
+    if loaded.needs_journal_repair {
+        store.needs_reconcile = true
+        store.reconcile_from_disk_with_store()?
+        return
     }
     store.state = loaded.state
     store.valid_journal_prefix = loaded.valid_journal_prefix
     store.last_journal_seq = loaded.last_journal_seq
     store.dropped_tail = loaded.dropped_tail
-    store.needs_journal_repair = loaded.needs_journal_repair
-    store.needs_reconcile = false
+    store.needs_journal_repair = false
 }
 
 /// Reconciles `StateStore` against authoritative on-disk `state.json` + `journal.jsonl` after an
 /// ambiguous write/sync failure: replays verified committed frames, atomically drops any incomplete
-/// torn trailing EOF fragment without `\n`, or fsyncs any already-written complete journal frames
-/// before clearing `needs_reconcile`.
+/// torn trailing EOF fragment without `\n`, or durably fsyncs existing journal/state files +
+/// parent directory via `bdev.identity.Store.sync_durable` before clearing `needs_reconcile`.
 pub fn StateStore.reconcile_from_disk(
     mut store: StateStore,
 ) needs { std.sys.Fs, std.os.Libc } fails { Error } {
@@ -147,7 +167,7 @@ pub fn StateStore.reconcile_from_disk(
 
 pub fn StateStore.reconcile_from_disk_with_store(
     mut store: StateStore,
-) needs { std.os.Libc, bdev.identity.Store } fails { Error } {
+) needs { bdev.identity.Store } fails { Error } {
     let loaded = try {
         bdev.identity.load_state(store.state_dir)?
     } catch {
@@ -179,11 +199,11 @@ pub fn StateStore.reconcile_from_disk_with_store(
     } else {
         // Ensure any complete frame that reached disk before a prior sync failure is durably synced.
         try {
-            sync_existing_journal_and_dir(store.state_dir)?
+            bdev.identity.Store.sync_durable(store.state_dir)?
         } catch {
             err => {
                 store.needs_reconcile = true
-                fail err
+                fail map_identity_error(err)
             },
         }
         store.state = loaded.state
@@ -197,7 +217,7 @@ pub fn StateStore.reconcile_from_disk_with_store(
 
 /// Ensures any prior ambiguous write/sync failure is reconciled against disk before reading
 /// mutable watermarks or committing new durable operations.
-pub fn StateStore.ensure_reconciled(
+priv fn StateStore.ensure_reconciled(
     mut store: StateStore,
 ) needs { std.sys.Fs, std.os.Libc } fails { Error } {
     if store.needs_reconcile {
@@ -207,7 +227,7 @@ pub fn StateStore.ensure_reconciled(
 
 priv fn StateStore.ensure_reconciled_with_store(
     mut store: StateStore,
-) needs { std.os.Libc, bdev.identity.Store } fails { Error } {
+) needs { bdev.identity.Store } fails { Error } {
     if store.needs_reconcile {
         store.reconcile_from_disk_with_store()?
     }
@@ -242,7 +262,7 @@ pub fn StateStore.commit_ops_with_store(
     mut store: StateStore,
     ops: Vec<bdev.identity.JournalOp>,
     write_snapshot: bool,
-) needs { std.os.Libc, bdev.identity.Store } fails { Error } {
+) needs { bdev.identity.Store } fails { Error } {
     store.ensure_reconciled_with_store()?
     if ops.is_empty() && !store.needs_journal_repair {
         return
@@ -339,18 +359,18 @@ pub fn StateStore.compact(
 /// Durably advances the monotonic `event_cursor` watermark in `journal.jsonl` (+ `fsync`)
 /// without persisting any readiness state, guaranteeing SSE event IDs never regress or get
 /// reused across daemon restarts or crashes.
-pub fn StateStore.advance_event_cursor(
+pub fn StateStore.advance_event_cursor_with_store(
     mut store: StateStore,
     min_cursor: u64,
-) -> u64 needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    store.ensure_reconciled()?
+) -> u64 needs { bdev.identity.Store } fails { Error } {
+    store.ensure_reconciled_with_store()?
     let target = if min_cursor > store.state.event_cursor {
         min_cursor
     } else {
         store.state.event_cursor + 1u64
     }
-    store.commit_op(
-        bdev.identity.JournalOp.AdvanceEventCursor { event_cursor: target },
+    store.commit_ops_with_store(
+        [bdev.identity.JournalOp.AdvanceEventCursor { event_cursor: target }],
         false,
     )?
     store.state.event_cursor
@@ -471,10 +491,33 @@ pub fn StateStore.persist_launch_phase_with_failure(
     known_descendants: Vec<bdev.identity.PersistedDescendant>,
     failure: Option<bdev.contract.FailureDetail>,
 ) needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    store.ensure_reconciled()?
+    provide { bdev.identity.Store.AlreadyLocked } {
+        store.persist_launch_phase_with_store(
+            service_id,
+            incarnation,
+            phase,
+            generation,
+            quarantined_port,
+            known_descendants,
+            failure,
+        )?
+    }
+}
+
+pub fn StateStore.persist_launch_phase_with_store(
+    mut store: StateStore,
+    service_id: str,
+    incarnation: u64,
+    phase: bdev.identity.PersistedLaunchPhase,
+    generation: u64,
+    quarantined_port: Option<u16>,
+    known_descendants: Vec<bdev.identity.PersistedDescendant>,
+    failure: Option<bdev.contract.FailureDetail>,
+) needs { bdev.identity.Store } fails { Error } {
+    store.ensure_reconciled_with_store()?
     let next_cursor = store.state.event_cursor + 1u64
-    store.commit_op(
-        bdev.identity.JournalOp.UpdateLaunchPhase {
+    store.commit_ops_with_store(
+        [bdev.identity.JournalOp.UpdateLaunchPhase {
             service_id: service_id.clone(),
             incarnation,
             phase,
@@ -483,7 +526,7 @@ pub fn StateStore.persist_launch_phase_with_failure(
             known_descendants: known_descendants.clone(),
             failure: failure.clone(),
             event_cursor: next_cursor,
-        },
+        }],
         false,
     )?
 }
@@ -496,23 +539,42 @@ pub fn StateStore.clear_launch_record(
     generation: u64,
     failure: Option<bdev.contract.FailureDetail>,
 ) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    provide { bdev.identity.Store.AlreadyLocked } {
+        store.clear_launch_record_with_store(
+            service_id,
+            incarnation,
+            final_state,
+            generation,
+            failure,
+        )?
+    }
+}
+
+pub fn StateStore.clear_launch_record_with_store(
+    mut store: StateStore,
+    service_id: str,
+    incarnation: u64,
+    final_state: bdev.contract.LifecycleState,
+    generation: u64,
+    failure: Option<bdev.contract.FailureDetail>,
+) needs { bdev.identity.Store } fails { Error } {
     if final_state == bdev.contract.LifecycleState.Ready {
         fail Error.ContractViolation {
             field: "final_state",
             message: "LifecycleState.Ready must never be persisted to disk",
         }
     }
-    store.ensure_reconciled()?
+    store.ensure_reconciled_with_store()?
     let next_cursor = store.state.event_cursor + 1u64
-    store.commit_op(
-        bdev.identity.JournalOp.ClearLaunchRecord {
+    store.commit_ops_with_store(
+        [bdev.identity.JournalOp.ClearLaunchRecord {
             service_id: service_id.clone(),
             incarnation,
             final_state,
             generation,
             failure: failure.clone(),
             event_cursor: next_cursor,
-        },
+        }],
         false,
     )?
 }
@@ -632,31 +694,6 @@ priv fn read_snapshot_last_seq(state_dir: str) -> u64 needs { std.sys.Fs } {
         parsed.last_seq
     } catch {
         std.json.Bad { .. } => 0u64,
-    }
-}
-
-priv fn sync_existing_journal_and_dir(
-    state_dir: str,
-) needs { std.os.Libc } fails { Error } {
-    let path = std.path.join(state_dir, bdev.identity.JOURNAL_FILE_NAME)
-    let fd = try {
-        std.os.open(path, std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC, 384u32)?
-    } catch {
-        std.os.Errno { code } if code == std.os.ENOENT => return,
-        std.os.Errno { code } => fail Error.StoreIo {
-            path: path.clone(),
-            detail: "failed opening reconciled journal for sync (errno ${code})",
-        },
-    }
-    defer std.os.close_quiet(move fd)
-    try {
-        std.os.sync(fd)?
-        std.os.sync_dir(state_dir)?
-    } catch {
-        std.os.Errno { code } => fail Error.StoreIo {
-            path: path.clone(),
-            detail: "failed syncing reconciled journal (errno ${code})",
-        },
     }
 }
 
