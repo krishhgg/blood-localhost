@@ -3,7 +3,11 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
-SCRATCH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bdev-e2e-${RUN_ID}.XXXXXX")"
+TMP_BASE="${TMPDIR:-/tmp}"
+while [[ "${TMP_BASE}" == */ && "${TMP_BASE}" != "/" ]]; do
+  TMP_BASE="${TMP_BASE%/}"
+done
+SCRATCH_DIR="$(mktemp -d "${TMP_BASE}/bdev-e2e-${RUN_ID}.XXXXXX")"
 EVIDENCE_DIR="${BDEV_E2E_EVIDENCE_DIR:-${REPO_ROOT}/evidence/e2e-${RUN_ID}}"
 SCENARIOS_LOG="${SCRATCH_DIR}/scenarios.jsonl"
 
