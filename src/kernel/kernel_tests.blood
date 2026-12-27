@@ -911,11 +911,23 @@ test "kernel P1.4 typed pending_op correlation, pre-spawn guard, observation sou
     let sp1 = step_ok(pr1.state, Event.ProcessSpawned { service_id: sid, incarnation: Incarnation { value: 1u64 }, effect_id: sp_eff, process: proc })
     let probe1 = match sp1.effects[0u64] { Effect.ProbeReadiness { effect_id, .. } => effect_id, _ => EffectId { value: 0u64 } }
 
-    // Wrong-kind completion: PortReserved given ProbeReadiness's effect_id -> OperationKindMismatch!
+    // Wrong-kind completion: PortReserved given ProbeReadiness's effect_id with unheld port 4599 ->
+    // OperationKindMismatch + ReleasePort(4599), while replaying already-held port 4541 omits ReleasePort!
     let wrong_kind2 = step_ok(sp1.state, Event.PortReserved {
         service_id: sid, incarnation: Incarnation { value: 1u64 }, effect_id: probe1, port: 4599u16,
     })
-    assert wrong_kind2.effects == [Effect.IgnoreStaleEvent {
+    assert wrong_kind2.effects == [
+        Effect.IgnoreStaleEvent {
+            service_id: sid, incarnation: Incarnation { value: 1u64 }, effect_id: probe1, reason: StaleReason.OperationKindMismatch,
+        },
+        Effect.ReleasePort {
+            service_id: sid, incarnation: Incarnation { value: 1u64 }, port: 4599u16,
+        },
+    ]
+    let wrong_kind2_held = step_ok(sp1.state, Event.PortReserved {
+        service_id: sid, incarnation: Incarnation { value: 1u64 }, effect_id: probe1, port: 4541u16,
+    })
+    assert wrong_kind2_held.effects == [Effect.IgnoreStaleEvent {
         service_id: sid, incarnation: Incarnation { value: 1u64 }, effect_id: probe1, reason: StaleReason.OperationKindMismatch,
     }]
 
@@ -1261,4 +1273,154 @@ test "kernel UpdateMetrics rejects pre-reservation, pending-spawn, Stopped, Slee
         service_id: sid, incarnation: inc1, effect_id: EffectId { value: 1u64 }, reason: StaleReason.UnexpectedState,
     }]
     assert m_slp.state.services[0u64].last_metrics_seq == 0u64
+}
+
+test "kernel late PortReserved disposes unheld ports and protects live, quarantined, superseded, and sibling ports" {
+    let sid1 = ServiceId { value: 1u64 }
+    let sid2 = ServiceId { value: 2u64 }
+    let inc1 = Incarnation { value: 1u64 }
+    let inc2 = Incarnation { value: 2u64 }
+
+    // Set up two services: s1 (under test) and s2 (live sibling holding port 4690).
+    let s0 = step_ok(State.new(Config { max_superseded_spawns: 2u64 }), Event.RegisterService {
+        service_id: sid1, host: "p-pr1.bdev.localhost",
+        restartable: true, pinned: false, is_worker: false, job_observation_trusted: true,
+    }).state
+    let s1 = step_ok(s0, Event.RegisterService {
+        service_id: sid2, host: "p-pr2.bdev.localhost",
+        restartable: true, pinned: false, is_worker: false, job_observation_trusted: true,
+    }).state
+    // Bring s2 to Ready on port 4690.
+    let s2_w = step_ok(s1, Event.IncomingRequest {
+        request_id: RequestId { value: 200u64 }, host: "p-pr2.bdev.localhost", kind: RequestKind.NormalHttp, now_tick: 1u64,
+    })
+    let s2_res = match s2_w.effects[0u64] { Effect.ReservePort { effect_id, .. } => effect_id, _ => EffectId { value: 0u64 } }
+    let s2_pr = step_ok(s2_w.state, Event.PortReserved { service_id: sid2, incarnation: inc1, effect_id: s2_res, port: 4690u16 })
+    let (s2_sp_eff, s2_nonce) = match s2_pr.effects[0u64] { Effect.SpawnProcess { effect_id, launch_nonce, .. } => (effect_id, launch_nonce), _ => (EffectId { value: 0u64 }, 0u64) }
+    let s2_proc = sample_proc(9690u32, s2_nonce, true)
+    let s2_sp = step_ok(s2_pr.state, Event.ProcessSpawned { service_id: sid2, incarnation: inc1, effect_id: s2_sp_eff, process: s2_proc })
+    let s2_probe = match s2_sp.effects[0u64] { Effect.ProbeReadiness { effect_id, .. } => effect_id, _ => EffectId { value: 0u64 } }
+    let s2_rd = step_ok(s2_sp.state, Event.ReadinessObserved {
+        service_id: sid2, incarnation: inc1, effect_id: s2_probe,
+        inspection: InspectionOutcome.Observed { process: s2_proc },
+        listener: ListenerOwnership.VerifiedOwned { port: 4690u16, owner_pid: s2_proc.pid },
+        probe_passed: true, now_tick: 2u64,
+    }).state
+
+    // 1. UnknownService: unheld port -> IgnoreStaleEvent + ReleasePort; sibling-held port 4690 -> IgnoreStaleEvent ONLY!
+    let unk_free = step_ok(s2_rd, Event.PortReserved {
+        service_id: ServiceId { value: 99u64 }, incarnation: inc1, effect_id: EffectId { value: 700u64 }, port: 4681u16,
+    })
+    assert unk_free.effects == [
+        Effect.IgnoreStaleEvent { service_id: ServiceId { value: 99u64 }, incarnation: inc1, effect_id: EffectId { value: 700u64 }, reason: StaleReason.UnknownService },
+        Effect.ReleasePort { service_id: ServiceId { value: 99u64 }, incarnation: inc1, port: 4681u16 },
+    ]
+    let unk_held = step_ok(s2_rd, Event.PortReserved {
+        service_id: ServiceId { value: 99u64 }, incarnation: inc1, effect_id: EffectId { value: 701u64 }, port: 4690u16,
+    })
+    assert unk_held.effects == [
+        Effect.IgnoreStaleEvent { service_id: ServiceId { value: 99u64 }, incarnation: inc1, effect_id: EffectId { value: 701u64 }, reason: StaleReason.UnknownService },
+    ]
+
+    // 2. StartupTimedOut during ReservePort -> state Failed, no port recorded.
+    //    Late PortReserved with unheld port 4682 -> IgnoreStaleEvent(UnexpectedState) + ReleasePort(4682)!
+    let w1 = step_ok(s2_rd, Event.IncomingRequest {
+        request_id: RequestId { value: 1u64 }, host: "p-pr1.bdev.localhost", kind: RequestKind.NormalHttp, now_tick: 3u64,
+    })
+    let res1 = match w1.effects[0u64] { Effect.ReservePort { effect_id, .. } => effect_id, _ => EffectId { value: 0u64 } }
+    let dl1 = match w1.effects[1u64] { Effect.ArmStartupTimer { effect_id, .. } => effect_id, _ => EffectId { value: 0u64 } }
+    let to1 = step_ok(w1.state, Event.StartupTimedOut { service_id: sid1, incarnation: inc1, effect_id: dl1 })
+    assert to1.state.services[0u64].state == InternalState.Failed
+    let late_after_to = step_ok(to1.state, Event.PortReserved {
+        service_id: sid1, incarnation: inc1, effect_id: res1, port: 4682u16,
+    })
+    assert late_after_to.effects == [
+        Effect.IgnoreStaleEvent { service_id: sid1, incarnation: inc1, effect_id: res1, reason: StaleReason.UnexpectedState },
+        Effect.ReleasePort { service_id: sid1, incarnation: inc1, port: 4682u16 },
+    ]
+    // Replaying sibling-held port 4690 in UnexpectedState -> NO ReleasePort!
+    let late_to_sib = step_ok(to1.state, Event.PortReserved {
+        service_id: sid1, incarnation: inc1, effect_id: res1, port: 4690u16,
+    })
+    assert late_to_sib.effects == [
+        Effect.IgnoreStaleEvent { service_id: sid1, incarnation: inc1, effect_id: res1, reason: StaleReason.UnexpectedState },
+    ]
+
+    // 3. IncarnationMismatch: inc 2 starts ReservePort; late inc-1 PortReserved(4683) -> IgnoreStaleEvent + ReleasePort(4683);
+    //    stale EffectIdMismatch on inc 2 with unheld port 4684 -> IgnoreStaleEvent + ReleasePort(4684)!
+    let w2 = step_ok(to1.state, Event.IncomingRequest {
+        request_id: RequestId { value: 2u64 }, host: "p-pr1.bdev.localhost", kind: RequestKind.NormalHttp, now_tick: 4u64,
+    })
+    let res2 = match w2.effects[0u64] { Effect.ReservePort { effect_id, .. } => effect_id, _ => EffectId { value: 0u64 } }
+    let dl2 = match w2.effects[1u64] { Effect.ArmStartupTimer { effect_id, .. } => effect_id, _ => EffectId { value: 0u64 } }
+    let late_inc = step_ok(w2.state, Event.PortReserved {
+        service_id: sid1, incarnation: inc1, effect_id: res1, port: 4683u16,
+    })
+    assert late_inc.effects == [
+        Effect.IgnoreStaleEvent { service_id: sid1, incarnation: inc1, effect_id: res1, reason: StaleReason.IncarnationMismatch },
+        Effect.ReleasePort { service_id: sid1, incarnation: inc1, port: 4683u16 },
+    ]
+    let wrong_eff = step_ok(w2.state, Event.PortReserved {
+        service_id: sid1, incarnation: inc2, effect_id: EffectId { value: 9999u64 }, port: 4684u16,
+    })
+    assert wrong_eff.effects == [
+        Effect.IgnoreStaleEvent { service_id: sid1, incarnation: inc2, effect_id: EffectId { value: 9999u64 }, reason: StaleReason.EffectIdMismatch },
+        Effect.ReleasePort { service_id: sid1, incarnation: inc2, port: 4684u16 },
+    ]
+
+    // 4. RemoveWorktree during ReservePort -> state Removed; late PortReserved(4685) -> IgnoreStaleEvent(ServiceRemoved) + ReleasePort(4685);
+    //    late PortReserved(4690) carrying sibling port -> IgnoreStaleEvent(ServiceRemoved) ONLY!
+    let rem_during_res = step_ok(w2.state, Event.RemoveWorktree {
+        service_id: sid1, expected_revision: w2.state.services[0u64].revision,
+    }).state
+    let late_after_rem = step_ok(rem_during_res, Event.PortReserved {
+        service_id: sid1, incarnation: inc2, effect_id: res2, port: 4685u16,
+    })
+    assert late_after_rem.effects == [
+        Effect.IgnoreStaleEvent { service_id: sid1, incarnation: inc2, effect_id: res2, reason: StaleReason.ServiceRemoved },
+        Effect.ReleasePort { service_id: sid1, incarnation: inc2, port: 4685u16 },
+    ]
+    let late_rem_sib = step_ok(rem_during_res, Event.PortReserved {
+        service_id: sid1, incarnation: inc2, effect_id: res2, port: 4690u16,
+    })
+    assert late_rem_sib.effects == [
+        Effect.IgnoreStaleEvent { service_id: sid1, incarnation: inc2, effect_id: res2, reason: StaleReason.ServiceRemoved },
+    ]
+
+    // 5. Active Reserved, BoundByIncarnation, Quarantined, and SupersededSpawn ports MUST NEVER be released on replay!
+    let pr2 = step_ok(w2.state, Event.PortReserved { service_id: sid1, incarnation: inc2, effect_id: res2, port: 4686u16 })
+    let (sp2_eff, nonce2) = match pr2.effects[0u64] { Effect.SpawnProcess { effect_id, launch_nonce, .. } => (effect_id, launch_nonce), _ => (EffectId { value: 0u64 }, 0u64) }
+    // 5a. Active Reserved (4686) during SpawnProcess:
+    let dup_reserved = step_ok(pr2.state, Event.PortReserved {
+        service_id: sid1, incarnation: inc2, effect_id: res2, port: 4686u16,
+    })
+    assert dup_reserved.effects == [
+        Effect.IgnoreStaleEvent { service_id: sid1, incarnation: inc2, effect_id: res2, reason: StaleReason.OperationKindMismatch },
+    ]
+    // 5b. SupersededSpawn holding port 4686 after StartupTimedOut during SpawnProcess:
+    let to_sup = step_ok(pr2.state, Event.StartupTimedOut { service_id: sid1, incarnation: inc2, effect_id: dl2 }).state
+    assert to_sup.services[0u64].superseded_spawns.len() == 1u64
+    let dup_sup = step_ok(to_sup, Event.PortReserved {
+        service_id: sid1, incarnation: inc2, effect_id: res2, port: 4686u16,
+    })
+    assert dup_sup.effects == [
+        Effect.IgnoreStaleEvent { service_id: sid1, incarnation: inc2, effect_id: res2, reason: StaleReason.UnexpectedState },
+    ]
+    // 5c. Quarantined port 4686 (nonce mismatch -> Orphaned):
+    let bad_proc = sample_proc(9686u32, nonce2 + 55u64, true)
+    let orph_q = step_ok(pr2.state, Event.ProcessSpawned { service_id: sid1, incarnation: inc2, effect_id: sp2_eff, process: bad_proc }).state
+    assert orph_q.services[0u64].state == InternalState.Orphaned
+    let dup_quar = step_ok(orph_q, Event.PortReserved {
+        service_id: sid1, incarnation: inc2, effect_id: res2, port: 4686u16,
+    })
+    assert dup_quar.effects == [
+        Effect.IgnoreStaleEvent { service_id: sid1, incarnation: inc2, effect_id: res2, reason: StaleReason.UnexpectedState },
+    ]
+    // 5d. Active BoundByIncarnation port 4690 on s2:
+    let dup_bound = step_ok(s2_rd, Event.PortReserved {
+        service_id: sid2, incarnation: inc1, effect_id: s2_res, port: 4690u16,
+    })
+    assert dup_bound.effects == [
+        Effect.IgnoreStaleEvent { service_id: sid2, incarnation: inc1, effect_id: s2_res, reason: StaleReason.UnexpectedState },
+    ]
 }
