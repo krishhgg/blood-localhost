@@ -160,6 +160,18 @@ pub struct ProcessMemberInfo {
     pub is_root: bool,
 }
 
+/// Identity evidence for a previously observed owned descendant, allowing post-root-exit
+/// inspection to distinguish surviving descendants (including env-sanitized children) from
+/// recycled OS PIDs.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct KnownDescendantEvidence {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub start_unix: i64,
+    pub start_usec: u32,
+}
+
 /// Aggregated resource snapshot for a verified root launch and all verified descendants.
 ///
 /// `total_rss_bytes` and `total_cpu_ns` are explicitly `.None` if ANY tree member's
@@ -170,6 +182,7 @@ pub struct ProcessTreeMetrics {
     pub members: Vec<ProcessMemberInfo>,
     pub total_rss_bytes: Option<u64>,
     pub total_cpu_ns: Option<u64>,
+    pub root_alive: bool = true,
 }
 
 /// Result of inspecting a verified root launch and its descendant process tree.
@@ -759,51 +772,81 @@ pub fn inspect_process_tree(
     inspect_process_tree_with_known(expected_root, [])
 }
 
-/// Inspects `expected_root` and its verified descendant process tree while independently
-/// revalidating every previously tracked owned member PID in `known_member_pids` that is
-/// missing from the bulk OS process scan.
-///
-/// Fails closed (`TreeInspectionOutcome.Unavailable`) if bulk enumeration is incomplete,
-/// ancestor closure exhausts its bound, or direct lookup of any missing known member
-/// returns permission/inaccessible/truncated error instead of confirmed `ESRCH`/`ENOENT` exit.
-pub fn inspect_process_tree_with_known(
+/// Reconciles an OS bulk process enumeration after `expected_root` has exited, directly
+/// revalidating every PID in `known_member_pids` missing from the bulk scan.
+/// Fails closed (`.None`) on incomplete bulk enumeration or `BasicProcRead.Unavailable`.
+priv fn reconcile_exited_root_enum_snapshot(
+    snapshot: ProcEnumSnapshot,
     expected_root: bdev.kernel.ProcessEvidence,
     known_member_pids: Vec<u32>,
-) -> TreeInspectionOutcome needs { std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys } {
-    let root_obs = inspect_process(expected_root)
-    let verified_root = match root_obs {
-        bdev.kernel.InspectionOutcome.Observed { process } => process,
-        bdev.kernel.InspectionOutcome.ConfirmedExited { .. } => {
-            return TreeInspectionOutcome.ConfirmedExited
-        },
-        bdev.kernel.InspectionOutcome.IdentityMismatch { observed } => {
-            return TreeInspectionOutcome.IdentityMismatch { observed }
-        },
-        bdev.kernel.InspectionOutcome.Unavailable => {
-            return TreeInspectionOutcome.Unavailable
-        },
+) -> Option<Vec<BasicProcInfo>> needs { std.sys.Fs, std.sys.Process, OsProcSys } {
+    if snapshot.scan_incomplete {
+        return .None
     }
+    let procs: Vec<BasicProcInfo> = snapshot.procs.clone()
+    for i in 0u64..known_member_pids.len() {
+        let kpid = known_member_pids[i]
+        if kpid == 0u32 || kpid == expected_root.pid {
+            continue
+        }
+        let in_bulk = match find_proc_in_list(procs, kpid) {
+            .Some(info) => !info.is_zombie,
+            .None => false,
+        }
+        if in_bulk && !u32_list_contains(snapshot.unreadable_pids, kpid) {
+            continue
+        }
+        match os_read_basic_proc(kpid) {
+            BasicProcRead.Exited => continue,
+            BasicProcRead.Live { info } => {
+                if !info.is_zombie && find_proc_in_list(procs, info.pid) is .None {
+                    procs.push(info)
+                }
+            },
+            BasicProcRead.Unavailable => return .None,
+        }
+    }
+    .Some(procs)
+}
 
-    let snapshot = os_enumerate_basic_procs()
-    let all = match reconcile_enum_snapshot(snapshot, verified_root, known_member_pids) {
-        EnumReconcileOutcome.Complete { procs } => procs,
-        EnumReconcileOutcome.RootIdentityMismatch { observed } => {
-            return TreeInspectionOutcome.IdentityMismatch {
-                observed: bdev.kernel.ProcessEvidence {
-                    pid: observed.pid,
-                    pgid: observed.pgid,
-                    start_unix: observed.start_unix,
-                    start_usec: observed.start_usec,
-                    launch_nonce: 0u64,
-                    control_capable: false,
-                },
-            }
-        },
-        EnumReconcileOutcome.Unavailable => return TreeInspectionOutcome.Unavailable,
+priv fn matches_known_evidence_4tuple(
+    known: Vec<KnownDescendantEvidence>,
+    cand: BasicProcInfo,
+) -> bool {
+    for i in 0u64..known.len() {
+        let k = known[i]
+        if k.pid == cand.pid
+            && k.pgid == cand.pgid
+            && k.start_unix == cand.start_unix
+            && k.start_usec == cand.start_usec
+        {
+            return true
+        }
     }
-    let .Some(tree_nodes) = build_verified_tree(verified_root, all) else {
-        return TreeInspectionOutcome.Unavailable
+    false
+}
+
+priv fn matches_known_evidence_pid_start(
+    known: Vec<KnownDescendantEvidence>,
+    cand: BasicProcInfo,
+) -> bool {
+    for i in 0u64..known.len() {
+        let k = known[i]
+        if k.pid == cand.pid
+            && k.start_unix == cand.start_unix
+            && k.start_usec == cand.start_usec
+        {
+            return true
+        }
     }
+    false
+}
+
+priv fn aggregate_tree_metrics(
+    root_ev: bdev.kernel.ProcessEvidence,
+    root_alive: bool,
+    tree_nodes: Vec<BasicProcInfo>,
+) -> TreeInspectionOutcome needs { std.sys.Fs, std.os.Libc, OsProcSys } {
     let members: Vec<ProcessMemberInfo> = []
     let rss_sum: u64 = 0u64
     let rss_valid = true
@@ -853,16 +896,255 @@ pub fn inspect_process_tree_with_known(
             start_usec: node.start_usec,
             rss_bytes: rss_opt,
             cpu_ns: cpu_opt,
-            is_root: node.pid == verified_root.pid,
+            is_root: root_alive && node.pid == root_ev.pid,
         })
     }
 
     TreeInspectionOutcome.Observed {
         tree: ProcessTreeMetrics {
-            root: verified_root,
+            root: root_ev,
             members,
             total_rss_bytes: if rss_valid { .Some(rss_sum) } else { .None },
             total_cpu_ns: if cpu_valid { .Some(cpu_sum) } else { .None },
+            root_alive,
+        },
+    }
+}
+
+/// Inspects `expected_root` and its verified descendant process tree using full
+/// `KnownDescendantEvidence` `(pid, ppid, pgid, start_unix, start_usec)` so surviving
+/// owned descendants (even after root exit or env sanitization) are accurately tracked and
+/// measured while recycled OS PIDs are cleanly distinguished.
+///
+/// When `root_already_reaped` is `true`, skips live inspection of `expected_root.pid`
+/// (preventing false `IdentityMismatch` if the OS later recycles the reaped root PID) and
+/// directly inspects surviving owned descendants.
+pub fn inspect_process_tree_with_descendants(
+    expected_root: bdev.kernel.ProcessEvidence,
+    known_descendants: Vec<KnownDescendantEvidence>,
+    root_already_reaped: bool,
+) -> TreeInspectionOutcome needs { std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys } {
+    let known_pids: Vec<u32> = []
+    for i in 0u64..known_descendants.len() {
+        known_pids.push(known_descendants[i].pid)
+    }
+
+    let root_obs = if root_already_reaped {
+        bdev.kernel.InspectionOutcome.ConfirmedExited { exit_code: .None, signal: .None }
+    } else {
+        inspect_process(expected_root)
+    }
+    match root_obs {
+        bdev.kernel.InspectionOutcome.Observed { process: verified_root } => {
+            let snapshot = os_enumerate_basic_procs()
+            let all = match reconcile_enum_snapshot(snapshot, verified_root, known_pids) {
+                EnumReconcileOutcome.Complete { procs } => procs,
+                EnumReconcileOutcome.RootIdentityMismatch { observed } => {
+                    return TreeInspectionOutcome.IdentityMismatch {
+                        observed: bdev.kernel.ProcessEvidence {
+                            pid: observed.pid,
+                            pgid: observed.pgid,
+                            start_unix: observed.start_unix,
+                            start_usec: observed.start_usec,
+                            launch_nonce: 0u64,
+                            control_capable: false,
+                        },
+                    }
+                },
+                EnumReconcileOutcome.Unavailable => return TreeInspectionOutcome.Unavailable,
+            }
+            let .Some(tree_nodes) = build_verified_tree(verified_root, all) else {
+                return TreeInspectionOutcome.Unavailable
+            }
+            aggregate_tree_metrics(verified_root, true, tree_nodes)
+        },
+        bdev.kernel.InspectionOutcome.ConfirmedExited { .. } => {
+            // Root exited: NEVER declare ConfirmedExited without verifying that ZERO owned
+            // descendants survive (matching BDEV_LAUNCH_NONCE or KnownDescendantEvidence)!
+            let snapshot = os_enumerate_basic_procs()
+            let .Some(all) = reconcile_exited_root_enum_snapshot(snapshot, expected_root, known_pids) else {
+                return TreeInspectionOutcome.Unavailable
+            }
+            let surviving: Vec<BasicProcInfo> = []
+            for i in 0u64..all.len() {
+                let cand = all[i]
+                if cand.is_zombie || cand.pid == 0u32 || cand.pid == expected_root.pid {
+                    continue
+                }
+                if tree_contains_pid(surviving, cand.pid) {
+                    continue
+                }
+                if expected_root.start_unix > 0i64
+                    && !start_time_not_before(
+                        cand.start_unix,
+                        cand.start_usec,
+                        expected_root.start_unix,
+                        expected_root.start_usec,
+                    )
+                {
+                    continue
+                }
+                let matched_4tuple = matches_known_evidence_4tuple(known_descendants, cand)
+                let matched_pid_start = matches_known_evidence_pid_start(known_descendants, cand)
+                let matched_nonce = if expected_root.launch_nonce != 0u64
+                    && ((expected_root.pgid > 0u32 && cand.pgid == expected_root.pgid) || matched_pid_start)
+                {
+                    match os_read_candidate_launch_nonce(cand.pid) {
+                        NonceReadOutcome.Found { nonce } => nonce == expected_root.launch_nonce,
+                        NonceReadOutcome.NotPresent | NonceReadOutcome.AmbiguousOrMalformed => false,
+                    }
+                } else {
+                    false
+                }
+                if matched_nonce || matched_4tuple {
+                    surviving.push(cand)
+                }
+            }
+            if !surviving.is_empty() {
+                if !expand_ancestor_chain_bounded(mut surviving, expected_root, all, MAX_TREE_WALK_ITERS) {
+                    return TreeInspectionOutcome.Unavailable
+                }
+            }
+            // Fail closed if any known descendant with exact (pid, start_unix, start_usec) is
+            // still alive with a changed pgid and could not be reauthorized by nonce/ancestry.
+            for i in 0u64..all.len() {
+                let cand = all[i]
+                if cand.is_zombie || cand.pid == 0u32 || cand.pid == expected_root.pid {
+                    continue
+                }
+                if tree_contains_pid(surviving, cand.pid) {
+                    continue
+                }
+                if matches_known_evidence_pid_start(known_descendants, cand) {
+                    return TreeInspectionOutcome.Unavailable
+                }
+            }
+            if !surviving.is_empty() {
+                aggregate_tree_metrics(expected_root, false, surviving)
+            } else {
+                TreeInspectionOutcome.ConfirmedExited
+            }
+        },
+        bdev.kernel.InspectionOutcome.IdentityMismatch { observed } => {
+            TreeInspectionOutcome.IdentityMismatch { observed }
+        },
+        bdev.kernel.InspectionOutcome.Unavailable => {
+            TreeInspectionOutcome.Unavailable
+        },
+    }
+}
+
+/// Inspects `expected_root` and its verified descendant process tree while independently
+/// revalidating every previously tracked owned member PID in `known_member_pids` that is
+/// missing from the bulk OS process scan.
+///
+/// Even after `expected_root` exits, verifies surviving owned descendants and fails closed
+/// (`TreeInspectionOutcome.Unavailable`) if bulk enumeration is incomplete, ancestor closure
+/// exhausts its bound, direct lookup of any missing known member errors, or a live
+/// `known_member_pid` started at/after `expected_root` cannot be proven exited or foreign.
+pub fn inspect_process_tree_with_known(
+    expected_root: bdev.kernel.ProcessEvidence,
+    known_member_pids: Vec<u32>,
+) -> TreeInspectionOutcome needs { std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys } {
+    let root_obs = inspect_process(expected_root)
+    match root_obs {
+        bdev.kernel.InspectionOutcome.Observed { process: verified_root } => {
+            let snapshot = os_enumerate_basic_procs()
+            let all = match reconcile_enum_snapshot(snapshot, verified_root, known_member_pids) {
+                EnumReconcileOutcome.Complete { procs } => procs,
+                EnumReconcileOutcome.RootIdentityMismatch { observed } => {
+                    return TreeInspectionOutcome.IdentityMismatch {
+                        observed: bdev.kernel.ProcessEvidence {
+                            pid: observed.pid,
+                            pgid: observed.pgid,
+                            start_unix: observed.start_unix,
+                            start_usec: observed.start_usec,
+                            launch_nonce: 0u64,
+                            control_capable: false,
+                        },
+                    }
+                },
+                EnumReconcileOutcome.Unavailable => return TreeInspectionOutcome.Unavailable,
+            }
+            let .Some(tree_nodes) = build_verified_tree(verified_root, all) else {
+                return TreeInspectionOutcome.Unavailable
+            }
+            aggregate_tree_metrics(verified_root, true, tree_nodes)
+        },
+        bdev.kernel.InspectionOutcome.ConfirmedExited { .. } => {
+            let snapshot = os_enumerate_basic_procs()
+            let .Some(all) = reconcile_exited_root_enum_snapshot(snapshot, expected_root, known_member_pids) else {
+                return TreeInspectionOutcome.Unavailable
+            }
+            let surviving: Vec<BasicProcInfo> = []
+            if expected_root.launch_nonce != 0u64 {
+                for i in 0u64..all.len() {
+                    let cand = all[i]
+                    if cand.is_zombie || cand.pid == 0u32 || cand.pid == expected_root.pid {
+                        continue
+                    }
+                    if tree_contains_pid(surviving, cand.pid) {
+                        continue
+                    }
+                    if expected_root.start_unix > 0i64
+                        && !start_time_not_before(
+                            cand.start_unix,
+                            cand.start_usec,
+                            expected_root.start_unix,
+                            expected_root.start_usec,
+                        )
+                    {
+                        continue
+                    }
+                    let check_nonce = (expected_root.pgid > 0u32 && cand.pgid == expected_root.pgid)
+                        || u32_list_contains(known_member_pids, cand.pid)
+                    if check_nonce {
+                        if os_read_candidate_launch_nonce(cand.pid) is NonceReadOutcome.Found { nonce } {
+                            if nonce == expected_root.launch_nonce {
+                                surviving.push(cand)
+                            }
+                        }
+                    }
+                }
+            }
+            if !surviving.is_empty() {
+                if !expand_ancestor_chain_bounded(mut surviving, expected_root, all, MAX_TREE_WALK_ITERS) {
+                    return TreeInspectionOutcome.Unavailable
+                }
+            }
+            // Without full (start_unix, start_usec, pgid) evidence, any still-live known member
+            // PID started at/after root that could not be nonce-proven cannot be distinguished
+            // from an env-sanitized surviving descendant -> fail closed to Unavailable!
+            for i in 0u64..known_member_pids.len() {
+                let kpid = known_member_pids[i]
+                if kpid == 0u32 || kpid == expected_root.pid || tree_contains_pid(surviving, kpid) {
+                    continue
+                }
+                if find_proc_in_list(all, kpid) is .Some(cand) {
+                    if !cand.is_zombie
+                        && (expected_root.start_unix <= 0i64
+                            || start_time_not_before(
+                                cand.start_unix,
+                                cand.start_usec,
+                                expected_root.start_unix,
+                                expected_root.start_usec,
+                            ))
+                    {
+                        return TreeInspectionOutcome.Unavailable
+                    }
+                }
+            }
+            if !surviving.is_empty() {
+                aggregate_tree_metrics(expected_root, false, surviving)
+            } else {
+                TreeInspectionOutcome.ConfirmedExited
+            }
+        },
+        bdev.kernel.InspectionOutcome.IdentityMismatch { observed } => {
+            TreeInspectionOutcome.IdentityMismatch { observed }
+        },
+        bdev.kernel.InspectionOutcome.Unavailable => {
+            TreeInspectionOutcome.Unavailable
         },
     }
 }

@@ -431,6 +431,15 @@ priv fn phase1_prepare_and_spawn_for_run(
         .Some(u) => u,
         .None => format_preview_http_url(reg_snap.host, rt.http_port),
     }
+    let eff_base_path: str = match req.base_path {
+        .Some(bp) => bp.trim().clone(),
+        .None => "",
+    }
+    let eff_base_path_opt: Option<str> = if eff_base_path.is_empty() { .None } else { .Some(eff_base_path.clone()) }
+    let eff_asset_prefix: Option<str> = match req.asset_prefix {
+        .Some(ap) if !ap.trim().is_empty() => .Some(ap.trim().clone()),
+        _ => .None,
+    }
     let adapter_in = req.adapter ?? "auto"
     let spec_build: Result<(str, bdev.adapters.LaunchSpec), Error> = try {
         Result.Ok(build_launch_spec_for_request(
@@ -441,8 +450,8 @@ priv fn phase1_prepare_and_spawn_for_run(
             req.ready_path,
             req.ready_timeout_ms,
             preview_url,
-            req.base_path,
-            req.asset_prefix,
+            eff_base_path_opt,
+            eff_asset_prefix,
         )?)
     } catch {
         err => Result.Err(err),
@@ -470,20 +479,6 @@ priv fn phase1_prepare_and_spawn_for_run(
     let eff_is_worker = match req.is_worker {
         .Some(v) => v,
         .None => match prev_spec_opt { .Some(sp) => sp.is_worker, .None => false },
-    }
-    let eff_base_path: str = match req.base_path {
-        .Some(bp) => bp.clone(),
-        .None => match prev_spec_opt { .Some(sp) => sp.base_path.clone(), .None => "" },
-    }
-    let eff_asset_prefix: Option<str> = match req.asset_prefix {
-        .Some(ap) => .Some(ap.clone()),
-        .None => match prev_spec_opt {
-            .Some(sp) => match sp.asset_prefix {
-                .Some(sap) => .Some(sap.clone()),
-                .None => .None,
-            },
-            .None => .None,
-        },
     }
     let prev_capture: Option<str> = match prev_spec_opt {
         .Some(sp) => match sp.last_capture_at {
@@ -704,6 +699,7 @@ priv fn spawn_prepared_phase1_locked(
     )?
     rt.last_incarnations.insert(service_id.clone(), handle.incarnation.value)
     rt.last_log_dirs.insert(service_id.clone(), handle.log_dir.clone())
+    rt.leases.reset_for_new_incarnation(service_id, handle.incarnation.value)
 
     let reg_res: Result<(), bdev.runtime.SupervisorError> = try {
         rt.supervisor.register_launch(handle.clone())?
@@ -1071,16 +1067,54 @@ pub fn phase3_finalize_launch_locked(
         },
         WaitReadyPhaseOutcome.Failed { handle, failure, unresolved_cleanup } => {
             let h = handle.clone()
+            // Correlate startup failure against active ownership/incarnation/tombstone BEFORE
+            // mutating public lifecycle state so stale/superseded/post-remove failures never
+            // clobber `Removed` or a newer incarnation!
+            let persisted_snap = rt.store.snapshot()
+            let is_removed = for i in 0u64..persisted_snap.entries.len() {
+                if persisted_snap.entries[i].service_id == launched.service_id {
+                    break persisted_snap.entries[i].state == bdev.contract.LifecycleState.Removed
+                }
+            } else {
+                false
+            }
+            let active_matches = match rt.store.find_launch_record(launched.service_id) {
+                .Some(rec) => rec.incarnation == h.incarnation.value && rec.numeric_service_id == h.service_id.value,
+                .None => false,
+            }
+            if is_removed || !active_matches {
+                if unresolved_cleanup is .Some(clean_rec) {
+                    bdev.runtime.quarantine_cleanup_port(mut rt.ports, clean_rec)
+                    rt.supervisor.retain_unresolved_cleanup(clean_rec.clone())
+                } else {
+                    let _ = rt.ports.release(h.service_id, h.incarnation, h.port)
+                }
+                if is_removed {
+                    fail Error.HttpRejected {
+                        status: 410u16,
+                        code: "WORKTREE_REMOVED",
+                        message: "Worktree '${launched.preview_id}' was removed during startup.",
+                        hint: .None,
+                    }
+                }
+                fail Error.Conflict {
+                    code: "LAUNCH_CANCELLED",
+                    message: "Service '${launched.preview_id}' launch incarnation ${h.incarnation.value} was cancelled or superseded before failure finalization.",
+                    hint: .None,
+                }
+            }
+
             if unresolved_cleanup is .Some(clean_rec) {
                 bdev.runtime.quarantine_cleanup_port(mut rt.ports, clean_rec)
                 rt.supervisor.retain_unresolved_cleanup(clean_rec.clone())
-                rt.store.persist_launch_phase(
+                rt.store.persist_launch_phase_with_failure(
                     launched.service_id,
                     h.incarnation.value,
                     bdev.identity.PersistedLaunchPhase.Orphaned,
                     launched.generation,
                     if h.port > 0u16 { .Some(h.port) } else { .None },
                     to_persisted_descendants(h.known_descendants),
+                    .Some(failure.clone()),
                 )?
             } else {
                 h.confirmed_exited = true
@@ -1099,6 +1133,7 @@ pub fn phase3_finalize_launch_locked(
                     | bdev.runtime.SupervisorError.AdapterInvalid { .. }
                     | bdev.runtime.SupervisorError.RuntimeFailed { .. } => false,
                 }
+                rt.leases.reset_on_confirmed_exit(launched.service_id, h.incarnation.value)
                 rt.store.clear_launch_record(
                     launched.service_id,
                     h.incarnation.value,
@@ -1261,6 +1296,7 @@ pub fn inspect_service_locked(
     }
     let secrets = collect_private_secrets_from_runtime(rt)
     let diags = collect_service_diagnostics(snap, rt.telemetry, secrets)
+    let live_svc = rt.leases.get_service(snap.service_id)
     let cursor = effective_runtime_event_cursor(rt)
     InspectServiceResponse {
         schema: bdev.contract.SCHEMA_VERSION,
@@ -1269,6 +1305,8 @@ pub fn inspect_service_locked(
         service: snap,
         endpoint,
         diagnostics: diags,
+        hmr_ws_refused_count: live_svc.hmr_ws_refused_count,
+        wake_spawn_count: live_svc.wake_spawn_count,
     }
 }
 

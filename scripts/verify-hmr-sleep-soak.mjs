@@ -32,9 +32,12 @@ const CACHE_ROOT = process.env.BDEV_HMR_SOAK_CACHE_DIR
   || path.join(os.tmpdir(), 'bdev-hmr-soak-cache');
 const SOAK_MS = Number(process.env.BDEV_HMR_SOAK_MS || '16000');
 
-const VITE_VERSION = process.env.BDEV_SOAK_VITE_VERSION || 'latest';
+// Pinned exact versions for 100% reproducible real-browser soak verification.
+const PLAYWRIGHT_CORE_VERSION = process.env.BDEV_SOAK_PLAYWRIGHT_VERSION || '1.66.1';
+const VITE_VERSION = process.env.BDEV_SOAK_VITE_VERSION || '8.4.6';
 const NEXT160_VERSION = process.env.BDEV_SOAK_NEXT160_VERSION || '16.0.11';
 const NEXT165_VERSION = process.env.BDEV_SOAK_NEXT165_VERSION || '16.5.3';
+const REACT_VERSION = process.env.BDEV_SOAK_REACT_VERSION || '19.2.0';
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -480,7 +483,7 @@ async function runViteScenario({ bdevBin, stateDir, browser, workRoot, viteCache
 `,
   );
   const mainJsPath = path.join(appDir, 'src', 'main.js');
-  const renderMainJs = (label) => `window.__pageLoadId = window.__pageLoadId || Math.random().toString(36).slice(2);
+  const renderMainJs = (label) => `window.__bdev_hmr_marker = window.__bdev_hmr_marker || Math.random().toString(36).slice(2);
 window.__hmrUpdates = window.__hmrUpdates || 0;
 const el = document.getElementById('hmr-marker');
 if (el) el.textContent = ${JSON.stringify(label)};
@@ -539,8 +542,13 @@ if (import.meta.hot) {
     }
     const wsOpenUrls = rec.wsCreated.map((w) => w.url);
     console.log(`Vite tab open: hmr_ws=${readyWithWs.metrics.hmr_ws}, stateful_ws=${readyWithWs.metrics.stateful_ws}, eligible=${readyWithWs.eviction.eligible}, ws_urls=${JSON.stringify(wsOpenUrls)}`);
+    const vitePreviewHost = new URL(previewUrl).host;
+    if (!wsOpenUrls.some((u) => u.startsWith(`ws://${vitePreviewHost}/`) && u.includes('token='))) {
+      throw new Error(`Vite failed expected HMR WS URL assertion (expected ws://${vitePreviewHost}/?token=...): got ${JSON.stringify(wsOpenUrls)}`);
+    }
 
     // Put Vite to sleep WITH THE REAL BROWSER TAB STILL OPEN!
+    const inspectBeforeSleep = bdevJson(bdevBin, stateDir, ['inspect', previewId]);
     const markBeforeSleep = snapshotRecorderCounts(rec);
     const sleepSnap = bdevJson(bdevBin, stateDir, ['sleep', previewId, '--drain-ms', '150']);
     if (sleepSnap.state !== 'sleeping' || sleepSnap.process !== null) {
@@ -549,6 +557,9 @@ if (import.meta.hot) {
     const budgetAsleep = bdevJson(bdevBin, stateDir, ['budget']);
     const rssDrop = budgetBefore.physical_rss_bytes - budgetAsleep.physical_rss_bytes;
     console.log(`Vite sleeping (process=null). Physical RSS dropped: ${budgetBefore.physical_rss_bytes} -> ${budgetAsleep.physical_rss_bytes} bytes (delta=${rssDrop})`);
+    if (!(budgetBefore.physical_rss_bytes > 0 && budgetAsleep.physical_rss_bytes === 0 && rssDrop > 0)) {
+      throw new Error(`Vite failed positive OS RSS drop assertion: before=${budgetBefore.physical_rss_bytes}, asleep=${budgetAsleep.physical_rss_bytes}`);
+    }
 
     // Sustained >=15s open-tab soak!
     const soakStart = Date.now();
@@ -562,13 +573,27 @@ if (import.meta.hot) {
         unintendedWakes += 1;
       }
     }
+    // Check daemon-side browser-originated 503 refusal & wake-spawn counters BEFORE any direct wire probe!
+    const inspectAfterSoak = bdevJson(bdevBin, stateDir, ['inspect', previewId]);
+    const browserRefusalsObserved = inspectAfterSoak.hmr_ws_refused_count - inspectBeforeSleep.hmr_ws_refused_count;
+    const wakeSpawnsDuringSleep = inspectAfterSoak.wake_spawn_count - inspectBeforeSleep.wake_spawn_count;
+
     const duringSleep = sliceRecorderSince(rec, markBeforeSleep);
-    const refusedWs503 = duringSleep.wsHandshakes.filter((h) => h.status === 503);
     const ws101DuringSleep = duringSleep.wsHandshakes.filter((h) => h.status === 101);
     const refusedHttp503 = duringSleep.httpResponses.filter((r) => r.status === 503);
     const unexpected200 = duringSleep.httpResponses.filter((r) => r.status >= 200 && r.status < 400);
 
-    // Also verify directly over HTTP/WS wire that Vite's exact `vite-ping` / `vite-hmr` upgrade receives 503 HMR_REFUSED_WHILE_INACTIVE!
+    console.log(
+      `Vite ${Math.round(SOAK_MS / 1000)}s soak complete: states=${JSON.stringify(pollStates)}, unintended_wakes=${unintendedWakes}, wake_spawns_during_sleep=${wakeSpawnsDuringSleep}, daemon_browser_503_refusals=${browserRefusalsObserved}, ws_attempts=${duringSleep.wsCreated.length}, ws_failed=${duringSleep.wsFailed.length}, ws_closed=${duringSleep.wsClosed.length}, ws_101=${ws101DuringSleep.length}, http_ping_503=${refusedHttp503.length}, unexpected_2xx=${unexpected200.length}`,
+    );
+    if (unintendedWakes > 0 || wakeSpawnsDuringSleep !== 0 || ws101DuringSleep.length > 0 || unexpected200.length > 0) {
+      throw new Error(`Vite violated zero-unintended-wake invariant: unintended_wakes=${unintendedWakes}, wake_spawns=${wakeSpawnsDuringSleep}, ws_101=${ws101DuringSleep.length}, unexpected_2xx=${unexpected200.length}`);
+    }
+    if (duringSleep.wsCreated.length === 0 || browserRefusalsObserved <= 0) {
+      throw new Error(`Vite failed positive browser-originated 503 refusal assertion: ws_attempts=${duringSleep.wsCreated.length}, daemon_browser_503_refusals=${browserRefusalsObserved}`);
+    }
+
+    // Also verify directly over HTTP/WS wire that Vite's exact `vite-ping` upgrade receives 503 HMR_REFUSED_WHILE_INACTIVE!
     const viteUrlObj = new URL(previewUrl);
     const directProbe = await probeWsUpgrade(
       Number(viteUrlObj.port),
@@ -580,21 +605,12 @@ if (import.meta.hot) {
       throw new Error(`Expected 503 HMR_REFUSED_WHILE_INACTIVE on direct vite-ping probe while sleeping, got:\n${directProbe}`);
     }
 
-    console.log(
-      `Vite ${Math.round(SOAK_MS / 1000)}s soak complete: states=${JSON.stringify(pollStates)}, unintended_wakes=${unintendedWakes}, ws_attempts=${duringSleep.wsCreated.length}, ws_failed=${duringSleep.wsFailed.length}, ws_closed=${duringSleep.wsClosed.length}, ws_101=${ws101DuringSleep.length}, http_ping_503=${refusedHttp503.length}, unexpected_2xx=${unexpected200.length}`,
-    );
-    if (unintendedWakes > 0 || ws101DuringSleep.length > 0) {
-      throw new Error(`Vite had ${unintendedWakes} unintended wakes (ws_101=${ws101DuringSleep.length}) during open-tab sleep soak!`);
-    }
-    if (duringSleep.wsCreated.length === 0) {
-      throw new Error(`Expected real Vite reconnect attempts during ${SOAK_MS}ms soak, observed none!`);
-    }
-
     // Deliberate user page reload -> prove single-flight on-demand wake + measured last_wake_ms!
     const reloadStart = Date.now();
     await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
     await page.waitForFunction(
-      () => document.getElementById('hmr-marker')?.textContent === 'vite-v1',
+      () => document.getElementById('hmr-marker')?.textContent === 'vite-v1'
+        && typeof window.__bdev_hmr_marker === 'string' && window.__bdev_hmr_marker.length > 0,
       { timeout: 15000 },
     );
     const reloadWallMs = Date.now() - reloadStart;
@@ -608,13 +624,20 @@ if (import.meta.hot) {
       150,
       'Vite wake ready + HMR WS reconnected',
     );
+    const inspectAfterReload = bdevJson(bdevBin, stateDir, ['inspect', previewId]);
+    if (inspectAfterReload.wake_spawn_count !== inspectBeforeSleep.wake_spawn_count + 1) {
+      throw new Error(`Vite expected exact +1 wake spawn on deliberate reload: before=${inspectBeforeSleep.wake_spawn_count}, after=${inspectAfterReload.wake_spawn_count}`);
+    }
     if (wokeSnap.last_wake_ms === null || wokeSnap.last_wake_ms <= 0) {
       throw new Error(`Expected positive measured last_wake_ms on Vite wake: ${JSON.stringify(wokeSnap)}`);
     }
     if (wokeSnap.last_capture_at !== null) {
       throw new Error(`Expected last_capture_at == null until captured: ${JSON.stringify(wokeSnap)}`);
     }
-    const loadIdBeforeEdit = await page.evaluate(() => window.__pageLoadId);
+    const markerBeforeEdit = await page.evaluate(() => window.__bdev_hmr_marker);
+    if (!markerBeforeEdit) {
+      throw new Error('Vite window.__bdev_hmr_marker was not initialized before disk edit');
+    }
 
     // Edit source file on disk -> prove live HMR updates DOM WITHOUT full page reload!
     fs.writeFileSync(mainJsPath, renderMainJs('vite-v2-hmr'));
@@ -622,13 +645,13 @@ if (import.meta.hot) {
       () => document.getElementById('hmr-marker')?.textContent === 'vite-v2-hmr',
       { timeout: 15000 },
     );
-    const loadIdAfterEdit = await page.evaluate(() => window.__pageLoadId);
-    const hmrLiveNoReload = loadIdBeforeEdit === loadIdAfterEdit;
+    const markerAfterEdit = await page.evaluate(() => window.__bdev_hmr_marker);
+    const hmrLiveNoReload = markerBeforeEdit === markerAfterEdit;
     console.log(
-      `Vite deliberate reload woke cleanly: last_wake_ms=${wokeSnap.last_wake_ms}ms (wall=${reloadWallMs}ms), HMR DOM updated to 'vite-v2-hmr' (preserved_page_context=${hmrLiveNoReload})`,
+      `Vite deliberate reload woke cleanly: last_wake_ms=${wokeSnap.last_wake_ms}ms (wall=${reloadWallMs}ms), wake_spawn_delta=+1, HMR DOM updated to 'vite-v2-hmr' (preserved_page_context=${hmrLiveNoReload})`,
     );
     if (!hmrLiveNoReload) {
-      throw new Error('Vite source edit caused full page reload instead of live HMR update!');
+      throw new Error('Vite source edit caused full page reload instead of live HMR update (window.__bdev_hmr_marker changed)!');
     }
 
     return {
@@ -640,6 +663,8 @@ if (import.meta.hot) {
       rss_drop_bytes: rssDrop,
       soak_ms: SOAK_MS,
       unintended_wakes: unintendedWakes,
+      wake_spawns_during_sleep: wakeSpawnsDuringSleep,
+      daemon_browser_503_refusals: browserRefusalsObserved,
       ws_attempts_during_sleep: duringSleep.wsCreated.length,
       ws_failed_during_sleep: duringSleep.wsFailed.length,
       ws_101_during_sleep: ws101DuringSleep.length,
@@ -704,8 +729,8 @@ import { useEffect, useState } from 'react';
 export default function HomePage() {
   const [mounted, setMounted] = useState(false);
   useEffect(() => {
-    if (!window.__pageLoadId) {
-      window.__pageLoadId = Math.random().toString(36).slice(2);
+    if (!window.__bdev_hmr_marker) {
+      window.__bdev_hmr_marker = Math.random().toString(36).slice(2);
     }
     setMounted(true);
   }, []);
@@ -771,10 +796,11 @@ export default function HomePage() {
       throw new Error(`${label} HMR WS must not block eviction: ${JSON.stringify(readyWithWs)}`);
     }
     if (!wsOpenUrls.some((u) => u.includes(expectedWsPathFragment))) {
-      console.log(`NOTE: ${label} opened WS URLs ${JSON.stringify(wsOpenUrls)} (expected fragment ${expectedWsPathFragment})`);
+      throw new Error(`${label} failed exact HMR WS path assertion: expected fragment '${expectedWsPathFragment}', observed ${JSON.stringify(wsOpenUrls)}`);
     }
 
     // Sleep Next.js WITH THE REAL CHROMIUM TAB OPEN!
+    const inspectBeforeSleep = bdevJson(bdevBin, stateDir, ['inspect', previewId]);
     const markBeforeSleep = snapshotRecorderCounts(rec);
     const sleepSnap = bdevJson(bdevBin, stateDir, ['sleep', previewId, '--drain-ms', '150']);
     if (sleepSnap.state !== 'sleeping' || sleepSnap.process !== null) {
@@ -783,6 +809,9 @@ export default function HomePage() {
     const budgetAsleep = bdevJson(bdevBin, stateDir, ['budget']);
     const rssDrop = budgetBefore.physical_rss_bytes - budgetAsleep.physical_rss_bytes;
     console.log(`${label} sleeping (process=null). Physical RSS dropped: ${budgetBefore.physical_rss_bytes} -> ${budgetAsleep.physical_rss_bytes} bytes (delta=${rssDrop})`);
+    if (!(budgetBefore.physical_rss_bytes > 0 && budgetAsleep.physical_rss_bytes === 0 && rssDrop > 0)) {
+      throw new Error(`${label} failed positive OS RSS drop assertion: before=${budgetBefore.physical_rss_bytes}, asleep=${budgetAsleep.physical_rss_bytes}`);
+    }
 
     // Sustained >=15s open-tab soak, honestly recording EVERY WS & HTTP request Chromium sends!
     const soakStart = Date.now();
@@ -797,8 +826,14 @@ export default function HomePage() {
       }
     }
 
+    // Check daemon-side browser-originated 503 refusal & wake-spawn counters BEFORE direct wire probe!
+    const inspectAfterSoak = bdevJson(bdevBin, stateDir, ['inspect', previewId]);
+    const browserRefusalsObserved = inspectAfterSoak.hmr_ws_refused_count - inspectBeforeSleep.hmr_ws_refused_count;
+    const wakeSpawnsDuringSleep = inspectAfterSoak.wake_spawn_count - inspectBeforeSleep.wake_spawn_count;
+
     const duringSleep = sliceRecorderSince(rec, markBeforeSleep);
     const refusedWs503 = duringSleep.wsHandshakes.filter((h) => h.status === 503);
+    const ws101DuringSleep = duringSleep.wsHandshakes.filter((h) => h.status === 101);
     const httpDuringSleep = duringSleep.httpRequests.map((r) => ({
       method: r.method,
       url: r.url,
@@ -818,14 +853,19 @@ export default function HomePage() {
       `${label} ${Math.round(SOAK_MS / 1000)}s soak observation:\n` +
       `  poll_states=${JSON.stringify(pollStates)}\n` +
       `  wakes_during_soak=${wakesObservedDuringSoak}\n` +
+      `  wake_spawns_during_sleep=${wakeSpawnsDuringSleep}\n` +
+      `  daemon_browser_503_refusals=${browserRefusalsObserved}\n` +
       `  ws_attempts=${duringSleep.wsCreated.length} (${JSON.stringify(duringSleep.wsCreated.map((w) => w.url).slice(0, 5))})\n` +
-      `  ws_503_refusals=${refusedWs503.length}\n` +
+      `  ws_503_refusals_cdp=${refusedWs503.length}\n` +
       `  http_requests_during_sleep=${JSON.stringify(httpDuringSleep.slice(0, 10))}\n` +
       `  http_responses_during_sleep=${JSON.stringify(httpRespSummary.slice(0, 10))}`,
     );
 
-    if (duringSleep.wsCreated.length === 0 && refusedWs503.length === 0) {
-      throw new Error(`${label}: expected at least one HMR WS reconnect attempt during sleep soak!`);
+    if (wakesObservedDuringSoak !== 0 || wakeSpawnsDuringSleep !== 0 || ws101DuringSleep.length > 0) {
+      throw new Error(`${label} violated zero-unintended-wake invariant: wakes=${wakesObservedDuringSoak}, wake_spawns=${wakeSpawnsDuringSleep}, ws_101=${ws101DuringSleep.length}`);
+    }
+    if (duringSleep.wsCreated.length === 0 || browserRefusalsObserved <= 0) {
+      throw new Error(`${label} failed positive browser-originated 503 refusal assertion: ws_attempts=${duringSleep.wsCreated.length}, daemon_browser_503_refusals=${browserRefusalsObserved}`);
     }
     const nextUrlObj = new URL(previewUrl);
     const directNextProbe = await probeWsUpgrade(
@@ -834,21 +874,22 @@ export default function HomePage() {
       expectedWsPathFragment,
       null,
     );
-    console.log(`${label} direct WS probe (${expectedWsPathFragment}) during/after soak first-line: ${directNextProbe.split('\r\n')[0]}`);
-    if (wakesObservedDuringSoak !== 0) {
-      throw new Error(`${label} had ${wakesObservedDuringSoak} unintended wakes during ${SOAK_MS}ms sleep soak!`);
-    }
+    console.log(`${label} direct WS probe (${expectedWsPathFragment}) after soak first-line: ${directNextProbe.split('\r\n')[0]}`);
     if (!directNextProbe.startsWith('HTTP/1.1 503 ') || !directNextProbe.includes('HMR_REFUSED_WHILE_INACTIVE')) {
       throw new Error(`${label}: expected 503 HMR_REFUSED_WHILE_INACTIVE on direct WS probe while sleeping, got:\n${directNextProbe}`);
     }
 
-    // Trigger deliberate navigation/reload (if still sleeping, proves single-flight on-demand wake).
+    // Trigger deliberate navigation/reload -> prove single-flight on-demand wake + exact +1 wake spawn!
     const stateBeforeReload = bdevJson(bdevBin, stateDir, ['resolve', previewId]).state;
+    if (stateBeforeReload !== 'sleeping') {
+      throw new Error(`${label}: expected state_before_reload === 'sleeping', got '${stateBeforeReload}'`);
+    }
     const reloadStart = Date.now();
     await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 });
     await page.waitForFunction(
       (expected) => document.getElementById('hmr-marker')?.textContent === expected
-        && document.getElementById('mounted-flag')?.textContent === 'yes',
+        && document.getElementById('mounted-flag')?.textContent === 'yes'
+        && typeof window.__bdev_hmr_marker === 'string' && window.__bdev_hmr_marker.length > 0,
       `${serviceName}-v1`,
       { timeout: 30000 },
     );
@@ -863,23 +904,33 @@ export default function HomePage() {
       200,
       `${label} wake ready + HMR WS reconnected`,
     );
+    const inspectAfterReload = bdevJson(bdevBin, stateDir, ['inspect', previewId]);
+    if (inspectAfterReload.wake_spawn_count !== inspectBeforeSleep.wake_spawn_count + 1) {
+      throw new Error(`${label} expected exact +1 wake spawn on deliberate reload: before=${inspectBeforeSleep.wake_spawn_count}, after=${inspectAfterReload.wake_spawn_count}`);
+    }
     if (wokeSnap.last_wake_ms === null || wokeSnap.last_wake_ms <= 0) {
       throw new Error(`${label}: expected positive measured last_wake_ms after wake: ${JSON.stringify(wokeSnap)}`);
     }
 
-    const loadIdBeforeEdit = await page.evaluate(() => window.__pageLoadId);
-    // Edit app/page.js on disk -> prove Fast Refresh updates live DOM!
+    const markerBeforeEdit = await page.evaluate(() => window.__bdev_hmr_marker);
+    if (!markerBeforeEdit) {
+      throw new Error(`${label}: window.__bdev_hmr_marker was not initialized before disk edit`);
+    }
+    // Edit app/page.js on disk -> prove Fast Refresh updates live DOM WITHOUT reloading page JS context!
     fs.writeFileSync(pageJsPath, renderPageJs(`${serviceName}-v2-fast-refresh`));
     await page.waitForFunction(
       (expected) => document.getElementById('hmr-marker')?.textContent === expected,
       `${serviceName}-v2-fast-refresh`,
       { timeout: 20000 },
     );
-    const loadIdAfterEdit = await page.evaluate(() => window.__pageLoadId);
-    const fastRefreshPreserved = loadIdBeforeEdit === loadIdAfterEdit;
+    const markerAfterEdit = await page.evaluate(() => window.__bdev_hmr_marker);
+    const fastRefreshPreserved = markerBeforeEdit === markerAfterEdit;
     console.log(
-      `${label} reload + Fast Refresh complete: state_before_reload=${stateBeforeReload}, last_wake_ms=${wokeSnap.last_wake_ms}ms (wall=${reloadWallMs}ms), fast_refresh_dom_updated=true, preserved_page_context=${fastRefreshPreserved}`,
+      `${label} reload + Fast Refresh complete: state_before_reload=${stateBeforeReload}, last_wake_ms=${wokeSnap.last_wake_ms}ms (wall=${reloadWallMs}ms), wake_spawn_delta=+1, fast_refresh_dom_updated=true, preserved_page_context=${fastRefreshPreserved}`,
     );
+    if (!fastRefreshPreserved) {
+      throw new Error(`${label}: Fast Refresh edit caused full page reload (window.__bdev_hmr_marker changed)!`);
+    }
 
     return {
       framework: `next@${nextPkgVer}`,
@@ -893,6 +944,8 @@ export default function HomePage() {
       soak_ms: SOAK_MS,
       poll_states: pollStates,
       wakes_during_soak: wakesObservedDuringSoak,
+      wake_spawns_during_sleep: wakeSpawnsDuringSleep,
+      daemon_browser_503_refusals: browserRefusalsObserved,
       ws_attempts_during_sleep: duringSleep.wsCreated.length,
       ws_failed_during_sleep: duringSleep.wsFailed.length,
       direct_probe_503: directNextProbe.startsWith('HTTP/1.1 503 ') && directNextProbe.includes('HMR_REFUSED_WHILE_INACTIVE'),
@@ -947,18 +1000,18 @@ async function main() {
       runCmd(bloodBin, ['build', '-o', bdevBin], { cwd: REPO_ROOT });
     }
 
-    // Install/cache playwright-core, vite, next@16.0.11, next@16.5.3 OUTSIDE Git!
-    const pwCacheDir = ensureNpmCache('playwright', { 'playwright-core': 'latest' });
+    // Install/cache pinned playwright-core, vite, next@16.0.11, next@16.5.3 OUTSIDE Git!
+    const pwCacheDir = ensureNpmCache('playwright', { 'playwright-core': PLAYWRIGHT_CORE_VERSION });
     const viteCacheDir = ensureNpmCache('vite', { vite: VITE_VERSION });
     const next160CacheDir = ensureNpmCache('next-16-0', {
       next: NEXT160_VERSION,
-      react: '19.2.0',
-      'react-dom': '19.2.0',
+      react: REACT_VERSION,
+      'react-dom': REACT_VERSION,
     });
     const next165CacheDir = ensureNpmCache('next-16-5', {
       next: NEXT165_VERSION,
-      react: '19.2.0',
-      'react-dom': '19.2.0',
+      react: REACT_VERSION,
+      'react-dom': REACT_VERSION,
     });
 
     const requireFromCache = createRequire(path.join(pwCacheDir, 'package.json'));

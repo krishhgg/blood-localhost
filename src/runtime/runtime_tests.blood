@@ -1966,3 +1966,132 @@ test "runtime PreparedLaunch binds kernel SpawnProcess identity and keeps auxili
         assert quar_rej == Result.Err(Error.InvalidLaunchIdentity)
     }
 }
+
+priv fn wait_until_pid_exited_rt(pid: u32, timeout_ms: u64) needs { std.sys.Process, std.sys.Clock } {
+    let dead_deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < dead_deadline {
+        let alive = try {
+            std.sys.Process.kill(pid.to_u64(), 0i32)?
+            true
+        } catch {
+            std.os.Errno { code } => code != std.os.ESRCH,
+        }
+        if !alive {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(15i64))
+    }
+}
+
+test "PR11 P1-1 proc_inspect confirms surviving owned descendants after root exit and distinguishes recycled PIDs via KnownDescendantEvidence" {
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        let nonce = try { generate_launch_nonce()? } catch {
+            err => { std.test.fail_msg("nonce failed: ${err}"); return }
+        }
+        // Spawn a launcher root in its own process group that spawns a surviving child inheriting
+        // BDEV_LAUNCH_NONCE, prints "ROOT <root_pid> CHILD <child_pid>", sleeps briefly so we can
+        // capture root identity, and then exits while the child keeps running!
+        let py = "import os, subprocess, sys, time; c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); print('PAIR', os.getpid(), c.pid, flush=True); time.sleep(0.35); os._exit(0)"
+        let root_proc = try { spawn_python_script(py, .Some(nonce), true)? } catch {
+            err => { std.test.fail_msg("spawn pair failed: ${err}"); return }
+        }
+        let line = match read_line_with_timeout(mut root_proc) {
+            .Ok(l) => l,
+            .Err(msg) => { root_proc.abort(); std.test.fail_msg(msg); return },
+        }
+        let parts = line.trim().split(" ")
+        if parts.len() != 3u64 || parts[0u64] != "PAIR" {
+            root_proc.abort()
+            std.test.fail_msg("unexpected pair line: ${line}")
+            return
+        }
+        let child_pid = (try { std.num.parse_u64(parts[2u64])? } catch { std.Malformed { .. } | std.Overflow {} => 0u64 }).to_u32()
+        let root_cap = capture_spawned_process(root_proc.pid(), nonce)
+        let root_ev = match root_cap {
+            bdev.kernel.InspectionOutcome.Observed { process } => process,
+            other => {
+                let _ = try { std.sys.Process.kill(child_pid.to_u64(), 9i32)?; true } catch { std.os.Errno { .. } => false }
+                root_proc.abort()
+                std.test.fail_msg("capture root failed: ${other}")
+                return
+            },
+        }
+        let child_basic_opt: Option<BasicProcInfo> = match os_read_basic_proc(child_pid) {
+            BasicProcRead.Live { info } => .Some(info),
+            _ => .None,
+        }
+        // Wait for launcher root to exit while child stays alive!
+        let root_exited = wait_until_child_exits(mut root_proc)
+        let _ = root_proc.close_exit() ?? std.sys.Exit.Code(0u8)
+
+        // 1. After root exits, `inspect_process_tree_with_known` MUST NOT return ConfirmedExited;
+        //    it must return Observed { root_alive: false } with the surviving child's real RSS!
+        let obs_known = inspect_process_tree_with_known(root_ev, [child_pid])
+        let obs_desc = match child_basic_opt {
+            .Some(cb) => inspect_process_tree_with_descendants(
+                root_ev,
+                [KnownDescendantEvidence {
+                    pid: cb.pid,
+                    ppid: cb.ppid,
+                    pgid: cb.pgid,
+                    start_unix: cb.start_unix,
+                    start_usec: cb.start_usec,
+                }],
+                true,
+            ),
+            .None => TreeInspectionOutcome.Unavailable,
+        }
+
+        // 2. Spawn an unrelated foreign process (simulating a recycled PID with mismatched start_unix)
+        //    and confirm `inspect_process_tree_with_descendants` distinguishes it from a surviving
+        //    descendant once the real child exits, while bare `inspect_process_tree_with_known`
+        //    fails closed to `Unavailable` when ownership of a live PID cannot be disambiguated!
+        let foreign = try { spawn_python_script("import time; time.sleep(30)", .None, true)? } catch {
+            err => {
+                let _ = try { std.sys.Process.kill(child_pid.to_u64(), 9i32)?; true } catch { std.os.Errno { .. } => false }
+                std.test.fail_msg("foreign spawn failed: ${err}")
+                return
+            }
+        }
+        let foreign_pid = foreign.pid()
+
+        // Kill the real surviving child and wait for it to exit cleanly!
+        let _ = try { std.sys.Process.kill(child_pid.to_u64(), 9i32)?; true } catch { std.os.Errno { .. } => false }
+        wait_until_pid_exited_rt(child_pid, 2_000u64)
+
+        let obs_recycled_with_ev = inspect_process_tree_with_descendants(
+            root_ev,
+            [KnownDescendantEvidence {
+                pid: foreign_pid,
+                ppid: root_ev.pid,
+                pgid: root_ev.pgid,
+                start_unix: 1i64,
+                start_usec: 1u32,
+            }],
+            true,
+        )
+        let obs_ambig_bare_pid = inspect_process_tree_with_known(root_ev, [foreign_pid])
+        foreign.abort()
+
+        assert root_exited
+        assert child_pid > 0u32
+        match obs_known {
+            TreeInspectionOutcome.Observed { tree } => {
+                assert !tree.root_alive
+                assert tree.members.len() >= 1u64
+                assert tree.total_rss_bytes is .Some(r) && r > 0u64
+            },
+            _ => std.test.fail_msg("expected Observed surviving child from inspect_process_tree_with_known"),
+        }
+        match obs_desc {
+            TreeInspectionOutcome.Observed { tree } => {
+                assert !tree.root_alive
+                assert tree.members.len() >= 1u64
+                assert tree.total_rss_bytes is .Some(r) && r > 0u64
+            },
+            _ => std.test.fail_msg("expected Observed surviving child from inspect_process_tree_with_descendants"),
+        }
+        assert obs_recycled_with_ev == TreeInspectionOutcome.ConfirmedExited
+        assert obs_ambig_bare_pid == TreeInspectionOutcome.Unavailable
+    }
+}

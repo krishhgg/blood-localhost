@@ -130,10 +130,12 @@ impl verify.Named<LiveWakeOp> for LiveWakeModel {
 }
 
 /// Operations observed in a live concurrent sleep-vs-wake race on a ready service.
+/// Models exact allowed sleep rejection error codes instead of accepting arbitrary errors.
 @derive(Copy, Eq, Ord, Hash)
 priv enum LiveSleepWakeOp {
     SleepOk,
-    SleepRejected,
+    SleepRejectedAlreadySleeping,
+    SleepRejectedBlocked,
     WakeOk { inc: u8 },
     HttpOk { inc: u8 },
     ReadState { ready: bool, inc: u8 },
@@ -168,9 +170,14 @@ impl verify.Model<LiveSleepWakeState, LiveSleepWakeOp> for LiveSleepWakeModel {
                     .None
                 }
             },
-            LiveSleepWakeOp.SleepRejected => {
-                // Sleep can fail when already sleeping OR blocked by an overlapping active HTTP/wake lease.
-                .Some(s)
+            LiveSleepWakeOp.SleepRejectedAlreadySleeping => {
+                // `ALREADY_SLEEPING` is ONLY legal when the service is NOT ready/already sleeping!
+                if !s.ready { .Some(s) } else { .None }
+            },
+            LiveSleepWakeOp.SleepRejectedBlocked => {
+                // `EVICTION_BLOCKED` / `DRAIN_CANCELLED` is ONLY legal when a live ready service
+                // had an overlapping active HTTP/wake lease!
+                if s.ready { .Some(s) } else { .None }
             },
             LiveSleepWakeOp.WakeOk { inc } | LiveSleepWakeOp.HttpOk { inc } => {
                 if s.ready {
@@ -198,7 +205,8 @@ impl verify.Named<LiveSleepWakeOp> for LiveSleepWakeModel {
     fn action_name(_m: Self, a: LiveSleepWakeOp) -> str {
         match a {
             LiveSleepWakeOp.SleepOk => "sleep_ok",
-            LiveSleepWakeOp.SleepRejected => "sleep_rejected",
+            LiveSleepWakeOp.SleepRejectedAlreadySleeping => "sleep_rejected_already_sleeping",
+            LiveSleepWakeOp.SleepRejectedBlocked => "sleep_rejected_blocked",
             LiveSleepWakeOp.WakeOk { .. } => "wake_ok",
             LiveSleepWakeOp.HttpOk { .. } => "http_ok",
             LiveSleepWakeOp.ReadState { .. } => "read_state",
@@ -354,22 +362,97 @@ priv fn lin_assert_proved<A>(proof: verify.Proof<A>) -> (u64, u64) needs { std.t
     }
 }
 
-priv fn lin_assert_failed_with_witness<A>(name: str, proof: verify.Proof<A>) needs { std.test.Asserts } {
-    let saw_violated = match proof {
-        verify.Proof.Violated { witness, .. } => match witness {
-            verify.Witness.Trace { .. }
-            | verify.Witness.Lasso { .. }
-            | verify.Witness.Edge { .. } => true,
-            _ => true,
+/// Asserts that a linearizability negative control failed with `FailureKind.Linearizability`,
+/// verifies exact structured `Witness.Tape` contents (`bt1_` replay token, `steps >= min_steps`,
+/// non-empty `detail` containing `expected_detail_fragment`), and returns `(id, replay_token)`
+/// so callers can deterministically replay the serialized witness.
+priv fn lin_assert_failed_with_witness<A>(
+    name: str,
+    proof: verify.Proof<A>,
+    min_steps: u64,
+    expected_detail_fragment: str,
+) -> (Option<verify.FailureId>, str) needs { std.test.Asserts } {
+    let (fid_opt, token): (Option<verify.FailureId>, str) = match proof {
+        verify.Proof.Violated { id, detail, witness, .. } => {
+            assert id.kind == verify.FailureKind.Linearizability
+            assert !detail.is_empty()
+            if !expected_detail_fragment.is_empty() {
+                assert detail.contains(expected_detail_fragment)
+            }
+            let tok = match witness {
+                verify.Witness.Tape { witness: tw } => match tw.origin {
+                    verify.WitnessOrigin.Trial { token: tok_opt, steps: steps_opt, .. } => {
+                        match steps_opt {
+                            .Some(sc) => assert sc >= min_steps,
+                            .None => std.test.fail_msg("${name}: expected step count in TapeWitness"),
+                        }
+                        match tok_opt {
+                            .Some(t) => {
+                                assert t.starts_with("bt1_")
+                                t.clone()
+                            },
+                            .None => {
+                                std.test.fail_msg("${name}: expected bt1_ replay token in TapeWitness")
+                                ""
+                            },
+                        }
+                    },
+                    verify.WitnessOrigin.CampaignEnd { .. } => {
+                        std.test.fail_msg("${name}: expected Trial origin in linearizability TapeWitness")
+                        ""
+                    },
+                },
+                _ => {
+                    std.test.fail_msg("${name}: expected Witness.Tape from try_linearizable")
+                    ""
+                },
+            }
+            (.Some(id.clone()), tok)
         },
-        _ => false,
+        _ => {
+            std.test.fail_msg("${name}: expected Proof.Violated for negative control")
+            (.None, "")
+        },
     }
-    assert saw_violated
     verify.breaks(
         name,
         proof,
         .{ kind: .Some(verify.FailureKind.Linearizability) },
     ).assert_caught()
+    (fid_opt, token)
+}
+
+priv fn lin_assert_replay_reproduces<A>(
+    name: str,
+    replay_proof: verify.Proof<A>,
+    expected_id_opt: Option<verify.FailureId>,
+) needs { std.test.Asserts } {
+    let .Some(expected_id) = expected_id_opt else {
+        std.test.fail_msg("${name}: missing expected FailureId from original negative control")
+        return
+    }
+    match replay_proof {
+        verify.Proof.Violated { id, detail, .. } => {
+            assert id == expected_id
+            assert id.kind == verify.FailureKind.Linearizability
+            assert !detail.is_empty()
+        },
+        _ => std.test.fail_msg("${name}: replaying bt1_ witness did not reproduce Proof.Violated"),
+    }
+}
+
+priv fn lin_control_post_raw(
+    http_port: u16,
+    control_token: str,
+    path: str,
+    json_body: str,
+) -> str needs { std.sys.Net } fails { TestFail } {
+    let raw_req = "POST ${path} HTTP/1.1\r\nHost: bdev.localhost:${http_port}\r\nOrigin: http://bdev.localhost:${http_port}\r\nX-Bdev-Control-Token: ${control_token}\r\nContent-Type: application/json\r\nContent-Length: ${json_body.len()}\r\nConnection: close\r\n\r\n${json_body}"
+    try {
+        send_tcp_http_raw(http_port, raw_req)?
+    } catch {
+        err => fail TestFail { msg: "POST ${path} io error: ${err}" },
+    }
 }
 
 priv fn lin_rel_ts(base_ns: u64, now_ns: u64) -> u64 {
@@ -703,13 +786,13 @@ test "PR11 live single-flight wake coalescing, non-blocking sibling, client disc
 
                     test_res = try {
                         let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: "discover: ${e.message()}" } }
-                        // Launch alpha (200ms startup delay) and beta (0ms startup delay).
+                        // Launch alpha (350ms startup delay so sibling ready timing barrier is decisive) and beta (0ms).
                         let snap_a = try {
                             client.run_service(RunServiceRequest {
                                 cwd: repo_a.clone(),
                                 service: .Some("web"),
                                 adapter: .Some("custom"),
-                                command: ["python3", "-u", fixture.clone(), "200", spawn_file_a.clone(), "", "0"],
+                                command: ["python3", "-u", fixture.clone(), "350", spawn_file_a.clone(), "", "0"],
                             })?
                         } catch { e => fail TestFail { msg: "run alpha: ${e.message()}" } }
                         assert snap_a.ready && snap_a.state == bdev.contract.LifecycleState.Ready
@@ -757,7 +840,8 @@ test "PR11 live single-flight wake coalescing, non-blocking sibling, client disc
                         let r2 = (0u64, 0u64, "")
                         let r3 = (0u64, 0u64, "")
                         let r4 = (0u64, 0u64, "")
-                        let rb_ok = false
+                        let rb_res = (0u64, false)
+                        let cancel_out = (false, "cancel task did not run")
 
                         scope {
                             let f1 = fork {
@@ -797,10 +881,15 @@ test "PR11 live single-flight wake coalescing, non-blocking sibling, client disc
                                 (t0, t1, body)
                             }
                             let fb = fork {
-                                match lin_send_http_result(http_port, "GET /sibling HTTP/1.1\r\nHost: ${host_b}:${http_port}\r\nConnection: close\r\n\r\n") {
+                                // Wait 40ms so alpha's cold wake is definitely in flight, then prove
+                                // sibling ready preview beta completes strictly BEFORE alpha wakes!
+                                lin_pause_ms(40i64)
+                                let ok = match lin_send_http_result(http_port, "GET /sibling HTTP/1.1\r\nHost: ${host_b}:${http_port}\r\nConnection: close\r\n\r\n") {
                                     Result.Ok(body) => body.starts_with("HTTP/1.1 200 OK\r\n") && body.contains("/sibling"),
                                     Result.Err(_) => false,
                                 }
+                                let t_done = lin_rel_ts(base_ns, std.sys.Clock.now())
+                                (t_done, ok)
                             }
                             let f_cancel = fork {
                                 let sock_res: Result<std.os.Fd, std.sys.IoError> = try {
@@ -808,26 +897,50 @@ test "PR11 live single-flight wake coalescing, non-blocking sibling, client disc
                                 } catch {
                                     e => Result.Err(e),
                                 }
-                                if move sock_res is Result.Ok(s) {
-                                    let req = std.bytes.of_str("GET /early-cancel HTTP/1.1\r\nHost: ${host_a}:${http_port}\r\nConnection: close\r\n\r\n")
-                                    let _ = try { std.sys.Net.send(s, req.view_of())?; true } catch { std.sys.IoError { .. } => false }
-                                    lin_pause_ms(35i64)
-                                    std.sys.Net.close_quiet(move s)
+                                match move sock_res {
+                                    Result.Ok(s) => {
+                                        let req = std.bytes.of_str("GET /early-cancel HTTP/1.1\r\nHost: ${host_a}:${http_port}\r\nConnection: close\r\n\r\n")
+                                        let send_ok = try {
+                                            std.sys.Net.send(s, req.view_of())?
+                                            true
+                                        } catch {
+                                            std.sys.IoError { .. } => false,
+                                        }
+                                        lin_pause_ms(35i64)
+                                        std.sys.Net.close_quiet(move s)
+                                        if send_ok {
+                                            (true, "")
+                                        } else {
+                                            (false, "cancel waiter TCP send failed")
+                                        }
+                                    },
+                                    Result.Err(e) => (false, "cancel waiter TCP connect failed: ${e}"),
                                 }
                             }
                             r1 = match f1.join() { Result.Ok(v) => v, Result.Err(_) => (0u64, 0u64, "TASK_ERR") }
                             r2 = match f2.join() { Result.Ok(v) => v, Result.Err(_) => (0u64, 0u64, "TASK_ERR") }
                             r3 = match f3.join() { Result.Ok(v) => v, Result.Err(_) => (0u64, 0u64, "TASK_ERR") }
                             r4 = match f4.join() { Result.Ok(v) => v, Result.Err(_) => (0u64, 0u64, "TASK_ERR") }
-                            rb_ok = match fb.join() { Result.Ok(v) => v, Result.Err(_) => false }
-                            let _ = f_cancel.join()
+                            rb_res = match fb.join() { Result.Ok(v) => v, Result.Err(_) => (0u64, false) }
+                            cancel_out = match f_cancel.join() { Result.Ok(v) => v, Result.Err(_) => (false, "cancel task join failed") }
                         }
 
-                        assert rb_ok
+                        // Fail immediately on any early-cancel setup/send error!
+                        if !cancel_out.0 {
+                            fail TestFail { msg: cancel_out.1 }
+                        }
+                        assert rb_res.1
                         assert r1.2.starts_with("HTTP/1.1 200 OK\r\n")
                         assert r2.2.starts_with("HTTP/1.1 200 OK\r\n")
                         assert r3.2.starts_with("HTTP/1.1 200 OK\r\n")
                         assert r4.2.starts_with("HTTP/1.1 200 OK\r\n")
+                        // Strict non-blocking barrier proof: sibling ready preview completed BEFORE
+                        // ANY of the cold-waking requests finished!
+                        let min_wake_done = r1.1
+                        if r2.1 < min_wake_done { min_wake_done = r2.1 }
+                        if r3.1 < min_wake_done { min_wake_done = r3.1 }
+                        if r4.1 < min_wake_done { min_wake_done = r4.1 }
+                        assert rb_res.0 < min_wake_done
 
                         let pr1 = lin_extract_json_str_field(r1.2, "x-bdev-process-run-id") ?? ""
                         let pr2 = lin_extract_json_str_field(r2.2, "x-bdev-process-run-id") ?? ""
@@ -887,10 +1000,43 @@ test "PR11 live single-flight wake coalescing, non-blocking sibling, client disc
                         calls.push(verify.Call.completed<LiveWakeOp>(1u16, t_g0, t_g1, 0u64, LiveWakeOp.HttpGone410))
 
                         // Check REAL concurrent execution history via `pkg/verify.linearizable`!
+                        let mutated_real_calls: Vec<verify.Call<LiveWakeOp>> = []
+                        for ci in 0u64..calls.len() {
+                            let c = calls[ci]
+                            if ci == 2u64 {
+                                // Inject a duplicate wake spawn into the REAL recorded daemon history!
+                                let bogus_op = match c.op {
+                                    LiveWakeOp.WakeOrHttpOk { inc } => LiveWakeOp.WakeOrHttpOk { inc: inc + 1u8 },
+                                    other => other,
+                                }
+                                mutated_real_calls.push(verify.Call { op: bogus_op, ..c })
+                            } else {
+                                mutated_real_calls.push(c)
+                            }
+                        }
+                        let mutated_replay_copy = mutated_real_calls.clone()
+
                         let proof = verify.spec<LiveWakeModel, LiveWakeState, LiveWakeOp>(LiveWakeModel {})
                             .try_linearizable(move calls, .{ name: "live_daemon_single_flight_wake" })
                         let (n_calls, _) = lin_assert_proved(proof)
                         assert n_calls == 8u64
+
+                        // Real recorded-history negative control: corrupting ONE real recorded wake
+                        // entry MUST fail with a serialized `bt1_` witness that replays identically!
+                        let mut_proof = verify.spec<LiveWakeModel, LiveWakeState, LiveWakeOp>(LiveWakeModel {})
+                            .try_linearizable(move mutated_real_calls, .{ name: "neg_ctrl_mutated_real_daemon_history" })
+                        let (mut_fid, mut_tok) = lin_assert_failed_with_witness(
+                            "neg_ctrl_mutated_real_daemon_history",
+                            mut_proof,
+                            1u64,
+                            "wake_or_http_ok",
+                        )
+                        let replay_proof = verify.spec<LiveWakeModel, LiveWakeState, LiveWakeOp>(LiveWakeModel {})
+                            .try_linearizable(move mutated_replay_copy, .{
+                                name: "neg_ctrl_mutated_real_daemon_history",
+                                replay: mut_tok,
+                            })
+                        lin_assert_replay_reproduces("neg_ctrl_mutated_real_daemon_history", replay_proof, mut_fid)
 
                         Result.Ok(true)
                     } catch {
@@ -979,7 +1125,7 @@ test "PR11 live concurrent sleep-vs-wake and pin-vs-budget-eviction histories ve
                         let pid_sw = snap_sw.preview_id.clone()
                         let host_sw = snap_sw.host.clone()
 
-                        let slp_out = (0u64, 0u64, false)
+                        let slp_out = (0u64, 0u64, "UNSET")
                         let wake_out = (0u64, 0u64, "")
                         let http_out = (0u64, 0u64, "")
 
@@ -995,12 +1141,13 @@ test "PR11 live concurrent sleep-vs-wake and pin-vs-budget-eviction histories ve
                                 } catch {
                                     err => Result.Err(err),
                                 }
-                                let ok = match slp_res {
-                                    Result.Ok(s) => s.state == bdev.contract.LifecycleState.Sleeping,
-                                    Result.Err(_) => false,
+                                let tag = match slp_res {
+                                    Result.Ok(s) if s.state == bdev.contract.LifecycleState.Sleeping => "OK",
+                                    Result.Ok(_) => "UNEXPECTED_OK_STATE",
+                                    Result.Err(err) => err.code(),
                                 }
                                 let t1 = lin_rel_ts(base_sw, std.sys.Clock.now())
-                                (t0, t1, ok)
+                                (t0, t1, tag)
                             }
                             let f_wk = fork {
                                 let c = client.clone()
@@ -1029,12 +1176,21 @@ test "PR11 live concurrent sleep-vs-wake and pin-vs-budget-eviction histories ve
                                 }
                                 (t0, t1, pr)
                             }
-                            slp_out = match f_slp.join() { Result.Ok(v) => v, Result.Err(_) => (0u64, 0u64, false) }
+                            slp_out = match f_slp.join() { Result.Ok(v) => v, Result.Err(_) => (0u64, 0u64, "TASK_ERR") }
                             wake_out = match f_wk.join() { Result.Ok(v) => v, Result.Err(_) => (0u64, 0u64, "") }
                             http_out = match f_http.join() { Result.Ok(v) => v, Result.Err(_) => (0u64, 0u64, "") }
                         }
 
-                        let slp_op = if slp_out.2 { LiveSleepWakeOp.SleepOk } else { LiveSleepWakeOp.SleepRejected }
+                        // Preserve exact allowed sleep rejection error codes — fail hard on any unexpected error!
+                        let slp_op = if slp_out.2 == "OK" {
+                            LiveSleepWakeOp.SleepOk
+                        } else if slp_out.2 == "ALREADY_SLEEPING" {
+                            LiveSleepWakeOp.SleepRejectedAlreadySleeping
+                        } else if slp_out.2 == "EVICTION_BLOCKED" || slp_out.2 == "DRAIN_CANCELLED" {
+                            LiveSleepWakeOp.SleepRejectedBlocked
+                        } else {
+                            fail TestFail { msg: "unexpected sleep error code in sleep-vs-wake race: ${slp_out.2}" }
+                        }
                         sw_calls.push(verify.Call.completed<LiveSleepWakeOp>(0u16, slp_out.0, slp_out.1, 0u64, slp_op))
                         assert !wake_out.2.is_empty()
                         let w_inc = lin_map_run_id(mut sw_ids, wake_out.2)
@@ -1607,9 +1763,16 @@ test "PR11 live daemon linearizability negative controls reject duplicate wake s
         verify.Call.completed<LiveWakeOp>(1u16, 6u64, 20u64, 0u64, LiveWakeOp.WakeOrHttpOk { inc: 2u8 }),
         verify.Call.completed<LiveWakeOp>(2u16, 7u64, 21u64, 0u64, LiveWakeOp.WakeOrHttpOk { inc: 3u8 }),
     ]
+    let dup_wake_replay = dup_wake_calls.clone()
     let p_dup_wake = verify.spec<LiveWakeModel, LiveWakeState, LiveWakeOp>(LiveWakeModel {})
         .try_linearizable(move dup_wake_calls, .{ name: "neg_ctrl_duplicate_wake_spawn" })
-    lin_assert_failed_with_witness("neg_ctrl_duplicate_wake_spawn", p_dup_wake)
+    let (dup_id, dup_tok) = lin_assert_failed_with_witness("neg_ctrl_duplicate_wake_spawn", p_dup_wake, 1u64, "wake_or_http_ok")
+    lin_assert_replay_reproduces(
+        "neg_ctrl_duplicate_wake_spawn",
+        verify.spec<LiveWakeModel, LiveWakeState, LiveWakeOp>(LiveWakeModel {})
+            .try_linearizable(move dup_wake_replay, .{ name: "neg_ctrl_duplicate_wake_spawn", replay: dup_tok }),
+        dup_id,
+    )
 
     // 2. Post-commit write-once violation: one POST /write returns 502, yet disk shows 2 commits
     //    (proving an illegal automatic retry after commit is caught!).
@@ -1617,25 +1780,1016 @@ test "PR11 live daemon linearizability negative controls reject duplicate wake s
         verify.Call.completed<LiveWriteOnceOp>(0u16, 0u64, 10u64, 0u64, LiveWriteOnceOp.PostWriteAmbiguous502),
         verify.Call.completed<LiveWriteOnceOp>(1u16, 12u64, 15u64, 0u64, LiveWriteOnceOp.ReadSideEffects { count: 2u8 }),
     ]
+    let double_write_replay = double_write_calls.clone()
     let p_double_write = verify.spec<LiveWriteOnceModel, LiveWriteOnceState, LiveWriteOnceOp>(LiveWriteOnceModel {})
         .try_linearizable(move double_write_calls, .{ name: "neg_ctrl_post_commit_retry" })
-    lin_assert_failed_with_witness("neg_ctrl_post_commit_retry", p_double_write)
+    let (dw_id, dw_tok) = lin_assert_failed_with_witness("neg_ctrl_post_commit_retry", p_double_write, 1u64, "read_side_effects")
+    lin_assert_replay_reproduces(
+        "neg_ctrl_post_commit_retry",
+        verify.spec<LiveWriteOnceModel, LiveWriteOnceState, LiveWriteOnceOp>(LiveWriteOnceModel {})
+            .try_linearizable(move double_write_replay, .{ name: "neg_ctrl_post_commit_retry", replay: dw_tok }),
+        dw_id,
+    )
 
     // 3. Removed-tombstone resurrection: after Remove completes, a subsequent request returns 200 OK!
     let resurrect_calls: Vec<verify.Call<LiveWakeOp>> = [
         verify.Call.completed<LiveWakeOp>(0u16, 0u64, 5u64, 0u64, LiveWakeOp.RemoveOk),
         verify.Call.completed<LiveWakeOp>(1u16, 6u64, 10u64, 0u64, LiveWakeOp.WakeOrHttpOk { inc: 1u8 }),
     ]
+    let resurrect_replay = resurrect_calls.clone()
     let p_resurrect = verify.spec<LiveWakeModel, LiveWakeState, LiveWakeOp>(LiveWakeModel {})
         .try_linearizable(move resurrect_calls, .{ name: "neg_ctrl_tombstone_resurrection" })
-    lin_assert_failed_with_witness("neg_ctrl_tombstone_resurrection", p_resurrect)
+    let (res_id, res_tok) = lin_assert_failed_with_witness("neg_ctrl_tombstone_resurrection", p_resurrect, 1u64, "wake_or_http_ok")
+    lin_assert_replay_reproduces(
+        "neg_ctrl_tombstone_resurrection",
+        verify.spec<LiveWakeModel, LiveWakeState, LiveWakeOp>(LiveWakeModel {})
+            .try_linearizable(move resurrect_replay, .{ name: "neg_ctrl_tombstone_resurrection", replay: res_tok }),
+        res_id,
+    )
 
     // 4. Pin-vs-eviction violation: PinOn completes BEFORE BudgetTickEvicted starts, yet service is evicted!
     let evict_pinned_calls: Vec<verify.Call<LivePinEvictOp>> = [
         verify.Call.completed<LivePinEvictOp>(0u16, 0u64, 5u64, 0u64, LivePinEvictOp.PinOn),
         verify.Call.completed<LivePinEvictOp>(1u16, 10u64, 15u64, 0u64, LivePinEvictOp.BudgetTickEvicted),
     ]
+    let evict_pinned_replay = evict_pinned_calls.clone()
     let p_evict_pinned = verify.spec<LivePinEvictModel, LivePinEvictState, LivePinEvictOp>(LivePinEvictModel {})
         .try_linearizable(move evict_pinned_calls, .{ name: "neg_ctrl_evict_pinned_service" })
-    lin_assert_failed_with_witness("neg_ctrl_evict_pinned_service", p_evict_pinned)
+    let (ep_id, ep_tok) = lin_assert_failed_with_witness("neg_ctrl_evict_pinned_service", p_evict_pinned, 1u64, "budget_tick_evicted")
+    lin_assert_replay_reproduces(
+        "neg_ctrl_evict_pinned_service",
+        verify.spec<LivePinEvictModel, LivePinEvictState, LivePinEvictOp>(LivePinEvictModel {})
+            .try_linearizable(move evict_pinned_replay, .{ name: "neg_ctrl_evict_pinned_service", replay: ep_tok }),
+        ep_id,
+    )
+
+    // 5. Invalid sleep rejection error code while Ready: `ALREADY_SLEEPING` is rejected when Ready!
+    let bad_slp_calls: Vec<verify.Call<LiveSleepWakeOp>> = [
+        verify.Call.completed<LiveSleepWakeOp>(0u16, 0u64, 5u64, 0u64, LiveSleepWakeOp.SleepRejectedAlreadySleeping),
+    ]
+    let bad_slp_replay = bad_slp_calls.clone()
+    let p_bad_slp = verify.spec<LiveSleepWakeModel, LiveSleepWakeState, LiveSleepWakeOp>(LiveSleepWakeModel {})
+        .try_linearizable(move bad_slp_calls, .{ name: "neg_ctrl_already_sleeping_while_ready" })
+    let (bs_id, bs_tok) = lin_assert_failed_with_witness("neg_ctrl_already_sleeping_while_ready", p_bad_slp, 1u64, "sleep_rejected_already_sleeping")
+    lin_assert_replay_reproduces(
+        "neg_ctrl_already_sleeping_while_ready",
+        verify.spec<LiveSleepWakeModel, LiveSleepWakeState, LiveSleepWakeOp>(LiveSleepWakeModel {})
+            .try_linearizable(move bad_slp_replay, .{ name: "neg_ctrl_already_sleeping_while_ready", replay: bs_tok }),
+        bs_id,
+    )
+}
+
+// ===========================================================================
+// PR #11 Round 1 P1 & P2 Regression Tests
+// ===========================================================================
+
+priv fn lin_write_launcher_exits_child_serves_fixture(
+    root_dir: str,
+    file_name: str,
+    child_fixture: str,
+    child_pid_file: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script_path = std.path.join(root_dir, file_name)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("import os, subprocess, sys, time\n")
+    buf.push_str("child = subprocess.Popen([sys.executable, '-u', sys.argv[1], '0', '', '', '8'])\n")
+    buf.push_str("with open(sys.argv[2], 'w', encoding='utf-8') as f:\n")
+    buf.push_str("    f.write(str(child.pid) + '\\n')\n")
+    buf.push_str("    f.flush()\n")
+    // Stay alive briefly until initial readiness succeeds, then launcher root exits while owned child keeps serving!
+    buf.push_str("time.sleep(0.45)\n")
+    buf.push_str("os._exit(0)\n")
+    let _ = child_fixture
+    let _ = child_pid_file
+    std.sys.write_text(script_path, buf.to_str() ?? "")?
+    script_path
+}
+
+priv fn lin_read_pid_file(path: str) -> Option<u32> needs { std.sys.Fs } {
+    let txt = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let trimmed = txt.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(trimmed)?) } catch { std.Malformed { .. } | std.Overflow {} => .None }
+    match parsed {
+        .Some(v) if v > 0u64 => .Some(v.to_u32()),
+        _ => .None,
+    }
+}
+
+priv fn lin_pid_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0u32 {
+        return false
+    }
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0i32)?
+        true
+    } catch {
+        std.os.Errno { code } => code != std.os.ESRCH,
+    }
+}
+
+priv fn lin_wait_pid_dead(pid: u32, timeout_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if !lin_pid_alive(pid) {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(15i64))
+    }
+    !lin_pid_alive(pid)
+}
+
+// P1-1 Regression: launcher root exits while owned child continues serving!
+test "PR11 P1-1 regression: launcher root exit preserves surviving owned child ownership, RSS accounting, proxy routing, and port until full-tree stop" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let host_env = bdev.runtime.snapshot_host_environ()
+        let tmp = std.r#test.TempDir.with_prefix("bdev-pr11-p1-1-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "launcher")
+        init_test_git_repo(repo, "main")?
+
+        let child_fixture = lin_write_multi_fixture(root, "child_srv.py")?
+        let child_pid_file = std.path.join(root, "child.pid")
+        let launcher_script = lin_write_launcher_exits_child_serves_fixture(root, "launcher.py", child_fixture, child_pid_file)?
+        let log_writer = prepare_daemon_test_log_writer(root)?
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        let test_res: Result<bool, TestFail> = Result.Err(TestFail { msg: "daemon did not start" })
+
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    inherited_env: host_env.clone(),
+                    log_writer: log_writer.clone(),
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let http_port = ctrl.http_port()
+
+                    test_res = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: "discover: ${e.message()}" } }
+                        let snap = try {
+                            client.run_service(RunServiceRequest {
+                                cwd: repo.clone(),
+                                service: .Some("web"),
+                                adapter: .Some("custom"),
+                                command: ["python3", "-u", launcher_script.clone(), child_fixture.clone(), child_pid_file.clone()],
+                            })?
+                        } catch { e => fail TestFail { msg: "run launcher: ${e.message()}" } }
+                        assert snap.ready && snap.state == bdev.contract.LifecycleState.Ready
+
+                        let root_pid = match snap.process { .Some(p) => p.pid, .None => 0u32 }
+                        assert root_pid > 0u32
+                        let child_pid = lin_read_pid_file(child_pid_file) ?? 0u32
+                        assert child_pid > 0u32 && child_pid != root_pid
+                        assert lin_pid_alive(child_pid)
+
+                        // Wait until launcher root exits while owned child keeps serving, then force
+                        // multiple state + budget refreshes (reaping zombie root & inspecting tree)!
+                        lin_pause_ms(650i64)
+                        let _ = try { client.state()? } catch { e => fail TestFail { msg: "first state refresh: ${e.message()}" } }
+                        assert lin_wait_pid_dead(root_pid, 2_000u64)
+                        assert lin_pid_alive(child_pid)
+                        let list_after = try { client.state()? } catch { e => fail TestFail { msg: "state after root exit: ${e.message()}" } }
+                        assert list_after.services.len() == 1u64
+                        let cur = list_after.services[0u64]
+                        assert cur.state == bdev.contract.LifecycleState.Ready && cur.ready
+                        assert cur.metrics.rss_bytes is .Some(rss) && rss > 0u64
+
+                        // Budget accounting MUST still report positive physical RSS for the surviving child!
+                        let bud = try { client.budget_get()? } catch { e => fail TestFail { msg: "budget: ${e.message()}" } }
+                        assert bud.physical_rss_bytes > 0u64
+
+                        // Proxy MUST still serve 200 from the surviving child!
+                        let r_ok = try {
+                            send_tcp_http_raw(http_port, "GET /child-alive HTTP/1.1\r\nHost: ${snap.host}:${http_port}\r\nConnection: close\r\n\r\n")?
+                        } catch { e => fail TestFail { msg: "proxy GET: ${e}" } }
+                        assert r_ok.starts_with("HTTP/1.1 200 OK\r\n") && r_ok.contains("/child-alive")
+
+                        // Stopping the service MUST terminate the surviving child and drop RSS to 0!
+                        let stopped = try { client.stop_service(StopServiceRequest { target: snap.preview_id.clone() })? } catch { e => fail TestFail { msg: "stop: ${e.message()}" } }
+                        assert stopped.state == bdev.contract.LifecycleState.Stopped
+                        assert lin_wait_pid_dead(child_pid, 3_000u64)
+                        let bud_after = try { client.budget_get()? } catch { e => fail TestFail { msg: "budget after stop: ${e.message()}" } }
+                        assert bud_after.physical_rss_bytes == 0u64
+
+                        Result.Ok(true)
+                    } catch {
+                        tf => Result.Err(tf),
+                    }
+                },
+            }
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        if test_res is Result.Err(tf) {
+            std.test.fail_msg(tf.msg)
+        }
+        assert test_res is Result.Ok(true)
+    }
+}
+
+// P1-2 Regression: Live identity mismatch revokes published route & orphans WITHOUT signaling foreign PID!
+test "PR11 P1-2 regression: live identity mismatch atomically revokes route (503 SERVICE_ORPHANED), quarantines port, and sends zero signals to foreign PID" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let host_env = bdev.runtime.snapshot_host_environ()
+        let tmp = std.r#test.TempDir.with_prefix("bdev-pr11-p1-2-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "app")
+        init_test_git_repo(repo, "main")?
+        let fixture = lin_write_multi_fixture(root, "srv.py")?
+        let log_writer = prepare_daemon_test_log_writer(root)?
+
+        // Spawn an unrelated foreign OS process that MUST NEVER receive any signal!
+        let fcmd = std.sys.command("python3")
+        std.sys.arg(mut fcmd, "-c")
+        std.sys.arg(mut fcmd, "import time; time.sleep(30)")
+        let fopts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let foreign_child = std.sys.spawn_io(fcmd, fopts)?
+        let foreign_pid = foreign_child.pid()
+        defer { foreign_child.abort() }
+        assert lin_pid_alive(foreign_pid)
+
+        // Bind a real live daemon RuntimeState + live BoundProxy wired via RouteResolver!
+        let (srv, ctrl) = Server.bind(ServerConfig {
+            state_dir: state_dir.clone(),
+            install_signals: false,
+            inherited_env: host_env.clone(),
+            log_writer: log_writer.clone(),
+        })?
+        let Server {
+            lock,
+            sock_spec: _,
+            listener,
+            poller,
+            signals,
+            http_proxy,
+            http_proxy_ctrl,
+            https_proxy,
+            https_proxy_ctrl,
+            stop_flag,
+            runtime,
+        } = move srv
+        ctrl.release()
+        defer {
+            std.os.close_quiet(move listener)
+            if move signals is .Some(w) { std.sys.Signals.close(move w) ?? () }
+            std.sys.Poll.close(mut poller) ?? ()
+            std.sync.Shared.release_atomic<bool>(move stop_flag)
+            lock.release()
+        }
+        if move https_proxy is .Some(sp) { sp.close() }
+        if move https_proxy_ctrl is .Some(spc) { spc.release() }
+
+        let http_port = runtime.http_port
+        let shared_rt = std.sync.Shared.new_mutex<RuntimeState>(move runtime)
+        let wake_flag = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        let notifier = std.sync.Shared.new_mutex<ProxyWakeNotifier>(ProxyWakeNotifier.new(.None, .None, wake_flag.share()))
+
+        let hp_ch = std.sync.Channel.new<bdev.transport.BoundProxy>(1u64)
+        let orig_root_pid: u32 = 0u32
+        let test_res: Result<bool, TestFail> = Result.Err(TestFail { msg: "test did not run" })
+
+        match (move http_proxy, move http_proxy_ctrl) {
+            (.Some(hp), .Some(hp_ctrl)) => {
+                match hp_ch.try_send(move hp) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+                }
+                scope {
+                    let proxy_task = fork {
+                        let hp_opt: Option<bdev.transport.BoundProxy> = try { .Some(hp_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+                        if move hp_opt is .Some(bound_hp) {
+                            let resolver = RouteResolver {
+                                shared_rt: shared_rt.share(),
+                                notifier: notifier.share(),
+                                bound_port: http_port,
+                                is_tls: false,
+                            }
+                            let observer = ProxyObserver { shared_rt: shared_rt.share() }
+                            let _ = try { bound_hp.run<RouteResolver, ProxyObserver>(mut resolver, mut observer)?; true } catch { std.sys.IoError { .. } => false }
+                            resolver.release()
+                            observer.release()
+                        }
+                    }
+
+                    test_res = try {
+                        let run_out = execute_run_service_shared(shared_rt, RunServiceRequest {
+                            cwd: repo.clone(),
+                            service: .Some("web"),
+                            adapter: .Some("custom"),
+                            command: ["python3", "-u", fixture.clone(), "0", "", "", "0"],
+                        })
+                        let (snap, became_ready) = match run_out {
+                            Result.Ok(p) => p,
+                            Result.Err(e) => fail TestFail { msg: "run service: ${e.message()}" },
+                        }
+                        assert became_ready && snap.ready
+                        orig_root_pid = match snap.process { .Some(p) => p.pid, .None => 0u32 }
+                        assert orig_root_pid > 0u32
+
+                        // Confirm live proxy serves 200 OK before identity mismatch!
+                        let r_before = try {
+                            send_tcp_http_raw(http_port, "GET /ok HTTP/1.1\r\nHost: ${snap.host}:${http_port}\r\nConnection: close\r\n\r\n")?
+                        } catch { e => fail TestFail { msg: "proxy before mismatch: ${e}" } }
+                        assert r_before.starts_with("HTTP/1.1 200 OK\r\n")
+
+                        // Simulate PID recycling / live identity mismatch pointing at live `foreign_pid`!
+                        let (orphaned_state, route_revoked, port_quarantined) = std.sync.Shared.with_mutex<RuntimeState, (bool, bool, bool)>(
+                            shared_rt,
+                            |mut rt: RuntimeState| -> (bool, bool, bool) {
+                                let .Some(rec) = rt.store.find_launch_record(snap.service_id) else {
+                                    return (false, false, false)
+                                }
+                                let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
+                                let inc = bdev.kernel.Incarnation { value: rec.incarnation }
+                                let h_opt: Option<bdev.runtime.SupervisedLaunch> = try {
+                                    .Some(rt.supervisor.get_launch(sid, inc)?)
+                                } catch {
+                                    bdev.runtime.SupervisorError.UnknownService { .. }
+                                    | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+                                    | bdev.runtime.SupervisorError.SpawnFailed { .. }
+                                    | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+                                    | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+                                    | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+                                    | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+                                    | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
+                                }
+                                let .Some(h) = h_opt else { return (false, false, false) }
+                                let mutated = h.clone()
+                                mutated.root_process = bdev.kernel.ProcessEvidence {
+                                    pid: foreign_pid,
+                                    pgid: foreign_pid,
+                                    start_unix: 1i64,
+                                    start_usec: 1u32,
+                                    launch_nonce: h.root_process.launch_nonce,
+                                    control_capable: true,
+                                }
+                                let _ = try { rt.supervisor.update_active_launch(mutated)?; true } catch {
+                                    bdev.runtime.SupervisorError.UnknownService { .. }
+                                    | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+                                    | bdev.runtime.SupervisorError.SpawnFailed { .. }
+                                    | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+                                    | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+                                    | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+                                    | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+                                    | bdev.runtime.SupervisorError.RuntimeFailed { .. } => false,
+                                }
+                                // Trigger live inspection -> MUST detect IdentityMismatch and revoke route!
+                                refresh_live_process_metrics_locked(mut rt, true)
+
+                                let rec_after = rt.store.find_launch_record(snap.service_id)
+                                let is_orph = match rec_after {
+                                    .Some(ra) => ra.phase is bdev.identity.PersistedLaunchPhase.Orphaned,
+                                    .None => false,
+                                }
+                                let h_after: Option<bdev.runtime.SupervisedLaunch> = try {
+                                    .Some(rt.supervisor.get_launch(sid, inc)?)
+                                } catch {
+                                    bdev.runtime.SupervisorError.UnknownService { .. }
+                                    | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+                                    | bdev.runtime.SupervisorError.SpawnFailed { .. }
+                                    | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+                                    | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+                                    | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+                                    | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+                                    | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
+                                }
+                                let revoked = match h_after {
+                                    .Some(ha) => !ha.ready_published && ha.published_endpoint.is_none(),
+                                    .None => false,
+                                }
+                                let quar = rt.supervisor.is_port_quarantined(h.port)
+                                (is_orph, revoked, quar)
+                            },
+                        )
+                        assert orphaned_state && route_revoked && port_quarantined
+
+                        // Immediately send proxy request -> MUST receive 503 SERVICE_ORPHANED (NOT 200)!
+                        let r_after = try {
+                            send_tcp_http_raw(http_port, "GET /must-not-route HTTP/1.1\r\nHost: ${snap.host}:${http_port}\r\nConnection: close\r\n\r\n")?
+                        } catch { e => fail TestFail { msg: "proxy after mismatch: ${e}" } }
+                        assert r_after.starts_with("HTTP/1.1 503 ") && r_after.contains("SERVICE_ORPHANED")
+
+                        // Foreign process MUST STILL BE ALIVE (ZERO signals sent to foreign_pid)!
+                        assert lin_pid_alive(foreign_pid)
+
+                        Result.Ok(true)
+                    } catch {
+                        tf => Result.Err(tf),
+                    }
+
+                    hp_ctrl.stop()
+                    hp_ctrl.release()
+                    let _ = proxy_task.join()
+                }
+            },
+            (hp_opt, ctrl_opt) => {
+                if move hp_opt is .Some(p) { p.close() }
+                if move ctrl_opt is .Some(c) { c.release() }
+                test_res = Result.Err(TestFail { msg: "expected bound http_proxy and http_proxy_ctrl" })
+            },
+        }
+
+        // Clean up the original test server process since we overwrote its PID in supervisor!
+        if orig_root_pid > 0u32 {
+            let _ = try { std.sys.Process.kill(orig_root_pid.to_u64(), 9i32)?; true } catch { std.os.Errno { .. } => false }
+        }
+        std.sync.Channel.close_drain<bdev.transport.BoundProxy>(move hp_ch) { move p => p.close() }
+        release_proxy_wake_notifier(move notifier)
+        release_shared_waitflag(move wake_flag)
+        std.sync.Shared.release_mutex<RuntimeState>(move shared_rt)
+
+        if test_res is Result.Err(tf) {
+            std.test.fail_msg(tf.msg)
+        }
+        assert test_res is Result.Ok(true)
+    }
+}
+
+// P1-3, P1-4, P2-1, P2-3 Live Daemon Regression Suite!
+test "PR11 P1-3, P1-4, P2-1, P2-3 regressions: worker launch/seq binding, Sleeping->Stopped, pre-commit capture validation, and consistent base_path/asset_prefix" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let host_env = bdev.runtime.snapshot_host_environ()
+        let tmp = std.r#test.TempDir.with_prefix("bdev-pr11-reg-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo_wk = std.path.join(root, "worker")
+        let repo_nx = std.path.join(root, "nextapp")
+        init_test_git_repo(repo_wk, "worker")?
+        init_test_git_repo(repo_nx, "nextapp")?
+
+        let fixture = lin_write_multi_fixture(root, "reg_fixture.py")?
+        let spawn_file = std.path.join(root, "wk_spawns.log")
+        let log_writer = prepare_daemon_test_log_writer(root)?
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        let test_res: Result<bool, TestFail> = Result.Err(TestFail { msg: "daemon did not start" })
+
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    inherited_env: host_env.clone(),
+                    log_writer: log_writer.clone(),
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let http_port = ctrl.http_port()
+                    let control_token = ctrl.control_token()
+
+                    test_res = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: "discover: ${e.message()}" } }
+
+                        // === P1-3(a): Pre-spawn / Stopped rejection ===
+                        let reg_wk = try { client.register_worktree(repo_wk, "worker")? } catch { e => fail TestFail { msg: "reg wk: ${e.message()}" } }
+                        let pre_resp = lin_control_post_raw(
+                            http_port,
+                            control_token,
+                            "/v1/services/metrics",
+                            std.json.encode(UpdateServiceMetricsRequest {
+                                target: reg_wk.preview_id.clone(),
+                                running_jobs: .Some(0u64),
+                            }),
+                        )?
+                        assert pre_resp.starts_with("HTTP/1.1 409 ") && pre_resp.contains("NO_ACTIVE_PROCESS")
+
+                        // Run worker service (incarnation 1).
+                        let wk1 = try {
+                            client.run_service(RunServiceRequest {
+                                cwd: repo_wk.clone(),
+                                service: .Some("worker"),
+                                adapter: .Some("custom"),
+                                command: ["python3", "-u", fixture.clone(), "0", spawn_file.clone(), "", "0"],
+                                is_worker: .Some(true),
+                            })?
+                        } catch { e => fail TestFail { msg: "run wk1: ${e.message()}" } }
+                        assert wk1.ready && !wk1.eviction.eligible && wk1.metrics.running_jobs.is_none()
+                        let prun1 = wk1.process_run_id ?? ""
+                        assert !prun1.is_empty()
+                        assert lin_count_file_lines(spawn_file) == 1u64
+
+                        // === P2-1: Validate capture timestamp BEFORE durable commit! ===
+                        let bad_cap = lin_control_post_raw(
+                            http_port,
+                            control_token,
+                            "/v1/services/capture",
+                            std.json.encode(RecordCaptureRequest {
+                                target: wk1.preview_id.clone(),
+                                captured_at: .Some("not-a-date"),
+                            }),
+                        )?
+                        assert bad_cap.starts_with("HTTP/1.1 400 ") && bad_cap.contains("INVALID_CAPTURE_TIMESTAMP")
+                        // `/v1/state` MUST still succeed with `last_capture_at == None` and store remains valid on disk!
+                        let st_after_bad_cap = try { client.state()? } catch { e => fail TestFail { msg: "state after bad cap: ${e.message()}" } }
+                        assert st_after_bad_cap.services.len() == 1u64
+                        assert st_after_bad_cap.services[0u64].last_capture_at.is_none()
+
+                        // Record valid sample seq=5 bound to incarnation 1 -> eligible -> sleep!
+                        let wk1_s5 = lin_control_post_snapshot(
+                            http_port,
+                            control_token,
+                            "/v1/services/metrics",
+                            std.json.encode(UpdateServiceMetricsRequest {
+                                target: wk1.preview_id.clone(),
+                                running_jobs: .Some(0u64),
+                                process_run_id: .Some(prun1.clone()),
+                                sample_seq: .Some(5u64),
+                            }),
+                        )?
+                        assert wk1_s5.eviction.eligible && wk1_s5.metrics.running_jobs == .Some(0u64)
+
+                        let slept_wk = try { client.sleep_service(SleepServiceRequest { target: wk1.preview_id.clone(), drain_ms: .Some(0u64) })? } catch { e => fail TestFail { msg: "sleep wk: ${e.message()}" } }
+                        assert slept_wk.state == bdev.contract.LifecycleState.Sleeping
+
+                        // === P1-3(a2): Sleeping rejection ===
+                        let sleep_m_resp = lin_control_post_raw(
+                            http_port,
+                            control_token,
+                            "/v1/services/metrics",
+                            std.json.encode(UpdateServiceMetricsRequest {
+                                target: wk1.preview_id.clone(),
+                                running_jobs: .Some(0u64),
+                            }),
+                        )?
+                        assert sleep_m_resp.starts_with("HTTP/1.1 409 ") && sleep_m_resp.contains("NO_ACTIVE_PROCESS")
+
+                        // === P1-4: Explicit Sleeping -> Stopped transition (ZERO auto-wake on HTTP!) ===
+                        let stopped_from_sleep = try {
+                            client.stop_service(StopServiceRequest { target: wk1.preview_id.clone() })?
+                        } catch { e => fail TestFail { msg: "stop from sleep: ${e.message()}" } }
+                        assert stopped_from_sleep.state == bdev.contract.LifecycleState.Stopped
+                        let resolved_stopped = try { client.resolve_worktree(wk1.preview_id)? } catch { e => fail TestFail { msg: "resolve stopped: ${e.message()}" } }
+                        assert resolved_stopped.state == bdev.contract.LifecycleState.Stopped
+
+                        let r_stopped_http = try {
+                            send_tcp_http_raw(http_port, "GET /must-not-wake HTTP/1.1\r\nHost: ${wk1.host}:${http_port}\r\nConnection: close\r\n\r\n")?
+                        } catch { e => fail TestFail { msg: "http while stopped: ${e}" } }
+                        assert r_stopped_http.starts_with("HTTP/1.1 503 ") && r_stopped_http.contains("SERVICE_NOT_READY")
+                        assert lin_count_file_lines(spawn_file) == 1u64
+
+                        // Explicit `bdev wake` brings it back to Ready on incarnation 2!
+                        let wk2 = try { client.wake_service(WakeServiceRequest { target: wk1.preview_id.clone() })? } catch { e => fail TestFail { msg: "wake wk2: ${e.message()}" } }
+                        assert wk2.ready && wk2.state == bdev.contract.LifecycleState.Ready
+                        let prun2 = wk2.process_run_id ?? ""
+                        assert !prun2.is_empty() && prun2 != prun1
+                        assert lin_count_file_lines(spawn_file) == 2u64
+
+                        // === P1-3(b): Cross-incarnation reset & stale process_run_id/incarnation rejection ===
+                        assert wk2.metrics.running_jobs.is_none() && !wk2.eviction.eligible
+                        let stale_prun_resp = lin_control_post_raw(
+                            http_port,
+                            control_token,
+                            "/v1/services/metrics",
+                            std.json.encode(UpdateServiceMetricsRequest {
+                                target: wk2.preview_id.clone(),
+                                running_jobs: .Some(0u64),
+                                process_run_id: .Some(prun1.clone()),
+                                sample_seq: .Some(1u64),
+                            }),
+                        )?
+                        assert stale_prun_resp.starts_with("HTTP/1.1 409 ") && stale_prun_resp.contains("STALE_PROCESS_RUN_ID")
+                        let stale_inc_resp = lin_control_post_raw(
+                            http_port,
+                            control_token,
+                            "/v1/services/metrics",
+                            std.json.encode(UpdateServiceMetricsRequest {
+                                target: wk2.preview_id.clone(),
+                                running_jobs: .Some(0u64),
+                                incarnation: .Some(1u64),
+                                sample_seq: .Some(1u64),
+                            }),
+                        )?
+                        assert stale_inc_resp.starts_with("HTTP/1.1 409 ") && stale_inc_resp.contains("STALE_INCARNATION")
+
+                        // === P1-3(c): Monotonic sample_seq rejection without mutating state or sequence ===
+                        let wk2_s10 = lin_control_post_snapshot(
+                            http_port,
+                            control_token,
+                            "/v1/services/metrics",
+                            std.json.encode(UpdateServiceMetricsRequest {
+                                target: wk2.preview_id.clone(),
+                                running_jobs: .Some(2u64),
+                                process_run_id: .Some(prun2.clone()),
+                                sample_seq: .Some(10u64),
+                            }),
+                        )?
+                        assert wk2_s10.metrics.running_jobs == .Some(2u64) && !wk2_s10.eviction.eligible
+                        // Duplicate seq=10 and older seq=9 MUST BOTH fail without mutating running_jobs=2!
+                        let dup_seq = lin_control_post_raw(
+                            http_port,
+                            control_token,
+                            "/v1/services/metrics",
+                            std.json.encode(UpdateServiceMetricsRequest {
+                                target: wk2.preview_id.clone(),
+                                running_jobs: .Some(0u64),
+                                sample_seq: .Some(10u64),
+                            }),
+                        )?
+                        assert dup_seq.starts_with("HTTP/1.1 409 ") && dup_seq.contains("STALE_METRICS_SAMPLE")
+                        let old_seq = lin_control_post_raw(
+                            http_port,
+                            control_token,
+                            "/v1/services/metrics",
+                            std.json.encode(UpdateServiceMetricsRequest {
+                                target: wk2.preview_id.clone(),
+                                running_jobs: .Some(0u64),
+                                sample_seq: .Some(9u64),
+                            }),
+                        )?
+                        assert old_seq.starts_with("HTTP/1.1 409 ") && old_seq.contains("STALE_METRICS_SAMPLE")
+                        let after_rejected = try { client.resolve_worktree(wk2.preview_id)? } catch { e => fail TestFail { msg: "after rejected seq: ${e.message()}" } }
+                        assert after_rejected.metrics.running_jobs == .Some(2u64)
+
+                        // === P1-3(d): Unrelated RSS/force_rss_unknown update MUST NOT refresh stale running_jobs timestamp! ===
+                        let wk2_s11 = lin_control_post_snapshot(
+                            http_port,
+                            control_token,
+                            "/v1/services/metrics",
+                            std.json.encode(UpdateServiceMetricsRequest {
+                                target: wk2.preview_id.clone(),
+                                running_jobs: .Some(0u64),
+                                sample_seq: .Some(11u64),
+                                worker_job_stale_ms: .Some(90u64),
+                            }),
+                        )?
+                        assert wk2_s11.metrics.running_jobs == .Some(0u64) && wk2_s11.eviction.eligible
+                        lin_pause_ms(55i64)
+                        // Send unrelated `force_rss_unknown: true` update (NO `running_jobs` supplied!).
+                        let _ = lin_control_post_snapshot(
+                            http_port,
+                            control_token,
+                            "/v1/services/metrics",
+                            std.json.encode(UpdateServiceMetricsRequest {
+                                target: wk2.preview_id.clone(),
+                                force_rss_unknown: .Some(true),
+                            }),
+                        )?
+                        // Wait 55ms more (total 110ms > 90ms stale window since seq=11, even though < 90ms since force_rss_unknown!).
+                        lin_pause_ms(55i64)
+                        let wk2_decayed = try { client.resolve_worktree(wk2.preview_id)? } catch { e => fail TestFail { msg: "wk2 decayed: ${e.message()}" } }
+                        assert wk2_decayed.metrics.running_jobs.is_none() && !wk2_decayed.eviction.eligible
+
+                        // === P2-3: Consistent effective `base_path` & `asset_prefix` on re-run without flags ===
+                        let nx1 = try {
+                            client.run_service(RunServiceRequest {
+                                cwd: repo_nx.clone(),
+                                service: .Some("web"),
+                                adapter: .Some("next"),
+                                command: ["python3", "-u", fixture.clone(), "0", "", "", "0"],
+                                base_path: .Some("/docs"),
+                                asset_prefix: .Some("https://cdn.example.test/docs"),
+                            })?
+                        } catch { e => fail TestFail { msg: "run nx1: ${e.message()}" } }
+                        assert nx1.ready
+                        // With base_path=/docs, `/docs/_next/hmr` is HMR WS (`hmr_ws == 1`, `stateful_ws == 0`).
+                        let docs_hmr_req = "GET /docs/_next/hmr HTTP/1.1\r\nHost: ${nx1.host}:${http_port}\r\nOrigin: http://${nx1.host}:${http_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                        {
+                            let (s1, h1) = try { lin_open_tcp_and_read_headers(http_port, docs_hmr_req)? } catch { e => fail TestFail { msg: "docs hmr: ${e}" } }
+                            defer std.sys.Net.close_quiet(move s1)
+                            assert h1.starts_with("HTTP/1.1 101 ")
+                            let check1 = try { client.resolve_worktree(nx1.preview_id)? } catch { e => fail TestFail { msg: "resolve nx1: ${e.message()}" } }
+                            assert check1.metrics.hmr_ws == .Some(1u64) && check1.metrics.stateful_ws == .Some(0u64)
+                        }
+                        let _ = try { client.stop_service(StopServiceRequest { target: nx1.preview_id.clone() })? } catch { e => fail TestFail { msg: "stop nx1: ${e.message()}" } }
+
+                        // Re-run WITHOUT `--base-path` / `--asset-prefix`: MUST clear BOTH runtime policy AND persisted spec!
+                        let nx2 = try {
+                            client.run_service(RunServiceRequest {
+                                cwd: repo_nx.clone(),
+                                service: .Some("web"),
+                                adapter: .Some("next"),
+                                command: ["python3", "-u", fixture.clone(), "0", "", "", "0"],
+                                base_path: .None,
+                                asset_prefix: .None,
+                            })?
+                        } catch { e => fail TestFail { msg: "run nx2: ${e.message()}" } }
+                        assert nx2.ready
+                        let root_hmr_req = "GET /_next/hmr HTTP/1.1\r\nHost: ${nx2.host}:${http_port}\r\nOrigin: http://${nx2.host}:${http_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                        {
+                            let (s2, h2) = try { lin_open_tcp_and_read_headers(http_port, root_hmr_req)? } catch { e => fail TestFail { msg: "root hmr: ${e}" } }
+                            defer std.sys.Net.close_quiet(move s2)
+                            assert h2.starts_with("HTTP/1.1 101 ")
+                            let check2 = try { client.resolve_worktree(nx2.preview_id)? } catch { e => fail TestFail { msg: "resolve nx2: ${e.message()}" } }
+                            assert check2.metrics.hmr_ws == .Some(1u64) && check2.metrics.stateful_ws == .Some(0u64)
+                        }
+                        // Stale `/docs/_next/hmr` MUST now fail closed to stateful_ws (NOT hmr_ws)!
+                        {
+                            let (s3, h3) = try { lin_open_tcp_and_read_headers(http_port, docs_hmr_req)? } catch { e => fail TestFail { msg: "stale docs hmr: ${e}" } }
+                            defer std.sys.Net.close_quiet(move s3)
+                            assert h3.starts_with("HTTP/1.1 101 ")
+                            let check3 = try { client.resolve_worktree(nx2.preview_id)? } catch { e => fail TestFail { msg: "resolve nx2 stale: ${e.message()}" } }
+                            assert check3.metrics.stateful_ws == .Some(1u64)
+                        }
+                        let _ = try { client.stop_service(StopServiceRequest { target: nx2.preview_id.clone() })? } catch { e => fail TestFail { msg: "stop nx2: ${e.message()}" } }
+
+                        Result.Ok(true)
+                    } catch {
+                        tf => Result.Err(tf),
+                    }
+                },
+            }
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        // Verify persisted StateStore reloads cleanly after rejected bad capture AND has cleared base_path/asset_prefix!
+        let (reloaded_store, _) = StateStore.open(state_dir)?
+        let reloaded_snap = reloaded_store.snapshot()
+        let saw_cleared_nx = false
+        for i in 0u64..reloaded_snap.service_specs.len() {
+            let sp = reloaded_snap.service_specs[i]
+            if sp.adapter == bdev.adapters.AdapterKind.NextJs.wire_name() {
+                assert sp.base_path.is_empty()
+                assert sp.asset_prefix.is_none()
+                saw_cleared_nx = true
+            }
+        }
+        assert saw_cleared_nx
+
+        if test_res is Result.Err(tf) {
+            std.test.fail_msg(tf.msg)
+        }
+        assert test_res is Result.Ok(true)
+    }
+}
+
+// P1-5 & P2-2 Regressions: Immutable terminal wake flight outcomes + correlated failure finalizer + flight retirement!
+test "PR11 P1-5 and P2-2 regressions: remove during failing wake preserves 410 WORKTREE_REMOVED and Removed state, and completed/failed wake flights retire cleanly" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let host_env = bdev.runtime.snapshot_host_environ()
+        let tmp = std.r#test.TempDir.with_prefix("bdev-pr11-p1-5-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "flaky")
+        init_test_git_repo(repo, "main")?
+
+        // Fixture that succeeds when marker file is absent, and sleeps 250ms then exits(1) when marker file exists!
+        let flaky_path = std.path.join(root, "flaky_srv.py")
+        let fail_marker = std.path.join(root, "fail_on_wake")
+        let fbuf = std.bytes.Bytes.new()
+        fbuf.push_str("import os, signal, socket, sys, time\n")
+        fbuf.push_str("marker = sys.argv[1]\n")
+        fbuf.push_str("if os.path.exists(marker):\n")
+        fbuf.push_str("    time.sleep(0.25)\n")
+        fbuf.push_str("    sys.exit(1)\n")
+        fbuf.push_str("port = int(os.environ['PORT'])\n")
+        fbuf.push_str("srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n")
+        fbuf.push_str("srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n")
+        fbuf.push_str("srv.bind(('127.0.0.1', port))\n")
+        fbuf.push_str("srv.listen(16)\n")
+        fbuf.push_str("signal.signal(signal.SIGTERM, lambda s, f: os._exit(0))\n")
+        fbuf.push_str("while True:\n")
+        fbuf.push_str("    c, _ = srv.accept()\n")
+        fbuf.push_str("    _ = c.recv(4096)\n")
+        fbuf.push_str("    c.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nok')\n")
+        fbuf.push_str("    c.close()\n")
+        std.sys.write_text(flaky_path, fbuf.to_str() ?? "")?
+
+        // Part A: Unit-level WakeCoordinator immutability & retirement proof (P1-5 + P2-2).
+        let wc = WakeCoordinator.new()
+        let (w1, started1) = wc.join_or_start_proxy_wake("svc_a", "req_1", LiveLeaseKind.Http, 1_000u64)
+        assert started1
+        let (w2, started2) = wc.join_or_start_proxy_wake("svc_a", "req_2", LiveLeaseKind.Http, 1_001u64)
+        assert !started2
+        let (fid_cli, started_cli) = wc.join_or_start_cli_wake("svc_a", 1_002u64)
+        assert !started_cli
+        assert wc.flights.len() == 1u64
+
+        // Remove rejects all waiters with 410 WORKTREE_REMOVED!
+        wc.reject_all_waiters_for_service(
+            "svc_a",
+            bdev.transport.WakePollOutcome.Respond {
+                status: 410u16,
+                content_type: "application/json",
+                extra_headers: [("x-bdev-failure", "WORKTREE_REMOVED")],
+                body: "{\"error\":{\"code\":\"WORKTREE_REMOVED\"}}",
+            },
+            Error.HttpRejected {
+                status: 410u16,
+                code: "WORKTREE_REMOVED",
+                message: "removed",
+                hint: .None,
+            },
+        )
+        // Attempting a second rejection/overwrite MUST leave 410 WORKTREE_REMOVED strictly intact!
+        wc.reject_all_waiters_for_service(
+            "svc_a",
+            bdev.transport.WakePollOutcome.Reject { status: 503u16, code: "SERVICE_FAILED", message: "late fail" },
+            Error.HttpRejected { status: 503u16, code: "SERVICE_FAILED", message: "late fail", hint: .None },
+        )
+        let f_after = wc.flights.get_view(fid_cli)
+        assert match f_after {
+            .Some(f) => f.done && f.cancelled && match f.error { .Some(e) => e.code() == "WORKTREE_REMOVED", .None => false },
+            .None => false,
+        }
+        // Waiter 1 & 2 both observe 410; once all proxy + CLI consumers finish, flight retires cleanly!
+        let wr1 = wc.waiters.remove(w1)
+        assert match wr1 { .Some(r) => match r.outcome { bdev.transport.WakePollOutcome.Respond { status: 410u16, .. } => true, _ => false }, .None => false }
+        wc.note_proxy_waiter_done(fid_cli, w1)
+        assert wc.flights.len() == 1u64
+        let wr2 = wc.waiters.remove(w2)
+        assert match wr2 { .Some(r) => match r.outcome { bdev.transport.WakePollOutcome.Respond { status: 410u16, .. } => true, _ => false }, .None => false }
+        wc.note_proxy_waiter_done(fid_cli, w2)
+        assert wc.flights.len() == 1u64
+        wc.note_cli_waiter_done(fid_cli)
+        // P2-2: ZERO lingering flights and ZERO lingering waiters once all consumers finish!
+        assert wc.flights.is_empty()
+        assert wc.waiters.is_empty()
+
+        // Also test bounded pruning for an abandoned finished flight!
+        let (w_ab, _) = wc.join_or_start_proxy_wake("svc_b", "req_ab", LiveLeaseKind.Http, 2_000u64)
+        let _ = w_ab
+        wc.reject_all_waiters_for_service(
+            "svc_b",
+            bdev.transport.WakePollOutcome.Reject { status: 503u16, code: "SERVICE_NOT_READY", message: "stopped" },
+            Error.HttpRejected { status: 503u16, code: "SERVICE_NOT_READY", message: "stopped", hint: .None },
+        )
+        assert wc.flights.len() == 1u64
+        wc.prune_abandoned_flights(10_000u64, 5_000u64)
+        assert wc.flights.len() == 1u64
+        wc.prune_abandoned_flights(20_000u64, 5_000u64)
+        assert wc.flights.is_empty() && wc.waiters.is_empty()
+
+        // Part B: Full live daemon test — remove DURING an in-flight wake whose startup later FAILS!
+        let log_writer = prepare_daemon_test_log_writer(root)?
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        let test_res: Result<bool, TestFail> = Result.Err(TestFail { msg: "daemon did not start" })
+
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    inherited_env: host_env.clone(),
+                    log_writer: log_writer.clone(),
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let http_port = ctrl.http_port()
+
+                    test_res = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: "discover: ${e.message()}" } }
+                        let snap = try {
+                            client.run_service(RunServiceRequest {
+                                cwd: repo.clone(),
+                                service: .Some("web"),
+                                adapter: .Some("custom"),
+                                command: ["python3", "-u", flaky_path.clone(), fail_marker.clone()],
+                            })?
+                        } catch { e => fail TestFail { msg: "run flaky: ${e.message()}" } }
+                        assert snap.ready
+                        let _ = try { client.sleep_service(SleepServiceRequest { target: snap.preview_id.clone(), drain_ms: .Some(0u64) })? } catch { e => fail TestFail { msg: "sleep flaky: ${e.message()}" } }
+
+                        // Enable failure on next wake (sleeps 250ms then exits 1).
+                        try { std.sys.write_text(fail_marker, "1\n")? } catch { e => fail TestFail { msg: "write marker: ${e}" } }
+
+                        let host = snap.host.clone()
+                        let pid = snap.preview_id.clone()
+                        let proxy_resp = ""
+                        let rm_ok = false
+                        scope {
+                            let f_proxy = fork {
+                                match lin_send_http_result(http_port, "GET /wake-then-remove HTTP/1.1\r\nHost: ${host}:${http_port}\r\nConnection: close\r\n\r\n") {
+                                    Result.Ok(b) => b,
+                                    Result.Err(e) => "IO_ERR:${e}",
+                                }
+                            }
+                            let f_rm = fork {
+                                let c = client.clone()
+                                lin_pause_ms(60i64)
+                                let rm_res: Result<bdev.contract.ServiceSnapshot, Error> = try {
+                                    Result.Ok(c.remove_worktree(RemoveWorktreeRequest { target: pid.clone() })?)
+                                } catch { err => Result.Err(err) }
+                                match rm_res {
+                                    Result.Ok(s) => s.state == bdev.contract.LifecycleState.Removed,
+                                    Result.Err(_) => false,
+                                }
+                            }
+                            proxy_resp = match f_proxy.join() { Result.Ok(v) => v, Result.Err(_) => "TASK_ERR" }
+                            rm_ok = match f_rm.join() { Result.Ok(v) => v, Result.Err(_) => false }
+                        }
+                        assert rm_ok
+                        // Waiter MUST receive 410 WORKTREE_REMOVED (never overwritten by later startup failure!).
+                        assert proxy_resp.starts_with("HTTP/1.1 410 Gone\r\n") && proxy_resp.contains("WORKTREE_REMOVED")
+
+                        // Wait past the failing child's 250ms exit so Phase 3 failure finalizer runs!
+                        lin_pause_ms(400i64)
+                        // Persisted state MUST stay Removed (NOT clobbered to Failed by the late startup failure)!
+                        let st_after = try { client.state()? } catch { e => fail TestFail { msg: "state after fail: ${e.message()}" } }
+                        let found_removed = for si in 0u64..st_after.services.len() {
+                            if st_after.services[si].preview_id == pid {
+                                break st_after.services[si].state == bdev.contract.LifecycleState.Removed
+                            }
+                        } else {
+                            false
+                        }
+                        assert found_removed
+                        let resolve_res: Result<bdev.contract.ServiceSnapshot, Error> = try {
+                            Result.Ok(client.resolve_worktree(pid)?)
+                        } catch { err => Result.Err(err) }
+                        assert match resolve_res {
+                            Result.Err(err) => err.code() == "WORKTREE_REMOVED",
+                            Result.Ok(_) => false,
+                        }
+
+                        let after_http = try {
+                            send_tcp_http_raw(http_port, "GET /still-gone HTTP/1.1\r\nHost: ${host}:${http_port}\r\nConnection: close\r\n\r\n")?
+                        } catch { e => fail TestFail { msg: "after http: ${e}" } }
+                        assert after_http.starts_with("HTTP/1.1 410 Gone\r\n") && after_http.contains("WORKTREE_REMOVED")
+
+                        Result.Ok(true)
+                    } catch {
+                        tf => Result.Err(tf),
+                    }
+                },
+            }
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        if test_res is Result.Err(tf) {
+            std.test.fail_msg(tf.msg)
+        }
+        assert test_res is Result.Ok(true)
+    }
 }
