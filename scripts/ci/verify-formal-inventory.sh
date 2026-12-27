@@ -199,7 +199,8 @@ required_tests = [
     "bdev.kernel.formal_mutant_27: mutant_wrong_retry_port",
     "bdev.kernel.formal_mutant_28: mutant_omit_late_port_reserved_release",
     "bdev.kernel.formal_mutant_29: mutant_release_already_held_port_on_stale_reserved",
-    "bdev.kernel.formal_mutants_all_29: verify.assert_all_break catches all 29 pinned mutants",
+    "bdev.kernel.formal_mutant_30: mutant_drop_quarantined_port_retention",
+    "bdev.kernel.formal_mutants_all_30: verify.assert_all_break catches all 30 pinned mutants",
 ]
 
 for key in ("executed", "passed", "cached", "failed", "skipped", "refused", "omitted"):

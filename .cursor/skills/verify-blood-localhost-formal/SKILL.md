@@ -9,12 +9,12 @@ This skill runs exhaustive native Blood `pkg/verify` checks against the producti
 
 ## Tool choice
 
-This suite uses Blood's first-party `pkg/verify` package (`test_deps` only, `Blood 0.0.23`, `caps: []`, `allow_ffi: false`). Every developer and CI runner already installs `blood 0.0.23`, so checks need no external model checker, run in under one second, and verify the real production reducer state and exact ordered `Vec<Effect>` output stream instead of a hand-translated model.
+This suite uses Blood's first-party `pkg/verify` package (`test_deps` only, `Blood 0.0.23`, `caps: []`, `allow_ffi: false`). Every developer and CI runner already installs `blood 0.0.23`, so checks need no external model checker, run in under two seconds per model, and verify the real production reducer state and exact ordered `Vec<Effect>` output stream instead of a hand-translated model.
 
 ## Coverage record and sync commit
 
 - Covered production files:
-  - `src/kernel/types.blood` (`ServiceId`, `Revision`, `Incarnation`, `RequestId`, `LeaseId`, `EffectId`, `PendingOpKind`, `PendingOp`, `InternalState`, `InternalState.public_state`, `ServiceRecord.public_projection`, `WritePhase`, `ActiveLease`, `WakeWaiter`, `SupersededSpawn`, `ServiceMetrics`, `State`)
+  - `src/kernel/types.blood` (`ServiceId`, `Revision`, `Incarnation`, `RequestId`, `LeaseId`, `EffectId`, `PendingOpKind`, `PendingOp`, `InternalState`, `InternalState.public_state`, `ServiceRecord.public_projection`, `ServiceRecord.quarantined_ports`, `WritePhase`, `ActiveLease`, `WakeWaiter`, `SupersededSpawn`, `ServiceMetrics`, `State`)
   - `src/kernel/effects.blood` (`ProcessEvidence`, `InspectionOutcome`, `ObservationSource`, `ListenerOwnership`, `SignalKind`, `SignalOutcome`, `SpawnFailureReason`, `PortReservation`, `RejectCode`, `OrphanReason`, `StaleReason`, `Effect`, `Event`, `StepError`)
   - `src/kernel/eviction.blood` (`eviction_blockers`, `is_eviction_eligible`, `occupies_physical_memory`, `compute_memory_accounting`, `select_lru_victim_index`, `build_budget_unmet_report`, `checked_add_u64`, `checked_sub_u64`)
   - `src/kernel/reducer.blood` (`step`)
@@ -51,9 +51,9 @@ If that diff is non-empty, inspect every changed transition, update the models o
 6. **Worker metric resets, pre-spawn rejection, and correlated sample monotonicity (`formal_worker_incarnation_metrics`).**
    - Property: `Event.UpdateMetrics` requires `process != .None` and an eligible live state (`Starting`, `Ready`, `Draining`, or `Stopping`), rejecting pre-reservation, pending-spawn, `Stopped`, `Sleeping`, `Failed`, `Orphaned`, and `Removed` samples with `IgnoreStaleEvent` without advancing `last_metrics_seq`. Confirmed exit and incarnation replacement clear `rss_bytes`, reset worker `running_jobs` to `.None`, and clear sample sequence tracking so every new worker incarnation starts blocked with `JobVisibilityUnavailable`. Obsolete incarnations and non-increasing `sample_seq` values are rejected with `IgnoreStaleEvent`, and every intermediate startup and replacement step emits exact ordered `Vec<Effect>` commands.
    - Harm if broken: A pre-spawn or restarted worker inherits `running_jobs: Some(0)` before a real process is observed, or accepts a delayed metric sample and gets evicted while running an unobserved background job.
-7. **Cross-service composed lifecycle under removal, live authorization revocation, late port disposal, and bounded superseded spawns (`formal_composed_lifecycle`).**
-   - Property: Fresh `InspectionOutcome.Unavailable`, `InspectionOutcome.Observed { control_capable: false }`, or `InspectionOutcome.IdentityMismatch` during post-spawn `Starting`, `Ready`, `Draining`, or `Stopping` revokes `signal_authorized`, unpublishes the route, quarantines the port, and transitions to `Orphaned` (or preserves `Removed` tombstone if already removed) without signaling; subsequent `RemoveWorktree` and stale `DrainTimerExpired` emit zero `SendSignal` commands. Removing one worktree isolates sibling services, rejects every waiter and pre-commit lease by exact `request_id` with `410 WorktreeRemoved`, fails every committed lease by exact `request_id` with `FailRequestAmbiguous`, emits `SendSignal` only when authorized (with exact full `ProcessEvidence` and `effect_id`), never duplicates termination signaling during `Stopping`, and emits `PersistTombstone`. Late `PortReserved` completions arriving after `RemoveWorktree` dispose of unheld ports with `ReleasePort` while protecting ports held by active `SupersededSpawn` records or sibling services (`IgnoreStaleEvent` alone). Spawning reserves superseded-spawn capacity up front (`503 SpawnBackpressure` when saturated), `SpawnFailed` closes launches cleanly, verified late children receive exact `SendSignal(Terminate)` and `ReleasePort` on exit, and unverified late children emit `QuarantinePort` and `RecordOrphaned` without any signal.
-   - Harm if broken: Deleting a worktree resurrects a dead route, disrupts sibling previews, signals an unrelated PID after authorization loss or orphaning, double-signals a stopping process, leaks a tentative port reservation after removal, releases a port still held by a superseded spawn or sibling preview, or leaks an untracked child process under capacity saturation.
+7. **Cross-service composed lifecycle under removal, live authorization revocation, late port disposal, persistent quarantine retention, and bounded superseded spawns (`formal_composed_lifecycle`).**
+   - Property: Fresh `InspectionOutcome.Unavailable`, `InspectionOutcome.Observed { control_capable: false }`, or `InspectionOutcome.IdentityMismatch` during post-spawn `Starting`, `Ready`, `Draining`, or `Stopping` revokes `signal_authorized`, unpublishes the route, quarantines the port, and transitions to `Orphaned` (or preserves `Removed` tombstone if already removed) without signaling; subsequent `RemoveWorktree` and stale `DrainTimerExpired` emit zero `SendSignal` commands. Removing one worktree isolates sibling services, rejects every waiter and pre-commit lease by exact `request_id` with `410 WorktreeRemoved`, fails every committed lease by exact `request_id` with `FailRequestAmbiguous`, emits `SendSignal` only when authorized (with exact full `ProcessEvidence` and `effect_id`), never duplicates termination signaling during `Stopping`, and emits `PersistTombstone`. Late `PortReserved` completions arriving after `RemoveWorktree` dispose of unheld ports with `ReleasePort` while protecting ports held by active `SupersededSpawn` records, sibling services, or retained `quarantined_ports` (recorded independently of `superseded_spawns` slots and `port_reservation` on every `QuarantinePort` emission, so replaying `PortReserved` after superseded-spawn cleanup or a later incarnation emits `IgnoreStaleEvent` alone). Spawning reserves superseded-spawn capacity up front (`503 SpawnBackpressure` when saturated), `SpawnFailed` closes launches cleanly, verified late children receive exact `SendSignal(Terminate)` and `ReleasePort` on exit, and unverified late children emit `QuarantinePort` and `RecordOrphaned` without any signal.
+   - Harm if broken: Deleting a worktree resurrects a dead route, disrupts sibling previews, signals an unrelated PID after authorization loss or orphaning, double-signals a stopping process, leaks a tentative port reservation after removal, releases a port still held by a superseded spawn, sibling preview, or quarantined port record, or leaks an untracked child process under capacity saturation.
 
 ## How to run
 
@@ -63,7 +63,7 @@ Run the mandatory uncached formal and inventory gate from the repository root:
 BLOOD_NO_VERDICT_CACHE=1 ./scripts/ci/verify-formal-inventory.sh
 ```
 
-This script verifies `blood pkg info verify --json` (`test_only: true`, `caps: []`, `allow_ffi: false`) and parses `package.blood` with a balanced-bracket scan to keep `verify` out of runtime `deps`. It then runs `BLOOD_NO_VERDICT_CACHE=1 blood test --json --tag formal`, checks that all 40 required tests executed without verdict caching, and rejects any missing, skipped, refused, or failed test.
+This script verifies `blood pkg info verify --json` (`test_only: true`, `caps: []`, `allow_ffi: false`) and parses `package.blood` with a balanced-bracket scan to keep `verify` out of runtime `deps`. It then runs `BLOOD_NO_VERDICT_CACHE=1 blood test --json --tag formal`, checks that all 41 required tests executed without verdict caching, and rejects any missing, skipped, refused, or failed test.
 
 Run the tagged suite directly during local iteration:
 
@@ -96,27 +96,27 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 | `ProcessIdentityModel` (`ProcIdSut`) | `ProcessEvidence.matches_identity`, `ListenerOwnership.authorizes_route_publish`, `PortReservation.reserved_port_for`, `port_is_held_by_any_service`, `emit_stale_port_reserved`, `PendingOpKind` and `ObservationSource` validation, `startup_deadline_id` tracking, `step` arms `PortReserved`, `ProcessSpawned`, `SpawnFailed`, `ReadinessObserved`, `StartupTimedOut`, `ListenerOwnershipObserved`, `ProcessInspectionObserved`, `SignalResultObserved` |
 | `EvictionModel` (`EvictSut`) | `eviction_blockers`, `is_eviction_eligible`, `occupies_physical_memory`, `compute_memory_accounting`, `select_lru_victim_index`, `build_budget_unmet_report`, `step` arms `SetEvictionPolicy`, `UpdateMetrics`, `IncomingRequest`, `ReleaseLease`, `MemoryBudgetTick`, `InitiateDrain`, `DrainTimerExpired`, `ProcessInspectionObserved` |
 | `WorkerMetricsModel` (`WorkerMetricsSut`) | `reset_process_metrics`, `eviction_blockers`, `revoke_or_orphan_on_inspection`, `step` arms `IncomingRequest`, `PortReserved`, `ProcessSpawned`, `ReadinessObserved`, `ReleaseLease`, `UpdateMetrics`, `InitiateDrain`, `DrainTimerExpired`, `ProcessInspectionObserved` |
-| `ComposedLifecycleModel` (`ComposedSut`) | Composed `step` interactions across two services for `IncomingRequest`, `PortReserved` (including late post-removal disposal and superseded/sibling held-port protection), `ProcessSpawned`, `SpawnFailed`, `ReadinessObserved`, `StartupTimedOut`, `RequestWriteCommitted`, `ReleaseLease`, `InitiateDrain`, `DrainTimerExpired`, `SignalResultObserved`, `ProcessInspectionObserved` (including live `Unavailable` and `control_capable: false` authorization revocation), `RemoveWorktree`, `RelocateWorktree`, and 2-slot superseded-spawn backpressure |
+| `ComposedLifecycleModel` (`ComposedSut`) | Composed `step` interactions across two services for `IncomingRequest`, `PortReserved` (including late post-removal disposal, independent `quarantined_ports` retention via `emit_quarantine_port`, and superseded/sibling held-port protection), `ProcessSpawned`, `SpawnFailed`, `ReadinessObserved`, `StartupTimedOut`, `RequestWriteCommitted`, `ReleaseLease`, `InitiateDrain`, `DrainTimerExpired`, `SignalResultObserved`, `ProcessInspectionObserved` (including live `Unavailable` and `control_capable: false` authorization revocation), `RemoveWorktree`, `RelocateWorktree`, and 2-slot superseded-spawn backpressure |
 
 ## Measured exact verification coverage
 
-Measured with `BLOOD_NO_VERDICT_CACHE=1 blood test --tag formal --slowest 40` on Apple Silicon macOS (`blood 0.0.23`, native engine, exact unfolded state spaces, `max_stutter: 0`):
+Measured with `BLOOD_NO_VERDICT_CACHE=1 blood test --tag formal --slowest 41` on Apple Silicon macOS (`blood 0.0.23`, native engine, exact unfolded state spaces, `max_stutter: 0`):
 
 | Model | Abstract states | Abstract edges | Depth | Tarjan SCCs | Concrete `refine_out` states | Concrete `refine_out` edges | Concrete depth | Runtime |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `formal_routing` | 120 | 668 | 8 | 24 | 232 | 1272 | 7 | 269 ms |
-| `formal_wake` | 664 | 1310 | 22 | 152 | 951 | 1824 | 21 | 311 ms |
-| `formal_write_safety` | 187 | 611 | 9 | 112 | 1101 | 3003 | 11 | 298 ms |
-| `formal_process_identity` | 255 | 859 | 12 | 63 | 3241 | 7876 | 19 | 494 ms |
-| `formal_eviction` | 2172 | 4968 | 14 | 448 | 6360 | 14052 | 14 | 665 ms |
-| `formal_worker_incarnation_metrics` | 290 | 405 | 22 | N/A | 290 | 405 | 21 | 9 ms |
-| `formal_composed_lifecycle` | 1391 | 5432 | 18 | 752 | 5438 | 19145 | 17 | 720 ms |
+| `formal_routing` | 120 | 668 | 8 | 24 | 232 | 1272 | 7 | 321 ms |
+| `formal_wake` | 664 | 1310 | 22 | 152 | 951 | 1824 | 21 | 384 ms |
+| `formal_write_safety` | 187 | 611 | 9 | 112 | 1101 | 3003 | 11 | 362 ms |
+| `formal_process_identity` | 255 | 859 | 12 | 63 | 3241 | 7876 | 19 | 683 ms |
+| `formal_eviction` | 2172 | 4968 | 14 | 448 | 6360 | 14052 | 14 | 884 ms |
+| `formal_worker_incarnation_metrics` | 290 | 405 | 22 | N/A | 290 | 405 | 21 | 320 ms |
+| `formal_composed_lifecycle` | 2515 | 10014 | 18 | 972 | 8739 | 32717 | 17 | 1737 ms |
 
 Additional formal checks in the same `@tag("formal")` run:
 - `formal_linearizability`: Wing-Gong linearizability with Lowe memoization driven by real `bdev.kernel.step` executions. Covers five positive linearizability scenarios (concurrent wake, leader cancel, indeterminate `:info` arrival, cross-service budget LRU with indeterminate touches, and 2-key coupled per-client program order) organized into three independently checked positive `try_linearizable` histories (`formal_lin_wake`, `formal_lin_budget`, and `formal_lin_coupled`), plus two production-driven negative controls (`prod_mutant_non_linearizable_wrong_lru_victim`, `prod_mutant_non_linearizable_leader_cancel_drops_follower`) and one synthetic verifier self-test (`verifier_selftest_non_linearizable_stale_read`).
 - `formal_liveness_negative_control`: Temporal liveness negative control proving a deliberately stranded waiter fails liveness with a concrete `Witness.Lasso` counterexample.
-- `formal_reachability`: `verify.ReachTracker` asserting 49 predeclared positive, negative, `Always`, and production-output guard sites across all seven models plus an unreached-site vacuity negative control.
-- `formal_mutants_all_29`: `verify.assert_all_break` asserting `Result.Ok(29)` across all 29 pinned mutants.
+- `formal_reachability`: `verify.ReachTracker` asserting 52 predeclared positive, negative, `Always`, and production-output guard sites across all seven models plus an unreached-site vacuity negative control.
+- `formal_mutants_all_30`: `verify.assert_all_break` asserting `Result.Ok(30)` across all 30 pinned mutants.
 
 ## Pinned fail-first mutant catalog
 
@@ -153,6 +153,7 @@ Every mutant is pinned by exact `op` and typed `FailureKind` via `verify.breaks`
 | 27 | `mutant_wrong_retry_port` | `formal_write_safety` | `upstream_fail_r0` | `conform.output` | `admit_r0 -> upstream_fail_r0` |
 | 28 | `mutant_omit_late_port_reserved_release` | `formal_process_identity` | `late_port_reserved_after_timeout` | `conform.output` | `startup_timed_out -> late_port_reserved_after_timeout` |
 | 29 | `mutant_release_already_held_port_on_stale_reserved` | `formal_process_identity` | `replay_port_reserved_while_held` | `conform.output` | `port_reserved -> spawn_capable -> replay_port_reserved_while_held` |
+| 30 | `mutant_drop_quarantined_port_retention` | `formal_composed_lifecycle` | `s0_replay_port_reserved_quarantined` | `conform.output` | `c0_arrive_s0 -> s0_timeout_during_spawn -> s0_late_spawn_superseded_bad_nonce -> s0_replay_port_reserved_quarantined` |
 
 ## Bounds, fairness assumptions, and what is not covered
 
@@ -163,7 +164,7 @@ Every mutant is pinned by exact `op` and typed `FailureKind` via `verify.breaks`
   - `formal_process_identity`: 1 service, 2 incarnations, up to 2 recurring unsuccessful probes per incarnation using emitted effect tokens, plus startup timeout during `ReservePort`, late `PortReserved` disposal across `UnexpectedState`, `IncarnationMismatch`, and `OperationKindMismatch`, replayed `PortReserved` protection across live `Reserved`, `BoundByIncarnation`, and `Quarantined` ports, and exact live-orphan output checks.
   - `formal_eviction`: 3 services (two tied at `last_active_at = 10`, one newer worker at `last_active_at = 20`), fixed budget `80` with `60` RSS per known service, optional unknown RSS on the worker, up to 1 drain cancellation and 1 repeated budget tick per run.
   - `formal_worker_incarnation_metrics`: 1 worker across 2 full single-step startup and replacement incarnations, testing pre-reservation and pending-spawn metric rejection, zero-job observation, confirmed exit metric reset, stale-incarnation rejection, stale-sequence rejection, live `Unavailable` orphaning, and `Orphaned` metric rejection.
-  - `formal_composed_lifecycle`: 2 services, 2 callers, 2 incarnations on service 0, `max_superseded_spawns: 2`, covering live `Unavailable` and `control_capable: false` authorization revocation across `Starting`, `Ready`, and `Draining` followed by `RemoveWorktree` and stale `DrainTimerExpired`, `Orphaned` and `Stopping` removal, late `PortReserved` disposal after `RemoveWorktree` and held-port protection for active `SupersededSpawn` records and sibling service ports, exact full `SendSignal` `ProcessEvidence` and `effect_id` checks, capacity saturation (`503 SpawnBackpressure`), `SpawnFailed`, verified late-spawn termination and port release, and unverified late-spawn orphaning with `QuarantinePort`.
+  - `formal_composed_lifecycle`: 2 services, 2 callers, 2 incarnations on service 0, `max_superseded_spawns: 2`, covering live `Unavailable` and `control_capable: false` authorization revocation across `Starting`, `Ready`, and `Draining` followed by `RemoveWorktree` and stale `DrainTimerExpired`, `Orphaned` and `Stopping` removal, late `PortReserved` disposal after `RemoveWorktree`, held-port protection for active `SupersededSpawn` records and sibling service ports, persistent `quarantined_ports` protection after superseded-spawn quarantine removes the superseded record and across later incarnations, exact full `SendSignal` `ProcessEvidence` and `effect_id` checks, capacity saturation (`503 SpawnBackpressure`), `SpawnFailed`, verified late-spawn termination and port release, and unverified late-spawn orphaning with `QuarantinePort`.
 - **Fairness assumptions (temporal liveness):**
   - Enabled startup steps eventually produce a terminal outcome (`ReadinessOk` or `StartupTimeout`; both success and failure remain permitted).
   - Enabled drain expirations, signal completions, and confirmed process exits eventually fire.
@@ -180,7 +181,7 @@ When `BLOOD_NO_VERDICT_CACHE=1 ./scripts/ci/verify-formal-inventory.sh` fails, r
 - **`conform.drift` or `conform.output` on a production `refine_out` test:**
   1. Replay the shortest witness action sequence step by step against `src/kernel/reducer.blood` and `src/kernel/eviction.blood`.
   2. Check `docs/contract.md` and the seven properties above. If the production reducer broke a contract promise (for example publishing `Ready` without `VerifiedOwned`, retrying after `Committed`, miscounting `pending_reclaim_bytes`, accepting pre-spawn or stale worker metrics, leaving signal authorization active after `Unavailable` or `control_capable: false`, emitting stale effect tokens, or falling back on `Removed`), fix `src/kernel/`. Never weaken the model or `check_out` to make a real bug pass.
-  3. If an intentional contract or effect-ordering change was made (for example adding a new `Effect` variant or changing an intentional error code), update the reference model, `check_out`, and `docs/contract.md` together, confirm all 29 mutants still trip their pinned `(op, FailureKind)`, and only then advance `Sync commit`.
+  3. If an intentional contract or effect-ordering change was made (for example adding a new `Effect` variant or changing an intentional error code), update the reference model, `check_out`, and `docs/contract.md` together, confirm all 30 mutants still trip their pinned `(op, FailureKind)`, and only then advance `Sync commit`.
 - **`conform.accepted` or `conform.refused`:**
   - `conform.accepted` means the production reducer accepted an action the model marks illegal (`Model.step == .None`). Check missing `RevisionMismatch`, `ServiceRemoved`, `OperationKindMismatch`, or state-precondition guards in `src/kernel/reducer.blood`.
   - `conform.refused` means the production reducer rejected a legal transition. Check whether an over-strict precondition or test SUT mapping drifted.
