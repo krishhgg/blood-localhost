@@ -1,0 +1,2428 @@
+/// Cross-platform real-process, real-socket, and real-wrapper fixture tests for
+/// `bdev.runtime` (CSPRNG launch nonces, dual-stack loopback port allocator, OS process
+/// inspector, Option A descendant listener ownership, and identity-revalidated signaling).
+///
+/// Runs identically on Apple Silicon macOS (`proc_pidinfo`/`KERN_PROCARGS2`) and
+/// Linux (`ubuntu-24.04` `/proc` + `pidfd_open`/`pidfd_send_signal`).
+namespace bdev.runtime
+
+priv fn build_env_with_nonce(nonce: Option<u64>) -> Vec<str> needs { std.sys.Env } {
+    let raw = std.os.environ_bytes()
+    let out: Vec<str> = []
+    let prefix = "${LAUNCH_NONCE_ENV_KEY}="
+    for i in 0u64..raw.len() {
+        let s_opt: Option<str> = try {
+            .Some(raw[i].to_str()?)
+        } catch {
+            std.Malformed {} => .None,
+        }
+        if s_opt is .Some(entry) {
+            if !entry.starts_with(prefix) {
+                out.push(entry)
+            }
+        }
+    }
+    if nonce is .Some(n) {
+        out.push(format_launch_nonce_env_entry(n))
+    }
+    out
+}
+
+priv fn spawn_python_script(
+    script: str,
+    nonce: Option<u64>,
+    own_group: bool,
+) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-u")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    cmd.env = .Some(build_env_with_nonce(nonce))
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+priv fn spawn_shell_wrapper(
+    sh_script: str,
+    nonce: Option<u64>,
+    own_group: bool,
+) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, sh_script)
+    cmd.env = .Some(build_env_with_nonce(nonce))
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+/// Reads from `child`'s stdout until a newline appears (bounded at 5 seconds).
+/// Returns `.Err(msg)` instead of failing directly so callers always abort/reap live
+/// test children before failing a test.
+priv fn read_line_with_timeout(mut child: std.sys.IoChild) -> Result<str, str> {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0u64..100u64 {
+        let got_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(child.read_stdout_within(mut buf, 50_000_000u64)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match got_res {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        let text_opt: Option<str> = try { .Some(buf.to_str()?) } catch { std.Malformed {} => .None }
+        if text_opt is .Some(text) {
+            if text.contains("\n") {
+                let lines = text.lines()
+                if lines.len() > 0u64 {
+                    return Result.Ok(lines[0u64].trim())
+                }
+            }
+        }
+    }
+    let err_buf = std.bytes.Bytes.new()
+    let _ = try { child.read_stderr_within(mut err_buf, 10_000_000u64)? } catch { std.sys.IoError { .. } => 0u64 }
+    let err_str = err_buf.to_str() ?? ""
+    Result.Err("timed out waiting for child READY line; stderr='${err_str}'")
+}
+
+priv fn wait_until_child_exits(mut child: std.sys.IoChild) -> bool {
+    let res: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+        Result.Ok(child.wait_within(5_000_000_000u64)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+}
+
+priv fn kernel_step_ok(state: bdev.kernel.State, event: bdev.kernel.Event) -> bdev.kernel.StepOutput needs { std.test.Asserts } {
+    try { bdev.kernel.step(state, event)? } catch {
+        err => {
+            std.test.fail_msg("unexpected kernel StepError: ${err}")
+            bdev.kernel.StepOutput { state: state.clone(), effects: [] }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Fresh CSPRNG nonces & cross-platform parser fidelity
+// ---------------------------------------------------------------------------
+
+test "runtime CSPRNG launch nonces are non-zero, unique, strict-hex, and never leaked into ProcessIdentity" {
+    provide { std.sys.Host } {
+        let seen: Vec<u64> = []
+        for _ in 0u64..16u64 {
+            let n = try { generate_launch_nonce()? } catch {
+                err => {
+                    std.test.fail_msg("generate_launch_nonce failed: ${err}")
+                    0u64
+                },
+            }
+            assert n != 0u64
+            assert !u64_list_contains(seen, n)
+            seen.push(n)
+
+            let hex = format_launch_nonce_value(n)
+            assert hex.len() == 16u64
+            assert parse_launch_nonce_value(hex) == .Some(n)
+            let entry = format_launch_nonce_env_entry(n)
+            assert entry == "${LAUNCH_NONCE_ENV_KEY}=${hex}"
+
+            // Public ProcessIdentity never carries launch_nonce.
+            let ev = bdev.kernel.ProcessEvidence {
+                pid: 4242u32,
+                pgid: 4242u32,
+                start_unix: 1700000000i64,
+                start_usec: 12345u32,
+                launch_nonce: n,
+                control_capable: true,
+            }
+            let pub_id = ev.public_identity()
+            assert pub_id.pid == 4242u32
+            assert pub_id.pgid == 4242u32
+            assert pub_id.start_unix == 1700000000i64
+            assert pub_id.start_usec == 12345u32
+        }
+
+        // Strict rejection of zero, short, uppercase, and conflicting duplicate env entries.
+        assert parse_launch_nonce_value("0000000000000000") is .None
+        assert parse_launch_nonce_value("1234") is .None
+        assert parse_launch_nonce_value("ABCDEF0123456789") is .None
+
+        let good_env = std.bytes.Bytes.new()
+        good_env.push_str("PATH=/usr/bin")
+        good_env.push_byte(0u8)
+        good_env.push_str("BDEV_LAUNCH_NONCE=0123456789abcdef")
+        good_env.push_byte(0u8)
+        assert extract_launch_nonce_from_nul_env(good_env.view_of()) == NonceReadOutcome.Found { nonce: 0x0123_4567_89ab_cdefu64 }
+
+        let dup_bad = std.bytes.Bytes.new()
+        dup_bad.push_str("BDEV_LAUNCH_NONCE=0123456789abcdef")
+        dup_bad.push_byte(0u8)
+        dup_bad.push_str("BDEV_LAUNCH_NONCE=fedcba9876543210")
+        dup_bad.push_byte(0u8)
+        assert extract_launch_nonce_from_nul_env(dup_bad.view_of()) == NonceReadOutcome.AmbiguousOrMalformed
+    }
+}
+
+test "runtime cross-platform parser unit coverage for Linux /proc and macOS procargs2" {
+    // Linux /proc/<pid>/stat with spaces and ')' inside <comm>
+    let stat_line = "4321 (my (dev) server) S 100 4321 4321 0 -1 4194304 10 0 0 0 25 15 0 0 20 0 1 0 123456 1048576 512 18446744073709551615\n"
+    let sf = match parse_linux_proc_stat(stat_line, 4321u32) {
+        .Some(v) => v,
+        .None => {
+            std.test.fail_msg("parse_linux_proc_stat failed")
+            return
+        },
+    }
+    assert sf.pid == 4321u32
+    assert sf.ppid == 100u32
+    assert sf.pgid == 4321u32
+    assert sf.state_byte == 'S'
+    assert sf.utime_ticks == 25u64
+    assert sf.stime_ticks == 15u64
+    assert sf.start_ticks == 123456u64
+    assert sf.rss_pages == 512u64
+    assert parse_linux_proc_stat(stat_line, 9999u32) is .None
+
+    // Boot time + tick conversions
+    assert parse_linux_boot_time("cpu 1 2 3\nbtime 1700000000\nprocesses 99\n") == .Some(1700000000i64)
+    assert linux_ticks_to_start_time(1700000000i64, 125u64, 100u64) == .Some((1700000001i64, 250_000u32))
+    assert linux_ticks_to_cpu_ns(40u64, 100u64) == .Some(400_000_000u64)
+    assert mach_ticks_to_ns(24u64, 125u32, 3u32) == .Some(1000u64)
+
+    // Linux /proc/<pid>/net/tcp and tcp6 parsing (127.0.0.1, 0.0.0.0, ::1, ::, ::ffff:127.0.0.1)
+    let v4_lo = "   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 55123 1 00000000 100 0 0 10 0"
+    let e_v4_lo = parse_linux_proc_net_tcp_line(v4_lo, false)
+    assert e_v4_lo == .Some(LinuxNetListenEntry {
+        endpoint: bdev.kernel.LoopbackEndpoint.ipv4_loopback(8080u16),
+        uid: 1000u32,
+        inode: 55123u64,
+    })
+
+    let v4_wild = "   1: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 55124 1 00000000 100 0 0 10 0"
+    assert parse_linux_proc_net_tcp_line(v4_wild, false) == .Some(LinuxNetListenEntry {
+        endpoint: bdev.kernel.LoopbackEndpoint {
+            family: bdev.kernel.LoopbackFamily.Ipv4,
+            address: bdev.kernel.EndpointAddress.WildcardV4,
+            port: 8080u16,
+        },
+        uid: 1000u32,
+        inode: 55124u64,
+    })
+
+    let v6_lo = "   0: 00000000000000000000000001000000:1F91 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 55125 1 00000000 100 0 0 10 0"
+    assert parse_linux_proc_net_tcp_line(v6_lo, true) == .Some(LinuxNetListenEntry {
+        endpoint: bdev.kernel.LoopbackEndpoint.ipv6_loopback(8081u16),
+        uid: 1000u32,
+        inode: 55125u64,
+    })
+
+    let v6_mapped = "   1: 0000000000000000FFFF00000100007F:1F92 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 55126 1 00000000 100 0 0 10 0"
+    assert parse_linux_proc_net_tcp_line(v6_mapped, true) == .Some(LinuxNetListenEntry {
+        endpoint: bdev.kernel.LoopbackEndpoint.ipv4_loopback(8082u16),
+        uid: 1000u32,
+        inode: 55126u64,
+    })
+
+    let v6_wild = "   2: 00000000000000000000000000000000:1F93 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 55127 1 00000000 100 0 0 10 0"
+    assert parse_linux_proc_net_tcp_line(v6_wild, true) == .Some(LinuxNetListenEntry {
+        endpoint: bdev.kernel.LoopbackEndpoint {
+            family: bdev.kernel.LoopbackFamily.Ipv6,
+            address: bdev.kernel.EndpointAddress.WildcardV6,
+            port: 8083u16,
+        },
+        uid: 1000u32,
+        inode: 55127u64,
+    })
+
+    // Non-listening ESTABLISHED (01) line is ignored.
+    let v4_estab = "   2: 0100007F:1F90 0100007F:9999 01 00000000:00000000 00:00000000 00000000  1000        0 55128 1 00000000 100 0 0 10 0"
+    assert parse_linux_proc_net_tcp_line(v4_estab, false) is .None
+    assert parse_linux_socket_inode_link("socket:[55123]") == .Some(55123u64)
+    assert parse_linux_socket_inode_link("pipe:[55123]") is .None
+
+    // macOS KERN_PROCARGS2 parser with empty argv entry
+    let pa = std.bytes.Bytes.new()
+    pa.push_u32_le(3u32)
+    pa.push_str("/usr/bin/python3")
+    pa.push_byte(0u8)
+    pa.push_byte(0u8)
+    pa.push_byte(0u8)
+    pa.push_str("python3")
+    pa.push_byte(0u8)
+    pa.push_byte(0u8) // empty argv[1]
+    pa.push_str("-u")
+    pa.push_byte(0u8)
+    pa.push_str("FOO=bar")
+    pa.push_byte(0u8)
+    pa.push_str("BDEV_LAUNCH_NONCE=deadbeefcafebabe")
+    pa.push_byte(0u8)
+    pa.push_byte(0u8)
+    assert parse_macos_procargs2_nonce(pa.view_of()) == NonceReadOutcome.Found { nonce: 0xdead_beef_cafe_babeu64 }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Real child spawn + inspection + process-tree metrics + authorized exit
+// ---------------------------------------------------------------------------
+
+test "runtime real child spawn, 5-tuple inspection, RSS/CPU tree metrics, and authorized termination" {
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        let nonce = try { generate_launch_nonce()? } catch {
+            err => { std.test.fail_msg("nonce failed: ${err}"); return }
+        }
+        let child = try {
+            spawn_python_script("import os, time; print('READY', os.getpid(), flush=True); time.sleep(30)", .Some(nonce), true)?
+        } catch {
+            err => { std.test.fail_msg("spawn failed: ${err}"); return }
+        }
+        let line = match read_line_with_timeout(mut child) {
+            .Ok(l) => l,
+            .Err(msg) => { child.abort(); std.test.fail_msg(msg); return },
+        }
+        let child_pid = child.pid()
+        if !line.starts_with("READY ") || child_pid == 0u32 {
+            child.abort()
+            std.test.fail_msg("unexpected child ready line='${line}' pid=${child_pid}")
+            return
+        }
+
+        let cap = capture_spawned_process(child_pid, nonce)
+        let ev = match cap {
+            bdev.kernel.InspectionOutcome.Observed { process } => process,
+            other => {
+                child.abort()
+                std.test.fail_msg("expected Observed from capture_spawned_process, got ${other}")
+                return
+            },
+        }
+        let recheck_live = inspect_process(ev)
+        let tree_obs = inspect_process_tree(ev)
+
+        // Terminate cleanly via identity-revalidated signal delivery and ALWAYS reap/abort before asserting!
+        let sig_res = send_authorized_signal(ev, bdev.kernel.SignalKind.Terminate)
+        let exited_cleanly = if sig_res == bdev.kernel.SignalOutcome.Signaled {
+            let ex = wait_until_child_exits(mut child)
+            if ex {
+                let _ = child.close_exit() ?? std.sys.Exit.Code(0u8)
+            } else {
+                child.abort()
+            }
+            ex
+        } else {
+            child.abort()
+            false
+        }
+
+        // All spawned children are now dead and reaped — assert on captured results!
+        assert ev.pid == child_pid
+        assert ev.pgid == child_pid
+        assert ev.start_unix > 1_500_000_000i64
+        assert ev.start_usec < 1_000_000u32
+        assert ev.launch_nonce == nonce
+        assert ev.control_capable
+        assert recheck_live == bdev.kernel.InspectionOutcome.Observed { process: ev }
+
+        match tree_obs {
+            TreeInspectionOutcome.Observed { tree } => {
+                assert tree.root == ev
+                assert tree.members.len() == 1u64
+                assert tree.members[0u64].is_root
+                assert tree.members[0u64].pid == child_pid
+                match tree.total_rss_bytes {
+                    .Some(rss) => assert rss > 0u64,
+                    .None => std.test.fail_msg("expected Some(rss > 0) for live owned child"),
+                }
+                assert tree.total_cpu_ns is .Some(_)
+            },
+            _ => std.test.fail_msg("expected TreeInspectionOutcome.Observed"),
+        }
+
+        assert sig_res == bdev.kernel.SignalOutcome.Signaled
+        assert exited_cleanly
+
+        // Post-exit inspection returns ConfirmedExited!
+        assert inspect_process(ev) is bdev.kernel.InspectionOutcome.ConfirmedExited { .. }
+        assert send_authorized_signal(ev, bdev.kernel.SignalKind.Terminate) == bdev.kernel.SignalOutcome.AlreadyExited
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Real wrapper fixture: Option A descendant listener (IPv4 + IPv6 + wildcard reject)
+// ---------------------------------------------------------------------------
+
+test "runtime real wrapper fixture proves Option A VerifiedDescendant listener ownership and kernel Ready publish" {
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        let alloc = PortAllocator.new(PortAllocatorConfig {})
+        let sid = bdev.kernel.ServiceId { value: 1u64 }
+        let inc1 = bdev.kernel.Incarnation { value: 1u64 }
+        let port = try { alloc.reserve_port(sid, inc1, 10u64)? } catch {
+            err => { std.test.fail_msg("reserve_port failed: ${err}"); return }
+        }
+        let nonce = try { generate_launch_nonce()? } catch {
+            err => { std.test.fail_msg("nonce failed: ${err}"); return }
+        }
+
+        // Real parent wrapper process (`python3` non-SIP binary) spawns a distinct descendant
+        // child (`python3`) that binds the reserved loopback port `127.0.0.1:<port>`.
+        let child_py = "import os, socket, time; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.bind(('127.0.0.1', ${port})); s.listen(8); print('LISTENING', os.getpid(), flush=True); time.sleep(30)"
+        let wrapper_py = "import subprocess, sys, time\np = subprocess.Popen([sys.executable, '-u', '-c', \"${child_py}\"])\np.wait()\n"
+        let wrapper = try { spawn_python_script(wrapper_py, .Some(nonce), true)? } catch {
+            err => { std.test.fail_msg("wrapper spawn failed: ${err}"); return }
+        }
+        let ready_line = match read_line_with_timeout(mut wrapper) {
+            .Ok(l) => l,
+            .Err(msg) => { wrapper.abort(); std.test.fail_msg(msg); return },
+        }
+        let root_pid = wrapper.pid()
+        let desc_pid = if ready_line.starts_with("LISTENING ") {
+            (parse_ascii_u64_strict(ready_line[10u64..ready_line.len()].trim()) ?? 0u64).to_u32()
+        } else {
+            0u32
+        }
+        if desc_pid == 0u32 || root_pid == 0u32 || desc_pid == root_pid {
+            wrapper.abort()
+            std.test.fail_msg("invalid wrapper ready_line='${ready_line}' root=${root_pid} desc=${desc_pid}")
+            return
+        }
+
+        let root_cap = capture_spawned_process(root_pid, nonce)
+        let root_ev = match root_cap {
+            bdev.kernel.InspectionOutcome.Observed { process } => process,
+            other => {
+                wrapper.abort()
+                std.test.fail_msg("wrapper capture failed: ${other}")
+                return
+            },
+        }
+        let tree_obs = inspect_process_tree(root_ev)
+        let ownership = inspect_listener_ownership(root_ev, inc1, port)
+        let root_insp = inspect_process(root_ev)
+
+        // Terminate and reap wrapper + descendant BEFORE any assertions so zero orphans can leak!
+        wrapper.abort()
+
+        // Process tree walk discovered BOTH wrapper root and python3 descendant with RSS > 0!
+        match tree_obs {
+            TreeInspectionOutcome.Observed { tree } => {
+                assert tree.members.len() >= 2u64
+                let found_desc = for i in 0u64..tree.members.len() {
+                    if tree.members[i].pid == desc_pid { break true }
+                } else {
+                    false
+                }
+                assert found_desc
+                match tree.total_rss_bytes {
+                    .Some(rss) => assert rss > 0u64,
+                    .None => std.test.fail_msg("expected Some(rss > 0) for wrapper tree"),
+                }
+            },
+            _ => std.test.fail_msg("expected wrapper tree Observed"),
+        }
+
+        // Option A descendant listener ownership MUST succeed without elevated privileges!
+        match ownership {
+            bdev.kernel.ListenerOwnership.VerifiedOwned {
+                root_process,
+                listener_pid,
+                listener_start_unix,
+                listener_start_usec,
+                incarnation,
+                endpoint,
+                relationship,
+            } => {
+                assert root_process == root_ev
+                assert listener_pid == desc_pid
+                assert incarnation == inc1
+                assert endpoint == bdev.kernel.LoopbackEndpoint.ipv4_loopback(port)
+                assert relationship == bdev.kernel.ListenerRelationship.VerifiedDescendant
+                assert start_time_not_before(
+                    listener_start_unix,
+                    listener_start_usec,
+                    root_ev.start_unix,
+                    root_ev.start_usec,
+                )
+            },
+            other => {
+                std.test.fail_msg("expected VerifiedOwned(VerifiedDescendant), got ${other}")
+                return
+            },
+        }
+        assert ownership.authorizes_route_publish(root_ev, inc1, port)
+
+        // Drive REAL kernel reducer to Ready with the real OS-inspected descendant evidence!
+        let k0 = bdev.kernel.State.new(bdev.kernel.Config {})
+        let k1 = kernel_step_ok(k0, bdev.kernel.Event.RegisterService {
+            service_id: sid, host: "p-wrap.bdev.localhost",
+            restartable: true, pinned: false, is_worker: false, job_observation_trusted: true,
+        }).state
+        let k2 = kernel_step_ok(k1, bdev.kernel.Event.IncomingRequest {
+            request_id: bdev.kernel.RequestId { value: 1u64 },
+            host: "p-wrap.bdev.localhost",
+            kind: bdev.kernel.RequestKind.NormalHttp,
+            now_tick: 10u64,
+        })
+        let res_eff = match k2.effects[0u64] { bdev.kernel.Effect.ReservePort { effect_id, .. } => effect_id, _ => bdev.kernel.EffectId { value: 0u64 } }
+        let k3 = kernel_step_ok(k2.state, bdev.kernel.Event.PortReserved {
+            service_id: sid, incarnation: inc1, effect_id: res_eff, port, launch_nonce: nonce,
+        })
+        let sp_eff = match k3.effects[0u64] { bdev.kernel.Effect.SpawnProcess { effect_id, .. } => effect_id, _ => bdev.kernel.EffectId { value: 0u64 } }
+        let k4 = kernel_step_ok(k3.state, bdev.kernel.Event.ProcessSpawned {
+            service_id: sid, incarnation: inc1, effect_id: sp_eff, process: root_ev,
+        })
+        let pr_eff = match k4.effects[0u64] { bdev.kernel.Effect.ProbeReadiness { effect_id, .. } => effect_id, _ => bdev.kernel.EffectId { value: 0u64 } }
+        let k5 = kernel_step_ok(k4.state, bdev.kernel.Event.ReadinessObserved {
+            service_id: sid, incarnation: inc1, effect_id: pr_eff,
+            inspection: root_insp,
+            listener: ownership,
+            probe_passed: true,
+            now_tick: 11u64,
+        })
+        assert k5.state.services[0u64].state == bdev.kernel.InternalState.Ready
+        assert k5.state.services[0u64].process == .Some(root_ev)
+        assert alloc.mark_bound(sid, inc1, port)
+        assert alloc.release(sid, inc1, port)
+        assert alloc.active_reservation_count() == 0u64
+    }
+}
+
+test "runtime /bin/sh wrapper proves VerifiedDescendant on Linux and fail-closed SIP Unavailable on macOS" {
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        let alloc = PortAllocator.new(PortAllocatorConfig {})
+        let sid = bdev.kernel.ServiceId { value: 3u64 }
+        let inc1 = bdev.kernel.Incarnation { value: 1u64 }
+        let port = try { alloc.reserve_port(sid, inc1, 10u64)? } catch {
+            err => { std.test.fail_msg("reserve_port failed: ${err}"); return }
+        }
+        let nonce = try { generate_launch_nonce()? } catch {
+            err => { std.test.fail_msg("nonce failed: ${err}"); return }
+        }
+        let py = "import os, socket, time; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.bind(('127.0.0.1', ${port})); s.listen(8); print('SHLISTENING', os.getpid(), flush=True); time.sleep(30)"
+        let sh_cmd = "python3 -u -c \"${py}\" & child=$$!; wait \"$$child\""
+        let wrapper = try { spawn_shell_wrapper(sh_cmd, .Some(nonce), true)? } catch {
+            err => { std.test.fail_msg("sh wrapper spawn failed: ${err}"); return }
+        }
+        let line = match read_line_with_timeout(mut wrapper) {
+            .Ok(l) => l,
+            .Err(msg) => { wrapper.abort(); std.test.fail_msg(msg); return },
+        }
+        let sh_pid = wrapper.pid()
+        let desc_pid = if line.starts_with("SHLISTENING ") {
+            (parse_ascii_u64_strict(line[12u64..line.len()].trim()) ?? 0u64).to_u32()
+        } else {
+            0u32
+        }
+        if desc_pid == 0u32 || desc_pid == sh_pid {
+            wrapper.abort()
+            std.test.fail_msg("invalid /bin/sh ready line='${line}' sh_pid=${sh_pid} desc_pid=${desc_pid}")
+            return
+        }
+
+        let sh_cap = capture_spawned_process(sh_pid, nonce)
+        let linux_own: Option<bdev.kernel.ListenerOwnership> = if std.os.target() is .Linux {
+            match sh_cap {
+                bdev.kernel.InspectionOutcome.Observed { process } => {
+                    .Some(inspect_listener_ownership(process, inc1, port))
+                },
+                _ => .None,
+            }
+        } else {
+            .None
+        }
+        let mac_child_cap: Option<bdev.kernel.InspectionOutcome> = if std.os.target() is .MacOs {
+            .Some(capture_spawned_process(desc_pid, nonce))
+        } else {
+            .None
+        }
+
+        // Terminate and reap /bin/sh + descendant BEFORE any assertions!
+        wrapper.abort()
+
+        match std.os.target() {
+            .Linux => {
+                // On Linux `/proc/<sh_pid>/environ` is readable: /bin/sh -> python3 proves VerifiedDescendant!
+                let sh_ev = match sh_cap {
+                    bdev.kernel.InspectionOutcome.Observed { process } => process,
+                    other => {
+                        std.test.fail_msg("expected Observed for Linux /bin/sh wrapper, got ${other}")
+                        return
+                    },
+                }
+                let own = match linux_own {
+                    .Some(o) => o,
+                    .None => {
+                        std.test.fail_msg("missing Linux /bin/sh listener ownership observation")
+                        return
+                    },
+                }
+                match own {
+                    bdev.kernel.ListenerOwnership.VerifiedOwned { listener_pid, relationship, .. } => {
+                        assert listener_pid == desc_pid
+                        assert relationship == bdev.kernel.ListenerRelationship.VerifiedDescendant
+                    },
+                    other => {
+                        std.test.fail_msg("expected VerifiedDescendant for Linux /bin/sh wrapper, got ${other}")
+                        return
+                    },
+                }
+                assert own.authorizes_route_publish(sh_ev, inc1, port)
+            },
+            .MacOs => {
+                // Under Apple SIP, `KERN_PROCARGS2` redacts `envp` on `/bin/sh`: inspector MUST
+                // fail closed (`Unavailable`, NEVER false `Observed` or false `ConfirmedExited`),
+                // while the non-SIP child `python3` itself IS cleanly inspectable with `nonce`!
+                assert sh_cap == bdev.kernel.InspectionOutcome.Unavailable
+                match mac_child_cap {
+                    .Some(bdev.kernel.InspectionOutcome.Observed { process }) => {
+                        assert process.pid == desc_pid
+                        assert process.launch_nonce == nonce
+                    },
+                    other => {
+                        std.test.fail_msg("expected Observed for non-SIP child python3 under /bin/sh, got ${other}")
+                        return
+                    },
+                }
+            },
+            _ => (),
+        }
+
+        assert alloc.release(sid, inc1, port)
+        assert alloc.active_reservation_count() == 0u64
+    }
+}
+
+test "runtime real IPv6 ::1 descendant listener verifies LoopbackFamily.Ipv6 ownership" {
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        // Probe whether host kernel supports IPv6 loopback; skip gracefully only if host disables IPv6.
+        let opts = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 1i32 }
+        let probe6: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0u16), opts)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match move probe6 {
+            .Ok(fd) => std.sys.Net.close_quiet(move fd),
+            .Err(err) => {
+                assert is_ipv6_unavailable_err(err)
+                return
+            },
+        }
+
+        let alloc = PortAllocator.new(PortAllocatorConfig {})
+        let sid = bdev.kernel.ServiceId { value: 4u64 }
+        let inc1 = bdev.kernel.Incarnation { value: 1u64 }
+        let port = try { alloc.reserve_port(sid, inc1, 10u64)? } catch {
+            err => { std.test.fail_msg("reserve_port failed: ${err}"); return }
+        }
+        let nonce = try { generate_launch_nonce()? } catch {
+            err => { std.test.fail_msg("nonce failed: ${err}"); return }
+        }
+        let child_py = "import os, socket, time; s=socket.socket(socket.AF_INET6, socket.SOCK_STREAM); s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1); s.bind(('::1', ${port})); s.listen(8); print('V6READY', os.getpid(), flush=True); time.sleep(30)"
+        let wrapper_py = "import subprocess, sys\np = subprocess.Popen([sys.executable, '-u', '-c', \"${child_py}\"])\np.wait()\n"
+        let wrapper = try { spawn_python_script(wrapper_py, .Some(nonce), true)? } catch {
+            err => { std.test.fail_msg("v6 wrapper spawn failed: ${err}"); return }
+        }
+        let line = match read_line_with_timeout(mut wrapper) {
+            .Ok(l) => l,
+            .Err(msg) => { wrapper.abort(); std.test.fail_msg(msg); return },
+        }
+        let wrap_pid = wrapper.pid()
+        let desc_pid = if line.starts_with("V6READY ") {
+            (parse_ascii_u64_strict(line[8u64..line.len()].trim()) ?? 0u64).to_u32()
+        } else {
+            0u32
+        }
+        if desc_pid == 0u32 || desc_pid == wrap_pid {
+            wrapper.abort()
+            std.test.fail_msg("invalid v6 ready line='${line}' wrap=${wrap_pid} desc=${desc_pid}")
+            return
+        }
+
+        let root_cap = capture_spawned_process(wrap_pid, nonce)
+        let own_opt: Option<bdev.kernel.ListenerOwnership> = match root_cap {
+            bdev.kernel.InspectionOutcome.Observed { process } => {
+                .Some(inspect_listener_ownership(process, inc1, port))
+            },
+            _ => .None,
+        }
+
+        // Terminate and reap wrapper + descendant BEFORE any assertions!
+        wrapper.abort()
+
+        let root_ev = match root_cap {
+            bdev.kernel.InspectionOutcome.Observed { process } => process,
+            other => {
+                std.test.fail_msg("v6 wrapper capture failed: ${other}")
+                return
+            },
+        }
+        let own = match own_opt {
+            .Some(o) => o,
+            .None => {
+                std.test.fail_msg("missing v6 listener ownership observation")
+                return
+            },
+        }
+        match own {
+            bdev.kernel.ListenerOwnership.VerifiedOwned { listener_pid, endpoint, relationship, .. } => {
+                assert listener_pid == desc_pid
+                assert endpoint == bdev.kernel.LoopbackEndpoint.ipv6_loopback(port)
+                assert relationship == bdev.kernel.ListenerRelationship.VerifiedDescendant
+            },
+            other => {
+                std.test.fail_msg("expected VerifiedOwned(Ipv6, VerifiedDescendant), got ${other}")
+                return
+            },
+        }
+        assert own.authorizes_route_publish(root_ev, inc1, port)
+        assert alloc.release(sid, inc1, port)
+        assert alloc.active_reservation_count() == 0u64
+    }
+}
+
+test "runtime wildcard 0.0.0.0 listener is rejected fail-closed as Unavailable" {
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        let alloc = PortAllocator.new(PortAllocatorConfig {})
+        let sid = bdev.kernel.ServiceId { value: 2u64 }
+        let inc1 = bdev.kernel.Incarnation { value: 1u64 }
+        let port = try { alloc.reserve_port(sid, inc1, 10u64)? } catch {
+            err => { std.test.fail_msg("reserve_port failed: ${err}"); return }
+        }
+        let nonce = try { generate_launch_nonce()? } catch {
+            err => { std.test.fail_msg("nonce failed: ${err}"); return }
+        }
+        let py = "import os, socket, time; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.bind(('0.0.0.0', ${port})); s.listen(4); print('WILD', os.getpid(), flush=True); time.sleep(30)"
+        let child = try { spawn_python_script(py, .Some(nonce), true)? } catch {
+            err => { std.test.fail_msg("spawn wildcard failed: ${err}"); return }
+        }
+        let line = match read_line_with_timeout(mut child) {
+            .Ok(l) => l,
+            .Err(msg) => { child.abort(); std.test.fail_msg(msg); return },
+        }
+        if !line.starts_with("WILD ") {
+            child.abort()
+            std.test.fail_msg("unexpected wildcard ready line='${line}'")
+            return
+        }
+        let cap = capture_spawned_process(child.pid(), nonce)
+        let own_opt: Option<bdev.kernel.ListenerOwnership> = match cap {
+            bdev.kernel.InspectionOutcome.Observed { process } => {
+                .Some(inspect_listener_ownership(process, inc1, port))
+            },
+            _ => .None,
+        }
+
+        // Terminate and reap wildcard child BEFORE any assertions!
+        child.abort()
+
+        let ev = match cap {
+            bdev.kernel.InspectionOutcome.Observed { process } => process,
+            other => {
+                std.test.fail_msg("capture failed: ${other}")
+                return
+            },
+        }
+        let own = match own_opt {
+            .Some(o) => o,
+            .None => {
+                std.test.fail_msg("missing wildcard listener observation")
+                return
+            },
+        }
+        assert own == bdev.kernel.ListenerOwnership.Unavailable
+        assert !own.authorizes_route_publish(ev, inc1, port)
+        assert alloc.release(sid, inc1, port)
+        assert alloc.active_reservation_count() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Real foreign listener collision fixture + kernel post-spawn retry + foreign survives
+// ---------------------------------------------------------------------------
+
+test "runtime real foreign listener collision skips port, triggers kernel retry, and NEVER signals foreign listener" {
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        let alloc = PortAllocator.new(PortAllocatorConfig {})
+        let sid = bdev.kernel.ServiceId { value: 1u64 }
+        let inc1 = bdev.kernel.Incarnation { value: 1u64 }
+
+        // Start an UNRELATED foreign listener (no BDEV_LAUNCH_NONCE, own pgid) on an ephemeral port.
+        let foreign_py = "import os, socket, time\ns=socket.socket(socket.AF_INET, socket.SOCK_STREAM)\ns.bind(('127.0.0.1', 0))\ns.listen(8)\np=s.getsockname()[1]\nprint('FOREIGN', os.getpid(), p, flush=True)\nconn, _ = s.accept()\nconn.sendall(b'FOREIGN_ALIVE')\nconn.close()\ntime.sleep(30)\n"
+        let foreign_child = try { spawn_python_script(foreign_py, .None, true)? } catch {
+            err => { std.test.fail_msg("foreign spawn failed: ${err}"); return }
+        }
+        let f_line = match read_line_with_timeout(mut foreign_child) {
+            .Ok(l) => l,
+            .Err(msg) => { foreign_child.abort(); std.test.fail_msg(msg); return },
+        }
+        let f_parts = split_ascii_ws(f_line)
+        let foreign_pid = if f_parts.len() == 3u64 && f_parts[0u64] == "FOREIGN" {
+            (parse_ascii_u64_strict(f_parts[1u64]) ?? 0u64).to_u32()
+        } else {
+            0u32
+        }
+        let foreign_port = if f_parts.len() == 3u64 && f_parts[0u64] == "FOREIGN" {
+            (parse_ascii_u64_strict(f_parts[2u64]) ?? 0u64).to_u16()
+        } else {
+            0u16
+        }
+        if foreign_pid != foreign_child.pid() || foreign_port == 0u16 {
+            foreign_child.abort()
+            std.test.fail_msg("invalid foreign line='${f_line}'")
+            return
+        }
+
+        // 1. Allocator MUST reject foreign_port and allocate a distinct free port!
+        let foreign_port_free = is_dual_stack_loopback_port_free(foreign_port)
+        let spec_res: Result<u16, Error> = try {
+            Result.Ok(alloc.reserve_specific_port(sid, inc1, foreign_port, 1u64)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if foreign_port_free || spec_res != Result.Err(Error.PortInUse { port: foreign_port }) {
+            foreign_child.abort()
+            std.test.fail_msg("allocator failed to reject occupied foreign_port=${foreign_port}: free=${foreign_port_free} res=${spec_res}")
+            return
+        }
+
+        // 2. Simulate post-spawn handoff collision: our owned child1 started while foreign
+        //    listener owns `foreign_port`.
+        let nonce1 = try { generate_launch_nonce()? } catch {
+            err => { foreign_child.abort(); std.test.fail_msg("nonce1 failed: ${err}"); return }
+        }
+        let child1 = try {
+            spawn_python_script("import os, time; print('CHILD1', os.getpid(), flush=True); time.sleep(30)", .Some(nonce1), true)?
+        } catch {
+            err => { foreign_child.abort(); std.test.fail_msg("child1 spawn failed: ${err}"); return }
+        }
+        let c1_line = match read_line_with_timeout(mut child1) {
+            .Ok(l) => l,
+            .Err(msg) => { child1.abort(); foreign_child.abort(); std.test.fail_msg(msg); return },
+        }
+        if !c1_line.starts_with("CHILD1 ") {
+            child1.abort()
+            foreign_child.abort()
+            std.test.fail_msg("unexpected child1 line='${c1_line}'")
+            return
+        }
+        let ev1 = match capture_spawned_process(child1.pid(), nonce1) {
+            bdev.kernel.InspectionOutcome.Observed { process } => process,
+            other => {
+                child1.abort()
+                foreign_child.abort()
+                std.test.fail_msg("child1 capture failed: ${other}")
+                return
+            },
+        }
+
+        // Inspector MUST report ListenerOwnership.ForeignOwner naming the exact foreign PID!
+        let coll_own = inspect_listener_ownership(ev1, inc1, foreign_port)
+        if coll_own != (bdev.kernel.ListenerOwnership.ForeignOwner { port: foreign_port, foreign_pid }) {
+            child1.abort()
+            foreign_child.abort()
+            std.test.fail_msg("expected ForeignOwner(port=${foreign_port}, pid=${foreign_pid}), got ${coll_own}")
+            return
+        }
+
+        // Drive REAL kernel through post-spawn collision retry!
+        let ev1_insp_live = inspect_process(ev1)
+        let k0 = bdev.kernel.State.new(bdev.kernel.Config { max_port_retries: 2u32 })
+        let k1 = try { bdev.kernel.step(k0, bdev.kernel.Event.RegisterService {
+            service_id: sid, host: "p-coll-real.bdev.localhost",
+            restartable: true, pinned: false, is_worker: false, job_observation_trusted: true,
+        })?.state } catch { err => { child1.abort(); foreign_child.abort(); std.test.fail_msg("k1 err: ${err}"); return } }
+        let k2 = try { bdev.kernel.step(k1, bdev.kernel.Event.IncomingRequest {
+            request_id: bdev.kernel.RequestId { value: 42u64 },
+            host: "p-coll-real.bdev.localhost",
+            kind: bdev.kernel.RequestKind.NormalHttp,
+            now_tick: 1u64,
+        })? } catch { err => { child1.abort(); foreign_child.abort(); std.test.fail_msg("k2 err: ${err}"); return } }
+        let res_eff1 = match k2.effects[0u64] { bdev.kernel.Effect.ReservePort { effect_id, .. } => effect_id, _ => bdev.kernel.EffectId { value: 0u64 } }
+        let k3 = try { bdev.kernel.step(k2.state, bdev.kernel.Event.PortReserved {
+            service_id: sid, incarnation: inc1, effect_id: res_eff1, port: foreign_port, launch_nonce: nonce1,
+        })? } catch { err => { child1.abort(); foreign_child.abort(); std.test.fail_msg("k3 err: ${err}"); return } }
+        let sp_eff1 = match k3.effects[0u64] { bdev.kernel.Effect.SpawnProcess { effect_id, .. } => effect_id, _ => bdev.kernel.EffectId { value: 0u64 } }
+        let k4 = try { bdev.kernel.step(k3.state, bdev.kernel.Event.ProcessSpawned {
+            service_id: sid, incarnation: inc1, effect_id: sp_eff1, process: ev1,
+        })? } catch { err => { child1.abort(); foreign_child.abort(); std.test.fail_msg("k4 err: ${err}"); return } }
+        let pr_eff1 = match k4.effects[0u64] { bdev.kernel.Effect.ProbeReadiness { effect_id, .. } => effect_id, _ => bdev.kernel.EffectId { value: 0u64 } }
+
+        let k5 = try { bdev.kernel.step(k4.state, bdev.kernel.Event.ReadinessObserved {
+            service_id: sid, incarnation: inc1, effect_id: pr_eff1,
+            inspection: ev1_insp_live,
+            listener: coll_own,
+            probe_passed: false,
+            now_tick: 2u64,
+        })? } catch { err => { child1.abort(); foreign_child.abort(); std.test.fail_msg("k5 err: ${err}"); return } }
+
+        // Kernel MUST preserve waiter, emit SendSignal ONLY for ev1 (NEVER foreign_pid)!
+        if k5.state.services[0u64].waiters.len() != 1u64 || k5.effects.len() != 1u64 {
+            child1.abort()
+            foreign_child.abort()
+            std.test.fail_msg("expected 1 waiter and 1 SendSignal effect on collision")
+            return
+        }
+        let (sig_eff, sig_target, sig_kind) = match k5.effects[0u64] {
+            bdev.kernel.Effect.SendSignal { effect_id, expected_process, signal, .. } => (effect_id, expected_process, signal),
+            _ => {
+                child1.abort()
+                foreign_child.abort()
+                std.test.fail_msg("expected SendSignal for ev1")
+                return
+            },
+        }
+        if sig_target != ev1 || sig_target.pid == foreign_pid {
+            child1.abort()
+            foreign_child.abort()
+            std.test.fail_msg("SendSignal targeted wrong process")
+            return
+        }
+
+        // Execute the authorized signal on child1 and complete exit -> kernel emits ReleasePort + ReservePort(attempt 2)!
+        let sig_out = send_authorized_signal(sig_target, sig_kind)
+        if sig_out != bdev.kernel.SignalOutcome.Signaled {
+            child1.abort()
+            foreign_child.abort()
+            std.test.fail_msg("expected Signaled for child1, got ${sig_out}")
+            return
+        }
+        if !wait_until_child_exits(mut child1) {
+            child1.abort()
+            foreign_child.abort()
+            std.test.fail_msg("child1 did not exit after authorized Terminate")
+            return
+        }
+        let _ = child1.close_exit() ?? std.sys.Exit.Code(0u8)
+
+        let k6 = try { bdev.kernel.step(k5.state, bdev.kernel.Event.SignalResultObserved {
+            service_id: sid, incarnation: inc1, effect_id: sig_eff, outcome: sig_out,
+        })? } catch { err => { foreign_child.abort(); std.test.fail_msg("k6 err: ${err}"); return } }
+        let k7 = try { bdev.kernel.step(k6.state, bdev.kernel.Event.ProcessInspectionObserved {
+            service_id: sid, incarnation: inc1, launch_nonce: nonce1,
+            source: bdev.kernel.ObservationSource.Unsolicited { watch_seq: 1u64 },
+            inspection: inspect_process(ev1),
+        })? } catch { err => { foreign_child.abort(); std.test.fail_msg("k7 err: ${err}"); return } }
+        if k7.effects.len() != 2u64
+            || k7.effects[0u64] != (bdev.kernel.Effect.ReleasePort { service_id: sid, incarnation: inc1, port: foreign_port })
+        {
+            foreign_child.abort()
+            std.test.fail_msg("expected ReleasePort + ReservePort after collision child exit")
+            return
+        }
+        let res_eff2 = match k7.effects[1u64] {
+            bdev.kernel.Effect.ReservePort { effect_id, attempt, .. } if attempt == 2u32 => effect_id,
+            _ => {
+                foreign_child.abort()
+                std.test.fail_msg("expected ReservePort(attempt=2) after collision child exit")
+                return
+            },
+        }
+
+        // Reserve a fresh port (avoiding foreign_port) + fresh CSPRNG nonce for attempt 2!
+        alloc.mark_collision_retry(sid, inc1, foreign_port, 2u64)
+        let fresh_port = try { alloc.reserve_port(sid, inc1, 3u64)? } catch {
+            err => { foreign_child.abort(); std.test.fail_msg("reserve retry port failed: ${err}"); return }
+        }
+        let nonce2 = try { generate_launch_nonce()? } catch {
+            err => { foreign_child.abort(); std.test.fail_msg("nonce2 failed: ${err}"); return }
+        }
+        if fresh_port == foreign_port || nonce2 == nonce1 {
+            foreign_child.abort()
+            std.test.fail_msg("retry did not allocate fresh port and fresh nonce")
+            return
+        }
+
+        let child2_py = "import os, socket, time; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.bind(('127.0.0.1', ${fresh_port})); s.listen(8); print('CHILD2', os.getpid(), flush=True); time.sleep(30)"
+        let child2 = try { spawn_python_script(child2_py, .Some(nonce2), true)? } catch {
+            err => { foreign_child.abort(); std.test.fail_msg("child2 spawn failed: ${err}"); return }
+        }
+        let c2_line = match read_line_with_timeout(mut child2) {
+            .Ok(l) => l,
+            .Err(msg) => { child2.abort(); foreign_child.abort(); std.test.fail_msg(msg); return },
+        }
+        if !c2_line.starts_with("CHILD2 ") {
+            child2.abort()
+            foreign_child.abort()
+            std.test.fail_msg("unexpected child2 line='${c2_line}'")
+            return
+        }
+        let ev2 = match capture_spawned_process(child2.pid(), nonce2) {
+            bdev.kernel.InspectionOutcome.Observed { process } => process,
+            other => {
+                child2.abort()
+                foreign_child.abort()
+                std.test.fail_msg("child2 capture failed: ${other}")
+                return
+            },
+        }
+        let own2 = inspect_listener_ownership(ev2, inc1, fresh_port)
+        let ev2_insp_live = inspect_process(ev2)
+
+        // Probe the foreign listener BEFORE aborting children!
+        let foreign_still_alive = probe_signal_control(foreign_pid)
+        let foreign_reply: Result<str, str> = {
+            let client_res: Result<std.os.Fd, std.sys.IoError> = try {
+                Result.Ok(std.sys.Net.connect(std.sys.SocketAddr.localhost(foreign_port), .None)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match move client_res {
+                .Ok(cfd) => {
+                    let rx = std.bytes.Bytes.new()
+                    let rd_res: Result<u64, std.sys.IoError> = try {
+                        Result.Ok(std.sys.Net.recv_upto(cfd, mut rx, 64u64)?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                    match rd_res {
+                        .Ok(nread) if nread > 0u64 => Result.Ok(rx.to_str() ?? ""),
+                        .Ok(_) => Result.Err("empty reply from foreign listener"),
+                        .Err(err) => Result.Err("recv_upto from foreign listener failed: ${err}"),
+                    }
+                },
+                .Err(err) => Result.Err("foreign listener failed to accept connection: ${err}"),
+            }
+        }
+
+        // Terminate and reap BOTH child2 and foreign_child BEFORE final assertions!
+        child2.abort()
+        foreign_child.abort()
+
+        if !own2.authorizes_route_publish(ev2, inc1, fresh_port) {
+            std.test.fail_msg("expected VerifiedOwned(Root) on fresh_port=${fresh_port}, got ${own2}")
+            return
+        }
+
+        let k8 = kernel_step_ok(k7.state, bdev.kernel.Event.PortReserved {
+            service_id: sid, incarnation: inc1, effect_id: res_eff2, port: fresh_port, launch_nonce: nonce2,
+        })
+        let sp_eff2 = match k8.effects[0u64] { bdev.kernel.Effect.SpawnProcess { effect_id, .. } => effect_id, _ => bdev.kernel.EffectId { value: 0u64 } }
+        let k9 = kernel_step_ok(k8.state, bdev.kernel.Event.ProcessSpawned {
+            service_id: sid, incarnation: inc1, effect_id: sp_eff2, process: ev2,
+        })
+        let pr_eff2 = match k9.effects[0u64] { bdev.kernel.Effect.ProbeReadiness { effect_id, .. } => effect_id, _ => bdev.kernel.EffectId { value: 0u64 } }
+        let k10 = kernel_step_ok(k9.state, bdev.kernel.Event.ReadinessObserved {
+            service_id: sid, incarnation: inc1, effect_id: pr_eff2,
+            inspection: ev2_insp_live,
+            listener: own2,
+            probe_passed: true,
+            now_tick: 4u64,
+        })
+        assert k10.state.services[0u64].state == bdev.kernel.InternalState.Ready
+        match k10.effects[1u64] {
+            bdev.kernel.Effect.ForwardRequest { request_id, endpoint, .. } => {
+                assert request_id == bdev.kernel.RequestId { value: 42u64 }
+                assert endpoint == bdev.kernel.LoopbackEndpoint.ipv4_loopback(fresh_port)
+            },
+            _ => std.test.fail_msg("expected ForwardRequest on fresh_port after post-spawn collision retry"),
+        }
+
+        // PROVE the foreign listener was STILL ALIVE AND SERVING on foreign_port!
+        assert foreign_still_alive == .Some(true)
+        match foreign_reply {
+            .Ok(body) => assert body == "FOREIGN_ALIVE",
+            .Err(msg) => std.test.fail_msg(msg),
+        }
+
+        assert alloc.release(sid, inc1, fresh_port)
+        assert alloc.active_reservation_count() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Dual-stack IPv4 / IPv6 collision fixture
+// ---------------------------------------------------------------------------
+
+test "runtime dual-stack port allocator refuses IPv4/IPv6 half-occupied ports" {
+    provide { std.sys.Host } {
+        let alloc = PortAllocator.new(PortAllocatorConfig {})
+        let sid = bdev.kernel.ServiceId { value: 10u64 }
+        let inc1 = bdev.kernel.Incarnation { value: 1u64 }
+        let opts = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 4i32 }
+
+        // Bind ONLY 127.0.0.1:<p4> -> allocator MUST refuse p4!
+        let v4_fd = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), opts)? } catch {
+            err => { std.test.fail_msg("v4 listen failed: ${err}"); return }
+        }
+        let p4 = try { std.sys.Net.local_port(v4_fd)? } catch {
+            err => { std.sys.Net.close_quiet(move v4_fd); std.test.fail_msg("local_port v4 failed: ${err}"); return }
+        }
+        assert !is_dual_stack_loopback_port_free(p4)
+        let r4: Result<u16, Error> = try { Result.Ok(alloc.reserve_specific_port(sid, inc1, p4, 1u64)?) } catch { err => Result.Err(err) }
+        assert r4 == Result.Err(Error.PortInUse { port: p4 })
+        std.sys.Net.close_quiet(move v4_fd)
+
+        // Bind ONLY [::1]:<p6> (when IPv6 loopback is supported on host) -> allocator MUST refuse p6!
+        let v6_res: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0u16), opts)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match move v6_res {
+            .Ok(v6_fd) => {
+                let p6 = try { std.sys.Net.local_port(v6_fd)? } catch {
+                    err => { std.sys.Net.close_quiet(move v6_fd); std.test.fail_msg("local_port v6 failed: ${err}"); return }
+                }
+                assert !is_dual_stack_loopback_port_free(p6)
+                let r6: Result<u16, Error> = try { Result.Ok(alloc.reserve_specific_port(sid, inc1, p6, 1u64)?) } catch { err => Result.Err(err) }
+                assert r6 == Result.Err(Error.PortInUse { port: p6 })
+                std.sys.Net.close_quiet(move v6_fd)
+            },
+            .Err(err) => {
+                assert is_ipv6_unavailable_err(err)
+            },
+        }
+        assert alloc.active_reservation_count() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Stale/mismatched identity refusal, shared-pgid rejection, and EACCES fail-closed
+// ---------------------------------------------------------------------------
+
+test "runtime identity mismatch refuses signal and shared-pgid sibling listener without launch provenance is rejected" {
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        let nonce = try { generate_launch_nonce()? } catch {
+            err => { std.test.fail_msg("nonce failed: ${err}"); return }
+        }
+
+        // Spawn two siblings in the SAME process group (`own_group: false`):
+        // - sibling A: our verified launch with BDEV_LAUNCH_NONCE (sleeps, not listening)
+        // - sibling B: unrelated process sharing the SAME pgid, NO BDEV_LAUNCH_NONCE, binds loopback port P!
+        let sib_a = try {
+            spawn_python_script("import os, time; print('A', os.getpid(), os.getpgrp(), flush=True); time.sleep(30)", .Some(nonce), false)?
+        } catch {
+            err => { std.test.fail_msg("sib_a spawn failed: ${err}"); return }
+        }
+        let a_line = match read_line_with_timeout(mut sib_a) {
+            .Ok(l) => l,
+            .Err(msg) => { sib_a.abort(); std.test.fail_msg(msg); return },
+        }
+        if !a_line.starts_with("A ") {
+            sib_a.abort()
+            std.test.fail_msg("unexpected sib_a line='${a_line}'")
+            return
+        }
+        let ev_a = match capture_spawned_process(sib_a.pid(), nonce) {
+            bdev.kernel.InspectionOutcome.Observed { process } => process,
+            other => {
+                sib_a.abort()
+                std.test.fail_msg("sib_a capture failed: ${other}")
+                return
+            },
+        }
+
+        // 1. Mismatched start_unix, start_usec, pgid, launch_nonce, or control_capable=false
+        //    MUST refuse signaling and leave sib_a alive!
+        let bad_unix = bdev.kernel.ProcessEvidence { start_unix: ev_a.start_unix + 1i64, ..ev_a }
+        let res_unix = send_authorized_signal(bad_unix, bdev.kernel.SignalKind.Terminate)
+
+        let bad_usec = bdev.kernel.ProcessEvidence { start_usec: (ev_a.start_usec + 1u32) % 1_000_000u32, ..ev_a }
+        let res_usec = send_authorized_signal(bad_usec, bdev.kernel.SignalKind.Terminate)
+
+        let bad_pgid = bdev.kernel.ProcessEvidence { pgid: ev_a.pgid + 1u32, ..ev_a }
+        let res_pgid = send_authorized_signal(bad_pgid, bdev.kernel.SignalKind.Terminate)
+
+        let bad_nonce = bdev.kernel.ProcessEvidence { launch_nonce: ev_a.launch_nonce ^ 1u64, ..ev_a }
+        let res_nonce = send_authorized_signal(bad_nonce, bdev.kernel.SignalKind.Terminate)
+
+        let no_ctrl = bdev.kernel.ProcessEvidence { control_capable: false, ..ev_a }
+        let res_no_ctrl = send_authorized_signal(no_ctrl, bdev.kernel.SignalKind.Terminate)
+
+        // Confirm sib_a is still alive after all 5 refused signals!
+        let sib_a_still_alive = inspect_process(ev_a)
+
+        // 2. Spawn unrelated same-pgid sibling B WITHOUT BDEV_LAUNCH_NONCE listening on loopback port P!
+        let sib_b_py = "import os, socket, time; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.bind(('127.0.0.1', 0)); s.listen(4); p=s.getsockname()[1]; print('B', os.getpid(), os.getpgrp(), p, flush=True); time.sleep(30)"
+        let sib_b = try { spawn_python_script(sib_b_py, .None, false)? } catch {
+            err => { sib_a.abort(); std.test.fail_msg("sib_b spawn failed: ${err}"); return }
+        }
+        let b_line = match read_line_with_timeout(mut sib_b) {
+            .Ok(l) => l,
+            .Err(msg) => { sib_b.abort(); sib_a.abort(); std.test.fail_msg(msg); return },
+        }
+        let b_parts = split_ascii_ws(b_line)
+        let b_pid = if b_parts.len() == 4u64 && b_parts[0u64] == "B" {
+            (parse_ascii_u64_strict(b_parts[1u64]) ?? 0u64).to_u32()
+        } else {
+            0u32
+        }
+        let b_pgid = if b_parts.len() == 4u64 && b_parts[0u64] == "B" {
+            (parse_ascii_u64_strict(b_parts[2u64]) ?? 0u64).to_u32()
+        } else {
+            0u32
+        }
+        let b_port = if b_parts.len() == 4u64 && b_parts[0u64] == "B" {
+            (parse_ascii_u64_strict(b_parts[3u64]) ?? 0u64).to_u16()
+        } else {
+            0u16
+        }
+        let sib_b_pid = sib_b.pid()
+
+        let inc1 = bdev.kernel.Incarnation { value: 1u64 }
+        let shared_pgid_own = if b_port > 0u16 {
+            inspect_listener_ownership(ev_a, inc1, b_port)
+        } else {
+            bdev.kernel.ListenerOwnership.Unavailable
+        }
+
+        // Terminate and reap BOTH siblings BEFORE any assertions!
+        sib_b.abort()
+        sib_a.abort()
+
+        assert res_unix == bdev.kernel.SignalOutcome.IdentityMismatchRefused
+        assert res_usec == bdev.kernel.SignalOutcome.IdentityMismatchRefused
+        assert res_pgid == bdev.kernel.SignalOutcome.IdentityMismatchRefused
+        assert res_nonce == bdev.kernel.SignalOutcome.IdentityMismatchRefused
+        assert res_no_ctrl == bdev.kernel.SignalOutcome.UnverifiableOrphaned
+        assert sib_a_still_alive == bdev.kernel.InspectionOutcome.Observed { process: ev_a }
+
+        assert b_pid == sib_b_pid
+        assert b_pgid == ev_a.pgid
+        assert b_port > 0u16
+
+        // Shared pgid alone MUST NOT authorize listener ownership!
+        assert shared_pgid_own == bdev.kernel.ListenerOwnership.ForeignOwner {
+            port: b_port,
+            foreign_pid: b_pid,
+        }
+        assert !shared_pgid_own.authorizes_route_publish(ev_a, inc1, b_port)
+
+        // 3. Inaccessible PID 1 MUST NEVER infer ConfirmedExited!
+        let pid1_probe = bdev.kernel.ProcessEvidence {
+            pid: 1u32,
+            pgid: 1u32,
+            start_unix: 1i64,
+            start_usec: 0u32,
+            launch_nonce: nonce,
+            control_capable: true,
+        }
+        let pid1_obs = inspect_process(pid1_probe)
+        assert !(pid1_obs is bdev.kernel.InspectionOutcome.ConfirmedExited { .. })
+        let pid1_sig = send_authorized_signal(pid1_probe, bdev.kernel.SignalKind.Terminate)
+        assert pid1_sig == bdev.kernel.SignalOutcome.IdentityMismatchRefused
+            || pid1_sig == bdev.kernel.SignalOutcome.UnverifiableOrphaned
+        // On macOS, a denied `proc_pidinfo(PROC_PIDLISTFDS)` scan (such as PID 1) MUST return
+        // `MacSocketScan.Failed`, NEVER an empty FD list!
+        if std.os.target() is .MacOs {
+            assert macos_scan_pid_listening_sockets(1u32, 80u16) == MacSocketScan.Failed
+        }
+    }
+}
+
+test "runtime reparented nonce-verified child expands env-sanitized grandchild listener" {
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        let alloc = PortAllocator.new(PortAllocatorConfig {})
+        let sid = bdev.kernel.ServiceId { value: 5u64 }
+        let inc1 = bdev.kernel.Incarnation { value: 1u64 }
+        let port = try { alloc.reserve_port(sid, inc1, 10u64)? } catch {
+            err => { std.test.fail_msg("reserve_port failed: ${err}"); return }
+        }
+        let nonce = try { generate_launch_nonce()? } catch {
+            err => { std.test.fail_msg("nonce failed: ${err}"); return }
+        }
+
+        // Launch chain: root -> mid (exits and is reaped by root!) -> sub (waits until reparented
+        // away from `mid`, keeping pgid + BDEV_LAUNCH_NONCE) -> leaf (BDEV_LAUNCH_NONCE stripped
+        // from env, binds 127.0.0.1:<port>). Rule B MUST recover `sub`, and pass 2 of Rule A MUST
+        // expand `leaf`!
+        let leaf_py = "import os, socket, sys, time; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.bind(('127.0.0.1', ${port})); s.listen(8); print('LEAF', os.getppid(), os.getpid(), flush=True); time.sleep(30)"
+        let sub_py = "import os, subprocess, sys, time\nmid = int(sys.argv[2])\nfor _ in range(200):\n    if os.getppid() != mid:\n        break\n    time.sleep(0.01)\nenv = dict(os.environ)\nenv.pop('BDEV_LAUNCH_NONCE', None)\np = subprocess.Popen([sys.executable, '-u', '-c', sys.argv[1]], env=env)\np.wait()\n"
+        let mid_py = "import os, subprocess, sys; subprocess.Popen([sys.executable, '-u', '-c', sys.argv[1], sys.argv[2], str(os.getpid())]); sys.exit(0)"
+        let root_py = "import subprocess, sys, time; p=subprocess.Popen([sys.executable, '-u', '-c', sys.argv[1], sys.argv[2], sys.argv[3]]); p.wait(); time.sleep(30)"
+
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, root_py)
+        std.sys.arg(mut cmd, mid_py)
+        std.sys.arg(mut cmd, sub_py)
+        std.sys.arg(mut cmd, leaf_py)
+        cmd.env = .Some(build_env_with_nonce(.Some(nonce)))
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let wrapper = try { std.sys.spawn_io(cmd, opts)? } catch {
+            err => { std.test.fail_msg("reparented wrapper spawn failed: ${err}"); return }
+        }
+        let line = match read_line_with_timeout(mut wrapper) {
+            .Ok(l) => l,
+            .Err(msg) => { wrapper.abort(); std.test.fail_msg(msg); return },
+        }
+        let parts = split_ascii_ws(line)
+        let root_pid = wrapper.pid()
+        let sub_pid = if parts.len() == 3u64 && parts[0u64] == "LEAF" {
+            (parse_ascii_u64_strict(parts[1u64]) ?? 0u64).to_u32()
+        } else {
+            0u32
+        }
+        let leaf_pid = if parts.len() == 3u64 && parts[0u64] == "LEAF" {
+            (parse_ascii_u64_strict(parts[2u64]) ?? 0u64).to_u32()
+        } else {
+            0u32
+        }
+        if sub_pid == 0u32 || leaf_pid == 0u32 || sub_pid == root_pid || leaf_pid == root_pid || leaf_pid == sub_pid {
+            wrapper.abort()
+            std.test.fail_msg("unexpected reparented ready line='${line}' root=${root_pid}")
+            return
+        }
+
+        // Wait briefly so `mid` finishes exiting and `root` reaps it (proving `sub` is reparented).
+        let root_cap = capture_spawned_process(root_pid, nonce)
+        let tree_obs: Option<TreeInspectionOutcome> = match root_cap {
+            bdev.kernel.InspectionOutcome.Observed { process } => .Some(inspect_process_tree(process)),
+            _ => .None,
+        }
+        let own_obs: Option<bdev.kernel.ListenerOwnership> = match root_cap {
+            bdev.kernel.InspectionOutcome.Observed { process } => {
+                .Some(inspect_listener_ownership(process, inc1, port))
+            },
+            _ => .None,
+        }
+
+        // Terminate the entire process group (`root`, `sub`, AND `leaf`) BEFORE any assertions!
+        wrapper.abort()
+
+        let root_ev = match root_cap {
+            bdev.kernel.InspectionOutcome.Observed { process } => process,
+            other => {
+                std.test.fail_msg("reparented root capture failed: ${other}")
+                return
+            },
+        }
+        match tree_obs {
+            .Some(TreeInspectionOutcome.Observed { tree }) => {
+                let sub_ppid: u32 = 0u32
+                let leaf_ppid: u32 = 0u32
+                for i in 0u64..tree.members.len() {
+                    if tree.members[i].pid == sub_pid {
+                        sub_ppid = tree.members[i].ppid
+                    }
+                    if tree.members[i].pid == leaf_pid {
+                        leaf_ppid = tree.members[i].ppid
+                    }
+                }
+                assert sub_ppid > 0u32
+                assert sub_ppid != root_pid
+                assert leaf_ppid == sub_pid
+                let sub_parent_in_tree = for i in 0u64..tree.members.len() {
+                    if tree.members[i].pid == sub_ppid { break true }
+                } else {
+                    false
+                }
+                // Confirm `sub` truly was reparented outside our tree (recovered ONLY via Rule B!)
+                assert !sub_parent_in_tree
+                match tree.total_rss_bytes {
+                    .Some(rss) => assert rss > 0u64,
+                    .None => std.test.fail_msg("expected Some(rss > 0) for reparented tree"),
+                }
+            },
+            _ => {
+                std.test.fail_msg("expected Observed tree for reparented wrapper")
+                return
+            },
+        }
+        let own = match own_obs {
+            .Some(o) => o,
+            .None => {
+                std.test.fail_msg("missing listener ownership observation")
+                return
+            },
+        }
+        match own {
+            bdev.kernel.ListenerOwnership.VerifiedOwned { root_process, listener_pid, endpoint, relationship, .. } => {
+                assert root_process == root_ev
+                assert listener_pid == leaf_pid
+                assert endpoint == bdev.kernel.LoopbackEndpoint.ipv4_loopback(port)
+                assert relationship == bdev.kernel.ListenerRelationship.VerifiedDescendant
+            },
+            other => {
+                std.test.fail_msg("expected VerifiedDescendant for env-sanitized grandchild, got ${other}")
+                return
+            },
+        }
+        assert own.authorizes_route_publish(root_ev, inc1, port)
+        assert alloc.release(sid, inc1, port)
+        assert alloc.active_reservation_count() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Zero leaked reservations on cancel, timeout, failed spawn, retry, and quarantine
+// ---------------------------------------------------------------------------
+
+test "runtime port allocator leaks zero reservations across cancel, timeout, failed spawn, retry, and quarantine" {
+    provide { std.sys.Host } {
+        let alloc = PortAllocator.new(PortAllocatorConfig {
+            max_probe_attempts: 32u32,
+            collision_retry_window_ticks: 50u64,
+        })
+        let sid1 = bdev.kernel.ServiceId { value: 1u64 }
+        let sid2 = bdev.kernel.ServiceId { value: 2u64 }
+        let inc1 = bdev.kernel.Incarnation { value: 1u64 }
+        let inc2 = bdev.kernel.Incarnation { value: 2u64 }
+
+        // Cancellation / timeout / failed spawn all release cleanly back to 0 active slots.
+        let p_cancel = try { alloc.reserve_port(sid1, inc1, 10u64)? } catch { err => { std.test.fail_msg("reserve p_cancel failed: ${err}"); 0u16 } }
+        let p_timeout = try { alloc.reserve_port(sid1, inc2, 10u64)? } catch { err => { std.test.fail_msg("reserve p_timeout failed: ${err}"); 0u16 } }
+        let p_fail = try { alloc.reserve_port(sid2, inc1, 10u64)? } catch { err => { std.test.fail_msg("reserve p_fail failed: ${err}"); 0u16 } }
+        assert p_cancel > 0u16 && p_timeout > 0u16 && p_fail > 0u16
+        assert p_cancel != p_timeout && p_cancel != p_fail && p_timeout != p_fail
+        assert alloc.active_reservation_count() == 3u64
+
+        // Wrong owner cannot release another service's reservation!
+        assert !alloc.release(sid2, inc1, p_cancel)
+        assert alloc.active_reservation_count() == 3u64
+
+        assert alloc.release(sid1, inc1, p_cancel)
+        assert alloc.release(sid1, inc2, p_timeout)
+        assert alloc.release(sid2, inc1, p_fail)
+        assert alloc.active_reservation_count() == 0u64
+
+        // Collision retry releases slot and blocks port inside avoidance window, then allows after window expires.
+        let p_coll = try { alloc.reserve_port(sid1, inc1, 20u64)? } catch { err => { std.test.fail_msg("reserve p_coll failed: ${err}"); 0u16 } }
+        alloc.mark_collision_retry(sid1, inc1, p_coll, 20u64)
+        assert alloc.active_reservation_count() == 0u64
+        assert alloc.is_port_in_collision_window(p_coll, 69u64)
+        let blocked_res: Result<u16, Error> = try {
+            Result.Ok(alloc.reserve_specific_port(sid1, inc1, p_coll, 69u64)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        assert blocked_res == Result.Err(Error.PortInUse { port: p_coll })
+        assert !alloc.is_port_in_collision_window(p_coll, 70u64)
+
+        // Quarantine prevents release and keeps port permanently excluded from active pool.
+        let p_orph = try { alloc.reserve_port(sid2, inc2, 70u64)? } catch { err => { std.test.fail_msg("reserve p_orph failed: ${err}"); 0u16 } }
+        assert alloc.active_reservation_count() == 1u64
+        alloc.quarantine(sid2, inc2, p_orph)
+        assert alloc.active_reservation_count() == 0u64
+        assert alloc.quarantined_count() == 1u64
+        assert !alloc.release(sid2, inc2, p_orph)
+        assert alloc.quarantined_count() == 1u64
+        assert alloc.is_reserved_or_quarantined(p_orph)
+    }
+}
+
+priv fn kill_pid_quiet(pid: u32) needs { std.sys.Process } {
+    if pid > 0u32 {
+        let _ = try {
+            std.sys.Process.kill(pid.to_u64(), SIGKILL_NUM)?
+            true
+        } catch {
+            std.os.Errno { code: _ } => false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Darwin errno capture, saturated buffer retry, incomplete enum reconciliation,
+//    ancestor expansion bound exhaustion, and authoritative PreparedLaunch
+// ---------------------------------------------------------------------------
+
+test "runtime darwin buffer saturation retry, fd errno disambiguation, and live errno capture" {
+    // Deterministic pure checks (run on both macOS and Linux).
+    assert macos_buffer_is_saturated(1024u64, 1024u64, 4u64)
+    assert macos_buffer_is_saturated(1022u64, 1024u64, 4u64)
+    assert !macos_buffer_is_saturated(1020u64, 1024u64, 4u64)
+    assert macos_buffer_is_saturated(0u64, 0u64, 8u64)
+    assert macos_buffer_is_saturated(8u64, 8u64, 8u64)
+    assert !macos_buffer_is_saturated(8u64, 16u64, 8u64)
+
+    assert macos_next_retry_cap(1024u64, 8192u64, 4u64) == .Some(2048u64)
+    assert macos_next_retry_cap(6000u64, 8192u64, 8u64) == .Some(8192u64)
+    assert macos_next_retry_cap(8192u64, 8192u64, 8u64) == .None
+    assert macos_next_retry_cap(MAC_MAX_PID_BUFFER_BYTES, MAC_MAX_PID_BUFFER_BYTES, 4u64) == .None
+    assert macos_next_retry_cap(MAC_MAX_FD_BUFFER_BYTES, MAC_MAX_FD_BUFFER_BYTES, 8u64) == .None
+
+    assert macos_fd_error_is_disappeared(MAC_EBADF)
+    assert macos_fd_error_is_disappeared(std.os.ENOENT)
+    assert macos_fd_error_is_disappeared(MAC_ENOTSOCK)
+    assert !macos_fd_error_is_disappeared(0i32)
+    assert !macos_fd_error_is_disappeared(std.os.EPERM)
+    assert !macos_fd_error_is_disappeared(std.os.EACCES)
+    assert !macos_fd_error_is_disappeared(std.os.ESRCH)
+    assert !macos_fd_error_is_disappeared(std.os.ENOMEM)
+
+    if std.os.target() is .MacOs {
+        provide { std.sys.Host, OsProcSys } {
+            // 1. Denied scan on PID 1 captures EPERM directly via __error()!
+            let (pid1_sz, pid1_err) = darwin_proc_pidinfo_size_with_errno(1i32, MAC_PROC_PIDLISTFDS, 0u64)
+            assert pid1_sz == 0i32
+            assert pid1_err == std.os.EPERM || pid1_err == std.os.EACCES
+            assert macos_scan_pid_listening_sockets(1u32, 80u16) == MacSocketScan.Failed
+
+            // 2. Denied proc_pidfdinfo on PID 1 FD 0 captures EPERM (NOT disappeared FD!).
+            let sock_buf: Vec<u8> = Vec.filled<u8>(MAC_SIZEOF_SOCKET_FDINFO, 0u8)
+            let (fd1_rc, fd1_err) = darwin_proc_pidfdinfo_with_errno(
+                1i32,
+                0i32,
+                MAC_PROC_PIDFDSOCKETINFO,
+                mut sock_buf.items.slice_mut(0u64, MAC_SIZEOF_SOCKET_FDINFO),
+                MAC_SIZEOF_SOCKET_FDINFO.to_i32(),
+            )
+            assert fd1_rc == 0i32
+            assert fd1_err == std.os.EPERM || fd1_err == std.os.EACCES
+            assert !macos_fd_error_is_disappeared(fd1_err)
+
+            // 3. Closed/invalid FD on our own live process captures EBADF (genuine disappeared FD!).
+            let self_pid = std.sys.Process.pid()
+            let (badfd_rc, badfd_err) = darwin_proc_pidfdinfo_with_errno(
+                self_pid.to_i32(),
+                9999i32,
+                MAC_PROC_PIDFDSOCKETINFO,
+                mut sock_buf.items.slice_mut(0u64, MAC_SIZEOF_SOCKET_FDINFO),
+                MAC_SIZEOF_SOCKET_FDINFO.to_i32(),
+            )
+            assert badfd_rc == 0i32
+            assert badfd_err == MAC_EBADF
+            assert macos_fd_error_is_disappeared(badfd_err)
+
+            // 4. Genuine exited process captures ESRCH -> MacSocketScan.Exited (NOT Failed!).
+            let dead_child = try { spawn_python_script("pass", .None, true)? } catch {
+                err => { std.test.fail_msg("dead_child spawn failed: ${err}"); return }
+            }
+            let dead_pid = dead_child.pid()
+            let exited_ok = wait_until_child_exits(mut dead_child)
+            let _ = dead_child.close_exit() ?? std.sys.Exit.Code(0u8)
+            if !exited_ok {
+                std.test.fail_msg("dead_child did not exit cleanly")
+                return
+            }
+            let (dead_sz, dead_err) = darwin_proc_pidinfo_size_with_errno(
+                dead_pid.to_i32(),
+                MAC_PROC_PIDLISTFDS,
+                0u64,
+            )
+            let dead_scan = macos_scan_pid_listening_sockets(dead_pid, 80u16)
+            assert dead_sz == 0i32
+            assert dead_err == std.os.ESRCH
+            assert dead_scan == MacSocketScan.Exited
+
+            // 5. Genuine live process with ZERO open FDs returns got=0, errno=0 -> Ok([])!
+            // Close fd 1 (stdout) LAST so parent's EOF on stdout proves ALL FDs are closed with zero sleep.
+            let zero_fd_child = try {
+                spawn_python_script(
+                    "import os, time\nprint('READY', flush=True)\nos.closerange(3, 1024)\nfor fd in (0, 2, 1):\n    try:\n        os.close(fd)\n    except OSError:\n        pass\ntime.sleep(30)\n",
+                    .None,
+                    true,
+                )?
+            } catch {
+                err => { std.test.fail_msg("zero_fd_child spawn failed: ${err}"); return }
+            }
+            let z_pid = zero_fd_child.pid()
+            let z_line = match read_line_with_timeout(mut zero_fd_child) {
+                .Ok(l) => l,
+                .Err(msg) => { zero_fd_child.abort(); std.test.fail_msg(msg); return },
+            }
+            let eof_buf = std.bytes.Bytes.new()
+            let saw_eof = false
+            for _ in 0u64..100u64 {
+                let rd: Result<u64, std.sys.IoError> = try {
+                    Result.Ok(zero_fd_child.read_stdout_within(mut eof_buf, 50_000_000u64)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if rd is .Ok(0u64) {
+                    saw_eof = true
+                    break
+                }
+            }
+            let fd_probe: Vec<u8> = Vec.filled<u8>(64u64 * MAC_SIZEOF_FDINFO, 0u8)
+            let (z_got, z_err) = darwin_proc_pidinfo_with_errno(
+                z_pid.to_i32(),
+                MAC_PROC_PIDLISTFDS,
+                0u64,
+                mut fd_probe.items.slice_mut(0u64, 64u64 * MAC_SIZEOF_FDINFO),
+                (64u64 * MAC_SIZEOF_FDINFO).to_i32(),
+            )
+            let z_scan = macos_scan_pid_listening_sockets(z_pid, 80u16)
+            zero_fd_child.abort()
+
+            assert z_line == "READY"
+            assert saw_eof
+            assert z_got == 0i32
+            assert z_err == 0i32
+            assert z_scan == MacSocketScan.Ok { endpoints: [] }
+
+            // 6. Real Darwin saturated PID & FD buffers MUST grow and recover when headroom
+            //    exists, and MUST fail closed when still saturated at `max_cap`!
+            assert macos_list_all_pids_bounded(16u64, 16u64) is .None
+            match macos_list_all_pids_bounded(16u64, MAC_MAX_PID_BUFFER_BYTES) {
+                .Some(pids) => assert u32_list_contains(pids, self_pid),
+                .None => std.test.fail_msg("expected saturated Darwin PID buffer to grow and recover"),
+            }
+            assert macos_read_pid_fds_bounded(self_pid, 8u64, 8u64) == MacFdListRead.Failed
+            match macos_read_pid_fds_bounded(self_pid, 8u64, MAC_MAX_FD_BUFFER_BYTES) {
+                MacFdListRead.Ok { byte_len, .. } => assert byte_len >= MAC_SIZEOF_FDINFO,
+                _ => std.test.fail_msg("expected saturated Darwin FD buffer to grow and recover"),
+            }
+        }
+    }
+}
+
+test "runtime incomplete enum, missing known member direct revalidation, and ancestor bound exhaustion fail closed" {
+    let root_ev = bdev.kernel.ProcessEvidence {
+        pid: 1000u32,
+        pgid: 1000u32,
+        start_unix: 1_700_000_000i64,
+        start_usec: 100u32,
+        launch_nonce: 0xdeadbeef_12345678u64,
+        control_capable: true,
+    }
+    let root_info = BasicProcInfo {
+        pid: 1000u32,
+        ppid: 1u32,
+        pgid: 1000u32,
+        start_unix: 1_700_000_000i64,
+        start_usec: 100u32,
+        is_zombie: false,
+    }
+    let child_info = BasicProcInfo {
+        pid: 1001u32,
+        ppid: 1000u32,
+        pgid: 1000u32,
+        start_unix: 1_700_000_001i64,
+        start_usec: 200u32,
+        is_zombie: false,
+    }
+
+    // 1. scan_incomplete == true ALWAYS fails closed!
+    let inc_snap = ProcEnumSnapshot {
+        procs: [root_info],
+        unreadable_pids: [],
+        scan_incomplete: true,
+    }
+    assert apply_known_member_revalidation(inc_snap, root_ev, [], []) == EnumReconcileOutcome.Unavailable
+
+    // 2. Unrelated unreadable system PID (e.g. PID 1) outside known_member_pids stays outside ownership decision!
+    let sys_unreadable_snap = ProcEnumSnapshot {
+        procs: [root_info, child_info],
+        unreadable_pids: [1u32, 42u32],
+        scan_incomplete: false,
+    }
+    match apply_known_member_revalidation(sys_unreadable_snap, root_ev, [1001u32], []) {
+        EnumReconcileOutcome.Complete { procs } => assert procs.len() == 2u64,
+        _ => std.test.fail_msg("unrelated unreadable system PIDs should not fail closed"),
+    }
+
+    // 3. Previously tracked known member missing from bulk scan:
+    //    - Direct lookup Exited (ESRCH/ENOENT) -> allowed (Complete).
+    let missing_snap = ProcEnumSnapshot {
+        procs: [root_info],
+        unreadable_pids: [1u32],
+        scan_incomplete: false,
+    }
+    let exited_recheck: Vec<DirectRevalidation> = [DirectRevalidation { pid: 1001u32, result: BasicProcRead.Exited }]
+    match apply_known_member_revalidation(missing_snap, root_ev, [1001u32], exited_recheck) {
+        EnumReconcileOutcome.Complete { procs } => assert procs.len() == 1u64,
+        _ => std.test.fail_msg("confirmed exited known member should succeed"),
+    }
+
+    //    - Direct lookup Unavailable (permission/inaccessible/truncated) -> FAIL CLOSED!
+    let denied_recheck: Vec<DirectRevalidation> = [DirectRevalidation { pid: 1001u32, result: BasicProcRead.Unavailable }]
+    assert apply_known_member_revalidation(missing_snap, root_ev, [1001u32], denied_recheck)
+        == EnumReconcileOutcome.Unavailable
+
+    //    - Known member listed in unreadable_pids with direct lookup Unavailable -> FAIL CLOSED!
+    let known_unreadable_snap = ProcEnumSnapshot {
+        procs: [root_info],
+        unreadable_pids: [1u32, 1001u32],
+        scan_incomplete: false,
+    }
+    assert apply_known_member_revalidation(known_unreadable_snap, root_ev, [1001u32], denied_recheck)
+        == EnumReconcileOutcome.Unavailable
+
+    //    - Direct lookup Live -> recovered into reconciled procs!
+    let live_recheck: Vec<DirectRevalidation> = [DirectRevalidation { pid: 1001u32, result: BasicProcRead.Live { info: child_info } }]
+    match apply_known_member_revalidation(missing_snap, root_ev, [1001u32], live_recheck) {
+        EnumReconcileOutcome.Complete { procs } => {
+            assert procs.len() == 2u64
+            assert find_proc_in_list(procs, 1001u32) == .Some(child_info)
+        },
+        _ => std.test.fail_msg("live recovered known member should succeed"),
+    }
+
+    // 3b. Recycled/mismatched bulk root PID MUST NEVER be accepted or seed ancestry expansion!
+    let recycled_start_unix_root = BasicProcInfo {
+        start_unix: root_info.start_unix + 5i64,
+        ..root_info
+    }
+    let recycled_start_usec_root = BasicProcInfo {
+        start_usec: root_info.start_usec + 1u32,
+        ..root_info
+    }
+    let recycled_pgid_root = BasicProcInfo {
+        pgid: root_info.pgid + 77u32,
+        ..root_info
+    }
+    let zombie_root = BasicProcInfo {
+        is_zombie: true,
+        ..root_info
+    }
+    let foreign_child_of_recycled = BasicProcInfo {
+        pid: 2001u32,
+        ppid: root_ev.pid,
+        pgid: root_info.pgid,
+        start_unix: root_info.start_unix + 10i64,
+        start_usec: 500u32,
+        is_zombie: false,
+    }
+
+    // Same PID / different start_unix -> RootIdentityMismatch (no descendant authority derived!).
+    let snap_diff_start_unix = ProcEnumSnapshot {
+        procs: [recycled_start_unix_root, foreign_child_of_recycled],
+        unreadable_pids: [],
+        scan_incomplete: false,
+    }
+    assert apply_known_member_revalidation(snap_diff_start_unix, root_ev, [], [])
+        == EnumReconcileOutcome.RootIdentityMismatch { observed: recycled_start_unix_root }
+
+    // Same PID / different start_usec -> RootIdentityMismatch.
+    let snap_diff_start_usec = ProcEnumSnapshot {
+        procs: [recycled_start_usec_root, foreign_child_of_recycled],
+        unreadable_pids: [],
+        scan_incomplete: false,
+    }
+    assert apply_known_member_revalidation(snap_diff_start_usec, root_ev, [], [])
+        == EnumReconcileOutcome.RootIdentityMismatch { observed: recycled_start_usec_root }
+
+    // Same PID / different PGID -> RootIdentityMismatch (no descendant authority derived!).
+    let snap_diff_pgid = ProcEnumSnapshot {
+        procs: [recycled_pgid_root, foreign_child_of_recycled],
+        unreadable_pids: [],
+        scan_incomplete: false,
+    }
+    assert apply_known_member_revalidation(snap_diff_pgid, root_ev, [], [])
+        == EnumReconcileOutcome.RootIdentityMismatch { observed: recycled_pgid_root }
+
+    // Same PID / zombie root in bulk snapshot -> Unavailable.
+    let snap_zombie_root = ProcEnumSnapshot {
+        procs: [zombie_root, foreign_child_of_recycled],
+        unreadable_pids: [],
+        scan_incomplete: false,
+    }
+    assert apply_known_member_revalidation(snap_zombie_root, root_ev, [], [])
+        == EnumReconcileOutcome.Unavailable
+
+    // Missing root with mismatched direct revalidation -> RootIdentityMismatch.
+    let snap_no_root = ProcEnumSnapshot {
+        procs: [foreign_child_of_recycled],
+        unreadable_pids: [],
+        scan_incomplete: false,
+    }
+    let bad_direct_root: Vec<DirectRevalidation> = [
+        DirectRevalidation { pid: root_ev.pid, result: BasicProcRead.Live { info: recycled_pgid_root } },
+    ]
+    assert apply_known_member_revalidation(snap_no_root, root_ev, [], bad_direct_root)
+        == EnumReconcileOutcome.RootIdentityMismatch { observed: recycled_pgid_root }
+
+    // Defense-in-depth: build_verified_tree itself MUST reject mismatched bulk root entries
+    // and refuse to expand ancestry from them!
+    provide { std.sys.Host, OsProcSys } {
+        assert build_verified_tree(root_ev, [recycled_start_unix_root, foreign_child_of_recycled]) is .None
+        assert build_verified_tree(root_ev, [recycled_start_usec_root, foreign_child_of_recycled]) is .None
+        assert build_verified_tree(root_ev, [recycled_pgid_root, foreign_child_of_recycled]) is .None
+        assert build_verified_tree(root_ev, [zombie_root, foreign_child_of_recycled]) is .None
+    }
+
+    // 4. Ancestor expansion bound exhaustion:
+    //    - Chain of exact depth MAX_TREE_WALK_ITERS (64 children below root) completes fixed point (true)!
+    let exact_all: Vec<BasicProcInfo> = [root_info]
+    for d in 1u32..(MAX_TREE_WALK_ITERS.to_u32() + 1u32) {
+        exact_all.push(BasicProcInfo {
+            pid: 1000u32 + d,
+            ppid: 1000u32 + d - 1u32,
+            pgid: 1000u32,
+            start_unix: 1_700_000_000i64 + d.to_i64(),
+            start_usec: 100u32,
+            is_zombie: false,
+        })
+    }
+    let exact_tree: Vec<BasicProcInfo> = [root_info]
+    assert expand_ancestor_chain_bounded(mut exact_tree, root_ev, exact_all, MAX_TREE_WALK_ITERS)
+    assert exact_tree.len() == MAX_TREE_WALK_ITERS + 1u64
+
+    //    - Chain of depth MAX_TREE_WALK_ITERS + 1 (65 children below root) exhausts bound -> false!
+    let over_all: Vec<BasicProcInfo> = [root_info]
+    for d in 1u32..(MAX_TREE_WALK_ITERS.to_u32() + 2u32) {
+        over_all.push(BasicProcInfo {
+            pid: 1000u32 + d,
+            ppid: 1000u32 + d - 1u32,
+            pgid: 1000u32,
+            start_unix: 1_700_000_000i64 + d.to_i64(),
+            start_usec: 100u32,
+            is_zombie: false,
+        })
+    }
+    let over_tree: Vec<BasicProcInfo> = [root_info]
+    assert !expand_ancestor_chain_bounded(mut over_tree, root_ev, over_all, MAX_TREE_WALK_ITERS)
+
+    // 5. Real OS end-to-end check with `inspect_process_tree_with_known` &
+    //    `inspect_listener_ownership_with_known` on a confirmed-exited previously tracked PID!
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        let alloc = PortAllocator.new(PortAllocatorConfig {})
+        let sid = bdev.kernel.ServiceId { value: 21u64 }
+        let inc1 = bdev.kernel.Incarnation { value: 1u64 }
+        let port = try { alloc.reserve_port(sid, inc1, 10u64)? } catch {
+            err => { std.test.fail_msg("reserve_port failed: ${err}"); return }
+        }
+        let nonce = try { generate_launch_nonce()? } catch {
+            err => { std.test.fail_msg("nonce failed: ${err}"); return }
+        }
+
+        // Spawn a short-lived process and reap it so `dead_pid` is confirmed exited (`ESRCH`/`ENOENT`).
+        let dead = try { spawn_python_script("pass", .None, true)? } catch {
+            err => { std.test.fail_msg("dead spawn failed: ${err}"); return }
+        }
+        let dead_pid = dead.pid()
+        let dead_ok = wait_until_child_exits(mut dead)
+        let _ = dead.close_exit() ?? std.sys.Exit.Code(0u8)
+
+        let srv_py = "import os, socket, time; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.bind(('127.0.0.1', ${port})); s.listen(4); print('SRV', os.getpid(), flush=True); time.sleep(30)"
+        let srv = try { spawn_python_script(srv_py, .Some(nonce), true)? } catch {
+            err => { std.test.fail_msg("srv spawn failed: ${err}"); return }
+        }
+        let srv_line = match read_line_with_timeout(mut srv) {
+            .Ok(l) => l,
+            .Err(msg) => { srv.abort(); std.test.fail_msg(msg); return },
+        }
+        let srv_cap = capture_spawned_process(srv.pid(), nonce)
+        let tree_res: Option<TreeInspectionOutcome> = match srv_cap {
+            bdev.kernel.InspectionOutcome.Observed { process } => {
+                .Some(inspect_process_tree_with_known(process, [dead_pid]))
+            },
+            _ => .None,
+        }
+        let own_res: Option<bdev.kernel.ListenerOwnership> = match srv_cap {
+            bdev.kernel.InspectionOutcome.Observed { process } => {
+                .Some(inspect_listener_ownership_with_known(process, inc1, port, [dead_pid]))
+            },
+            _ => .None,
+        }
+        // Clean up child BEFORE assertions!
+        srv.abort()
+
+        assert dead_ok
+        assert srv_line.starts_with("SRV ")
+        let srv_ev = match srv_cap {
+            bdev.kernel.InspectionOutcome.Observed { process } => process,
+            other => { std.test.fail_msg("srv capture failed: ${other}"); return },
+        }
+        match tree_res {
+            .Some(TreeInspectionOutcome.Observed { tree }) => assert tree.root == srv_ev,
+            _ => std.test.fail_msg("expected Observed tree when missing known member is confirmed exited"),
+        }
+        match own_res {
+            .Some(own) => assert own.authorizes_route_publish(srv_ev, inc1, port),
+            .None => std.test.fail_msg("missing own_res"),
+        }
+        assert alloc.release(sid, inc1, port)
+        assert alloc.active_reservation_count() == 0u64
+    }
+}
+
+test "runtime PreparedLaunch binds kernel SpawnProcess identity and keeps auxiliary nonce distinct" {
+    provide { std.sys.Host } {
+        let alloc = PortAllocator.new(PortAllocatorConfig {})
+        let sid = bdev.kernel.ServiceId { value: 33u64 }
+        let inc1 = bdev.kernel.Incarnation { value: 1u64 }
+
+        // Drive kernel from IncomingRequest -> ReservePort -> PortReserved -> SpawnProcess.
+        let k0 = bdev.kernel.State.new(bdev.kernel.Config {})
+        let k1 = kernel_step_ok(k0, bdev.kernel.Event.RegisterService {
+            service_id: sid, host: "prep.bdev.localhost",
+            restartable: true, pinned: false, is_worker: false, job_observation_trusted: true,
+        })
+        let k2 = kernel_step_ok(k1.state, bdev.kernel.Event.IncomingRequest {
+            request_id: bdev.kernel.RequestId { value: 1u64 },
+            host: "prep.bdev.localhost",
+            kind: bdev.kernel.RequestKind.NormalHttp,
+            now_tick: 1u64,
+        })
+        let res_eff = match k2.effects[0u64] {
+            bdev.kernel.Effect.ReservePort { effect_id, .. } => effect_id,
+            _ => { std.test.fail_msg("expected ReservePort"); return },
+        }
+        let port = try { alloc.reserve_port(sid, inc1, 1u64)? } catch {
+            err => { std.test.fail_msg("reserve_port failed: ${err}"); return }
+        }
+        let app_nonce = try { generate_launch_nonce()? } catch {
+            err => { std.test.fail_msg("nonce failed: ${err}"); return }
+        }
+        let k3 = kernel_step_ok(k2.state, bdev.kernel.Event.PortReserved {
+            service_id: sid, incarnation: inc1, effect_id: res_eff, port, launch_nonce: app_nonce,
+        })
+        let spawn_eff = k3.effects[0u64]
+
+        // 1. Authoritative PreparedLaunch binds the exact kernel-committed nonce & reserved port!
+        let prepared = try { PreparedLaunch.from_spawn_effect(alloc, spawn_eff, 1u32)? } catch {
+            err => { std.test.fail_msg("PreparedLaunch.from_spawn_effect failed: ${err}"); return }
+        }
+        assert prepared.service_id == sid
+        assert prepared.incarnation == inc1
+        assert prepared.launch_attempt == 1u32
+        assert prepared.launch_nonce == app_nonce
+        assert prepared.port() == port
+        assert prepared.port_reservation.state == PortSlotState.Reserved
+        assert prepared.env_entry() == format_launch_nonce_env_entry(app_nonce)
+
+        // 2. Auxiliary nonce (e.g. log writer) is CSPRNG non-zero and strictly distinct from app launch_nonce!
+        let aux_nonce = try { generate_auxiliary_nonce(prepared.launch_nonce)? } catch {
+            err => { std.test.fail_msg("generate_auxiliary_nonce failed: ${err}"); return }
+        }
+        assert aux_nonce != 0u64
+        assert aux_nonce != prepared.launch_nonce
+
+        // 3. Reject invalid launch attempts, non-SpawnProcess effects, zero nonces, wrong owners,
+        //    already-bound ports, and quarantined ports fail-closed!
+        let bad_attempt: Result<PreparedLaunch, Error> = try {
+            Result.Ok(PreparedLaunch.from_spawn_effect(alloc, spawn_eff, 0u32)?)
+        } catch { err => Result.Err(err) }
+        assert bad_attempt == Result.Err(Error.InvalidLaunchIdentity)
+
+        let non_spawn: Result<PreparedLaunch, Error> = try {
+            Result.Ok(PreparedLaunch.from_spawn_effect(alloc, k2.effects[0u64], 1u32)?)
+        } catch { err => Result.Err(err) }
+        assert non_spawn == Result.Err(Error.InvalidLaunchIdentity)
+
+        let zero_nonce_eff = bdev.kernel.Effect.SpawnProcess {
+            service_id: sid,
+            incarnation: inc1,
+            effect_id: bdev.kernel.EffectId { value: 9u64 },
+            port,
+            launch_nonce: 0u64,
+        }
+        let bad_nonce: Result<PreparedLaunch, Error> = try {
+            Result.Ok(PreparedLaunch.from_spawn_effect(alloc, zero_nonce_eff, 1u32)?)
+        } catch { err => Result.Err(err) }
+        assert bad_nonce == Result.Err(Error.InvalidLaunchIdentity)
+
+        let wrong_inc_eff = bdev.kernel.Effect.SpawnProcess {
+            service_id: sid,
+            incarnation: bdev.kernel.Incarnation { value: 2u64 },
+            effect_id: bdev.kernel.EffectId { value: 10u64 },
+            port,
+            launch_nonce: app_nonce,
+        }
+        let bad_inc: Result<PreparedLaunch, Error> = try {
+            Result.Ok(PreparedLaunch.from_spawn_effect(alloc, wrong_inc_eff, 1u32)?)
+        } catch { err => Result.Err(err) }
+        assert bad_inc == Result.Err(Error.InvalidLaunchIdentity)
+
+        // Already BoundByIncarnation or Quarantined port cannot be re-bound as a fresh SpawnProcess!
+        assert alloc.mark_bound(sid, inc1, port)
+        let bound_rej: Result<PreparedLaunch, Error> = try {
+            Result.Ok(PreparedLaunch.from_spawn_effect(alloc, spawn_eff, 2u32)?)
+        } catch { err => Result.Err(err) }
+        assert bound_rej == Result.Err(Error.InvalidLaunchIdentity)
+
+        alloc.quarantine(sid, inc1, port)
+        let quar_rej: Result<PreparedLaunch, Error> = try {
+            Result.Ok(PreparedLaunch.from_spawn_effect(alloc, spawn_eff, 2u32)?)
+        } catch { err => Result.Err(err) }
+        assert quar_rej == Result.Err(Error.InvalidLaunchIdentity)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Linux do_exit() VmSize distinction & exited-root surviving-descendant tracking
+// ---------------------------------------------------------------------------
+
+test "runtime Linux do_exit VmSize status parsing and environ classification" {
+    let live_status = "Name:\tpython3\nState:\tS (sleeping)\nPid:\t4321\nUid:\t1000\t1000\t1000\t1000\nVmPeak:\t   32768 kB\nVmSize:\t   32768 kB\nVmRSS:\t   12345 kB\n"
+    let exiting_status = "Name:\tpython3\nState:\tR (running)\nPid:\t4321\nUid:\t1000\t1000\t1000\t1000\nThreads:\t1\n"
+    assert parse_linux_status_has_vm_size(live_status)
+    assert !parse_linux_status_has_vm_size(exiting_status)
+    assert !parse_linux_status_has_vm_size("")
+
+    // Empty / all-NUL environ with live user-space mm (`env -i`) -> NotPresent.
+    let empty_buf = std.bytes.Bytes.new()
+    assert classify_linux_environ_bytes(empty_buf.view_of(), true) == NonceReadOutcome.NotPresent
+
+    let nul_only = std.bytes.Bytes.new()
+    nul_only.push_byte(0u8)
+    nul_only.push_byte(0u8)
+    assert classify_linux_environ_bytes(nul_only.view_of(), true) == NonceReadOutcome.NotPresent
+
+    // Empty / all-NUL environ after Linux do_exit() exit_mm() (no VmSize:) -> AmbiguousOrMalformed
+    // so inspect_process maps to ConfirmedExited/Unavailable, NEVER spurious IdentityMismatch!
+    assert classify_linux_environ_bytes(empty_buf.view_of(), false) == NonceReadOutcome.AmbiguousOrMalformed
+    assert classify_linux_environ_bytes(nul_only.view_of(), false) == NonceReadOutcome.AmbiguousOrMalformed
+
+    // Non-empty environ parses BDEV_LAUNCH_NONCE normally.
+    let with_nonce = std.bytes.Bytes.new()
+    with_nonce.push_str("PATH=/usr/bin")
+    with_nonce.push_byte(0u8)
+    with_nonce.push_str("BDEV_LAUNCH_NONCE=0123456789abcdef")
+    with_nonce.push_byte(0u8)
+    assert classify_linux_environ_bytes(with_nonce.view_of(), true)
+        == NonceReadOutcome.Found { nonce: 0x0123_4567_89ab_cdefu64 }
+
+    let without_nonce = std.bytes.Bytes.new()
+    without_nonce.push_str("PATH=/usr/bin")
+    without_nonce.push_byte(0u8)
+    assert classify_linux_environ_bytes(without_nonce.view_of(), true) == NonceReadOutcome.NotPresent
+
+    let dup_conflict = std.bytes.Bytes.new()
+    dup_conflict.push_str("BDEV_LAUNCH_NONCE=0123456789abcdef")
+    dup_conflict.push_byte(0u8)
+    dup_conflict.push_str("BDEV_LAUNCH_NONCE=fedcba9876543210")
+    dup_conflict.push_byte(0u8)
+    assert classify_linux_environ_bytes(dup_conflict.view_of(), true) == NonceReadOutcome.AmbiguousOrMalformed
+}
+
+test "runtime exited-root reconciliation and tree builder distinguish surviving descendants, recycled PIDs, and unverifiable raw PIDs" {
+    let root_ev = bdev.kernel.ProcessEvidence {
+        pid: 4000u32,
+        pgid: 4000u32,
+        start_unix: 1_700_000_000i64,
+        start_usec: 100u32,
+        launch_nonce: 0xfeedface_cafebabeu64,
+        control_capable: true,
+    }
+    let root_live = BasicProcInfo {
+        pid: 4000u32,
+        ppid: 1u32,
+        pgid: 4000u32,
+        start_unix: 1_700_000_000i64,
+        start_usec: 100u32,
+        is_zombie: false,
+    }
+    let recycled_root = BasicProcInfo {
+        pid: 4000u32,
+        ppid: 1u32,
+        pgid: 9999u32,
+        start_unix: 1_700_000_090i64,
+        start_usec: 500u32,
+        is_zombie: false,
+    }
+    let child_info = BasicProcInfo {
+        pid: 4001u32,
+        ppid: 1u32, // reparented after wrapper exited
+        pgid: 4000u32,
+        start_unix: 1_700_000_001i64,
+        start_usec: 200u32,
+        is_zombie: false,
+    }
+    let grandchild_info = BasicProcInfo {
+        pid: 4002u32,
+        ppid: 4001u32,
+        pgid: 4000u32,
+        start_unix: 1_700_000_002i64,
+        start_usec: 300u32,
+        is_zombie: false,
+    }
+    let recycled_child_diff_sec = BasicProcInfo {
+        pid: 4001u32,
+        ppid: 1u32,
+        pgid: 8888u32,
+        start_unix: 1_700_000_500i64,
+        start_usec: 200u32,
+        is_zombie: false,
+    }
+    let recycled_child_diff_usec = BasicProcInfo {
+        pid: 4001u32,
+        ppid: 1u32,
+        pgid: 8888u32,
+        start_unix: 1_700_000_001i64,
+        start_usec: 201u32,
+        is_zombie: false,
+    }
+    let pre_root_child = BasicProcInfo {
+        pid: 4001u32,
+        ppid: 1u32,
+        pgid: 4000u32,
+        start_unix: 1_699_999_999i64,
+        start_usec: 999_999u32,
+        is_zombie: false,
+    }
+    let tracked_child = TrackedMemberIdentity {
+        pid: 4001u32,
+        start_unix: 1_700_000_001i64,
+        start_usec: 200u32,
+    }
+    let tracked_refs = tracked_refs_from_identities([tracked_child])
+
+    // 1. Exited-root reconciliation: scan_incomplete fails closed.
+    assert apply_tracked_member_revalidation(
+        ProcEnumSnapshot { procs: [child_info], unreadable_pids: [], scan_incomplete: true },
+        false,
+        root_ev,
+        tracked_refs,
+        [],
+    ) == EnumReconcileOutcome.Unavailable
+
+    // 2. Exited-root reconciliation: root still live with identical identity fails closed (transient race).
+    assert apply_tracked_member_revalidation(
+        ProcEnumSnapshot { procs: [root_live, child_info], unreadable_pids: [], scan_incomplete: false },
+        false,
+        root_ev,
+        tracked_refs,
+        [],
+    ) == EnumReconcileOutcome.Unavailable
+
+    // 3. Exited-root reconciliation: recycled root PID with different start time is ignored;
+    //    surviving tracked child is preserved!
+    match apply_tracked_member_revalidation(
+        ProcEnumSnapshot { procs: [recycled_root, child_info, grandchild_info], unreadable_pids: [1u32], scan_incomplete: false },
+        false,
+        root_ev,
+        tracked_refs,
+        [],
+    ) {
+        EnumReconcileOutcome.Complete { procs } => assert procs.len() == 3u64,
+        _ => std.test.fail_msg("expected Complete when root exited and tracked descendant survives"),
+    }
+
+    // 4. Exited-root reconciliation: missing tracked descendant with Unavailable direct lookup fails closed,
+    //    Exited succeeds, and Live recovers!
+    let snap_missing = ProcEnumSnapshot { procs: [], unreadable_pids: [], scan_incomplete: false }
+    assert apply_tracked_member_revalidation(
+        snap_missing,
+        false,
+        root_ev,
+        tracked_refs,
+        [DirectRevalidation { pid: 4001u32, result: BasicProcRead.Unavailable }],
+    ) == EnumReconcileOutcome.Unavailable
+    match apply_tracked_member_revalidation(
+        snap_missing,
+        false,
+        root_ev,
+        tracked_refs,
+        [DirectRevalidation { pid: 4001u32, result: BasicProcRead.Exited }],
+    ) {
+        EnumReconcileOutcome.Complete { procs } => assert procs.len() == 0u64,
+        _ => std.test.fail_msg("expected Complete when exited-root tracked member is ConfirmedExited"),
+    }
+    match apply_tracked_member_revalidation(
+        snap_missing,
+        false,
+        root_ev,
+        tracked_refs,
+        [DirectRevalidation { pid: 4001u32, result: BasicProcRead.Live { info: child_info } }],
+    ) {
+        EnumReconcileOutcome.Complete { procs } => {
+            assert procs.len() == 1u64
+            assert procs[0u64] == child_info
+        },
+        _ => std.test.fail_msg("expected Complete with recovered surviving descendant"),
+    }
+
+    // 5. Unified tree builder with exited root (`root_alive == false`):
+    provide { std.sys.Host, OsProcSys } {
+        // 5a. Surviving Verified descendant + its live grandchild are both discovered!
+        match build_verified_tree_unified(false, root_ev, tracked_refs, [child_info, grandchild_info]) {
+            .Some(tree) => {
+                assert tree.len() == 2u64
+                assert tree_contains_pid(tree, 4001u32)
+                assert tree_contains_pid(tree, 4002u32)
+            },
+            .None => std.test.fail_msg("expected surviving verified child and grandchild"),
+        }
+
+        // 5b. Recycled PID with different start_unix OR different start_usec is cleanly excluded!
+        match build_verified_tree_unified(false, root_ev, tracked_refs, [recycled_child_diff_sec]) {
+            .Some(tree) => assert tree.len() == 0u64,
+            .None => std.test.fail_msg("recycled PID with different start_unix should be excluded cleanly"),
+        }
+        match build_verified_tree_unified(false, root_ev, tracked_refs, [recycled_child_diff_usec]) {
+            .Some(tree) => assert tree.len() == 0u64,
+            .None => std.test.fail_msg("recycled PID with different start_usec should be excluded cleanly"),
+        }
+
+        // 5c. Tracked member whose start time predates expected_root is cleanly excluded!
+        let bad_pre_root_tracked = tracked_refs_from_identities([TrackedMemberIdentity {
+            pid: 4001u32,
+            start_unix: pre_root_child.start_unix,
+            start_usec: pre_root_child.start_usec,
+        }])
+        match build_verified_tree_unified(false, root_ev, bad_pre_root_tracked, [pre_root_child]) {
+            .Some(tree) => assert tree.len() == 0u64,
+            .None => std.test.fail_msg("pre-root tracked member should be excluded cleanly"),
+        }
+
+        // 5d. Raw PidOnly for a live process without verified nonce or verified parent fails closed (.None)!
+        let raw_live = tracked_refs_from_pids([4001u32])
+        assert build_verified_tree_unified(false, root_ev, raw_live, [recycled_child_diff_sec]) is .None
+
+        // 5e. Raw PidOnly for an absent (exited) process returns empty tree -> ConfirmedExited!
+        match build_verified_tree_unified(false, root_ev, raw_live, []) {
+            .Some(tree) => assert tree.len() == 0u64,
+            .None => std.test.fail_msg("absent PidOnly member should confirm exit"),
+        }
+
+        // 5f. Ancestor expansion bound exhaustion below surviving verified descendant fails closed (.None)!
+        let deep_all: Vec<BasicProcInfo> = [child_info]
+        for d in 1u32..(MAX_TREE_WALK_ITERS.to_u32() + 2u32) {
+            deep_all.push(BasicProcInfo {
+                pid: 4001u32 + d,
+                ppid: 4001u32 + d - 1u32,
+                pgid: 4000u32,
+                start_unix: 1_700_000_002i64 + d.to_i64(),
+                start_usec: 300u32,
+                is_zombie: false,
+            })
+        }
+        assert build_verified_tree_unified(false, root_ev, tracked_refs, deep_all) is .None
+    }
+}
+
+test "runtime wrapper exits first while surviving descendant and env-sanitized grandchild stay alive and listen" {
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        let alloc = PortAllocator.new(PortAllocatorConfig {})
+        let sid = bdev.kernel.ServiceId { value: 44u64 }
+        let inc1 = bdev.kernel.Incarnation { value: 1u64 }
+        let port = try { alloc.reserve_port(sid, inc1, 10u64)? } catch {
+            err => { std.test.fail_msg("reserve_port failed: ${err}"); return }
+        }
+        let nonce = try { generate_launch_nonce()? } catch {
+            err => { std.test.fail_msg("nonce failed: ${err}"); return }
+        }
+
+        // Wrapper (`python3`, BDEV_LAUNCH_NONCE) spawns `child` (keeps nonce, inherits stdout),
+        // which spawns `grandchild` (strips BDEV_LAUNCH_NONCE, binds 127.0.0.1:<port>, inherits stdout).
+        // Wrapper exits cleanly on SIGTERM while `child` and `grandchild` stay alive!
+        let gc_py = "import os, socket, time; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.bind(('127.0.0.1', ${port})); s.listen(8); print('SURVIVE', os.getppid(), os.getpid(), flush=True); time.sleep(30)"
+        let child_py = "import os, subprocess, sys; env=dict(os.environ); env.pop('${LAUNCH_NONCE_ENV_KEY}', None); p=subprocess.Popen([sys.executable, '-u', '-c', sys.argv[1]], env=env); p.wait()"
+        let wrap_py = "import os, signal, subprocess, sys, time\nsignal.signal(signal.SIGTERM, lambda *_: os._exit(0))\ngc = \"${gc_py}\"\nch = \"${child_py}\"\nsubprocess.Popen([sys.executable, '-u', '-c', ch, gc])\ntime.sleep(30)\n"
+        let wrapper = try { spawn_python_script(wrap_py, .Some(nonce), true)? } catch {
+            err => { std.test.fail_msg("wrapper spawn failed: ${err}"); return }
+        }
+        let ready_line = match read_line_with_timeout(mut wrapper) {
+            .Ok(l) => l,
+            .Err(msg) => { wrapper.abort(); std.test.fail_msg(msg); return },
+        }
+        let parts = split_ascii_ws(ready_line)
+        let root_pid = wrapper.pid()
+        let child_pid = if parts.len() == 3u64 && parts[0u64] == "SURVIVE" {
+            (parse_ascii_u64_strict(parts[1u64]) ?? 0u64).to_u32()
+        } else {
+            0u32
+        }
+        let gc_pid = if parts.len() == 3u64 && parts[0u64] == "SURVIVE" {
+            (parse_ascii_u64_strict(parts[2u64]) ?? 0u64).to_u32()
+        } else {
+            0u32
+        }
+        if root_pid == 0u32 || child_pid == 0u32 || gc_pid == 0u32 || child_pid == root_pid || gc_pid == child_pid || gc_pid == root_pid {
+            kill_pid_quiet(gc_pid)
+            kill_pid_quiet(child_pid)
+            wrapper.abort()
+            std.test.fail_msg("invalid wrapper-exits-first ready line='${ready_line}' root=${root_pid} child=${child_pid} gc=${gc_pid}")
+            return
+        }
+
+        // Capture root evidence and initial process tree while wrapper is still alive.
+        let root_cap = capture_spawned_process(root_pid, nonce)
+        let root_ev = match root_cap {
+            bdev.kernel.InspectionOutcome.Observed { process } => process,
+            other => {
+                kill_pid_quiet(gc_pid)
+                kill_pid_quiet(child_pid)
+                wrapper.abort()
+                std.test.fail_msg("wrapper capture failed: ${other}")
+                return
+            },
+        }
+        let initial_tree_obs = inspect_process_tree(root_ev)
+        let tracked_descendants = match initial_tree_obs {
+            TreeInspectionOutcome.Observed { tree } => tree.tracked_descendants(),
+            _ => {
+                kill_pid_quiet(gc_pid)
+                kill_pid_quiet(child_pid)
+                wrapper.abort()
+                std.test.fail_msg("initial inspect_process_tree failed")
+                return
+            },
+        }
+
+        // Spawn an unrelated live process (no nonce, separate group) to test recycled-PID exclusion
+        // and fail-closed raw-PID rejection.
+        let unrelated = try {
+            spawn_python_script("import os, time; print('UNREL', os.getpid(), flush=True); time.sleep(30)", .None, true)?
+        } catch {
+            err => {
+                kill_pid_quiet(gc_pid)
+                kill_pid_quiet(child_pid)
+                wrapper.abort()
+                std.test.fail_msg("unrelated spawn failed: ${err}")
+                return
+            }
+        }
+        let unrel_line = match read_line_with_timeout(mut unrelated) {
+            .Ok(l) => l,
+            .Err(msg) => {
+                unrelated.abort()
+                kill_pid_quiet(gc_pid)
+                kill_pid_quiet(child_pid)
+                wrapper.abort()
+                std.test.fail_msg(msg)
+                return
+            },
+        }
+        let unrel_pid = unrelated.pid()
+
+        // Terminate and reap ONLY the wrapper root process; `child` and `grandchild` stay alive!
+        let sig_wrapper = send_authorized_signal(root_ev, bdev.kernel.SignalKind.Terminate)
+        let wrapper_reaped = wait_until_child_exits(mut wrapper)
+
+        // Inspect while wrapper is ConfirmedExited and child + env-sanitized grandchild are live!
+        let root_after_exit = inspect_process(root_ev)
+        let tree_tracked = inspect_process_tree_with_tracked(root_ev, tracked_descendants)
+        let tree_known = inspect_process_tree_with_known(root_ev, [child_pid, gc_pid])
+        let own_tracked = inspect_listener_ownership_with_tracked(root_ev, inc1, port, tracked_descendants)
+        let own_known = inspect_listener_ownership_with_known(root_ev, inc1, port, [child_pid, gc_pid])
+
+        // Raw known_member_pids containing an unrelated live process MUST fail closed to Unavailable!
+        let tree_raw_unrel = inspect_process_tree_with_known(root_ev, [unrel_pid])
+
+        // Now kill surviving descendants and wait for EOF on wrapper's inherited stdout pipe
+        // (zero Clock.sleep!).
+        kill_pid_quiet(gc_pid)
+        kill_pid_quiet(child_pid)
+        let eof_buf = std.bytes.Bytes.new()
+        let saw_eof = false
+        for _ in 0u64..100u64 {
+            let rd: Result<u64, std.sys.IoError> = try {
+                Result.Ok(wrapper.read_stdout_within(mut eof_buf, 50_000_000u64)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            if rd is .Ok(0u64) {
+                saw_eof = true
+                break
+            }
+        }
+
+        // Wait cleanly (via poll timeout on idle unrelated stdout, zero Clock.sleep) for init/kernel
+        // to finalize exit state of `child` and `grandchild` if needed.
+        let tree_after_all_tracked = inspect_process_tree_with_tracked(root_ev, tracked_descendants)
+        let wait_tmp = std.bytes.Bytes.new()
+        for _ in 0u64..50u64 {
+            if tree_after_all_tracked == TreeInspectionOutcome.ConfirmedExited {
+                break
+            }
+            let _ = try { unrelated.read_stdout_within(mut wait_tmp, 10_000_000u64)? } catch { std.sys.IoError { .. } => 0u64 }
+            tree_after_all_tracked = inspect_process_tree_with_tracked(root_ev, tracked_descendants)
+        }
+        let tree_after_all_known = inspect_process_tree_with_known(root_ev, [child_pid, gc_pid])
+
+        // Forged recycled TrackedMemberIdentity pointing at live `unrel_pid` with a future
+        // start time (strictly != unrelated's actual start time) is cleanly excluded -> ConfirmedExited!
+        let forged_recycled = TrackedMemberIdentity {
+            pid: unrel_pid,
+            start_unix: root_ev.start_unix + 100i64,
+            start_usec: 0u32,
+        }
+        let tree_recycled_tracked = inspect_process_tree_with_tracked(root_ev, [forged_recycled])
+
+        // Clean up ALL test children and pipes BEFORE asserting!
+        unrelated.abort()
+        let _ = wrapper.close_exit() ?? std.sys.Exit.Code(0u8)
+
+        assert unrel_line.starts_with("UNREL ")
+        assert sig_wrapper == bdev.kernel.SignalOutcome.Signaled
+        assert wrapper_reaped
+        assert saw_eof
+        assert root_after_exit is bdev.kernel.InspectionOutcome.ConfirmedExited { .. }
+
+        // 1. Tracked tree inspection reports surviving child + env-sanitized grandchild (NOT ConfirmedExited)!
+        match tree_tracked {
+            TreeInspectionOutcome.Observed { tree } => {
+                assert tree.root == root_ev
+                assert tree.members.len() >= 2u64
+                let saw_child = false
+                let saw_gc = false
+                for i in 0u64..tree.members.len() {
+                    let m = tree.members[i]
+                    assert !m.is_root
+                    if m.pid == child_pid { saw_child = true }
+                    if m.pid == gc_pid { saw_gc = true }
+                }
+                assert saw_child
+                assert saw_gc
+                match tree.total_rss_bytes {
+                    .Some(rss) => assert rss > 0u64,
+                    .None => std.test.fail_msg("expected Some(rss > 0) for surviving descendants"),
+                }
+                assert tree.total_cpu_ns is .Some(_)
+            },
+            other => {
+                std.test.fail_msg("expected Observed for surviving descendants after wrapper exit, got non-Observed")
+                assert other != TreeInspectionOutcome.ConfirmedExited
+            },
+        }
+
+        // 2. Raw-PID `inspect_process_tree_with_known` also finds surviving child + env-sanitized grandchild!
+        match tree_known {
+            TreeInspectionOutcome.Observed { tree } => {
+                let saw_child = false
+                let saw_gc = false
+                for i in 0u64..tree.members.len() {
+                    if tree.members[i].pid == child_pid { saw_child = true }
+                    if tree.members[i].pid == gc_pid { saw_gc = true }
+                }
+                assert saw_child
+                assert saw_gc
+            },
+            _ => std.test.fail_msg("expected inspect_process_tree_with_known to report surviving descendants"),
+        }
+
+        // 3. Listener ownership (both `_with_tracked` and `_with_known`) verifies env-sanitized grandchild!
+        match own_tracked {
+            bdev.kernel.ListenerOwnership.VerifiedOwned {
+                root_process,
+                listener_pid,
+                incarnation,
+                endpoint,
+                relationship,
+                ..
+            } => {
+                assert root_process == root_ev
+                assert listener_pid == gc_pid
+                assert incarnation == inc1
+                assert endpoint == bdev.kernel.LoopbackEndpoint.ipv4_loopback(port)
+                assert relationship == bdev.kernel.ListenerRelationship.VerifiedDescendant
+            },
+            other => {
+                std.test.fail_msg("expected VerifiedDescendant after wrapper exit (tracked), got ${other}")
+                return
+            },
+        }
+        assert own_tracked.authorizes_route_publish(root_ev, inc1, port)
+        assert own_known == own_tracked
+
+        // 4. Fail-closed raw PID vs recycled TrackedMemberIdentity vs all-exited ConfirmedExited!
+        assert tree_raw_unrel == TreeInspectionOutcome.Unavailable
+        assert tree_recycled_tracked == TreeInspectionOutcome.ConfirmedExited
+        assert tree_after_all_tracked == TreeInspectionOutcome.ConfirmedExited
+        assert tree_after_all_known == TreeInspectionOutcome.ConfirmedExited
+
+        assert alloc.release(sid, inc1, port)
+        assert alloc.active_reservation_count() == 0u64
+    }
+}
