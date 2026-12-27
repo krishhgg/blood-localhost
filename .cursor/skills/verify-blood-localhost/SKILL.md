@@ -53,6 +53,7 @@ Doctor passes only when the binary version matches `bdev 0.1.0 (blood-localhost/
 Read the feature map at [features/README.md](./features/README.md) before driving features, then execute the matching feature file:
 
 - [Contract and worktree identity](./features/contract-and-identity.md) covers version reporting, contract descriptor and schema negotiation, Git worktree registration, live revision refresh, relocation, copy protection, nested worktree tombstones, concurrent registration, and strict CLI errors.
+- [Framework adapters, own-group supervisor, and segmented logs](./features/adapters-supervisor-logs.md) covers Vite, Next.js 16.0/16.5+, custom, and `--raw` adapters, conservative WebSocket policy, own-group process tree supervision and 5-tuple restart adoption, and the detached `bdev __log-writer` segmented log writer.
 
 Always drive the compiled `${BDEV_BIN}` binary directly with `BLOOD_LOCALHOST_HOME="${SCRATCH_DIR}/state"` (or explicit `--state-dir`). Never use internal test helpers or mock stores to claim end-to-end verification.
 
@@ -85,7 +86,7 @@ Rules:
 
 ## Helpers
 
-- `scripts/verify-e2e.sh`: executable end-to-end runner implementing Launch, Doctor, Drive for [features/contract-and-identity.md](./features/contract-and-identity.md), Evidence capture (recording per-scenario commands, exit codes, and artifacts in `summary.json`), Cleanup, and post-cleanup evidence survival verification.
+- `scripts/verify-e2e.sh`: executable end-to-end runner implementing Launch, Doctor, Drive for [features/contract-and-identity.md](./features/contract-and-identity.md) and [features/adapters-supervisor-logs.md](./features/adapters-supervisor-logs.md), Evidence capture (recording per-scenario commands, exit codes, and artifacts in `summary.json`), Cleanup, and post-cleanup evidence survival verification.
   - Default run: `./scripts/verify-e2e.sh`
   - Custom evidence path: `BDEV_E2E_EVIDENCE_DIR=/tmp/bdev-proof ./scripts/verify-e2e.sh`
   - Require Draft 2020-12 `jsonschema` evaluation: `BDEV_E2E_REQUIRE_JSONSCHEMA=1 ./scripts/verify-e2e.sh`

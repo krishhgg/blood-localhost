@@ -37,3 +37,4 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 ## Features
 
 - [Contract and worktree identity](./contract-and-identity.md) covers strict CLI version/error handling, `blood-localhost/v1` contract output and schema negotiation, Git worktree identity and live revision tracking, relocation, copy protection, nested worktree deletion tombstones, and concurrent registration.
+- [Framework adapters, own-group supervisor, and segmented logs](./adapters-supervisor-logs.md) covers Vite, Next.js 16.0/16.5+, custom, and `--raw` adapters, conservative WebSocket classification, own-group process tree supervision and 5-tuple restart adoption, and the detached `bdev __log-writer` segmented log writer.
