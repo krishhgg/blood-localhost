@@ -27,6 +27,7 @@ pub struct RuntimeState {
     pub ui_url: str,
     pub ready: bool,
     pub shutdown_requested: bool,
+    pub store_sync_degraded: bool = false,
     pub recovery_report: RecoveryReport,
 }
 
@@ -45,7 +46,7 @@ pub fn RuntimeState.health(rt: RuntimeState) -> HealthResponse needs { std.sys.C
         start_unix: rt.start_unix,
         start_usec: rt.start_usec,
         uptime_ms,
-        ready: rt.ready && !rt.shutdown_requested,
+        ready: rt.ready && !rt.shutdown_requested && !rt.store_sync_degraded && !rt.store.needs_reconcile(),
         state_dir: rt.store.state_dir(),
         control_socket: rt.control_socket.clone(),
         ui_url: rt.ui_url.clone(),
@@ -151,6 +152,9 @@ pub fn dispatch_control_request(
         if req.method != "GET" {
             return (method_not_allowed_response("GET"), .None)
         }
+        if !try_recover_degraded_store_sync(mut rt) {
+            return (error_json_response(store_sync_degraded_error(rt)), .None)
+        }
         let list_res: Result<bdev.contract.ServiceList, Error> = try {
             Result.Ok(rt.live_service_list()?)
         } catch {
@@ -202,6 +206,9 @@ pub fn dispatch_control_request(
         if req.method != "POST" {
             return (method_not_allowed_response("POST"), .None)
         }
+        if !try_recover_degraded_store_sync(mut rt) {
+            return (error_json_response(store_sync_degraded_error(rt)), .None)
+        }
         let parsed = try {
             std.json.decode<RegisterWorktreeRequest>(req.body)?
         } catch {
@@ -228,14 +235,8 @@ pub fn dispatch_control_request(
             }
         }
         // Always sync in-memory StateStore and reconcile any newly tombstoned live launches,
-        // including error paths.
-        let reload_res: Result<(), Error> = try {
-            rt.store.reload_from_disk()?
-            Result.Ok(())
-        } catch {
-            err => Result.Err(err),
-        }
-        reconcile_tombstoned_live_launches(mut rt)
+        // entering store_sync_degraded fail-closed mode if reload fails on ANY path.
+        let reload_res = sync_store_after_identity_op(mut rt)
         if reload_res is Result.Err(r_err) && reg_res is Result.Ok(_) {
             return (error_json_response(r_err), .None)
         }
@@ -254,6 +255,9 @@ pub fn dispatch_control_request(
         if req.method != "POST" {
             return (method_not_allowed_response("POST"), .None)
         }
+        if !try_recover_degraded_store_sync(mut rt) {
+            return (error_json_response(store_sync_degraded_error(rt)), .None)
+        }
         let parsed = try {
             std.json.decode<ResolveWorktreeRequest>(req.body)?
         } catch {
@@ -271,15 +275,9 @@ pub fn dispatch_control_request(
                 err => Result.Err(map_identity_error(err)),
             }
         }
-        // Always reload in-memory StateStore and clean up any live launches belonging to
-        // tombstoned worktrees, even on error (e.g. WorktreeRemoved).
-        let reload_res: Result<(), Error> = try {
-            rt.store.reload_from_disk()?
-            Result.Ok(())
-        } catch {
-            err => Result.Err(err),
-        }
-        reconcile_tombstoned_live_launches(mut rt)
+        // Always reload in-memory StateStore and reconcile tombstoned launches, entering
+        // store_sync_degraded fail-closed mode if reload fails even when resolve errored.
+        let reload_res = sync_store_after_identity_op(mut rt)
         if reload_res is Result.Err(r_err) && res is Result.Ok(_) {
             return (error_json_response(r_err), .None)
         }
@@ -295,6 +293,9 @@ pub fn dispatch_control_request(
     if req.path == "/v1/worktrees/remove" {
         if req.method != "POST" {
             return (method_not_allowed_response("POST"), .None)
+        }
+        if !try_recover_degraded_store_sync(mut rt) {
+            return (error_json_response(store_sync_degraded_error(rt)), .None)
         }
         let parsed = try {
             std.json.decode<RemoveWorktreeRequest>(req.body)?
@@ -332,13 +333,7 @@ pub fn dispatch_control_request(
                     err => Result.Err(map_identity_error(err)),
                 }
             }
-            let reload_res: Result<(), Error> = try {
-                rt.store.reload_from_disk()?
-                Result.Ok(())
-            } catch {
-                err => Result.Err(err),
-            }
-            reconcile_tombstoned_live_launches(mut rt)
+            let reload_res = sync_store_after_identity_op(mut rt)
             match rm_res {
                 Result.Ok(tombstoned) => {
                     if reload_res is Result.Err(r_err) {
@@ -363,6 +358,9 @@ pub fn dispatch_control_request(
     if req.path == "/v1/services/stop" {
         if req.method != "POST" {
             return (method_not_allowed_response("POST"), .None)
+        }
+        if !try_recover_degraded_store_sync(mut rt) {
+            return (error_json_response(store_sync_degraded_error(rt)), .None)
         }
         let parsed = try {
             std.json.decode<StopServiceRequest>(req.body)?
@@ -471,12 +469,17 @@ pub fn dispatch_control_request(
 
 /// Durably advances `event_cursor` in the journal (whenever not already advanced past the
 /// in-memory SSE ring) BEFORE appending to `rt.events`. Propagates persistence errors without
-/// advancing the ring or returning an undurable event ID.
+/// advancing the ring or returning an undurable event ID, and refuses publication while store
+/// sync is degraded or unreconciled.
 pub fn publish_daemon_event(
     mut rt: RuntimeState,
     event_type: str,
     data_json: str,
 ) -> Event needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if rt.store_sync_degraded {
+        fail store_sync_degraded_error(rt)
+    }
+    rt.store.ensure_reconciled()?
     let ring_last = rt.events.last_cursor()
     let store_cur = rt.store.event_cursor()
     let effective_cursor = if store_cur > ring_last {
@@ -486,6 +489,63 @@ pub fn publish_daemon_event(
         rt.store.advance_event_cursor(target)?
     }
     rt.events.push(effective_cursor, event_type, data_json)
+}
+
+priv fn store_sync_degraded_error(rt: RuntimeState) -> Error {
+    Error.StoreIo {
+        path: rt.store.state_dir(),
+        detail: "daemon store reload failed; mutations and readiness publication are suspended until store reconciliation succeeds",
+    }
+}
+
+/// Reloads the daemon's in-memory `StateStore` from disk after any identity call and reconciles
+/// live launches for tombstoned (`Removed`) worktrees. Marks `rt.store_sync_degraded = true`
+/// whenever reloading fails so stale in-memory state can never publish readiness or overwrite disk.
+pub fn sync_store_after_identity_op(
+    mut rt: RuntimeState,
+) -> Result<(), Error> needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    let reload_res: Result<(), Error> = try {
+        rt.store.reload_from_disk()?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    match reload_res {
+        Result.Ok(()) => {
+            rt.store_sync_degraded = false
+            reconcile_tombstoned_live_launches(mut rt)
+            Result.Ok(())
+        },
+        Result.Err(err) => {
+            rt.store_sync_degraded = true
+            Result.Err(err)
+        },
+    }
+}
+
+/// Attempts to exit `store_sync_degraded` mode by reloading authoritative durable disk state and
+/// reconciling any tombstoned live launches. Returns `true` when synchronized, `false` if degraded.
+pub fn try_recover_degraded_store_sync(
+    mut rt: RuntimeState,
+) -> bool needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    if !rt.store_sync_degraded {
+        return true
+    }
+    sync_store_after_identity_op(mut rt) is Result.Ok(())
 }
 
 /// Attempts durable SSE event publication, suppressing ring advancement and broadcast whenever
@@ -655,7 +715,7 @@ priv fn reconcile_tombstoned_live_launches(
         match bdev.runtime.adopt_persisted_launch(persisted_handle) {
             bdev.runtime.AdoptOutcome.Adopted { handle, .. } => {
                 if rec.port > 0u16 {
-                    rt.ports.quarantine(sid, inc, rec.port)
+                    let _ = rt.ports.adopt_port(sid, inc, rec.port)
                 }
                 let _ = try {
                     persist_shutdown_phase(
@@ -844,13 +904,7 @@ priv fn resolve_live_target(
             err => Result.Err(map_identity_error(err)),
         }
     }
-    let reload_res: Result<(), Error> = try {
-        rt.store.reload_from_disk()?
-        Result.Ok(())
-    } catch {
-        err => Result.Err(err),
-    }
-    reconcile_tombstoned_live_launches(mut rt)
+    let reload_res = sync_store_after_identity_op(mut rt)
     match res {
         Result.Ok(snap) => {
             if reload_res is Result.Err(r_err) {
@@ -1757,9 +1811,29 @@ pub fn Server.run(
             }
         }
 
-        // Periodic maintenance tick when active: reconcile pending cleanups, advance adopted
-        // revalidations, and ensure fallback socket exists.
+        // Periodic maintenance tick when active: retry degraded store sync, reconcile pending
+        // cleanups, advance adopted revalidations, and ensure fallback socket exists.
         if !shutdown_draining {
+            if runtime.store_sync_degraded {
+                let _ = try_recover_degraded_store_sync(mut runtime)
+            } else if runtime.store.needs_reconcile() {
+                let _ = try { runtime.store.reconcile_from_disk()?; true } catch {
+                    Error.StoreCorrupt { .. }
+                    | Error.StoreIo { .. }
+                    | Error.ContractViolation { .. }
+                    | Error.InvalidStateDir { .. }
+                    | Error.InsecureLayout { .. }
+                    | Error.AlreadyRunning { .. }
+                    | Error.NotRunning { .. }
+                    | Error.Busy { .. }
+                    | Error.PeerAuthRejected { .. }
+                    | Error.IpcError { .. }
+                    | Error.IdentityFailed { .. }
+                    | Error.Conflict { .. }
+                    | Error.SupervisorFailed { .. }
+                    | Error.BadRequest { .. } => false,
+                }
+            }
             if !adopted_tasks.is_empty() {
                 advance_adopted_revalidations(
                     mut runtime,
@@ -1844,22 +1918,24 @@ pub fn Server.run(
     }
     std.sys.Poll.deregister(mut poller, listener.borrow().raw_fd()) ?? ()
     std.sys.Poll.close(mut poller) ?? ()
-    // 3. Compact durable state cleanly before shutdown.
-    let _ = try { runtime.store.compact()?; true } catch {
-        Error.StoreCorrupt { .. }
-        | Error.StoreIo { .. }
-        | Error.ContractViolation { .. }
-        | Error.InvalidStateDir { .. }
-        | Error.InsecureLayout { .. }
-        | Error.AlreadyRunning { .. }
-        | Error.NotRunning { .. }
-        | Error.Busy { .. }
-        | Error.PeerAuthRejected { .. }
-        | Error.IpcError { .. }
-        | Error.IdentityFailed { .. }
-        | Error.Conflict { .. }
-        | Error.SupervisorFailed { .. }
-        | Error.BadRequest { .. } => false,
+    // 3. Compact durable state cleanly before shutdown (skip if store sync remains degraded).
+    if try_recover_degraded_store_sync(mut runtime) {
+        let _ = try { runtime.store.compact()?; true } catch {
+            Error.StoreCorrupt { .. }
+            | Error.StoreIo { .. }
+            | Error.ContractViolation { .. }
+            | Error.InvalidStateDir { .. }
+            | Error.InsecureLayout { .. }
+            | Error.AlreadyRunning { .. }
+            | Error.NotRunning { .. }
+            | Error.Busy { .. }
+            | Error.PeerAuthRejected { .. }
+            | Error.IpcError { .. }
+            | Error.IdentityFailed { .. }
+            | Error.Conflict { .. }
+            | Error.SupervisorFailed { .. }
+            | Error.BadRequest { .. } => false,
+        }
     }
     // 4. Remove discovery.json cleanly while still holding daemon.lock!
     remove_discovery_quiet(lock.state_dir())
@@ -2084,6 +2160,9 @@ priv fn correlate_adopted_handle(
     runtime: RuntimeState,
     task: AdoptedRevalidation,
 ) -> Option<bdev.runtime.SupervisedLaunch> {
+    if runtime.store_sync_degraded {
+        return .None
+    }
     if is_service_removed_in_store(runtime.store, task.service_id) {
         return .None
     }
@@ -2384,6 +2463,18 @@ priv fn advance_adopted_revalidations(
     let idx: u64 = 0u64
     while idx < tasks.len() {
         let now = std.sys.Clock.now()
+        if runtime.store_sync_degraded {
+            if !try_recover_degraded_store_sync(mut runtime) {
+                // While store sync is degraded, suspend readiness probes/publication without
+                // dropping tasks prematurely until either recovery succeeds or deadline expires.
+                if !(tasks[idx].phase is AdoptedProbePhase.WaitingRetry) && now >= tasks[idx].attempt_deadline_ns {
+                    close_adopted_probe_fd(mut poller, mut tasks, idx)
+                    tasks[idx].next_attempt_ns = now + tasks[idx].retry_interval_ns
+                }
+                idx += 1u64
+                continue
+            }
+        }
         let handle_opt = correlate_adopted_handle(runtime, tasks[idx])
         let .Some(handle) = handle_opt else {
             remove_adopted_task(mut poller, mut tasks, idx)
@@ -2653,6 +2744,12 @@ priv fn drive_adopted_probe_event(
     if idx >= tasks.len() {
         return
     }
+    if runtime.store_sync_degraded && !try_recover_degraded_store_sync(mut runtime) {
+        // Suspend readiness completion while store sync is degraded!
+        close_adopted_probe_fd(mut poller, mut tasks, idx)
+        tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
+        return
+    }
     let handle_opt = correlate_adopted_handle(runtime, tasks[idx])
     let .Some(handle) = handle_opt else {
         remove_adopted_task(mut poller, mut tasks, idx)
@@ -2804,6 +2901,8 @@ priv fn drive_adopted_probe_event(
                     endpoint,
                     st,
                     tasks[idx].readiness.clone(),
+                    tasks[idx].attempt_deadline_ns,
+                    tasks[idx].deadline_ns,
                 )?
             } catch {
                 bdev.runtime.SupervisorError.UnknownService { .. }
@@ -2834,7 +2933,12 @@ priv fn drive_adopted_probe_event(
                     remove_adopted_task(mut poller, mut tasks, idx)
                 },
                 .None => {
-                    tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
+                    let now_fin = std.sys.Clock.now()
+                    if now_fin >= tasks[idx].deadline_ns {
+                        finalize_adopted_timeout(mut runtime, mut poller, mut conns, mut tasks, idx, mut fresh_handle)
+                    } else {
+                        tasks[idx].next_attempt_ns = now_fin + tasks[idx].retry_interval_ns
+                    }
                 },
             }
         },
