@@ -2158,3 +2158,810 @@ test "GET /v1/state and bdev list are strictly read-only even when worktrees mov
         assert disk_unchanged
     }
 }
+
+priv fn wait_ms_helper(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+}
+
+priv fn make_status_http_fixture_spec(
+    root_dir: str,
+    port: u16,
+    ready_file: str,
+    status_code: u16,
+    required_host: Option<str>,
+    readiness: bdev.adapters.HttpReadinessContract,
+) -> bdev.adapters.LaunchSpec fails { bdev.adapters.AdapterError } {
+    let req_host_arg = match required_host {
+        .Some(h) => h.clone(),
+        .None => "",
+    }
+    let py = "import http.server, os, socketserver, sys\nport = int(sys.argv[1])\nmarker = sys.argv[2]\ncode = int(sys.argv[3])\nreq_host = sys.argv[4]\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        h = self.headers.get('Host', '')\n        st = code if (not req_host or h == req_host) else 302\n        self.send_response(st)\n        self.end_headers()\n        self.wfile.write(b'STATUS_CHECK')\n    def log_message(self, *a):\n        pass\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1', port), H) as srv:\n    tmp = marker + '.tmp'\n    with open(tmp, 'w') as f: f.write(str(os.getpid()))\n    os.replace(tmp, marker)\n    srv.serve_forever()\n"
+    bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+        command: ["python3", "-u", "-c", py, "${port}", ready_file.clone(), "${status_code}", req_host_arg.clone()],
+        cwd: root_dir.clone(),
+        expected_port: port,
+        readiness: readiness.clone(),
+    })?
+}
+
+test "resolved tombstone survives error-path IPC response, graceful daemon shutdown, and restart" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-tombstone-shut-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "ephemeral-repo")
+        init_test_git_repo(repo, "feat/delete-me")?
+
+        let preview_id = ""
+        let first_resolve_removed = false
+        let graceful_stop_ok = false
+
+        // Boot daemon #1: register repo, delete repo on disk, resolve via IPC (commits tombstone
+        // then returns WorktreeRemoved error), then gracefully shut down (compacts state!).
+        let ctrl_ch1 = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch1)
+        scope {
+            let srv1 = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                })?
+                send_server_ctrl(ctrl_ch1, move ctrl)
+                srv.run(.None)
+            }
+            let ctrl_opt = recv_server_ctrl(ctrl_ch1)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let r1: Result<bool, TestFail> = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+                        let snap = try { client.register_worktree(repo, "default")? } catch { e => fail TestFail { msg: e.message() } }
+                        preview_id = snap.preview_id.clone()
+
+                        let _ = try { std.sys.Fs.remove_tree(repo)?; true } catch { std.sys.IoError { .. } => fail TestFail { msg: "remove repo failed" } }
+                        let res_err: Result<bdev.contract.ServiceSnapshot, Error> = try {
+                            Result.Ok(client.resolve_worktree(preview_id)?)
+                        } catch {
+                            e => Result.Err(e),
+                        }
+                        first_resolve_removed = res_err is Result.Err(Error.Conflict { code, .. }) && code == "WORKTREE_REMOVED"
+
+                        let shut = try { client.shutdown(ShutdownRequest {})? } catch { e => fail TestFail { msg: e.message() } }
+                        graceful_stop_ok = shut.shutting_down
+                        Result.Ok(true)
+                    } catch {
+                        err_val => Result.Err(err_val),
+                    }
+                    assert r1 is Result.Ok(true)
+                },
+            }
+            let srv_res = srv1.join()
+            let _ = srv_res?
+        }
+
+        // Boot daemon #2 on the exact same state_dir -> tombstone MUST be durably preserved!
+        let still_removed_in_state = false
+        let still_removed_on_resolve = false
+        let ctrl_ch2 = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch2)
+        scope {
+            let srv2 = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                })?
+                send_server_ctrl(ctrl_ch2, move ctrl)
+                srv.run(.None)
+            }
+            let ctrl_opt = recv_server_ctrl(ctrl_ch2)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let r2: Result<bool, TestFail> = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+                        let listed = try { client.state()? } catch { e => fail TestFail { msg: e.message() } }
+                        still_removed_in_state = listed.services.len() == 1u64
+                            && listed.services[0u64].preview_id == preview_id
+                            && listed.services[0u64].state == bdev.contract.LifecycleState.Removed
+
+                        let res_err2: Result<bdev.contract.ServiceSnapshot, Error> = try {
+                            Result.Ok(client.resolve_worktree(preview_id)?)
+                        } catch {
+                            e => Result.Err(e),
+                        }
+                        still_removed_on_resolve = res_err2 is Result.Err(Error.Conflict { code, .. }) && code == "WORKTREE_REMOVED"
+                        Result.Ok(true)
+                    } catch {
+                        err_val => Result.Err(err_val),
+                    }
+                    assert r2 is Result.Ok(true)
+                },
+            }
+            let srv_res = srv2.join()
+            let _ = srv_res?
+        }
+
+        // Verify low-level compact_state also refuses to overwrite newer durable disk state!
+        let loaded_disk = bdev.identity.load_state(state_dir)?
+        let stale = loaded_disk.state.clone()
+        assert stale.last_seq > 0u64
+        stale.last_seq = stale.last_seq - 1u64
+        let stale_compact_res: Result<(), bdev.identity.Error> = try {
+            bdev.identity.compact_state(state_dir, stale)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        let stale_compact_rejected = stale_compact_res is Result.Err(bdev.identity.Error.ContractViolation { field, .. }) && field == "last_seq"
+
+        assert first_resolve_removed
+        assert graceful_stop_ok
+        assert still_removed_in_state
+        assert still_removed_on_resolve
+        assert stale_compact_rejected
+    }
+}
+
+test "adopted readiness enforces persisted exact HTTP status contract and records verification checked_at timestamp" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-adopt-contract-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo_302 = std.path.join(root, "svc-302")
+        let repo_200 = std.path.join(root, "svc-200")
+        init_test_git_repo(repo_302, "feat/status-302")?
+        init_test_git_repo(repo_200, "feat/status-200")?
+        let writer_exe = prepare_daemon_test_log_writer(root)?
+        let sup_cfg = bdev.runtime.SupervisorConfig { log_writer: writer_exe.clone() }
+
+        let reg_302 = bdev.identity.register(state_dir, repo_302, "default")?
+        let reg_200 = bdev.identity.register(state_dir, repo_200, "default")?
+
+        let (store, _) = StateStore.open(state_dir)?
+        let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+
+        // Service 1: requires exact HTTP 200 (min=200, max=200), but live server returns 302 -> MUST NOT become ready!
+        let ready_302 = std.path.join(root, "srv302.ready")
+        let port_302 = pick_free_test_port()?
+        let contract_302 = bdev.adapters.HttpReadinessContract {
+            path: "/healthz",
+            min_status: 200u16,
+            max_status: 200u16,
+            startup_timeout_ms: 800u64,
+            probe_interval_ms: 50u64,
+            probe_timeout_ms: 400u64,
+        }
+        let spec_302 = make_status_http_fixture_spec(root, port_302, ready_302, 302u16, .None, contract_302)?
+        let prep_302 = prepare_and_persist_launch_intent(
+            mut store,
+            mut alloc,
+            reg_302.service_id,
+            reg_302.generation + 1u64,
+            spec_302,
+            store.incarnation_log_dir(reg_302.service_id, store.next_incarnation_for(reg_302.service_id)),
+            1u64,
+            LaunchCrashFault.None,
+        )?
+        let spawned_302 = spawn_and_record_launch(mut store, mut alloc, prep_302, spec_302, sup_cfg, LaunchCrashFault.None)?
+
+        // Service 2: requires exact HTTP 200 AND custom Host header; server returns 200 ONLY when Host matches!
+        let ready_200 = std.path.join(root, "srv200.ready")
+        let port_200 = pick_free_test_port()?
+        let custom_host = "health.bdev.localhost"
+        let contract_200 = bdev.adapters.HttpReadinessContract {
+            path: "/healthz",
+            min_status: 200u16,
+            max_status: 200u16,
+            startup_timeout_ms: 4_000u64,
+            probe_interval_ms: 50u64,
+            probe_timeout_ms: 600u64,
+            host_header: .Some(custom_host.clone()),
+        }
+        let spec_200 = make_status_http_fixture_spec(root, port_200, ready_200, 200u16, .Some(custom_host.clone()), contract_200)?
+        let prep_200 = prepare_and_persist_launch_intent(
+            mut store,
+            mut alloc,
+            reg_200.service_id,
+            reg_200.generation + 1u64,
+            spec_200,
+            store.incarnation_log_dir(reg_200.service_id, store.next_incarnation_for(reg_200.service_id)),
+            2u64,
+            LaunchCrashFault.None,
+        )?
+        let spawned_200 = spawn_and_record_launch(mut store, mut alloc, prep_200, spec_200, sup_cfg, LaunchCrashFault.None)?
+        store.compact()?
+
+        let up_302 = wait_file_present(ready_302, 4_000u64)
+        let up_200 = wait_file_present(ready_200, 4_000u64)
+
+        let rejected_302_ok = false
+        let accepted_200_ok = false
+        let checked_at_stable_and_distinct = false
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    log_writer: writer_exe.clone(),
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let chk: Result<bool, TestFail> = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+
+                        // Service 2 (200 + matching Host header) MUST become ready.
+                        let s200_opt = wait_service_snapshot_matching(client, reg_200.preview_id, bdev.contract.LifecycleState.Ready, 5_000u64)
+                        let first_checked_at = match s200_opt {
+                            .Some(s) => match s.readiness {
+                                .Some(r) if s.ready && r.probe_passed => {
+                                    accepted_200_ok = true
+                                    r.checked_at
+                                },
+                                _ => "",
+                            },
+                            .None => "",
+                        }
+
+                        // Service 1 (returns 302 against exact-200 contract) MUST fail closed to Orphaned (never ready!).
+                        let s302_opt = wait_service_snapshot_matching(client, reg_302.preview_id, bdev.contract.LifecycleState.Orphaned, 4_000u64)
+                        rejected_302_ok = match s302_opt {
+                            .Some(s) => match s.failure {
+                                .Some(f) => !s.ready && s.readiness.is_none() && f.code == "ADOPTED_READINESS_TIMEOUT",
+                                .None => false,
+                            },
+                            .None => false,
+                        }
+
+                        // Wait >1s so live `revision.observed_at` advances while `readiness.checked_at`
+                        // remains pinned to the actual readiness verification timestamp!
+                        wait_ms_helper(1_100i64)
+                        let later_list = try { client.state()? } catch { e => fail TestFail { msg: e.message() } }
+                        for i in 0u64..later_list.services.len() {
+                            let s = later_list.services[i]
+                            if s.preview_id == reg_200.preview_id {
+                                if s.readiness is .Some(r) {
+                                    checked_at_stable_and_distinct = !first_checked_at.is_empty()
+                                        && r.checked_at == first_checked_at
+                                        && r.checked_at != s.revision.observed_at
+                                }
+                            }
+                        }
+                        Result.Ok(true)
+                    } catch {
+                        err_val => Result.Err(err_val),
+                    }
+                    let _ = chk
+                },
+            }
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        // Always terminate BOTH real test servers BEFORE asserting!
+        kill_verified_handle_quiet(mut spawned_302)
+        kill_verified_handle_quiet(mut spawned_200)
+
+        assert up_302
+        assert up_200
+        assert accepted_200_ok
+        assert rejected_302_ok
+        assert checked_at_stable_and_distinct
+    }
+}
+
+test "control API worktrees/remove cleanly stops a live running service and commits a durable tombstone" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-remove-live-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "live-app")
+        init_test_git_repo(repo, "feat/remove-running")?
+        let writer_exe = prepare_daemon_test_log_writer(root)?
+        let sup_cfg = bdev.runtime.SupervisorConfig {
+            log_writer: writer_exe.clone(),
+            graceful_shutdown_ms: 400u64,
+            kill_reap_timeout_ms: 1_500u64,
+        }
+
+        let reg = bdev.identity.register(state_dir, repo, "default")?
+        let (store, _) = StateStore.open(state_dir)?
+        let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let ready_file = std.path.join(root, "live-rm.ready")
+        let port = pick_free_test_port()?
+        let spec = make_http_fixture_spec(root, port, ready_file)?
+        let prep = prepare_and_persist_launch_intent(
+            mut store,
+            mut alloc,
+            reg.service_id,
+            reg.generation + 1u64,
+            spec,
+            store.incarnation_log_dir(reg.service_id, store.next_incarnation_for(reg.service_id)),
+            1u64,
+            LaunchCrashFault.None,
+        )?
+        let spawned = spawn_and_record_launch(mut store, mut alloc, prep, spec, sup_cfg, LaunchCrashFault.None)?
+        store.compact()?
+        let http_up = wait_file_present(ready_file, 4_000u64)
+
+        let remove_succeeded = false
+        let process_stopped = false
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    log_writer: writer_exe.clone(),
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let rm_run: Result<bool, TestFail> = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+                        let ready_snap = match wait_service_snapshot_matching(client, reg.preview_id, bdev.contract.LifecycleState.Ready, 5_000u64) {
+                            .Some(s) => s,
+                            .None => fail TestFail { msg: "adopted service did not reach ready" },
+                        }
+                        // Call POST /v1/worktrees/remove DIRECTLY on the live running service!
+                        let removed = try {
+                            client.remove_worktree(RemoveWorktreeRequest {
+                                target: reg.preview_id.clone(),
+                                expected_generation: .Some(ready_snap.generation),
+                                reason: .Some("Remove live running service test."),
+                            })?
+                        } catch {
+                            e => fail TestFail { msg: "remove_worktree failed: ${e.message()}" },
+                        }
+                        remove_succeeded = removed.state == bdev.contract.LifecycleState.Removed
+                            && !removed.ready
+                            && removed.process.is_none()
+                            && removed.process_run_id.is_none()
+
+                        // Reap direct child from test process so zombie disappears immediately.
+                        let st = std.sys.SpawnStatus { value: 0i32 }
+                        let _ = try { std.sys.ProcSys.wait(spawned.root_process.pid.to_i32(), mut st, std.sys.WNOHANG)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+                        let _ = try { std.sys.ProcSys.wait(spawned.log_writer_process.pid.to_i32(), mut st, std.sys.WNOHANG)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+
+                        process_stopped = bdev.runtime.is_process_identity_alive(
+                            spawned.root_process.pid,
+                            spawned.root_process.start_unix,
+                            spawned.root_process.start_usec,
+                        ) == .Some(false)
+                        Result.Ok(true)
+                    } catch {
+                        err_val => Result.Err(err_val),
+                    }
+                    let _ = rm_run
+                },
+            }
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        if !process_stopped {
+            kill_verified_handle_quiet(mut spawned)
+        }
+
+        // Verify durable tombstone & cleared launch records on fresh StateStore reload!
+        let (post_store, _) = StateStore.open(state_dir)?
+        let rec_cleared = post_store.snapshot().launch_records.is_empty()
+        let entry_removed = post_store.snapshot().entries.len() == 1u64
+            && post_store.snapshot().entries[0u64].state == bdev.contract.LifecycleState.Removed
+
+        assert http_up
+        assert remove_succeeded
+        assert process_stopped
+        assert rec_cleared
+        assert entry_removed
+    }
+}
+
+test "SSE event IDs persist monotonically across daemon restart so Last-Event-ID clients never miss post-restart events" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-sse-mono-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo1 = std.path.join(root, "repo-one")
+        let repo2 = std.path.join(root, "repo-two")
+        init_test_git_repo(repo1, "feat/sse-1")?
+        init_test_git_repo(repo2, "feat/sse-2")?
+        let writer_exe = prepare_daemon_test_log_writer(root)?
+        let sup_cfg = bdev.runtime.SupervisorConfig { log_writer: writer_exe.clone() }
+
+        let reg1 = bdev.identity.register(state_dir, repo1, "default")?
+        let (store, _) = StateStore.open(state_dir)?
+        let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let ready_file = std.path.join(root, "sse-mono.ready")
+        let port = pick_free_test_port()?
+        let spec = make_http_fixture_spec(root, port, ready_file)?
+        let prep = prepare_and_persist_launch_intent(
+            mut store,
+            mut alloc,
+            reg1.service_id,
+            reg1.generation + 1u64,
+            spec,
+            store.incarnation_log_dir(reg1.service_id, store.next_incarnation_for(reg1.service_id)),
+            1u64,
+            LaunchCrashFault.None,
+        )?
+        let spawned = spawn_and_record_launch(mut store, mut alloc, prep, spec, sup_cfg, LaunchCrashFault.None)?
+        store.compact()?
+        let http_up = wait_file_present(ready_file, 4_000u64)
+
+        // Daemon #1: emits adopted `service.ready` SSE event (non-readiness-persisted event!)
+        let pre_restart_id: u64 = 0u64
+        let ctrl_ch1 = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch1)
+        scope {
+            let srv1 = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    log_writer: writer_exe.clone(),
+                })?
+                send_server_ctrl(ctrl_ch1, move ctrl)
+                srv.run(.None)
+            }
+            let ctrl_opt = recv_server_ctrl(ctrl_ch1)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let r1: Result<bool, TestFail> = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+                        let _ = wait_service_snapshot_matching(client, reg1.preview_id, bdev.contract.LifecycleState.Ready, 5_000u64)
+                        let sse1 = try { client.events_once(0u64)? } catch { e => fail TestFail { msg: e.message() } }
+                        if extract_last_sse_id(sse1) is .Some(id_s) {
+                            pre_restart_id = try { std.num.parse_u64(id_s)? } catch { std.Malformed { .. } | std.Overflow {} => 0u64 }
+                        }
+                        Result.Ok(true)
+                    } catch {
+                        err_val => Result.Err(err_val),
+                    }
+                    let _ = r1
+                },
+            }
+            let srv_res = srv1.join()
+            let _ = srv_res?
+        }
+
+        // Confirm state.json STILL never persisted `"ready": true`!
+        let state_after_1 = std.sys.Fs.read_text(std.path.join(state_dir, bdev.identity.STATE_FILE_NAME))?
+        let never_persisted_ready = !state_after_1.contains("\"ready\": true") && !state_after_1.contains("\"ready\":true")
+
+        // Daemon #2: restart, register repo2, reconnect SSE with Last-Event-ID == pre_restart_id!
+        let post_restart_id: u64 = 0u64
+        let saw_repo2_event = false
+        let ctrl_ch2 = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch2)
+        scope {
+            let srv2 = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    log_writer: writer_exe.clone(),
+                })?
+                send_server_ctrl(ctrl_ch2, move ctrl)
+                srv.run(.None)
+            }
+            let ctrl_opt = recv_server_ctrl(ctrl_ch2)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let r2: Result<bool, TestFail> = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+                        let snap2 = try { client.register_worktree(repo2, "default")? } catch { e => fail TestFail { msg: e.message() } }
+                        let replay = try {
+                            send_unix_http_request(
+                                ctrl.control_socket(),
+                                "GET",
+                                "/v1/events?follow=false",
+                                [("Last-Event-ID", "${pre_restart_id}")],
+                                "",
+                                2_000u64,
+                            )?
+                        } catch {
+                            e => fail TestFail { msg: e.message() },
+                        }
+                        saw_repo2_event = replay.status == 200u16
+                            && replay.body.contains("event: worktree.registered")
+                            && replay.body.contains(snap2.preview_id)
+                        if extract_last_sse_id(replay.body) is .Some(id2_s) {
+                            post_restart_id = try { std.num.parse_u64(id2_s)? } catch { std.Malformed { .. } | std.Overflow {} => 0u64 }
+                        }
+                        Result.Ok(true)
+                    } catch {
+                        err_val => Result.Err(err_val),
+                    }
+                    let _ = r2
+                },
+            }
+            let srv_res = srv2.join()
+            let _ = srv_res?
+        }
+
+        // Cleanly terminate test HTTP server BEFORE asserting!
+        kill_verified_handle_quiet(mut spawned)
+
+        assert http_up
+        assert never_persisted_ready
+        assert pre_restart_id > 0u64
+        assert saw_repo2_event
+        assert post_restart_id > pre_restart_id
+    }
+}
+
+priv fn run_cli_captured_with_cwd(
+    args: Vec<str>,
+    cwd_override: Option<str>,
+) -> (u8, str, str) needs {
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    bdev.runtime.OsProcSys,
+    PeerAuth,
+    bdev.identity.Store,
+} fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = bdev.cli.run_with_cwd(args, cwd_override)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        (code, out, err)
+    }
+}
+
+test "relative register paths resolve in invoking CLI working directory and daemon rejects raw relative IPC paths" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-rel-path-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo_b = std.path.join(root, "checkout-b")
+        init_test_git_repo(repo_b, "feat/rel-b")?
+        let sub_b = std.path.join(repo_b, "nested-sub")
+        std.sys.Fs.make_dir_all(sub_b)?
+        let canon_b = std.sys.Fs.resolve(repo_b)?
+
+        let raw_relative_rejected = false
+        let raw_empty_rejected = false
+        let cli_dot_ok = false
+        let cli_subdir_ok = false
+        let cli_omitted_ok = false
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let r_rel: Result<bool, TestFail> = try {
+                        // Raw HTTP POST with relative path "." or empty path MUST be rejected with 400 INVALID_PATH!
+                        let raw_reply = try {
+                            send_unix_http_request(
+                                ctrl.control_socket(),
+                                "POST",
+                                "/v1/worktrees/register",
+                                [],
+                                "{\"path\":\".\",\"service\":\"default\"}",
+                                2_000u64,
+                            )?
+                        } catch {
+                            e => fail TestFail { msg: e.message() },
+                        }
+                        raw_relative_rejected = raw_reply.status == 400u16 && raw_reply.body.contains("INVALID_PATH")
+
+                        let raw_empty = try {
+                            send_unix_http_request(
+                                ctrl.control_socket(),
+                                "POST",
+                                "/v1/worktrees/register",
+                                [],
+                                "{\"path\":\"\",\"service\":\"default\"}",
+                                2_000u64,
+                            )?
+                        } catch {
+                            e => fail TestFail { msg: e.message() },
+                        }
+                        raw_empty_rejected = raw_empty.status == 400u16 && raw_empty.body.contains("INVALID_PATH")
+
+                        // Run CLI `register --path .`, `--path ./nested-sub`, and omitted `--path`
+                        // with checkout-b as the invoking CLI working directory (distinct from daemon CWD)!
+                        let (rc1, out1, err1) = try {
+                            run_cli_captured_with_cwd(["register", "--path", ".", "--state-dir", state_dir.clone(), "--json"], .Some(repo_b.clone()))?
+                        } catch {
+                            std.Malformed {} => fail TestFail { msg: "malformed utf8" },
+                        }
+                        let (rc2, out2, err2) = try {
+                            run_cli_captured_with_cwd(["register", "--path", "./nested-sub", "--state-dir", state_dir.clone(), "--json"], .Some(repo_b.clone()))?
+                        } catch {
+                            std.Malformed {} => fail TestFail { msg: "malformed utf8" },
+                        }
+                        let (rc3, out3, err3) = try {
+                            run_cli_captured_with_cwd(["register", "--state-dir", state_dir.clone(), "--json"], .Some(sub_b.clone()))?
+                        } catch {
+                            std.Malformed {} => fail TestFail { msg: "malformed utf8" },
+                        }
+
+                        let s1 = try { std.json.decode<bdev.contract.ServiceSnapshot>(out1)? } catch { e => fail TestFail { msg: "${e}" } }
+                        let s2 = try { std.json.decode<bdev.contract.ServiceSnapshot>(out2)? } catch { e => fail TestFail { msg: "${e}" } }
+                        let s3 = try { std.json.decode<bdev.contract.ServiceSnapshot>(out3)? } catch { e => fail TestFail { msg: "${e}" } }
+                        cli_dot_ok = rc1 == 0u8 && err1.is_empty() && s1.worktree_path == canon_b
+                        cli_subdir_ok = rc2 == 0u8 && err2.is_empty() && s2.worktree_path == canon_b && s2.worktree_id == s1.worktree_id
+                        cli_omitted_ok = rc3 == 0u8 && err3.is_empty() && s3.worktree_path == canon_b && s3.worktree_id == s1.worktree_id
+                        Result.Ok(true)
+                    } catch {
+                        err_val => Result.Err(err_val),
+                    }
+                    let _ = r_rel
+                },
+            }
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        assert raw_relative_rejected
+        assert raw_empty_rejected
+        assert cli_dot_ok
+        assert cli_subdir_ok
+        assert cli_omitted_ok
+    }
+}
+
+test "public state allows checkout paths and branches containing nonce key names while blocking forbidden keys and real secret values" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-nonce-name-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "dir-launch_nonce-writer_nonce/repo")
+        let branch_name = "feat/launch_nonce-writer_nonce"
+        init_test_git_repo(repo, branch_name)?
+
+        let state_ok = false
+        let path_matches = false
+        let branch_matches = false
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let r_nn: Result<bool, TestFail> = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+                        let snap = try { client.register_worktree(repo, "default")? } catch { e => fail TestFail { msg: e.message() } }
+                        let listed = try { client.state()? } catch { e => fail TestFail { msg: e.message() } }
+                        state_ok = listed.services.len() == 1u64 && listed.services[0u64].preview_id == snap.preview_id
+                        path_matches = listed.services[0u64].worktree_path.contains("launch_nonce")
+                            && listed.services[0u64].worktree_path.contains("writer_nonce")
+                        branch_matches = listed.services[0u64].revision.branch == .Some(branch_name)
+                        Result.Ok(true)
+                    } catch {
+                        err_val => Result.Err(err_val),
+                    }
+                    let _ = r_nn
+                },
+            }
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        // Verify structured key check and hex+decimal value check directly.
+        assert json_cursor_has_forbidden_key(std.json.Cursor.new("{\"services\":[{\"launch_nonce\":\"abc\"}]}"))
+        assert json_cursor_has_forbidden_key(std.json.Cursor.new("{\"nested\":{\"writer_nonce\":\"xyz\"}}"))
+        assert !json_cursor_has_forbidden_key(std.json.Cursor.new("{\"worktree_path\":\"/tmp/launch_nonce/writer_nonce\",\"branch\":\"feat/launch_nonce\"}"))
+        let secret_val: u64 = 12_345_678_901_234_567u64
+        let secret_hex = bdev.runtime.format_launch_nonce_value(secret_val)
+        assert payload_contains_nonce_hex_or_decimal("prefix ${secret_hex} suffix", secret_hex)
+        assert payload_contains_nonce_hex_or_decimal("prefix ${secret_val} suffix", secret_hex)
+        assert !payload_contains_nonce_hex_or_decimal("{\"worktree_path\":\"/tmp/launch_nonce\"}", secret_hex)
+
+        assert state_ok
+        assert path_matches
+        assert branch_matches
+    }
+}

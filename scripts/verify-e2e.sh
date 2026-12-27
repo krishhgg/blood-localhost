@@ -579,11 +579,14 @@ record_scenario "drive-9-supervisor-e2e" "bdev-runtime-probe --supervisor-e2e --
 
 echo "==> [drive 10/11] Resident daemon election, Draft 2020-12 discovery.json, peer-UID IPC, single-writer CLI routing, and SIGKILL recovery"
 DAEMON_REPO="${SCRATCH_DIR}/repos/daemon-app"
+DAEMON_REPO_B="${SCRATCH_DIR}/repos/daemon-app-rel-b"
 init_repo "${DAEMON_REPO}" "feat/daemon-e2e"
+init_repo "${DAEMON_REPO_B}" "feat/daemon-rel-b"
+mkdir -p "${DAEMON_REPO_B}/sub"
 IGNORED_XDG_DIR="${SCRATCH_DIR}/ignored-xdg"
 
-XDG_STATE_HOME="${IGNORED_XDG_DIR}" BLOOD_LOCALHOST_HOME="${DAEMON_STATE_DIR}" \
-  "${BDEV_BIN}" daemon start --json >"${EVIDENCE_DIR}/24-daemon-start.json" 2>"${EVIDENCE_DIR}/24-daemon-start.stderr.txt"
+(cd "${DAEMON_REPO}" && XDG_STATE_HOME="${IGNORED_XDG_DIR}" BLOOD_LOCALHOST_HOME="${DAEMON_STATE_DIR}" \
+  "${BDEV_BIN}" daemon start --json) >"${EVIDENCE_DIR}/24-daemon-start.json" 2>"${EVIDENCE_DIR}/24-daemon-start.stderr.txt"
 [[ ! -s "${EVIDENCE_DIR}/24-daemon-start.stderr.txt" ]] || { echo "error: unexpected stderr starting daemon" >&2; exit 1; }
 [[ ! -e "${IGNORED_XDG_DIR}" ]] || { echo "error: daemon touched XDG_STATE_HOME instead of BLOOD_LOCALHOST_HOME" >&2; exit 1; }
 
@@ -633,12 +636,29 @@ BLOOD_LOCALHOST_HOME="${DAEMON_STATE_DIR}" "${BDEV_BIN}" list --json >"${EVIDENC
 BLOOD_LOCALHOST_HOME="${DAEMON_STATE_DIR}" "${BDEV_BIN}" resolve "${DAEMON_PREVIEW_ID}" --json >"${EVIDENCE_DIR}/30-daemon-resolve.json" 2>"${EVIDENCE_DIR}/30-daemon-resolve.stderr.txt"
 [[ ! -s "${EVIDENCE_DIR}/30-daemon-resolve.stderr.txt" ]] || { echo "error: unexpected stderr on daemon-routed resolve" >&2; exit 1; }
 
+# Verify relative `--path .` and `--path ./sub` resolve in the invoking CLI's CWD (DAEMON_REPO_B),
+# NOT the running daemon's CWD (DAEMON_REPO).
+(cd "${DAEMON_REPO_B}" && BLOOD_LOCALHOST_HOME="${DAEMON_STATE_DIR}" "${BDEV_BIN}" register --path . --json) >"${EVIDENCE_DIR}/30b-daemon-rel-dot.json" 2>"${EVIDENCE_DIR}/30b-daemon-rel-dot.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/30b-daemon-rel-dot.stderr.txt" ]] || { echo "error: unexpected stderr on relative --path . register" >&2; exit 1; }
+(cd "${DAEMON_REPO_B}" && BLOOD_LOCALHOST_HOME="${DAEMON_STATE_DIR}" "${BDEV_BIN}" register --path ./sub --json) >"${EVIDENCE_DIR}/30c-daemon-rel-sub.json" 2>"${EVIDENCE_DIR}/30c-daemon-rel-sub.stderr.txt"
+[[ ! -s "${EVIDENCE_DIR}/30c-daemon-rel-sub.stderr.txt" ]] || { echo "error: unexpected stderr on relative --path ./sub register" >&2; exit 1; }
+python3 - "${EVIDENCE_DIR}/30b-daemon-rel-dot.json" "${EVIDENCE_DIR}/30c-daemon-rel-sub.json" "${DAEMON_REPO_B}" <<'PY'
+import json, pathlib, sys
+d1 = json.load(open(sys.argv[1], encoding="utf-8"))
+d2 = json.load(open(sys.argv[2], encoding="utf-8"))
+canon_b = str(pathlib.Path(sys.argv[3]).resolve())
+assert d1["worktree_path"] == canon_b, (d1["worktree_path"], canon_b)
+assert d2["worktree_path"] == canon_b and d2["worktree_id"] == d1["worktree_id"], (d1, d2)
+PY
+
 run_validate_contract --payload-only \
   --payload "${EVIDENCE_DIR}/26-daemon-status.json" \
   --payload "${EVIDENCE_DIR}/27-daemon-register.json" \
   --payload "${EVIDENCE_DIR}/28-status.json" \
   --payload "${EVIDENCE_DIR}/29-daemon-list.json" \
-  --payload "${EVIDENCE_DIR}/30-daemon-resolve.json"
+  --payload "${EVIDENCE_DIR}/30-daemon-resolve.json" \
+  --payload "${EVIDENCE_DIR}/30b-daemon-rel-dot.json" \
+  --payload "${EVIDENCE_DIR}/30c-daemon-rel-sub.json"
 
 # Direct peer-UID Unix socket HTTP/1.1 checks (/v1/health, /v1/contract, /v1/state, /v1/events, 409 conflict guard).
 python3 - "${DAEMON_CTL_SOCK}" "${DAEMON_PREVIEW_ID}" "${EVIDENCE_DIR}/24-discovery.json" <<'PY'
@@ -682,7 +702,8 @@ st_s, body_s = req("GET", "/v1/state")
 assert st_s == 200, (st_s, body_s)
 assert "launch_nonce" not in body_s and "writer_nonce" not in body_s, "nonce leaked in /v1/state"
 state_doc = json.loads(body_s)
-assert len(state_doc["services"]) == 1 and state_doc["services"][0]["preview_id"] == preview_id, state_doc
+pids = {s["preview_id"] for s in state_doc["services"]}
+assert len(state_doc["services"]) == 2 and preview_id in pids, state_doc
 
 st_e, body_e = req("GET", "/v1/events?since=0&follow=false")
 assert st_e == 200, (st_e, body_e)
@@ -747,10 +768,12 @@ BLOOD_LOCALHOST_HOME="${DAEMON_STATE_DIR}" "${BDEV_BIN}" status --json >"${EVIDE
 run_validate_contract --payload-only \
   --payload "${EVIDENCE_DIR}/33-daemon-restart.json" \
   --payload "${EVIDENCE_DIR}/34-status-after-restart.json"
-python3 - "${EVIDENCE_DIR}/34-status-after-restart.json" "${DAEMON_PREVIEW_ID}" <<'PY'
+python3 - "${EVIDENCE_DIR}/34-status-after-restart.json" "${DAEMON_PREVIEW_ID}" "${EVIDENCE_DIR}/30b-daemon-rel-dot.json" <<'PY'
 import json, sys
 doc = json.load(open(sys.argv[1], encoding="utf-8"))
-assert len(doc["services"]) == 1 and doc["services"][0]["preview_id"] == sys.argv[2], doc
+rel_b_id = json.load(open(sys.argv[3], encoding="utf-8"))["preview_id"]
+pids = {s["preview_id"] for s in doc["services"]}
+assert len(doc["services"]) == 2 and sys.argv[2] in pids and rel_b_id in pids, doc
 PY
 
 # Graceful daemon stop must remove discovery.json and ctl.sock cleanly.
