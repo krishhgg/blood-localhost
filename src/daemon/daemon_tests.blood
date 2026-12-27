@@ -2965,3 +2965,706 @@ test "public state allows checkout paths and branches containing nonce key names
         assert branch_matches
     }
 }
+
+priv fn restore_file_mode_quiet(path: str, mode_str: str) needs { std.sys.Process } {
+    let _ = try {
+        let _ = test_run_cmd(["chmod", mode_str.clone(), path.clone()])?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => false,
+    }
+}
+
+test "SSE publication fails closed without advancing ring cursor when journal append fails" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-sse-fail-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo1 = std.path.join(root, "repo-one")
+        let repo2 = std.path.join(root, "repo-two")
+        init_test_git_repo(repo1, "feat/sse-fail-1")?
+        init_test_git_repo(repo2, "feat/sse-fail-2")?
+
+        let journal_path = std.path.join(state_dir, bdev.identity.JOURNAL_FILE_NAME)
+        defer restore_file_mode_quiet(journal_path, "0600")
+
+        // Direct unit proof: publish_daemon_event returns Error.StoreIo and leaves EventRing
+        // untouched when journal.jsonl cannot be appended.
+        let _ = bdev.identity.register(state_dir, repo1, "default")?
+        let (unit_store, _) = StateStore.open(state_dir)?
+        let unit_cursor_before = unit_store.event_cursor()
+        let unit_sup_cfg = bdev.runtime.SupervisorConfig {
+            log_writer: bdev.runtime.LogWriterExecutable {
+                program: "/bin/false",
+                prefix_args: [],
+            },
+        }
+        let unit_rt = RuntimeState {
+            store: unit_store,
+            supervisor: bdev.runtime.ServiceSupervisor.new(unit_sup_cfg),
+            ports: bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {}),
+            sup_cfg: unit_sup_cfg,
+            events: EventRing.new(EVENT_RING_CAPACITY, unit_cursor_before),
+            started_at_ns: std.sys.Clock.now(),
+            pid: std.os.current_pid(),
+            start_unix: 0i64,
+            start_usec: 0u32,
+            control_socket: std.path.join(state_dir, CONTROL_SOCKET_NAME),
+            ui_url: DEFAULT_UI_URL,
+            ready: true,
+            shutdown_requested: false,
+            recovery_report: RecoveryReport {
+                actions: [],
+                adopted_service_ids: [],
+                quarantined_ports: [],
+                pending_cleanup_count: 0u64,
+            },
+        }
+        if !(std.sys.Fs.exists(journal_path)?) {
+            std.sys.write_text(journal_path, "")?
+        }
+        let _ = test_run_cmd(["chmod", "0400", journal_path.clone()])?
+        let direct_res: Result<Event, Error> = try {
+            Result.Ok(publish_daemon_event(mut unit_rt, "service.ready", "{\"ok\":true}")?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let _ = test_run_cmd(["chmod", "0600", journal_path.clone()])?
+        assert direct_res is Result.Err(Error.StoreIo { .. })
+        assert unit_rt.events.last_cursor() == unit_cursor_before
+        assert unit_rt.events.events_since(0u64).is_empty()
+        assert unit_rt.store.event_cursor() == unit_cursor_before
+
+        // Live daemon proof: suppress undurable event publication when journal append fails,
+        // then restore journal and confirm post-restart Last-Event-ID never reuses or misses IDs.
+        let pre_fail_id: u64 = 0u64
+        let during_fail_id: u64 = 0u64
+        let during_fail_event_count: u64 = 0u64
+        let pre_fail_event_count: u64 = 0u64
+
+        let ctrl_ch1 = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch1)
+        scope {
+            let srv1 = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                })?
+                send_server_ctrl(ctrl_ch1, move ctrl)
+                srv.run(.None)
+            }
+            let ctrl_opt = recv_server_ctrl(ctrl_ch1)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let r1: Result<bool, TestFail> = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+                        // Emit one durable event on daemon #1 (idempotent register advances durable cursor).
+                        let _ = try { client.register_worktree(repo1, "default")? } catch { e => fail TestFail { msg: e.message() } }
+                        let sse_before = try { client.events_once(0u64)? } catch { e => fail TestFail { msg: e.message() } }
+                        pre_fail_event_count = count_sse_event_lines(sse_before)
+                        if extract_last_sse_id(sse_before) is .Some(id_s) {
+                            pre_fail_id = try { std.num.parse_u64(id_s)? } catch { std.Malformed { .. } | std.Overflow {} => 0u64 }
+                        }
+
+                        // Make journal.jsonl unwritable so AdvanceEventCursor fails!
+                        let _ = try { let _ = test_run_cmd(["chmod", "0400", journal_path.clone()])?; true } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => fail TestFail { msg: "chmod 0400 failed" } }
+                        // Trigger another idempotent register (requires AdvanceEventCursor -> MUST NOT publish undurable ID!).
+                        let _ = try { client.register_worktree(repo1, "default")? } catch { e => fail TestFail { msg: e.message() } }
+                        let sse_after = try { client.events_once(0u64)? } catch { e => fail TestFail { msg: e.message() } }
+                        during_fail_event_count = count_sse_event_lines(sse_after)
+                        if extract_last_sse_id(sse_after) is .Some(id2_s) {
+                            during_fail_id = try { std.num.parse_u64(id2_s)? } catch { std.Malformed { .. } | std.Overflow {} => 0u64 }
+                        }
+                        let _ = try { let _ = test_run_cmd(["chmod", "0600", journal_path.clone()])?; true } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => fail TestFail { msg: "chmod 0600 failed" } }
+                        Result.Ok(true)
+                    } catch {
+                        err_val => {
+                            restore_file_mode_quiet(journal_path, "0600")
+                            Result.Err(err_val)
+                        },
+                    }
+                    let _ = r1
+                },
+            }
+            let srv_res = srv1.join()
+            let _ = srv_res?
+        }
+
+        // Restart daemon #2, register repo2, and reconnect with Last-Event-ID == pre_fail_id!
+        let post_restart_id: u64 = 0u64
+        let saw_repo2 = false
+        let ctrl_ch2 = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch2)
+        scope {
+            let srv2 = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                })?
+                send_server_ctrl(ctrl_ch2, move ctrl)
+                srv.run(.None)
+            }
+            let ctrl_opt = recv_server_ctrl(ctrl_ch2)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let r2: Result<bool, TestFail> = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+                        let snap2 = try { client.register_worktree(repo2, "default")? } catch { e => fail TestFail { msg: e.message() } }
+                        let replay = try {
+                            send_unix_http_request(
+                                ctrl.control_socket(),
+                                "GET",
+                                "/v1/events?follow=false",
+                                [("Last-Event-ID", "${pre_fail_id}")],
+                                "",
+                                2_000u64,
+                            )?
+                        } catch {
+                            e => fail TestFail { msg: e.message() },
+                        }
+                        saw_repo2 = replay.status == 200u16
+                            && replay.body.contains("event: worktree.registered")
+                            && replay.body.contains(snap2.preview_id)
+                        if extract_last_sse_id(replay.body) is .Some(id3_s) {
+                            post_restart_id = try { std.num.parse_u64(id3_s)? } catch { std.Malformed { .. } | std.Overflow {} => 0u64 }
+                        }
+                        Result.Ok(true)
+                    } catch {
+                        err_val => Result.Err(err_val),
+                    }
+                    let _ = r2
+                },
+            }
+            let srv_res = srv2.join()
+            let _ = srv_res?
+        }
+
+        assert pre_fail_id > 0u64
+        assert pre_fail_event_count == 1u64
+        assert during_fail_event_count == pre_fail_event_count
+        assert during_fail_id == pre_fail_id
+        assert saw_repo2
+        assert post_restart_id > pre_fail_id
+    }
+}
+
+priv fn count_sse_event_lines(body: str) -> u64 {
+    let lines = body.split("\n")
+    let n: u64 = 0u64
+    for i in 0u64..lines.len() {
+        if lines[i].starts_with("event: ") {
+            n += 1u64
+        }
+    }
+    n
+}
+
+test "tombstoning a deleted checkout revokes readiness and stops live service, and recovery cleans retained removed launches" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-tomb-live-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo1 = std.path.join(root, "live-tomb-1")
+        let repo2 = std.path.join(root, "live-tomb-2")
+        init_test_git_repo(repo1, "feat/tomb-live-1")?
+        init_test_git_repo(repo2, "feat/tomb-live-2")?
+        let writer_exe = prepare_daemon_test_log_writer(root)?
+        let sup_cfg = bdev.runtime.SupervisorConfig {
+            log_writer: writer_exe.clone(),
+            graceful_shutdown_ms: 400u64,
+            kill_reap_timeout_ms: 1_500u64,
+        }
+
+        // Part A: Adopted running HTTP service whose checkout is deleted on disk, then resolved.
+        let reg1 = bdev.identity.register(state_dir, repo1, "default")?
+        let (store1, _) = StateStore.open(state_dir)?
+        let alloc1 = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let ready1 = std.path.join(root, "tomb1.ready")
+        let port1 = pick_free_test_port()?
+        let spec1 = make_http_fixture_spec(root, port1, ready1)?
+        let prep1 = prepare_and_persist_launch_intent(
+            mut store1,
+            mut alloc1,
+            reg1.service_id,
+            reg1.generation + 1u64,
+            spec1,
+            store1.incarnation_log_dir(reg1.service_id, store1.next_incarnation_for(reg1.service_id)),
+            1u64,
+            LaunchCrashFault.None,
+        )?
+        let spawned1 = spawn_and_record_launch(mut store1, mut alloc1, prep1, spec1, sup_cfg, LaunchCrashFault.None)?
+        store1.compact()?
+        let up1 = wait_file_present(ready1, 4_000u64)
+
+        let became_ready_1 = false
+        let resolve_returned_removed = false
+        let state_removed_and_not_ready_1 = false
+        let proc1_stopped = false
+
+        let ctrl_ch1 = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch1)
+        scope {
+            let srv1 = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    log_writer: writer_exe.clone(),
+                })?
+                send_server_ctrl(ctrl_ch1, move ctrl)
+                srv.run(.None)
+            }
+            let ctrl_opt = recv_server_ctrl(ctrl_ch1)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let ra: Result<bool, TestFail> = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+                        let s_ready = wait_service_snapshot_matching(client, reg1.preview_id, bdev.contract.LifecycleState.Ready, 5_000u64)
+                        became_ready_1 = s_ready is .Some(s) && s.ready
+
+                        // Delete checkout on disk while live service is Ready, then trigger resolve!
+                        let _ = try { std.sys.Fs.remove_tree(repo1)?; true } catch { std.sys.IoError { .. } => fail TestFail { msg: "remove repo1 failed" } }
+                        let res_err: Result<bdev.contract.ServiceSnapshot, Error> = try {
+                            Result.Ok(client.resolve_worktree(reg1.preview_id)?)
+                        } catch {
+                            e => Result.Err(e),
+                        }
+                        resolve_returned_removed = res_err is Result.Err(Error.Conflict { code, .. }) && code == "WORKTREE_REMOVED"
+
+                        let st_after = try { client.state()? } catch { e => fail TestFail { msg: e.message() } }
+                        state_removed_and_not_ready_1 = st_after.services.len() == 1u64
+                            && st_after.services[0u64].state == bdev.contract.LifecycleState.Removed
+                            && !st_after.services[0u64].ready
+                            && st_after.services[0u64].readiness.is_none()
+                            && st_after.services[0u64].process.is_none()
+
+                        // Reap test-spawned child zombie before checking live identity.
+                        let wst = std.sys.SpawnStatus { value: 0i32 }
+                        let _ = try { std.sys.ProcSys.wait(spawned1.root_process.pid.to_i32(), mut wst, std.sys.WNOHANG)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+                        let _ = try { std.sys.ProcSys.wait(spawned1.log_writer_process.pid.to_i32(), mut wst, std.sys.WNOHANG)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+                        proc1_stopped = bdev.runtime.is_process_identity_alive(
+                            spawned1.root_process.pid,
+                            spawned1.root_process.start_unix,
+                            spawned1.root_process.start_usec,
+                        ) == .Some(false)
+                        Result.Ok(true)
+                    } catch {
+                        err_val => Result.Err(err_val),
+                    }
+                    let _ = ra
+                },
+            }
+            let srv_res = srv1.join()
+            let _ = srv_res?
+        }
+
+        if !proc1_stopped {
+            kill_verified_handle_quiet(mut spawned1)
+        }
+        let (post_a_store, _) = StateStore.open(state_dir)?
+        let part_a_records_empty = post_a_store.snapshot().launch_records.is_empty()
+
+        // Part B: Simulate crash leaving a retained LaunchRecord on disk whose worktree is ALREADY
+        // tombstoned (`Removed`). Restarting daemon MUST clean up the live process and NEVER adopt
+        // it into readiness or emit `service.ready`!
+        let reg2 = bdev.identity.register(state_dir, repo2, "default")?
+        let (store2, _) = StateStore.open(state_dir)?
+        let alloc2 = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let ready2 = std.path.join(root, "tomb2.ready")
+        let port2 = pick_free_test_port()?
+        let spec2 = make_http_fixture_spec(root, port2, ready2)?
+        let prep2 = prepare_and_persist_launch_intent(
+            mut store2,
+            mut alloc2,
+            reg2.service_id,
+            reg2.generation + 1u64,
+            spec2,
+            store2.incarnation_log_dir(reg2.service_id, store2.next_incarnation_for(reg2.service_id)),
+            2u64,
+            LaunchCrashFault.None,
+        )?
+        let spawned2 = spawn_and_record_launch(mut store2, mut alloc2, prep2, spec2, sup_cfg, LaunchCrashFault.None)?
+        // Directly commit TombstoneWorktree while keeping LaunchRecord on disk!
+        store2.commit_op(
+            bdev.identity.JournalOp.TombstoneWorktree {
+                preview_id: reg2.preview_id.clone(),
+                observed_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+                reason: "Checkout deleted before crash.",
+                event_cursor: store2.event_cursor() + 1u64,
+            },
+            true,
+        )?
+        let up2 = wait_file_present(ready2, 4_000u64)
+
+        let part_b_no_ready_event = false
+        let part_b_state_removed = false
+        let proc2_stopped = false
+
+        let ctrl_ch2 = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch2)
+        scope {
+            let srv2 = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    log_writer: writer_exe.clone(),
+                })?
+                send_server_ctrl(ctrl_ch2, move ctrl)
+                srv.run(.None)
+            }
+            let ctrl_opt = recv_server_ctrl(ctrl_ch2)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let rb: Result<bool, TestFail> = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+                        wait_ms_helper(250i64)
+                        let evs = try { client.events_once(0u64)? } catch { e => fail TestFail { msg: e.message() } }
+                        part_b_no_ready_event = !evs.contains("event: service.ready")
+                        let st2 = try { client.state()? } catch { e => fail TestFail { msg: e.message() } }
+                        for i in 0u64..st2.services.len() {
+                            if st2.services[i].preview_id == reg2.preview_id {
+                                part_b_state_removed = st2.services[i].state == bdev.contract.LifecycleState.Removed
+                                    && !st2.services[i].ready
+                                    && st2.services[i].readiness.is_none()
+                                    && st2.services[i].process.is_none()
+                            }
+                        }
+                        let wst = std.sys.SpawnStatus { value: 0i32 }
+                        let _ = try { std.sys.ProcSys.wait(spawned2.root_process.pid.to_i32(), mut wst, std.sys.WNOHANG)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+                        let _ = try { std.sys.ProcSys.wait(spawned2.log_writer_process.pid.to_i32(), mut wst, std.sys.WNOHANG)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+                        proc2_stopped = bdev.runtime.is_process_identity_alive(
+                            spawned2.root_process.pid,
+                            spawned2.root_process.start_unix,
+                            spawned2.root_process.start_usec,
+                        ) == .Some(false)
+                        Result.Ok(true)
+                    } catch {
+                        err_val => Result.Err(err_val),
+                    }
+                    let _ = rb
+                },
+            }
+            let srv_res = srv2.join()
+            let _ = srv_res?
+        }
+
+        if !proc2_stopped {
+            kill_verified_handle_quiet(mut spawned2)
+        }
+        let (post_b_store, _) = StateStore.open(state_dir)?
+        let part_b_records_empty = post_b_store.snapshot().launch_records.is_empty()
+
+        assert up1
+        assert became_ready_1
+        assert resolve_returned_removed
+        assert state_removed_and_not_ready_1
+        assert proc1_stopped
+        assert part_a_records_empty
+        assert up2
+        assert part_b_no_ready_event
+        assert part_b_state_removed
+        assert proc2_stopped
+        assert part_b_records_empty
+    }
+}
+
+priv fn make_delayed_http_fixture_spec(
+    root_dir: str,
+    port: u16,
+    ready_file: str,
+    delay_ms: u64,
+    readiness: bdev.adapters.HttpReadinessContract,
+) -> bdev.adapters.LaunchSpec fails { bdev.adapters.AdapterError } {
+    let py = "import http.server, os, socketserver, sys, time\nport = int(sys.argv[1])\nmarker = sys.argv[2]\ndelay_s = float(sys.argv[3]) / 1000.0\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        time.sleep(delay_s)\n        try:\n            self.send_response(200)\n            self.end_headers()\n            self.wfile.write(b'LATE_OK')\n        except OSError:\n            pass\n    def log_message(self, *a):\n        pass\nclass Srv(socketserver.ThreadingMixIn, socketserver.TCPServer):\n    allow_reuse_address = True\n    daemon_threads = True\nwith Srv(('127.0.0.1', port), H) as srv:\n    tmp = marker + '.tmp'\n    with open(tmp, 'w') as f: f.write(str(os.getpid()))\n    os.replace(tmp, marker)\n    srv.serve_forever()\n"
+    bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+        command: ["python3", "-u", "-c", py, "${port}", ready_file.clone(), "${delay_ms}"],
+        cwd: root_dir.clone(),
+        expected_port: port,
+        readiness: readiness.clone(),
+    })?
+}
+
+priv fn make_cadence_http_fixture_spec(
+    root_dir: str,
+    port: u16,
+    ready_file: str,
+    log_file: str,
+    readiness: bdev.adapters.HttpReadinessContract,
+) -> bdev.adapters.LaunchSpec fails { bdev.adapters.AdapterError } {
+    // Request #1 closes connection (EOF), Request #2 returns 503, Request #3+ returns 200;
+    // every request appends its monotonic arrival timestamp (ms) to `log_file`.
+    let py = "import os, socket, sys, time\nport = int(sys.argv[1])\nmarker = sys.argv[2]\nlogf = sys.argv[3]\ns = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', port))\ns.listen(16)\ntmp = marker + '.tmp'\nwith open(tmp, 'w') as f: f.write(str(os.getpid()))\nos.replace(tmp, marker)\ncount = 0\nwhile True:\n    conn, _ = s.accept()\n    try:\n        conn.settimeout(1.0)\n        _ = conn.recv(4096)\n        count += 1\n        now_ms = int(time.monotonic() * 1000)\n        with open(logf, 'a') as lf:\n            lf.write(f'{now_ms}\\n')\n            lf.flush()\n        if count == 1:\n            pass\n        elif count == 2:\n            conn.sendall(b'HTTP/1.1 503 Service Unavailable\\r\\nContent-Length: 4\\r\\nConnection: close\\r\\n\\r\\nBUSY')\n        else:\n            conn.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nOK')\n    except OSError:\n        pass\n    finally:\n        try:\n            conn.close()\n        except OSError:\n            pass\n"
+    bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+        command: ["python3", "-u", "-c", py, "${port}", ready_file.clone(), log_file.clone()],
+        cwd: root_dir.clone(),
+        expected_port: port,
+        readiness: readiness.clone(),
+    })?
+}
+
+test "adopted readiness rejects HTTP 200 responses delayed beyond persisted probe_timeout_ms" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        // Direct unit check: poll wait is bounded strictly by an active 5ms probe deadline
+        // rather than oversleeping the 25ms default tick.
+        let dummy_task = AdoptedRevalidation {
+            service_id: "svc_poll",
+            numeric_service_id: 1u64,
+            incarnation: 1u64,
+            generation: 1u64,
+            port: 4000u16,
+            readiness: bdev.adapters.HttpReadinessContract {
+                path: "/healthz",
+                probe_timeout_ms: 5u64,
+                probe_interval_ms: 10u64,
+                startup_timeout_ms: 500u64,
+            },
+            retry_interval_ns: 10_000_000u64,
+            attempt_timeout_ns: 5_000_000u64,
+            deadline_ns: 1_500_000_000u64,
+            next_attempt_ns: 1_000_000_000u64,
+            attempt_deadline_ns: 1_005_000_000u64,
+            ever_verified_owner: true,
+            phase: AdoptedProbePhase.Reading {
+                token: 99u64,
+                raw_fd: -1i32,
+                endpoint: bdev.kernel.LoopbackEndpoint {
+                    family: bdev.kernel.LoopbackFamily.Ipv4,
+                    address: bdev.kernel.EndpointAddress.LoopbackV4,
+                    port: 4000u16,
+                },
+                rx: std.bytes.Bytes.new(),
+            },
+        }
+        let bounded_wait = compute_adopted_poll_wait_ns([dummy_task], 1_000_000_000u64, ADOPTED_REVAL_POLL_TICK_NS)
+        assert bounded_wait == 5_000_000u64
+
+        let tmp = std.r#test.TempDir.with_prefix("bdev-probe-timeout-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "slow-app")
+        init_test_git_repo(repo, "feat/slow-200")?
+        let writer_exe = prepare_daemon_test_log_writer(root)?
+        let sup_cfg = bdev.runtime.SupervisorConfig { log_writer: writer_exe.clone() }
+
+        let reg = bdev.identity.register(state_dir, repo, "default")?
+        let (store, _) = StateStore.open(state_dir)?
+        let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let ready_file = std.path.join(root, "slow.ready")
+        let port = pick_free_test_port()?
+        // Persisted probe_timeout_ms is 25ms while the server delays every HTTP 200 by 140ms!
+        let contract = bdev.adapters.HttpReadinessContract {
+            path: "/healthz",
+            min_status: 200u16,
+            max_status: 200u16,
+            startup_timeout_ms: 500u64,
+            probe_interval_ms: 25u64,
+            probe_timeout_ms: 25u64,
+        }
+        let spec = make_delayed_http_fixture_spec(root, port, ready_file, 140u64, contract)?
+        let prep = prepare_and_persist_launch_intent(
+            mut store,
+            mut alloc,
+            reg.service_id,
+            reg.generation + 1u64,
+            spec,
+            store.incarnation_log_dir(reg.service_id, store.next_incarnation_for(reg.service_id)),
+            1u64,
+            LaunchCrashFault.None,
+        )?
+        let spawned = spawn_and_record_launch(mut store, mut alloc, prep, spec, sup_cfg, LaunchCrashFault.None)?
+        store.compact()?
+        let up = wait_file_present(ready_file, 4_000u64)
+
+        let timed_out_orphaned = false
+        let zero_ready_events = false
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    log_writer: writer_exe.clone(),
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let rt_chk: Result<bool, TestFail> = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+                        let fin_opt = wait_service_snapshot_matching(client, reg.preview_id, bdev.contract.LifecycleState.Orphaned, 4_000u64)
+                        timed_out_orphaned = match fin_opt {
+                            .Some(s) => match s.failure {
+                                .Some(f) => !s.ready && s.readiness.is_none() && f.code == "ADOPTED_READINESS_TIMEOUT",
+                                .None => false,
+                            },
+                            .None => false,
+                        }
+                        let evs = try { client.events_once(0u64)? } catch { e => fail TestFail { msg: e.message() } }
+                        zero_ready_events = !evs.contains("event: service.ready")
+                        Result.Ok(true)
+                    } catch {
+                        err_val => Result.Err(err_val),
+                    }
+                    let _ = rt_chk
+                },
+            }
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        kill_verified_handle_quiet(mut spawned)
+
+        assert up
+        assert timed_out_orphaned
+        assert zero_ready_events
+    }
+}
+
+test "adopted readiness enforces custom persisted probe_interval_ms across all retry paths" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-probe-cadence-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "cadence-app")
+        init_test_git_repo(repo, "feat/probe-cadence")?
+        let writer_exe = prepare_daemon_test_log_writer(root)?
+        let sup_cfg = bdev.runtime.SupervisorConfig { log_writer: writer_exe.clone() }
+
+        let reg = bdev.identity.register(state_dir, repo, "default")?
+        let (store, _) = StateStore.open(state_dir)?
+        let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let ready_file = std.path.join(root, "cadence.ready")
+        let log_file = std.path.join(root, "cadence-probes.log")
+        let port = pick_free_test_port()?
+        // Custom probe_interval_ms=220ms (distinct from both 50ms and 75ms!).
+        let contract = bdev.adapters.HttpReadinessContract {
+            path: "/healthz",
+            min_status: 200u16,
+            max_status: 200u16,
+            startup_timeout_ms: 4_000u64,
+            probe_interval_ms: 220u64,
+            probe_timeout_ms: 400u64,
+        }
+        let spec = make_cadence_http_fixture_spec(root, port, ready_file, log_file, contract)?
+        let prep = prepare_and_persist_launch_intent(
+            mut store,
+            mut alloc,
+            reg.service_id,
+            reg.generation + 1u64,
+            spec,
+            store.incarnation_log_dir(reg.service_id, store.next_incarnation_for(reg.service_id)),
+            1u64,
+            LaunchCrashFault.None,
+        )?
+        let spawned = spawn_and_record_launch(mut store, mut alloc, prep, spec, sup_cfg, LaunchCrashFault.None)?
+        store.compact()?
+        let up = wait_file_present(ready_file, 4_000u64)
+
+        let reached_ready = false
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    install_signals: false,
+                    log_writer: writer_exe.clone(),
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let rc: Result<bool, TestFail> = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+                        let s_opt = wait_service_snapshot_matching(client, reg.preview_id, bdev.contract.LifecycleState.Ready, 5_000u64)
+                        reached_ready = s_opt is .Some(s) && s.ready
+                        Result.Ok(true)
+                    } catch {
+                        err_val => Result.Err(err_val),
+                    }
+                    let _ = rc
+                },
+            }
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        kill_verified_handle_quiet(mut spawned)
+
+        let raw_log = std.sys.Fs.read_text(log_file)?
+        let lines = raw_log.split("\n")
+        let stamps: Vec<u64> = []
+        for i in 0u64..lines.len() {
+            let t = lines[i].trim()
+            if !t.is_empty() {
+                stamps.push(std.num.parse_u64(t)?)
+            }
+        }
+        assert up
+        assert reached_ready
+        assert stamps.len() >= 3u64
+        // Both retry gaps (after EOF on attempt #1 and after HTTP 503 on attempt #2) MUST
+        // reflect the persisted 220ms probe_interval_ms rather than a hardcoded 75ms delay!
+        let gap1 = stamps[1u64] - stamps[0u64]
+        let gap2 = stamps[2u64] - stamps[1u64]
+        assert gap1 >= 170u64
+        assert gap2 >= 170u64
+    }
+}
