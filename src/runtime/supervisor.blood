@@ -311,6 +311,19 @@ pub enum LaunchReadyOutcome {
     },
 }
 
+/// Private verified readiness record stamped ONLY inside `bdev.runtime` when Option A listener
+/// ownership, HTTP readiness probing, and post-probe exact `LoopbackEndpoint` equality all pass.
+/// Bound to the complete launch identity so readiness can never be transferred onto a tampered
+/// handle with a different `service_id`, `incarnation`, `launch_attempt`, root 5-tuple, or endpoint.
+@derive(Copy, Eq, Show)
+priv struct VerifiedReadinessEvidence {
+    service_id: bdev.kernel.ServiceId,
+    incarnation: bdev.kernel.Incarnation,
+    launch_attempt: u32,
+    root_process: bdev.kernel.ProcessEvidence,
+    endpoint: bdev.kernel.LoopbackEndpoint,
+}
+
 /// Active supervised launch handle for one `(service_id, incarnation)`.
 @derive(Eq, Show)
 pub struct SupervisedLaunch {
@@ -339,7 +352,7 @@ pub struct SupervisedLaunch {
     pub confirmed_exited: bool,
     pub orphaned: bool = false,
     pub ready_published: bool,
-    priv verified_ready_endpoint: Option<bdev.kernel.LoopbackEndpoint> = .None,
+    priv verified_readiness: Option<VerifiedReadinessEvidence> = .None,
     pub last_rss_bytes: Option<u64>,
     pub last_cpu_ns: Option<u64>,
 }
@@ -347,7 +360,44 @@ pub struct SupervisedLaunch {
 priv fn clear_handle_readiness(mut handle: SupervisedLaunch) {
     handle.ready_published = false
     handle.published_endpoint = .None
-    handle.verified_ready_endpoint = .None
+    handle.verified_readiness = .None
+}
+
+/// Compares two `SupervisedLaunch` handles by their complete authoritative launch identity:
+/// `(service_id, incarnation, launch_attempt, root_process [pid, pgid, start_unix, start_usec,
+/// launch_nonce], reserved port)`. Collision retries intentionally reuse `(service_id, incarnation)`
+/// with a distinct `launch_attempt`, `launch_nonce`, root process, and port.
+priv fn same_authoritative_launch(
+    a: SupervisedLaunch,
+    b: SupervisedLaunch,
+) -> bool {
+    a.service_id == b.service_id
+        && a.incarnation == b.incarnation
+        && a.launch_attempt == b.launch_attempt
+        && a.port == b.port
+        && a.root_process.pid == b.root_process.pid
+        && a.root_process.pgid == b.root_process.pgid
+        && a.root_process.start_unix == b.root_process.start_unix
+        && a.root_process.start_usec == b.root_process.start_usec
+        && a.root_process.launch_nonce == b.root_process.launch_nonce
+}
+
+priv fn verified_readiness_matches_handle(
+    handle: SupervisedLaunch,
+) -> Option<bdev.kernel.LoopbackEndpoint> {
+    let .Some(ev) = handle.verified_readiness else { return .None }
+    if ev.service_id != handle.service_id
+        || ev.incarnation != handle.incarnation
+        || ev.launch_attempt != handle.launch_attempt
+        || !has_verified_live_root_evidence(handle.root_process)
+        || !has_verified_live_root_evidence(ev.root_process)
+        || !bdev.kernel.ProcessEvidence.authorizes_signal(ev.root_process, handle.root_process)
+        || handle.port == 0u16
+        || !ev.endpoint.matches_reserved_loopback(handle.port)
+    {
+        return .None
+    }
+    .Some(ev.endpoint)
 }
 
 /// Projects public `ProcessIdentity` without exposing private `launch_nonce` or environments.
@@ -1937,7 +1987,13 @@ pub fn verify_adopted_launch_ready(
                 handle.incarnation,
                 handle.port,
             ) is .Some(verified_ep) {
-                handle.verified_ready_endpoint = .Some(verified_ep)
+                handle.verified_readiness = .Some(VerifiedReadinessEvidence {
+                    service_id: handle.service_id,
+                    incarnation: handle.incarnation,
+                    launch_attempt: handle.launch_attempt,
+                    root_process: handle.root_process,
+                    endpoint: verified_ep,
+                })
                 handle.ready_published = true
                 handle.published_endpoint = .Some(verified_ep)
                 ReadinessProbeOutcome.Passed { status }
@@ -2653,7 +2709,13 @@ priv fn launch_and_wait_ready_impl(
                                                 incarnation,
                                                 spec.port,
                                             ) is .Some(verified_ep) {
-                                                handle.verified_ready_endpoint = .Some(verified_ep)
+                                                handle.verified_readiness = .Some(VerifiedReadinessEvidence {
+                                                    service_id: handle.service_id,
+                                                    incarnation: handle.incarnation,
+                                                    launch_attempt: handle.launch_attempt,
+                                                    root_process: handle.root_process,
+                                                    endpoint: verified_ep,
+                                                })
                                                 handle.ready_published = true
                                                 handle.published_endpoint = .Some(verified_ep)
                                                 let att = handle.launch_attempt
@@ -2817,8 +2879,14 @@ pub fn ServiceSupervisor.new(config: SupervisorConfig) -> ServiceSupervisor {
     }
 }
 
-/// Registers or replaces the active incarnation for `handle.service_id`, rejecting any attempt
-/// to register an older or duplicate incarnation (`<= current_incarnation`).
+/// Registers or replaces the active launch for `handle.service_id`, enforcing monotonic
+/// `(incarnation, launch_attempt)` progression so collision retries within the same
+/// `(service_id, incarnation)` can promote a strictly higher `launch_attempt` while rejecting
+/// older incarnations and older or duplicate attempts.
+///
+/// Also validates that any carried `verified_readiness` evidence matches the handle's complete
+/// launch identity (`service_id`, `incarnation`, `launch_attempt`, root 5-tuple, and reserved
+/// port) before accepting registration.
 ///
 /// If an existing active launch for `handle.service_id` has NOT reached confirmed terminal exit
 /// (`!prev.confirmed_exited`), its handle and port are moved into `pending_cleanups` and
@@ -2828,23 +2896,18 @@ pub fn ServiceSupervisor.register_launch(
     move handle_in: SupervisedLaunch,
 ) fails { SupervisorError } {
     let handle = move handle_in
-    if handle.confirmed_exited
-        || handle.orphaned
-        || handle.root_reaped
-        || handle.verified_ready_endpoint is .None
-    {
-        clear_handle_readiness(mut handle)
-    } else if handle.published_endpoint != handle.verified_ready_endpoint {
-        handle.ready_published = false
-        handle.published_endpoint = .None
-    }
+    validate_and_normalize_handle_readiness(mut handle)?
     for i in 0u64..sup.launches.len() {
         if sup.launches[i].service_id == handle.service_id {
-            let cur = sup.launches[i].incarnation
-            if handle.incarnation.value <= cur.value {
+            let cur_inc = sup.launches[i].incarnation
+            let cur_att = sup.launches[i].launch_attempt
+            let stale_inc = handle.incarnation.value < cur_inc.value
+            let stale_attempt = handle.incarnation.value == cur_inc.value
+                && handle.launch_attempt <= cur_att
+            if stale_inc || stale_attempt {
                 fail SupervisorError.StaleIncarnation {
                     service_id: handle.service_id,
-                    expected: cur,
+                    expected: cur_inc,
                     actual: handle.incarnation,
                 }
             }
@@ -2852,12 +2915,17 @@ pub fn ServiceSupervisor.register_launch(
             clear_handle_readiness(mut prev)
             if !prev.confirmed_exited {
                 let qport: Option<u16> = if prev.port > 0u16 { .Some(prev.port) } else { .None }
+                let sup_reason = if handle.incarnation.value == cur_inc.value {
+                    "superseded by newer launch attempt before confirmed exit"
+                } else {
+                    "superseded by newer incarnation before confirmed exit"
+                }
                 retain_cleanup_record_internal(
                     mut sup,
                     CleanupRecord {
                         handle: prev,
                         quarantined_port: qport,
-                        reason: "superseded by newer incarnation before confirmed exit",
+                        reason: sup_reason,
                         last_outcome: ShutdownOutcome.Orphaned {
                             reason: "superseded while live; awaiting verified tree cleanup",
                         },
@@ -2869,6 +2937,39 @@ pub fn ServiceSupervisor.register_launch(
         }
     }
     sup.launches.push(move handle)
+}
+
+priv fn validate_and_normalize_handle_readiness(
+    mut handle: SupervisedLaunch,
+) fails { SupervisorError } {
+    if handle.verified_readiness is .Some(_) {
+        let .Some(verified_ep) = verified_readiness_matches_handle(handle) else {
+            fail SupervisorError.ReadinessUnauthorized {
+                service_id: handle.service_id,
+                incarnation: handle.incarnation,
+                detail: "handle identity does not match its verified readiness evidence",
+            }
+        }
+        if handle.published_endpoint is .Some(pub_ep) {
+            if pub_ep != verified_ep {
+                fail SupervisorError.ReadinessUnauthorized {
+                    service_id: handle.service_id,
+                    incarnation: handle.incarnation,
+                    detail: "published endpoint does not match verified readiness evidence",
+                }
+            }
+        }
+    }
+    if handle.confirmed_exited
+        || handle.orphaned
+        || handle.root_reaped
+        || handle.verified_readiness is .None
+    {
+        clear_handle_readiness(mut handle)
+    } else if handle.published_endpoint != verified_readiness_matches_handle(handle) {
+        handle.ready_published = false
+        handle.published_endpoint = .None
+    }
 }
 
 /// Records an unresolved `CleanupRecord` (for example from `LaunchReadyOutcome.Failed`) inside
@@ -2904,9 +3005,10 @@ pub fn ServiceSupervisor.is_port_quarantined(sup: ServiceSupervisor, port: u16) 
 }
 
 /// Publishes readiness strictly for the active incarnation of `service_id`, contingent on:
-/// - live, non-exited, non-orphaned launch state with no pending cleanup record for this incarnation,
-/// - verified 5-tuple own-pgid root process evidence (`control_capable`, non-zero nonce and start time),
-/// - an exact previously verified probed `LoopbackEndpoint` matching `endpoint` and the reserved port.
+/// - live, non-exited, non-orphaned launch state with no pending cleanup record for this exact launch,
+/// - verified readiness evidence bound to the complete launch identity (`service_id`, `incarnation`,
+///   `launch_attempt`, verified own-pgid root 5-tuple, and reserved loopback port),
+/// - exact equality between `endpoint` and the bound verified probed `LoopbackEndpoint`.
 pub fn ServiceSupervisor.publish_readiness(
     mut sup: ServiceSupervisor,
     service_id: bdev.kernel.ServiceId,
@@ -2922,7 +3024,7 @@ pub fn ServiceSupervisor.publish_readiness(
             detail: "cannot publish readiness for exited incarnation",
         }
     }
-    if h.orphaned || has_pending_cleanup_for(sup, service_id, incarnation) {
+    if h.orphaned || has_pending_cleanup_for_launch(sup, h) {
         fail SupervisorError.ReadinessUnauthorized {
             service_id,
             incarnation,
@@ -2943,11 +3045,18 @@ pub fn ServiceSupervisor.publish_readiness(
             detail: "endpoint does not match reserved loopback port",
         }
     }
-    let .Some(verified_ep) = h.verified_ready_endpoint else {
+    if h.verified_readiness is .None {
         fail SupervisorError.ReadinessUnauthorized {
             service_id,
             incarnation,
             detail: "launch has not passed verified listener ownership and HTTP readiness probing",
+        }
+    }
+    let .Some(verified_ep) = verified_readiness_matches_handle(h) else {
+        fail SupervisorError.ReadinessUnauthorized {
+            service_id,
+            incarnation,
+            detail: "launch identity does not match its verified readiness evidence",
         }
     }
     if verified_ep != endpoint {
@@ -2970,14 +3079,12 @@ priv fn has_verified_live_root_evidence(ev: bdev.kernel.ProcessEvidence) -> bool
         && ev.launch_nonce != 0u64
 }
 
-priv fn has_pending_cleanup_for(
+priv fn has_pending_cleanup_for_launch(
     sup: ServiceSupervisor,
-    service_id: bdev.kernel.ServiceId,
-    incarnation: bdev.kernel.Incarnation,
+    launch: SupervisedLaunch,
 ) -> bool {
     for i in 0u64..sup.pending_cleanups.len() {
-        let rec = sup.pending_cleanups[i]
-        if rec.handle.service_id == service_id && rec.handle.incarnation == incarnation {
+        if same_authoritative_launch(sup.pending_cleanups[i].handle, launch) {
             return true
         }
     }
@@ -3117,16 +3224,16 @@ priv fn retain_cleanup_record_internal(
     mut sup: ServiceSupervisor,
     move record: CleanupRecord,
 ) {
+    let rec = move record
+    clear_handle_readiness(mut rec.handle)
     for i in 0u64..sup.pending_cleanups.len() {
-        if sup.pending_cleanups[i].handle.service_id == record.handle.service_id
-            && sup.pending_cleanups[i].handle.incarnation == record.handle.incarnation
-        {
-            sup.pending_cleanups[i] = move record
+        if same_authoritative_launch(sup.pending_cleanups[i].handle, rec.handle) {
+            sup.pending_cleanups[i] = move rec
             rebuild_quarantined_ports(mut sup)
             return
         }
     }
-    sup.pending_cleanups.push(move record)
+    sup.pending_cleanups.push(move rec)
     rebuild_quarantined_ports(mut sup)
 }
 
@@ -3169,9 +3276,11 @@ pub fn ServiceSupervisor.launches_snapshot(sup: ServiceSupervisor) -> Vec<Superv
     sup.launches.clone()
 }
 
-/// Replaces the tracked active launch handle for `(handle.service_id, handle.incarnation)` in
-/// place (for example after `verify_adopted_launch_ready` updates verified readiness state),
-/// rejecting stale incarnations, unknown services, or already-stopped/orphaned active slots.
+/// Replaces the tracked active launch handle in place ONLY when its complete authoritative
+/// launch identity (`service_id`, `incarnation`, `launch_attempt`, root 5-tuple, and reserved
+/// port) matches the currently active handle and any carried verified readiness evidence matches
+/// that handle's identity. Rejects stale incarnations, delayed earlier-attempt or mismatched
+/// handles, unknown services, and already-stopped or orphaned active slots.
 pub fn ServiceSupervisor.update_active_launch(
     mut sup: ServiceSupervisor,
     move handle_in: SupervisedLaunch,
@@ -3180,7 +3289,7 @@ pub fn ServiceSupervisor.update_active_launch(
     let cur = sup.launches[idx]
     if cur.confirmed_exited
         || cur.orphaned
-        || has_pending_cleanup_for(sup, cur.service_id, cur.incarnation)
+        || has_pending_cleanup_for_launch(sup, cur)
     {
         fail SupervisorError.ReadinessUnauthorized {
             service_id: cur.service_id,
@@ -3188,17 +3297,15 @@ pub fn ServiceSupervisor.update_active_launch(
             detail: "cannot overwrite exited or orphaned incarnation handle",
         }
     }
-    let handle = move handle_in
-    if handle.confirmed_exited
-        || handle.orphaned
-        || handle.root_reaped
-        || handle.verified_ready_endpoint is .None
-    {
-        clear_handle_readiness(mut handle)
-    } else if handle.published_endpoint != handle.verified_ready_endpoint {
-        handle.ready_published = false
-        handle.published_endpoint = .None
+    if !same_authoritative_launch(cur, handle_in) {
+        fail SupervisorError.ReadinessUnauthorized {
+            service_id: cur.service_id,
+            incarnation: cur.incarnation,
+            detail: "update handle does not match active authoritative launch identity",
+        }
     }
+    let handle = move handle_in
+    validate_and_normalize_handle_readiness(mut handle)?
     sup.launches[idx] = move handle
 }
 
