@@ -1301,6 +1301,13 @@ data = json.load(open(sys.argv[1], encoding="utf-8"))
 assert data["path"] == "/after-untrust-positive-control", data
 PY
 
+PORT_REPO="${SCRATCH_DIR}/repos/port-main"
+init_repo "${PORT_REPO}" main
+python3 "${REPO_ROOT}/scripts/verify-linked-ports.py" "${BDEV_BIN}" "${LIVE_PROXY_STATE_DIR}" "${PORT_REPO}" \
+  >"${EVIDENCE_DIR}/49-linked-ports.txt"
+record_scenario "drive-12-linked-ports" "Concurrent linked previews with an occupied preferred port and reuse on restart" 0 "passed" \
+  "49-linked-ports.txt"
+
 # Live `bdev stop` -> `bdev start` -> `bdev stop` -> `bdev remove` -> 410 WORKTREE_REMOVED -> `bdev daemon stop` -> zero orphans!
 "${BDEV_BIN}" stop "${V4_PREVIEW_ID}" --state-dir "${LIVE_PROXY_STATE_DIR}" --json >"${EVIDENCE_DIR}/50-live-stop.json" 2>"${EVIDENCE_DIR}/50-live-stop.stderr.txt"
 [[ ! -s "${EVIDENCE_DIR}/50-live-stop.stderr.txt" ]] || { echo "error: unexpected stderr on bdev stop" >&2; exit 1; }
