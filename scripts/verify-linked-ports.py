@@ -1,7 +1,7 @@
-"""Exercise preferred upstream ports in two linked worktrees on a running daemon."""
+"""Verify upstream port preferences and stable bookmarks across daemon restarts."""
 
 import concurrent.futures
-import http.client
+from http.client import HTTPConnection
 import json
 from pathlib import Path
 import socket
@@ -49,7 +49,7 @@ http.server.HTTPServer(("127.0.0.1", port), App).serve_forever()
     def request(service):
         url = urlsplit(service["url"])
         assert url.hostname == service["host"] and url.port
-        client = http.client.HTTPConnection("127.0.0.1", url.port, timeout=5)
+        client = HTTPConnection("127.0.0.1", url.port, timeout=5)
         try:
             client.request("GET", "/same", headers={"Host": url.netloc})
             response = client.getresponse()
@@ -64,6 +64,16 @@ http.server.HTTPServer(("127.0.0.1", port), App).serve_forever()
         assert data == [branch, service["process"]["pid"], endpoint["port"], "/same"]
         return endpoint["port"]
 
+    def check_https(service, branch, pid):
+        url = urlsplit(service["https_url"])
+        body = subprocess.check_output([
+            "curl", "--noproxy", "*", "--cacert", Path(state_dir) / "tls/ca.pem",
+            "--fail", "--silent", "--show-error", "--max-time", "5",
+            "--resolve", f"{url.hostname}:{url.port}:[::1]", service["https_url"] + "/same",
+        ])
+        assert json.loads(body)[:2] == [branch, pid]
+
+    cli("daemon", "start", "--tls")
     with socket.socket() as foreign:
         foreign.bind(("127.0.0.1", 0))
         foreign.listen()
@@ -104,8 +114,93 @@ http.server.HTTPServer(("127.0.0.1", port), App).serve_forever()
     cli("remove", target)
     assert request(main)[0] == 410
     assert check_route(sibling, "feature") == second
+    check_https(sibling, "feature", sibling["process"]["pid"])
     cli("stop", sibling["preview_id"])
+    cli("daemon", "stop")
+    plain = cli("daemon", "start")
+    assert "tls" not in plain["capabilities"]
+    restarted = cli("start", sibling["preview_id"])
+    assert restarted["url"] == sibling["url"] and restarted["https_url"] is None
+    assert request(sibling)[1][:2] == ["feature", restarted["process"]["pid"]]
+    assert request(main)[0] == 410
+    cli("daemon", "stop")
+    cli("daemon", "start", "--tls")
+    restored = cli("start", sibling["preview_id"])
+    assert restored["url"] == sibling["url"] and restored["https_url"] == sibling["https_url"]
+    check_https(sibling, "feature", restored["process"]["pid"])
+    assert request(main)[0] == 410
+    cli("daemon", "stop")
+    print("PASS original HTTP and HTTPS bookmarks, TLS opt-in and persistent tombstone")
     print("PASS linked worktrees, occupied port fallback, preferred port reuse and sibling continuity")
+
+    # Use unused ports so the listener conflict tests never compete with TIME_WAIT.
+    with socket.socket() as first, socket.socket() as second:
+        first.bind(("127.0.0.1", 0))
+        second.bind(("127.0.0.1", 0))
+        http, https = first.getsockname()[1], second.getsockname()[1]
+    explicit = cli("daemon", "start", "--http-port", str(http), "--https-port", str(https))
+    assert urlsplit(explicit["ui_url"]).port == https
+    cli("daemon", "stop")
+    for family, address, port, code in (
+        (socket.AF_INET, "127.0.0.1", http, "PROXY_BIND_FAILED"),
+        (socket.AF_INET6, "::1", https, "TLS_PROXY_BIND_FAILED"),
+    ):
+        with socket.socket(family) as listener:
+            listener.bind((address, port))
+            listener.listen()
+            listener.settimeout(3)
+            result = subprocess.run([binary, "daemon", "start", "--tls", "--state-dir", state_dir, "--json"],
+                                    text=True, capture_output=True, timeout=12)
+            assert result.returncode and not result.stdout
+            error = json.loads(result.stderr)["error"]
+            assert error["code"] == code and str(port) in error["message"], error
+            assert not (Path(state_dir) / "control.token").exists()
+            assert not (Path(state_dir) / "discovery.json").exists()
+            with socket.create_connection((address, port), timeout=3) as client:
+                client.sendall(b"x")
+                client.shutdown(socket.SHUT_WR)
+                with listener.accept()[0] as peer:
+                    peer.settimeout(3)
+                    assert peer.recv(1) == b"x" and peer.recv(1) == b""
+    assert urlsplit(cli("daemon", "start", "--tls")["ui_url"]).port == https
+    cli("daemon", "stop")
+    assert urlsplit(cli("daemon", "start")["ui_url"]).port == http
+    cli("daemon", "stop")
+    with socket.socket() as blocker:
+        blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        blocker.bind(("127.0.0.1", http))
+        blocker.listen()
+        changed = cli("daemon", "start", "--http-port", "0")
+        assert urlsplit(changed["ui_url"]).port != http
+        cli("daemon", "stop")
+    assert cli("daemon", "start")["ui_url"] == changed["ui_url"]
+    cli("daemon", "stop")
+    print("PASS explicit overrides, IPv4 and IPv6 conflicts and explicit ephemeral selection")
+
+    saved = Path(state_dir) / "proxy-ports.json"
+    assert saved.stat().st_mode & 0o777 == 0o600
+    valid = saved.read_bytes()
+
+    def refused(code):
+        result = subprocess.run([binary, "daemon", "start", "--state-dir", state_dir, "--json"],
+                                text=True, capture_output=True, timeout=12)
+        assert result.returncode and not result.stdout
+        assert json.loads(result.stderr)["error"]["code"] == code, result.stderr
+        assert not (Path(state_dir) / "discovery.json").exists()
+
+    saved.write_text('{"http":0,"https":null}')
+    refused("STORE_CORRUPT")
+    saved.write_bytes(valid)
+    saved.chmod(0o644)
+    refused("INSECURE_STATE_LAYOUT")
+    saved.chmod(0o600)
+    original = saved.with_suffix(".original")
+    saved.rename(original)
+    saved.symlink_to(original)
+    refused("INSECURE_STATE_LAYOUT")
+    assert original.read_bytes() == valid
+    original.replace(saved)
+    print("PASS saved listener permissions, corrupt state and symlink refusal")
 
 
 if __name__ == "__main__":

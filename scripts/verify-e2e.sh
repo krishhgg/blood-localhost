@@ -1301,13 +1301,6 @@ data = json.load(open(sys.argv[1], encoding="utf-8"))
 assert data["path"] == "/after-untrust-positive-control", data
 PY
 
-PORT_REPO="${SCRATCH_DIR}/repos/port-main"
-init_repo "${PORT_REPO}" main
-python3 "${REPO_ROOT}/scripts/verify-linked-ports.py" "${BDEV_BIN}" "${LIVE_PROXY_STATE_DIR}" "${PORT_REPO}" \
-  >"${EVIDENCE_DIR}/49-linked-ports.txt"
-record_scenario "drive-12-linked-ports" "Concurrent linked previews with an occupied preferred port and reuse on restart" 0 "passed" \
-  "49-linked-ports.txt"
-
 # Live `bdev stop` -> `bdev start` -> `bdev stop` -> `bdev remove` -> 410 WORKTREE_REMOVED -> `bdev daemon stop` -> zero orphans!
 "${BDEV_BIN}" stop "${V4_PREVIEW_ID}" --state-dir "${LIVE_PROXY_STATE_DIR}" --json >"${EVIDENCE_DIR}/50-live-stop.json" 2>"${EVIDENCE_DIR}/50-live-stop.stderr.txt"
 [[ ! -s "${EVIDENCE_DIR}/50-live-stop.stderr.txt" ]] || { echo "error: unexpected stderr on bdev stop" >&2; exit 1; }
@@ -1360,6 +1353,13 @@ PY
 record_scenario "drive-12-live-proxy-tls-diag-cli" "bdev tls init/renew/trust/untrust (curl 60 + Node cert code + direct ca.pem positive control) + daemon start --tls + bdev run/logs/inspect/stop/start/remove + HTTP/SSE/WS/HTTPS/WSS + IPv4/IPv6 + CSRF negative/positive + zero orphans" 0 "passed" \
   "37-tls-before-init.stderr.json" "38-tls-init.json" "39-tls-renew.json" "40-tls-trust-1.json" "41-tls-status.json" "42-live-daemon-start.json" "42-live-discovery.json" "43-live-run-v4.json" "44-live-run-v6.json" "45-curl-https-strict.json" "46-live-proxy-matrix.txt" "47-live-logs.json" "48-live-inspect.json" "49-tls-untrust-1.json" "49-node-after-untrust.txt" "49-curl-positive-control.json" "50-live-stop.json" "51-live-start.json" "53-live-remove.json" "54-live-daemon-stop.json"
 
+PORT_REPO="${SCRATCH_DIR}/repos/port-main"
+init_repo "${PORT_REPO}" main
+python3 "${REPO_ROOT}/scripts/verify-linked-ports.py" "${BDEV_BIN}" "${LIVE_PROXY_STATE_DIR}" "${PORT_REPO}" \
+  >"${EVIDENCE_DIR}/49-linked-ports.txt"
+record_scenario "drive-12-linked-ports" "Concurrent linked previews with an occupied preferred port and reuse on restart" 0 "passed" \
+  "49-linked-ports.txt"
+
 echo "==> [drive 13/13] Live daemon SIGKILL restart -> automatic adopted-process proxy traffic restoration with exact surviving PID & process_run_id"
 ADOPT_REPO="${SCRATCH_DIR}/repo-adopt-restart"
 mkdir -p "${ADOPT_REPO}"
@@ -1393,7 +1393,8 @@ with S(("127.0.0.1", port), H) as srv:
     srv.serve_forever()
 PY
 
-"${BDEV_BIN}" daemon start --state-dir "${ADOPT_STATE_DIR}" --json >"${EVIDENCE_DIR}/55-adopt-daemon1-start.json" 2>"${EVIDENCE_DIR}/55-adopt-daemon1-start.stderr.txt"
+"${BDEV_BIN}" tls init --state-dir "${ADOPT_STATE_DIR}" --json >/dev/null
+"${BDEV_BIN}" daemon start --tls --state-dir "${ADOPT_STATE_DIR}" --json >"${EVIDENCE_DIR}/55-adopt-daemon1-start.json" 2>"${EVIDENCE_DIR}/55-adopt-daemon1-start.stderr.txt"
 [[ ! -s "${EVIDENCE_DIR}/55-adopt-daemon1-start.stderr.txt" ]] || { echo "error: unexpected stderr starting adopt daemon1" >&2; exit 1; }
 ADOPT_CTL_SOCK="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["control_socket"])' "${ADOPT_STATE_DIR}/discovery.json")"
 case "${ADOPT_CTL_SOCK}" in
@@ -1428,7 +1429,7 @@ os.kill(child, 0)  # surviving child MUST still be alive!
 PY
 
 # Boot fresh Daemon #2 on the EXACT SAME --state-dir!
-"${BDEV_BIN}" daemon start --state-dir "${ADOPT_STATE_DIR}" --json >"${EVIDENCE_DIR}/57-adopt-daemon2-start.json" 2>"${EVIDENCE_DIR}/57-adopt-daemon2-start.stderr.txt"
+"${BDEV_BIN}" daemon start --tls --state-dir "${ADOPT_STATE_DIR}" --json >"${EVIDENCE_DIR}/57-adopt-daemon2-start.json" 2>"${EVIDENCE_DIR}/57-adopt-daemon2-start.stderr.txt"
 [[ ! -s "${EVIDENCE_DIR}/57-adopt-daemon2-start.stderr.txt" ]] || { echo "error: unexpected stderr starting adopt daemon2" >&2; exit 1; }
 ADOPT_DAEMON2_PID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' "${ADOPT_STATE_DIR}/daemon.lock")"
 ADOPT_DAEMON2_CTL_SOCK="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["control_socket"])' "${ADOPT_STATE_DIR}/discovery.json")"
@@ -1469,16 +1470,35 @@ while time.monotonic() < deadline:
 raise SystemExit(f"adopted service never became automatically ready: {last}")
 PY
 
-# Send live HTTP request through Daemon #2's proxy -> assert 200 OK from EXACT SAME surviving PID & process_run_id!
-curl -sS --fail --resolve "${ADOPT_HOST}:${ADOPT_DAEMON2_HTTP_PORT}:127.0.0.1" \
+# Use both pre-crash bookmarks to reach the surviving launch.
+ADOPT_HTTPS_PORT="$(python3 - "${EVIDENCE_DIR}" "${ADOPT_DAEMON2_HTTP_PORT}" <<'PY'
+import json, sys
+from pathlib import Path
+from urllib.parse import urlsplit
+directory = Path(sys.argv[1])
+before = json.loads((directory / "56-adopt-run.json").read_text())
+services = json.loads((directory / "58-adopt-daemon2-status.json").read_text())["services"]
+after = next(s for s in services if s["preview_id"] == before["preview_id"])
+assert after["url"] == before["url"] == f'http://{before["host"]}:{sys.argv[2]}'
+port = urlsplit(before["https_url"]).port
+assert port and after["https_url"] == before["https_url"] == f'https://{before["host"]}:{port}'
+print(port)
+PY
+)"
+curl -sS --noproxy '*' --fail --resolve "${ADOPT_HOST}:${ADOPT_DAEMON2_HTTP_PORT}:127.0.0.1" \
   "http://${ADOPT_HOST}:${ADOPT_DAEMON2_HTTP_PORT}/after-sigkill-adopt" \
   >"${EVIDENCE_DIR}/59-adopt-proxy-response.json"
-python3 - "${EVIDENCE_DIR}/59-adopt-proxy-response.json" "${ADOPT_CHILD_PID}" "${ADOPT_PRUN}" <<'PY'
+curl -sS --noproxy '*' --fail --resolve "${ADOPT_HOST}:${ADOPT_HTTPS_PORT}:[::1]" \
+  --cacert "${ADOPT_STATE_DIR}/tls/ca.pem" "https://${ADOPT_HOST}:${ADOPT_HTTPS_PORT}/after-sigkill-adopt" \
+  >"${EVIDENCE_DIR}/59-adopt-https-response.json"
+python3 - "${EVIDENCE_DIR}" "${ADOPT_CHILD_PID}" "${ADOPT_PRUN}" <<'PY'
 import json, sys
-resp = json.load(open(sys.argv[1], encoding="utf-8"))
-assert resp["pid"] == int(sys.argv[2]), f"expected surviving PID {sys.argv[2]}, got {resp}"
-assert resp["prun"] == sys.argv[3], f"expected surviving process_run_id {sys.argv[3]}, got {resp}"
-assert resp["path"] == "/after-sigkill-adopt", resp
+from pathlib import Path
+for protocol in ("proxy", "https"):
+    resp = json.loads((Path(sys.argv[1]) / f"59-adopt-{protocol}-response.json").read_text())
+    assert resp["pid"] == int(sys.argv[2]), f"expected surviving PID {sys.argv[2]}, got {resp}"
+    assert resp["prun"] == sys.argv[3], f"expected surviving process_run_id {sys.argv[3]}, got {resp}"
+    assert resp["path"] == "/after-sigkill-adopt", resp
 PY
 
 "${BDEV_BIN}" daemon stop --state-dir "${ADOPT_STATE_DIR}" --json >"${EVIDENCE_DIR}/60-adopt-daemon2-stop.json" 2>"${EVIDENCE_DIR}/60-adopt-daemon2-stop.stderr.txt"
@@ -1502,7 +1522,7 @@ raise SystemExit(f"orphan processes survived adopt daemon2 stop: {alive}")
 PY
 
 record_scenario "drive-13-live-adopted-restart-proxy" "SIGKILL daemon #1 leaving supervised child alive -> start daemon #2 -> automatic adoption verification -> live proxy 200 OK from exact surviving PID and process_run_id -> zero orphans" 0 "passed" \
-  "55-adopt-daemon1-start.json" "56-adopt-run.json" "57-adopt-daemon2-start.json" "58-adopt-daemon2-status.json" "59-adopt-proxy-response.json" "60-adopt-daemon2-stop.json"
+  "55-adopt-daemon1-start.json" "56-adopt-run.json" "57-adopt-daemon2-start.json" "58-adopt-daemon2-status.json" "59-adopt-proxy-response.json" "59-adopt-https-response.json" "60-adopt-daemon2-stop.json"
 
 python3 - "${EVIDENCE_DIR}" "${RUN_ID}" "${SCENARIOS_LOG}" <<'PY'
 import json, pathlib, sys
