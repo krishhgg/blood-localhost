@@ -20,7 +20,7 @@
 - Run `bdev register`, `bdev list`, and `bdev resolve` against the same `BLOOD_LOCALHOST_HOME` while the daemon is live.
 - Build and run `bdev.daemon.probe.main --bdev <bdev> --scratch <dir>` or `./scripts/verify-e2e.sh`.
 
-## Targeted process and fault tests
+### Targeted process and fault tests
 
 Run these alongside the compiled lifecycle proof with `BLOOD_NO_VERDICT_CACHE=1`.
 

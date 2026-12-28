@@ -99,6 +99,18 @@ priv fn push_unique_secret(mut secrets: Vec<str>, s: str) {
     secrets.push(s.clone())
 }
 
+/// Keep the readiness wait and IPC grace period representable as signed nanoseconds.
+priv fn validated_run_timeout_ms(value: Option<u64>) -> u64 fails { Error } {
+    let ms = value ?? DEFAULT_RUN_READY_TIMEOUT_MS
+    if ms == 0u64 || ms > 9_223_372_036_854u64 - 15_000u64 {
+        fail Error.BadRequest {
+            code: "INVALID_READY_TIMEOUT",
+            message: "ready_timeout_ms must be positive and fit the monotonic deadline.",
+        }
+    }
+    ms
+}
+
 /// Resolves adapter (`auto | vite | next | nextjs | custom | raw`) and builds a deterministic
 /// `bdev.adapters.LaunchSpec` bound to `allocated_port`.
 pub fn build_launch_spec_for_request(
@@ -134,14 +146,7 @@ pub fn build_launch_spec_for_request(
         }
     }
 
-    let timeout_ms = match ready_timeout_ms_opt {
-        .Some(v) if v > 0u64 => v,
-        .Some(_) => fail Error.BadRequest {
-            code: "INVALID_READY_TIMEOUT",
-            message: "ready_timeout_ms must be greater than 0.",
-        },
-        .None => DEFAULT_RUN_READY_TIMEOUT_MS,
-    }
+    let timeout_ms = validated_run_timeout_ms(ready_timeout_ms_opt)?
     let ready_path = ready_path_opt ?? DEFAULT_RUN_READY_PATH
 
     let spec_res: Result<bdev.adapters.LaunchSpec, bdev.adapters.AdapterError> = try {
@@ -729,11 +734,10 @@ priv fn phase2_wait_for_readiness(
 
         let tree_status = bdev.runtime.inspect_execution_tree(mut handle)
         match tree_status {
-            bdev.runtime.TreeExitStatus.ConfirmedExited { root_exit_code, root_signal } => {
-                handle.confirmed_exited = true
-                handle.root_exit_code = root_exit_code
-                handle.root_signal = root_signal
-                std.sys.Clock.sleep(std.time.millis(80i64))
+            bdev.runtime.TreeExitStatus.ConfirmedExited { .. } => {
+                bdev.runtime.collect_confirmed_exit(mut handle)
+                let root_exit_code = handle.root_exit_code
+                let root_signal = handle.root_signal
                 let secrets = collect_secrets_for_handle(shared_rt, handle)
                 let (cursor, tail) = bdev.runtime.read_redacted_log_tail(
                     handle.log_dir,
@@ -941,8 +945,8 @@ priv fn phase3_finalize_launch_locked(
             // Final atomic single-writer check: ensure incarnation was NOT stopped/removed/superseded!
             let active_ok = match rt.store.find_launch_record(launched.service_id) {
                 .Some(rec) => {
-                    rec.incarnation == h.incarnation.value
-                        && !(rec.phase is bdev.identity.PersistedLaunchPhase.Stopping | bdev.identity.PersistedLaunchPhase.Draining | bdev.identity.PersistedLaunchPhase.Orphaned)
+                    launch_record_matches_handle(rec, h)
+                        && rec.phase is bdev.identity.PersistedLaunchPhase.Starting
                 },
                 .None => false,
             }
@@ -986,6 +990,15 @@ priv fn phase3_finalize_launch_locked(
                 }
             }
 
+            // Persist Running phase (NEVER persisting "ready": true to disk!).
+            rt.store.persist_launch_phase(
+                launched.service_id,
+                h.incarnation.value,
+                bdev.identity.PersistedLaunchPhase.Running,
+                launched.generation,
+                .None,
+                to_persisted_descendants(h.known_descendants),
+            )?
             h.ready_published = true
             h.published_endpoint = .Some(verified_ep)
             try {
@@ -996,15 +1009,6 @@ priv fn phase3_finalize_launch_locked(
                     message: "failed publishing readiness to supervisor: ${err}",
                 },
             }
-            // Persist Running phase (NEVER persisting "ready": true to disk!).
-            rt.store.persist_launch_phase(
-                launched.service_id,
-                h.incarnation.value,
-                bdev.identity.PersistedLaunchPhase.Running,
-                launched.generation,
-                .None,
-                to_persisted_descendants(h.known_descendants),
-            )?
             let snap = resolve_live_target(mut rt, launched.preview_id)?
             let _ = rt.events.push(rt.store.event_cursor(), "service.ready", std.json.encode(snap))
             (snap, true)
@@ -1251,6 +1255,32 @@ pub fn collect_diagnostics_locked(
     }
 }
 
+/// A numeric incarnation alone cannot identify a process after recovery.
+pub fn launch_record_matches_handle(
+    rec: bdev.identity.PersistedLaunchRecord,
+    h: bdev.runtime.SupervisedLaunch,
+) -> bool {
+    rec.numeric_service_id == h.service_id.value && rec.incarnation == h.incarnation.value
+        && rec.port == h.port && rec.root_pid == h.root_process.pid
+        && rec.root_pgid == h.root_process.pgid
+        && rec.root_start_unix == h.root_process.start_unix
+        && rec.root_start_usec == h.root_process.start_usec
+        && rec.app_nonce_hex == bdev.runtime.format_launch_nonce_value(h.root_process.launch_nonce)
+}
+
+/// Routing, inspection and snapshots share the same publication condition.
+pub fn launch_is_published(
+    rec: bdev.identity.PersistedLaunchRecord,
+    h: bdev.runtime.SupervisedLaunch,
+) -> bool {
+    if !(rec.phase is bdev.identity.PersistedLaunchPhase.Running)
+        || !h.ready_published || h.confirmed_exited || !launch_record_matches_handle(rec, h)
+    {
+        return false
+    }
+    h.published_endpoint is .Some(ep) && ep.port == rec.port
+}
+
 /// Resolves the verified live `LoopbackEndpoint` for `service_id`, returning `.None` unless
 /// the active incarnation is live and `ready_published == true`.
 pub fn verified_endpoint_for_service(
@@ -1258,12 +1288,10 @@ pub fn verified_endpoint_for_service(
     service_id: str,
 ) -> Option<VerifiedEndpointInfo> {
     let .Some(rec) = rt.store.find_launch_record(service_id) else { return .None }
-    let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
-    let inc = bdev.kernel.Incarnation { value: rec.incarnation }
     let launches = rt.supervisor.launches_snapshot()
     for i in 0u64..launches.len() {
         let h = launches[i]
-        if h.service_id == sid && h.incarnation == inc && h.ready_published && !h.confirmed_exited {
+        if launch_is_published(rec, h) {
             if h.published_endpoint is .Some(ep) {
                 return match ep.family {
                     bdev.kernel.LoopbackFamily.Ipv4 => .Some(VerifiedEndpointInfo {

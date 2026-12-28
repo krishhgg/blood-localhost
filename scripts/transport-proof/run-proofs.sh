@@ -237,6 +237,7 @@ node -e '
   const assert = require("node:assert/strict");
   const body = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
   assert.equal(body.error, "ambiguous-upstream-failure");
+  assert.equal(body.code, "UPSTREAM_AMBIGUOUS_AFTER_COMMIT");
   assert.equal(body.request_committed, true);
   assert.equal(body.retry_blocked, true);
   assert.equal(body.preview_id, "web-4c91e0b2");

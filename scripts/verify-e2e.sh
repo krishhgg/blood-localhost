@@ -235,7 +235,7 @@ init_repo() {
   git -C "${dir}" commit -q -m "initial commit"
 }
 
-echo "==> [drive 1/11] Two independent clones at identical commit, anchor proof, and ambiguous branch resolve"
+echo "==> [drive 1/13] Two independent clones at identical commit, anchor proof, and ambiguous branch resolve"
 ORIGIN_REPO="${SCRATCH_DIR}/repos/origin"
 CLONE_A="${SCRATCH_DIR}/repos/clone-a"
 CLONE_B="${SCRATCH_DIR}/repos/clone-b"
@@ -289,7 +289,7 @@ PY
 record_scenario "drive-1-ambiguous-branch" "bdev resolve main --json" "${LAST_FAIL_RC}" "passed" \
   "05-ambiguous-branch.stdout.txt" "05-ambiguous-branch.stderr.txt"
 
-echo "==> [drive 2/11] Linked worktree, named service, anchor proof, and git worktree move relocation"
+echo "==> [drive 2/13] Linked worktree, named service, anchor proof, and git worktree move relocation"
 WT_A="${SCRATCH_DIR}/repos/wt-a"
 WT_B="${SCRATCH_DIR}/repos/wt-b"
 git -C "${CLONE_A}" worktree add -q -b feat/linked "${WT_A}"
@@ -320,7 +320,7 @@ record_scenario "drive-2-linked-and-move" "bdev register --path wt-a --service a
   "06-register-linked.stdout.txt" "06-register-linked.stderr.txt" "06-linked-anchor.txt" \
   "07-resolved-moved.stdout.txt" "07-resolved-moved.stderr.txt"
 
-echo "==> [drive 3/11] Branch switch, rename, dirty state, detached HEAD, and unborn branch"
+echo "==> [drive 3/13] Branch switch, rename, dirty state, detached HEAD, and unborn branch"
 CLONE_A_PREVIEW_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["preview_id"])' "${EVIDENCE_DIR}/03-register-clone-a.stdout.txt")"
 git -C "${CLONE_A}" checkout -q -b feat/live-switch
 git -C "${CLONE_A}" branch -m feat/live-renamed
@@ -364,7 +364,7 @@ record_scenario "drive-3-git-revisions" "bdev resolve <preview_id> --json (switc
   "09-detached.stdout.txt" "09-detached.stderr.txt" \
   "10-unborn.stdout.txt" "10-unborn.stderr.txt"
 
-echo "==> [drive 4/11] Copy protection (cp -R) and read-only repo register + resolve while read-only"
+echo "==> [drive 4/13] Copy protection (cp -R) and read-only repo register + resolve while read-only"
 COPY_REPO="${SCRATCH_DIR}/repos/clone-b-copy"
 cp -R "${CLONE_B}" "${COPY_REPO}"
 run_bdev_ok "11-cp-copy" register --path "${COPY_REPO}" --json
@@ -410,7 +410,7 @@ record_scenario "drive-4-copy-and-readonly" "bdev register --path clone-b-copy -
   "12a-readonly-register.stdout.txt" "12a-readonly-register.stderr.txt" \
   "12b-readonly-resolve.stdout.txt" "12b-readonly-resolve.stderr.txt"
 
-echo "==> [drive 5/11] Deleted nested worktree inside parent repo and permanent non-resurrection"
+echo "==> [drive 5/13] Deleted nested worktree inside parent repo and permanent non-resurrection"
 PARENT_REPO="${SCRATCH_DIR}/repos/parent"
 NESTED_REPO="${PARENT_REPO}/nested"
 init_repo "${PARENT_REPO}" "parent-main"
@@ -463,7 +463,7 @@ record_scenario "drive-5-nested-non-resurrection" "bdev register --path parent/n
   "15b-nested-old-still-removed.stdout.txt" "15b-nested-old-still-removed.stderr.txt" \
   "15c-nested-new-resolve.stdout.txt" "15c-nested-new-resolve.stderr.txt"
 
-echo "==> [drive 6/12] Concurrent multi-process registration and list verification"
+echo "==> [drive 6/13] Concurrent multi-process registration and list verification"
 CONC_REPO="${SCRATCH_DIR}/repos/concurrent"
 init_repo "${CONC_REPO}" "conc-main"
 pids=()
@@ -495,7 +495,7 @@ run_bdev_ok "17-list-all" list --json
 run_validate_contract --payload-only --payload "${EVIDENCE_DIR}/17-list-all.stdout.txt"
 record_scenario "drive-6-list-all" "bdev list --json" 0 "passed" "17-list-all.stdout.txt" "17-list-all.stderr.txt"
 
-echo "==> [drive 7/12] Strict CLI negative checks"
+echo "==> [drive 7/13] Strict CLI negative checks"
 check_cli_reject() {
   local label="$1"
   shift
@@ -517,7 +517,7 @@ check_cli_reject "log-writer-bogus" __log-writer --bogus
 check_cli_reject "daemon-bogus" daemon bogus
 check_cli_reject "daemon-start-both" daemon start --foreground --background
 
-echo "==> [drive 8/12] Compiled bdev __log-writer segmented rotation, 0700/0600 modes, and DecimalU64 metadata"
+echo "==> [drive 8/13] Compiled bdev __log-writer segmented rotation, 0700/0600 modes, and DecimalU64 metadata"
 LOG_WRITER_DIR="${SCRATCH_DIR}/log-writer-proof"
 LOG_WRITER_OUT="${EVIDENCE_DIR}/19-log-writer.stdout.txt"
 LOG_WRITER_ERR="${EVIDENCE_DIR}/19-log-writer.stderr.txt"
@@ -563,7 +563,7 @@ PY
 record_scenario "drive-8-log-writer" "bdev __log-writer --dir <dir> --max-segment-bytes 128 --max-segments 3 --max-total-bytes 384" 0 "passed" \
   "19-log-writer.stdout.txt" "19-log-writer.stderr.txt" "19-log-writer.meta.json"
 
-echo "==> [drive 9/12] Compiled adapter probe and own-group supervisor + detached bdev __log-writer E2E"
+echo "==> [drive 9/13] Compiled adapter probe and own-group supervisor + detached bdev __log-writer E2E"
 ADAPTERS_PROBE_BIN="${SCRATCH_DIR}/bdev-adapters-probe"
 RUNTIME_PROBE_BIN="${SCRATCH_DIR}/bdev-runtime-probe"
 SUP_SCRATCH="${SCRATCH_DIR}/sup-e2e"
@@ -599,7 +599,7 @@ cp "${SUP_SCRATCH}/e2e-daemon-kill-logs/log.meta" "${EVIDENCE_DIR}/22-supervisor
 record_scenario "drive-9-supervisor-e2e" "bdev-runtime-probe --supervisor-e2e --bdev bdev --scratch <dir> + compiled bdev __log-writer daemon-kill test" 0 "passed" \
   "21-runtime-probe.stdout.txt" "21-runtime-probe.stderr.txt" "22-supervisor-e2e.stdout.txt" "22-supervisor-e2e.stderr.txt" "22-supervisor-e2e.log-meta.json" "22-supervisor-e2e.daemon-kill-log-meta.json" "23-compiled-daemon-kill-test.stdout.txt" "23-compiled-daemon-kill-test.stderr.txt"
 
-echo "==> [drive 10/12] Resident daemon election, Draft 2020-12 discovery.json, peer-UID IPC, single-writer CLI routing, and SIGKILL recovery"
+echo "==> [drive 10/13] Resident daemon election, Draft 2020-12 discovery.json, peer-UID IPC, single-writer CLI routing, and SIGKILL recovery"
 DAEMON_REPO="${SCRATCH_DIR}/repos/daemon-app"
 DAEMON_REPO_B="${SCRATCH_DIR}/repos/daemon-app-rel-b"
 init_repo "${DAEMON_REPO}" "feat/daemon-e2e"
@@ -807,7 +807,7 @@ run_validate_contract --payload-only --payload "${EVIDENCE_DIR}/35-daemon-stop.j
 record_scenario "drive-10-daemon-election-ipc-sigkill" "bdev daemon start/status/register/list/resolve/status/SIGKILL/restart/stop + Draft 2020-12 discovery.json + Unix IPC" 0 "passed" \
   "24-daemon-start.json" "24-discovery.json" "25-daemon-duplicate.stderr.json" "26-daemon-status.json" "27-daemon-register.json" "28-status.json" "29-daemon-list.json" "30-daemon-resolve.json" "31-daemon-stop-conflict.stderr.json" "32-stale-discovery.stderr.json" "33-daemon-restart.json" "34-status-after-restart.json" "35-daemon-stop.json"
 
-echo "==> [drive 11/12] Compiled bdev-daemon-probe live adoption, pre-spawn intent, and control API proof"
+echo "==> [drive 11/13] Compiled bdev-daemon-probe live adoption, pre-spawn intent, and control API proof"
 DAEMON_PROBE_BIN="${SCRATCH_DIR}/bdev-daemon-probe"
 DAEMON_PROBE_SCRATCH="${SCRATCH_DIR}/daemon-probe"
 mkdir -p "${DAEMON_PROBE_SCRATCH}"
@@ -820,7 +820,7 @@ grep -Fxq 'same service after restart: starting ready stopped removed' "${EVIDEN
 record_scenario "drive-11-daemon-probe" "bdev-daemon-probe --bdev bdev --scratch <dir> (one service through SIGKILL, adoption, guarded stop and removal)" 0 "passed" \
   "36-daemon-probe.stdout.txt" "36-daemon-probe.stderr.txt"
 
-echo "==> [drive 12/12] Live dual-stack HTTP+HTTPS proxy (IPv4+IPv6, SSE, WS, WSS), authenticated control plane, secret-free diagnostics, isolated TLS trust/untrust, and live CLI lifecycle"
+echo "==> [drive 12/13] Live dual-stack HTTP+HTTPS proxy (IPv4+IPv6, SSE, WS, WSS), authenticated control plane, secret-free diagnostics, isolated TLS trust/untrust, and live CLI lifecycle"
 LIVE_TRUST_DIR="${SCRATCH_DIR}/live-trust-store"
 LIVE_REPO_V4="${SCRATCH_DIR}/repos/live-proxy-v4"
 LIVE_REPO_V6="${SCRATCH_DIR}/repos/live-proxy-v6"
@@ -969,7 +969,7 @@ const server = http.createServer((req, res) => {
   }
   if (req.url && req.url.startsWith("/auth")) {
     res.writeHead(302, {
-      "Location": `http://127.0.0.1:${port}/cb?secret=CANARY_E2E_REDIR_777`,
+      "Location": `http://127.0.0.1:${port}/cb/CANARY_E2E_PATH_666?secret=CANARY_E2E_REDIR_777`,
       "Set-Cookie": [
         "leak=bad; Domain=bdev.localhost; Path=/",
         "good=ok; Path=/"
@@ -1232,7 +1232,7 @@ codes = {d["code"] for d in insp["diagnostics"]}
 for expected in ("HARDCODED_LOCALHOST_ENDPOINT", "HARDCODED_CALLBACK_URL", "UPSTREAM_REDIRECT_ESCAPE", "PARENT_DOMAIN_COOKIE_STRIPPED"):
     assert expected in codes, f"missing diagnostic {expected}: {codes}"
 combined = open(sys.argv[1], encoding="utf-8").read() + "\n" + open(sys.argv[2], encoding="utf-8").read()
-for forbidden in ("CANARY_E2E_ENV_SECRET_999", "CANARY_E2E_LOCAL_SECRET_888", "CANARY_E2E_REDIR_777", "localhost:9999", tok, "launch_nonce", "writer_nonce"):
+for forbidden in ("CANARY_E2E_ENV_SECRET_999", "CANARY_E2E_LOCAL_SECRET_888", "CANARY_E2E_REDIR_777", "CANARY_E2E_PATH_666", "localhost:9999", tok, "launch_nonce", "writer_nonce"):
     assert forbidden not in combined, f"secret leaked into logs/inspect: {forbidden}"
 PY
 
