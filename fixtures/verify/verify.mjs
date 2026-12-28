@@ -6,6 +6,7 @@ import { access, readFile, writeFile } from 'node:fs/promises'
 import { connect } from 'node:net'
 import { networkInterfaces } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import { chromium } from 'playwright'
 import { freePort, startProcess, waitFor } from './processes.mjs'
@@ -162,6 +163,8 @@ try {
     const ms = Math.round(performance.now() - began)
     for (const { page } of pages) assert.equal(await page.evaluate(() => window.keptAcrossEdit), true)
     assert.equal(await pages[1].page.getByTestId('hot-edit').textContent(), apps[1].text)
+    // Vite 8.4.6's file watcher drops a change that lands within 50 ms of the previous one.
+    await sleep(250)
     await replaceInFile(apps[0].hotEditPath, edited, apps[0].text)
     await pages[0].page.getByText(apps[0].text, { exact: true }).waitFor()
     return { ms, hotReloadPath: [...new Set(pages[0].sockets)] }
