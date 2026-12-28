@@ -43,7 +43,10 @@ class App(http.server.BaseHTTPRequestHandler):
 
 http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_forever()
 """)
-    git("add", "marker", "app.py")
+    (repo / "app").mkdir()
+    (repo / "app/marker").write_text("main")
+    (repo / "app/app.py").write_bytes((repo / "app.py").read_bytes())
+    git("add", "marker", "app.py", "app")
     git("commit", "-qm", "Add checkout fixture")
 
     def launch(path):
@@ -53,6 +56,28 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_foreve
     def add(path, branch):
         git("worktree", "add", "-q", "-b", branch, path)
         (path / "marker").write_text(branch)
+        (path / "app/marker").write_text(branch)
+
+    def projection(service, path, ready, unavailable=False):
+        def durable():
+            return [(f.stat().st_mtime_ns, f.read_bytes()) for f in (state / "state.json", state / "journal.jsonl")]
+
+        before = durable()
+        cursor = None
+        for command in ("list", "status"):
+            view = cli(command)
+            snap = next(s for s in view["services"] if s["preview_id"] == service["preview_id"])
+            assert Path(snap["worktree_path"]) == path.resolve()
+            assert snap["url"] == service["url"] and snap["host"] == service["host"]
+            assert snap["process"]["pid"] == service["process"]["pid"]
+            assert snap["ready"] is ready and (snap["state"] == "ready") is ready
+            assert bool(snap["readiness"]) is ready
+            if unavailable:
+                assert snap["failure"]["code"] == "WORKTREE_METADATA_UNAVAILABLE"
+            if cursor is None:
+                cursor = view["event_cursor"]
+            assert view["event_cursor"] == cursor
+        assert durable() == before, "read-only projection changed durable state"
 
     def get(svc, expected, method="GET", tls=False, upgrade=False):
         url = urlsplit(svc["https_url" if tls else "url"])
@@ -108,6 +133,24 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_foreve
 
     cli("daemon", "start", "--tls")
     main = launch(repo)
+    # The process uses a nested cwd. Inspect the moved branch before any
+    # mutating resolve or preview traffic has reconciled the durable registry.
+    nested = repo.with_name("nested-original")
+    relocated = repo.with_name("nested-relocated")
+    add(nested, "nested")
+    service = launch(nested / "app")
+    projection(service, nested, True)
+    git("worktree", "move", nested, relocated)
+    add(nested, "different")
+    projection(service, relocated, False)
+    get(service, 503)
+    restarted = cli("start", service["preview_id"])
+    assert restarted["url"] == service["url"]
+    assert get(service, 200) == [restarted["process"]["pid"], "nested"]
+    projection(restarted, relocated, True)
+    cli("stop", service["preview_id"])
+    print("PASS read-only list and status follow the projected checkout and relative cwd")
+
     linked = repo.with_name("live-linked")
     add(linked, "original")
     old = launch(linked)
@@ -119,20 +162,25 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_foreve
         path.rename(backup)
         try:
             os.mkfifo(path)
+            projection(old, linked, False, unavailable=True)
             error = get(old, 503)
             assert error["error"]["code"] == "WORKTREE_METADATA_UNAVAILABLE"
             path.unlink()
             path.write_bytes(b"x" * 8193)
+            projection(old, linked, False, unavailable=True)
             get(old, 503, method="POST")
         finally:
             backup.replace(path)
+        projection(old, linked, True)
         assert get(old, 200) == [pid, "original"]
     print("PASS nonregular and oversized metadata refuse traffic and recover on the same PID")
 
+    resumed = old
     for index in range(2):
         moved = repo.with_name(f"moved-{index}")
         git("worktree", "move", linked, moved)
         add(linked, f"reused-{index}")
+        projection(resumed, moved, False)
         if index == 0:
             get(old, 503)
         current = cli("resolve", old["preview_id"])
