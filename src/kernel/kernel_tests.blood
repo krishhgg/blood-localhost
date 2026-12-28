@@ -271,14 +271,20 @@ test "kernel single-flight wake leader cancellation preserves flight for remaini
         job_observation_trusted: true,
     }).state
 
-    let w1_start = step_ok(s1, Event.StartService { service_id: sid, now_tick: 10u64 })
-    let w1 = step_ok(w1_start.state, Event.IncomingRequest {
+    // The first page request wakes the sleeping service, so it leads the flight.
+    let asleep = s1.clone()
+    asleep.services[0u64].state = InternalState.Sleeping
+    let w1 = step_ok(asleep, Event.IncomingRequest {
         request_id: RequestId { value: 1u64 },
         host: "p-wake.bdev.localhost",
         kind: RequestKind.NormalHttp,
         now_tick: 10u64,
     })
-    assert w1.effects.is_empty()
+    assert w1.effects.len() == 2u64
+    assert w1.effects[0u64] is Effect.ReservePort { .. }
+    assert w1.effects[1u64] is Effect.ArmStartupTimer { .. }
+    assert w1.state.services[0u64].waiters.len() == 1u64
+    assert w1.state.services[0u64].waiters[0u64].is_leader
     let w2 = step_ok(w1.state, Event.IncomingRequest {
         request_id: RequestId { value: 2u64 },
         host: "p-wake.bdev.localhost",
@@ -287,6 +293,7 @@ test "kernel single-flight wake leader cancellation preserves flight for remaini
     })
     assert w2.effects.len() == 0u64
     assert w2.state.services[0u64].waiters.len() == 2u64
+    assert !w2.state.services[0u64].waiters[1u64].is_leader
 
     // Leader cancels; startup remains active and follower stays queued.
     let c1 = step_ok(w2.state, Event.CancelWaitingRequest {
@@ -2064,10 +2071,12 @@ priv fn only_reject(code: RejectCode, request_id: u64) -> Vec<Effect> {
 
 test "kernel decide_admission: a running service that cannot take requests answers 503 at once" {
     let closed = AdmissionDecision.Reject { status: 503u16, code: RejectCode.ServiceNotReady }
+    let hot_reload_closed = AdmissionDecision.Reject { status: 503u16, code: RejectCode.HmrRefusedWhileInactive }
     // No kernel state produces route_open=false yet, so the rule is tested on its own.
     assert decide_admission(AdmissionInput { route_open: false, ..admission_of(InternalState.Ready, RequestKind.NormalHttp) }) == closed
     assert decide_admission(AdmissionInput { route_open: false, ..admission_of(InternalState.Draining, RequestKind.NormalHttp) }) == closed
-    assert decide_admission(AdmissionInput { route_open: false, ..admission_of(InternalState.Ready, RequestKind.HmrWebSocket) }) == closed
+    assert decide_admission(AdmissionInput { route_open: false, ..admission_of(InternalState.Ready, RequestKind.HmrWebSocket) }) == hot_reload_closed
+    assert decide_admission(AdmissionInput { route_open: false, ..admission_of(InternalState.Ready, RequestKind.HmrProbe) }) == hot_reload_closed
     // A start is different: the request waits, whether or not a route is open.
     assert decide_admission(AdmissionInput { route_open: false, ..admission_of(InternalState.Starting, RequestKind.NormalHttp) })
         == AdmissionDecision.WaitForCurrentStart
@@ -2218,4 +2227,103 @@ test "kernel failure before the first upstream byte is not retried unless config
     retrying.config = Config { precommit_retry: true }
     let retried = step_ok(retrying, fail_event)
     assert retried.effects.len() == 1u64 && retried.effects[0u64] is Effect.ForwardRequest { .. }
+}
+
+test "kernel decide_admission: a non-restartable service stopping for sleep refuses a page" {
+    let stopping = admission_of(InternalState.Stopping, RequestKind.NormalHttp)
+    assert decide_admission(stopping) == AdmissionDecision.WaitForNextStart
+    assert decide_admission(AdmissionInput { restartable: false, ..stopping })
+        == AdmissionDecision.Reject { status: 503u16, code: RejectCode.WakeNotAllowed }
+}
+
+test "kernel an untrusted job report blocks sleep even when it says zero jobs" {
+    let trusted_zero = EvictionInput {
+        state: InternalState.Ready,
+        restartable: true,
+        pinned: false,
+        is_worker: true,
+        active_http: 0u64,
+        active_sse: 0u64,
+        stateful_ws: 0u64,
+        jobs: JobSample { running_jobs: .Some(0u64), observed_at: .Some(5u64), trusted: true },
+        now_tick: 5u64,
+        max_job_sample_age: 10u64,
+    }
+    assert decide_eviction_blockers(trusted_zero).is_empty()
+    let untrusted_zero = EvictionInput {
+        jobs: JobSample { running_jobs: .Some(0u64), observed_at: .Some(5u64), trusted: false },
+        ..trusted_zero
+    }
+    assert decide_eviction_blockers(untrusted_zero) == [EvictionBlocker.JobVisibilityUnavailable]
+
+    // A service that is not a worker needs no job count, unless its reports lost their trust.
+    let no_worker = EvictionInput {
+        is_worker: false,
+        jobs: JobSample { running_jobs: .None, observed_at: .None, trusted: true },
+        ..trusted_zero
+    }
+    assert decide_eviction_blockers(no_worker).is_empty()
+    let no_worker_untrusted = EvictionInput {
+        jobs: JobSample { running_jobs: .None, observed_at: .None, trusted: false },
+        ..no_worker
+    }
+    assert decide_eviction_blockers(no_worker_untrusted) == [EvictionBlocker.JobVisibilityUnavailable]
+}
+
+test "kernel a fired drain timer of a removed service or another run does nothing" {
+    let due = DrainExpiryInput { state: InternalState.Draining, same_incarnation: true, same_timer: true, must_keep_running: false }
+    assert decide_drain_expiry(due) == DrainExpiryDecision.StopForSleep
+    assert decide_drain_expiry(DrainExpiryInput { state: InternalState.Removed, ..due })
+        == DrainExpiryDecision.Ignore { reason: StaleReason.ServiceRemoved }
+    assert decide_drain_expiry(DrainExpiryInput { same_incarnation: false, ..due })
+        == DrainExpiryDecision.Ignore { reason: StaleReason.IncarnationMismatch }
+
+    let host = "p-timer.bdev.localhost"
+    let sid = ServiceId { value: 1u64 }
+    let inc = Incarnation { value: 1u64 }
+    let (ready, lease, _) = bring_service_ready(registered(host, true, false), sid, host, RequestId { value: 1u64 }, 4885u16, 9885u32, 1u64)
+    let idle = step_ok(ready, Event.ReleaseLease {
+        service_id: sid, incarnation: inc, lease_id: lease, completed_cleanly: true, now_tick: 2u64,
+    }).state
+    let draining = step_ok(idle, Event.InitiateDrain { service_id: sid, expected_revision: idle.services[0u64].revision, now_tick: 3u64 }).state
+    let timer = draining.services[0u64].drain_effect_id ?? EffectId { value: 0u64 }
+
+    let other = Incarnation { value: 2u64 }
+    let other_run = step_ok(draining, Event.DrainTimerExpired { service_id: sid, incarnation: other, effect_id: timer, now_tick: 4u64 })
+    assert other_run.state == draining
+    assert other_run.effects == [Effect.IgnoreStaleEvent {
+        service_id: sid, incarnation: other, effect_id: timer, reason: StaleReason.IncarnationMismatch,
+    }]
+
+    let removed = step_ok(draining, Event.RemoveWorktree { service_id: sid, expected_revision: draining.services[0u64].revision }).state
+    let late = step_ok(removed, Event.DrainTimerExpired { service_id: sid, incarnation: inc, effect_id: timer, now_tick: 4u64 })
+    assert late.state == removed
+    assert late.effects == [Effect.IgnoreStaleEvent {
+        service_id: sid, incarnation: inc, effect_id: timer, reason: StaleReason.ServiceRemoved,
+    }]
+}
+
+test "kernel a removed service that becomes an orphan reports no memory" {
+    let host = "p-gone.bdev.localhost"
+    let sid = ServiceId { value: 1u64 }
+    let inc = Incarnation { value: 1u64 }
+    let (ready, _, proc) = bring_service_ready(registered(host, true, false), sid, host, RequestId { value: 1u64 }, 4886u16, 9886u32, 1u64)
+    let measured = step_ok(ready, Event.UpdateMetrics {
+        service_id: sid, incarnation: inc, launch_nonce: proc.launch_nonce, sample_seq: 1u64,
+        rss_bytes: .Some(70u64), running_jobs: .Some(0u64), job_observation_trusted: true, now_tick: 2u64,
+    }).state
+    let removed = step_ok(measured, Event.RemoveWorktree { service_id: sid, expected_revision: measured.services[0u64].revision }).state
+    // Its process still runs until the exit is confirmed, so its memory still counts.
+    assert removed.services[0u64].metrics.rss_bytes == .Some(70u64)
+    let orphaned = step_ok(removed, Event.ProcessInspectionObserved {
+        service_id: sid,
+        incarnation: inc,
+        launch_nonce: proc.launch_nonce,
+        source: ObservationSource.Unsolicited { watch_seq: 1u64 },
+        inspection: InspectionOutcome.IdentityMismatch {
+            observed: ProcessEvidence { start_unix: proc.start_unix + 5i64, ..proc },
+        },
+    }).state
+    assert orphaned.services[0u64].state == InternalState.Removed
+    assert orphaned.services[0u64].metrics.rss_bytes is .None
 }

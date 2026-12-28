@@ -108,11 +108,14 @@ def aggregate_statement(number: int, name: str, mutant: str, op: str, kind: str)
 
 
 def body_of(source: str, title: str) -> str:
+    # The quoted title may appear only here, so an unusual header cannot hide behind a copy.
     head = f'\ntest "{title}" {{\n'
-    if source.count(head) != 1:
-        raise Drift(f'expected exactly one test "{title}"')
+    if source.count(f'"{title}"') != 1 or source.count(head) != 1:
+        raise Drift(f'expected "{title}" exactly once, as the header: test "{title}" {{')
     start = source.index(head) + len(head)
     end = source.find("\n}\n", start)
+    if end < 0:
+        raise Drift(f'found no closing brace on its own line, followed by a newline, for test "{title}"')
     lines = (line.strip() for line in source[start:end].split("\n"))
     return " ".join(" ".join(line for line in lines if line and not line.startswith("//")).split())
 
