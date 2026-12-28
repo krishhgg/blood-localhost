@@ -81,13 +81,14 @@ A reference does not create a dependency. This lets `api` name `web` as an allow
 
 ## Passwords
 
-`bdev.json` is committed, so a password in it is an error. Write `${env.DB_PASSWORD}` and set `DB_PASSWORD` in your environment. Every text in the file is checked with these rules:
+`bdev.json` is committed, so a password in it is an error. Write `${env.DB_PASSWORD}` and set `DB_PASSWORD` in your environment. Every text in the file is checked with these rules. White space means any Unicode white space, such as a no-break space.
 
 - **Setting.** The key is exactly `password`, `passwd` or `passphrase`, in any case, followed directly by `=`. It starts the text, or follows white space, `&`, `;`, `?`, `,`, a quote or `--`. After a letter, `_`, a single `-` or anything else, it is part of another key, such as `require_password`. The value runs to the next white space, `&` or `;`, and includes any quotes and commas. It must be empty or exactly one `${env.NAME}`, and one matching pair of quotes around it is allowed.
-- **URL.** A URL starts after `://` and ends at white space or a quote. Only the part before the first `/`, `?` or `#` can hold credentials. If it has an `@`, the password is the text between the first `:` and the `@`. It must be empty or exactly one `${env.NAME}`. More than one `@` is an error. If it has no `@`, each port must be a number, empty, `*` or a variable such as `$PORT`, because other text there can be a password with an unencoded `/`. One of `,` `;` `<` `>` `(` `)` `.` `|` `&` or a backtick ends a port.
+- **URL.** A URL starts after `://` and ends at white space or a quote. Only the part before the first `/`, `?` or `#` can hold credentials. If it has an `@`, the password is the text between the first `:` and the `@`. It must be empty or exactly one `${env.NAME}`. More than one `@` is an error. If it has no `@`, each port must be a number, empty, `*` or a variable such as `$PORT`, because other text there can be a password with an unencoded `/`. One of `,` `;` `<` `>` `(` `)` `.` `|` `&` or a backtick ends a port. A `.` directly after the `:` and before a letter, a digit or `_` is an error, because it can be the start of a password.
+- **Dollar signs.** In `env`, `locator` and `namespace`, `$$` means `$`, and a port is checked as the service receives it. So `$$PORT` and `$${PORT}` are accepted as ports there. In other fields, such as `command`, `$$` stays as written and is refused as a port. A password is always checked as written: `$${env.NAME}` is plain text, not a reference, so it is refused.
 - **Variable name.** A variable whose name ends in `PASSWORD`, `PASSWD` or `PASSPHRASE` must be empty or exactly one `${env.NAME}`. This also covers the `env` and `namespace_env` of a resource, so neither can have such a name.
 
-These rules catch mistakes. They are not a security boundary, and they cannot recognise every secret. For example, they miss an API key under another name, `DB_PASSWORD=...` inside a command, `password = ...` with spaces, and a URL password that starts with digits and an unencoded `/`.
+These rules catch mistakes. They are not a security boundary, and they cannot recognise every secret. For example, they miss an API key under another name, `DB_PASSWORD=...` inside a command, `password = ...` with spaces, and a URL password that contains an unencoded `/`, `?` or `#` and looks like a port before it, such as `1234/x`, `$x/y` or `;x/y`.
 
 ## Isolation
 
