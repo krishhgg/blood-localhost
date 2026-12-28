@@ -91,7 +91,7 @@ Run the mandatory uncached formal and inventory gate from the repository root:
 BLOOD_NO_VERDICT_CACHE=1 ./scripts/ci/verify-formal-inventory.sh
 ```
 
-This script verifies `blood pkg info verify --json` (`test_only: true`, `caps: []`, `allow_ffi: false`) and parses `package.blood` with a balanced-bracket scan to keep `verify` out of runtime `deps`. It runs `scripts/ci/check-formal-mutants.py`, which reads `src/kernel/formal_tests.blood` and fails if any mutant test body, or the aggregate test, does anything other than run its pinned mutant and assert the pinned failure. It then runs `BLOOD_NO_VERDICT_CACHE=1 blood test --json --tag formal`, checks that all 71 required tests executed without verdict caching, and rejects any missing, skipped, refused, or failed test.
+This script verifies `blood pkg info verify --json` (`test_only: true`, `caps: []`, `allow_ffi: false`) and parses `package.blood` with a balanced-bracket scan to keep `verify` out of runtime `deps`. It runs `scripts/ci/check-formal-mutants.py`, which reads `src/kernel/formal_tests.blood` and fails if any mutant test body, or the aggregate test, does anything other than run its pinned mutant and assert the pinned failure. The checker also refuses backslashes, raw strings, and triple-quoted strings in that file, because they could hide a test, and fails when the guard and mutant counts in `README.md`, `AGENTS.md`, or this file differ from the tests. It then runs `BLOOD_NO_VERDICT_CACHE=1 blood test --json --tag formal`, checks that all 71 required tests executed without verdict caching, and rejects any missing, skipped, refused, or failed test.
 
 Run the tagged suite directly during local iteration:
 
