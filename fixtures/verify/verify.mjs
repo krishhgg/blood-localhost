@@ -1,0 +1,283 @@
+// Runs the shared fixture contract against a real dev server and a real Chromium.
+//   node verify.mjs vite-app
+//   node verify.mjs next-app/16.5 --base-path /app --asset-prefix /cdn --evidence out.json
+import assert from 'node:assert/strict'
+import { access, readFile, writeFile } from 'node:fs/promises'
+import { connect } from 'node:net'
+import { homedir, networkInterfaces } from 'node:os'
+import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { parseArgs } from 'node:util'
+import { chromium } from 'playwright'
+import { freePort, startProcess, waitFor } from './processes.mjs'
+import { createWorkspace, git, replaceInFile } from './workspace.mjs'
+
+const FIXTURES = {
+  'vite-app': { hotEdit: 'src/hot-edit.jsx', hotReload: () => '/' },
+  'next-app/16.0': { hotEdit: 'app/hot-edit.jsx', hotReload: (prefix) => `${prefix}/_next/webpack-hmr` },
+  'next-app/16.5': { hotEdit: 'app/hot-edit.jsx', hotReload: (prefix) => `${prefix}/_next/hmr` },
+}
+
+const { values: options, positionals } = parseArgs({
+  allowPositionals: true,
+  options: {
+    'base-path': { type: 'string', default: '' },
+    'asset-prefix': { type: 'string', default: '' },
+    channel: { type: 'string' },
+    evidence: { type: 'string' },
+  },
+})
+const [fixture] = positionals
+if (!FIXTURES[fixture]) throw new Error(`usage: verify.mjs <${Object.keys(FIXTURES).join('|')}>`)
+const { hotEdit, hotReload } = FIXTURES[fixture]
+const basePath = options['base-path']
+const assetPrefix = options['asset-prefix']
+
+const results = []
+async function check(name, body) {
+  const detail = await body()
+  results.push({ name, ...(detail === undefined ? {} : { detail }) })
+  console.log(`ok   ${name}${detail === undefined ? '' : ` ${JSON.stringify(detail)}`}`)
+}
+
+const getJson = async (url, init) => {
+  const response = await fetch(url, init)
+  assert.ok(response.ok, `${init?.method ?? 'GET'} ${url} returned ${response.status}`)
+  return response.json()
+}
+
+const accepts = (host, port) =>
+  new Promise((resolve) => {
+    const socket = connect({ host, port, timeout: 2000 })
+    const finish = (value) => () => (socket.destroy(), resolve(value))
+    socket.on('connect', finish(true)).on('error', finish(false)).on('timeout', finish(false))
+  })
+
+const env = { ...process.env, NEXT_TELEMETRY_DISABLED: '1', BASE_PATH: basePath, ASSET_PREFIX: assetPrefix }
+delete env.PORT
+
+async function start(worktree, portFrom, script = 'dev') {
+  const port = await freePort()
+  const server =
+    portFrom === 'PORT'
+      ? startProcess('npm', ['run', script], { cwd: worktree.dir, env: { ...env, PORT: String(port) } })
+      : startProcess('npm', ['run', script, '--', '--port', String(port)], { cwd: worktree.dir, env })
+  running.push(server)
+  const origin = `http://127.0.0.1:${port}`
+  try {
+    await waitFor(`${origin}/healthz`, async () => (await fetch(`${origin}/healthz`)).status === 200)
+  } catch (error) {
+    throw new Error(`${worktree.branch} did not start:\n${server.output()}`, { cause: error })
+  }
+  return { ...worktree, server, port, origin, app: origin + basePath }
+}
+
+async function assertStopped({ server, port }, options) {
+  const { exit, survivors, processes, ms } = await server.terminate(options)
+  assert.deepEqual(survivors, [], 'processes survived')
+  assert.ok(exit, 'did not exit')
+  assert.ok(exit.signal === 'SIGTERM' || [0, 143].includes(exit.code), `exit ${JSON.stringify(exit)}`)
+  assert.equal(await accepts('127.0.0.1', port), false, `port ${port} is still open`)
+  return { ...exit, processes, ms }
+}
+
+async function openPage(browser, app) {
+  const page = await browser.newPage()
+  const sockets = []
+  const requests = []
+  const failures = []
+  page.on('websocket', (socket) => sockets.push(new URL(socket.url()).pathname))
+  page.on('request', (request) => requests.push(new URL(request.url()).pathname))
+  page.on('pageerror', (error) => failures.push(String(error)))
+  page.on('requestfailed', (request) => failures.push(`${request.url()} ${request.failure()?.errorText}`))
+  page.on('response', (response) => {
+    if (response.status() >= 400) failures.push(`${response.url()} ${response.status()}`)
+  })
+  await page.goto(app.app || '/')
+  await page.locator('[data-testid=page][data-ready=true]').waitFor()
+  return { page, sockets, requests, failures }
+}
+
+const running = []
+let workspace
+let browser
+try {
+  const fixtureDir = join(import.meta.dirname, '..', fixture)
+  workspace = await createWorkspace(fixtureDir, { branches: ['competing'], hotEditFile: hotEdit })
+  browser = await chromium.launch({ channel: options.channel })
+  const apps = await Promise.all([start(workspace.worktrees[0], 'PORT'), start(workspace.worktrees[1], 'flag')])
+
+  await check('GET /healthz returns 200 with PORT and with the port flag', () => apps.map(({ port }) => port))
+
+  await check('listens on 127.0.0.1 and no other address', async () => {
+    const interfaces = Object.values(networkInterfaces()).flat()
+    const usable = interfaces.filter(({ address, scopeid }) => address !== '127.0.0.1' && !scopeid)
+    assert.ok(usable.some(({ internal }) => !internal), 'this check needs a non-loopback address')
+    const others = usable.map(({ address }) => address)
+    for (const { port } of apps) {
+      assert.equal(await accepts('127.0.0.1', port), true)
+      for (const address of others) assert.equal(await accepts(address, port), false, 'reachable off loopback')
+    }
+    return { otherAddressesTried: others.length }
+  })
+
+  const markers = []
+  await check('GET /__bdev_marker names the right worktree', async () => {
+    for (const app of apps) {
+      const marker = await getJson(`${app.origin}/__bdev_marker`)
+      markers.push(marker)
+      assert.deepEqual(Object.keys(marker), [
+        'branch', 'revision', 'marker', 'pid', 'database', 'redisNamespace', 'queue',
+      ])
+      assert.equal(marker.branch, app.branch)
+      assert.equal(marker.revision, app.revision)
+      assert.match(marker.marker, /^wt-[0-9a-f]{12}$/)
+      // These fixtures use none of the three, so anything here is wrong and could be a credential.
+      for (const key of ['database', 'redisNamespace', 'queue']) assert.equal(marker[key], null, `${key} is set`)
+      for (const path of [workspace.root, homedir()]) assert.ok(!JSON.stringify(marker).includes(path), 'holds a path')
+      assert.ok((await app.server.owned()).some(({ pid }) => pid === marker.pid), 'PID is outside the process tree')
+    }
+    assert.notEqual(markers[0].marker, markers[1].marker)
+    return markers
+  })
+
+  await check('marker follows a branch rename without a restart', async () => {
+    await git(apps[1].dir, 'branch', '--move', 'renamed')
+    const renamed = await getJson(`${apps[1].origin}/__bdev_marker`)
+    await git(apps[1].dir, 'branch', '--move', 'competing')
+    assert.deepEqual(renamed, { ...markers[1], branch: 'renamed' })
+  })
+
+  await check('marker follows a new commit without a restart', async () => {
+    await git(apps[1].dir, 'commit', '--quiet', '--allow-empty', '--message', 'second')
+    apps[1].revision = await git(apps[1].dir, 'rev-parse', 'HEAD')
+    assert.notEqual(apps[1].revision, markers[1].revision)
+    const committed = await getJson(`${apps[1].origin}/__bdev_marker`)
+    assert.deepEqual(committed, { ...markers[1], revision: apps[1].revision })
+  })
+
+  await check('POST /api/writes counts each write once, per worktree', async () => {
+    const url = `${apps[0].app}/api/writes`
+    for (const expected of [1, 2]) assert.equal((await getJson(url, { method: 'POST' })).count, expected)
+    assert.equal((await getJson(url)).count, 2)
+    assert.equal((await getJson(`${apps[1].app}/api/writes`)).count, 0)
+  })
+
+  const pages = await Promise.all(apps.map((app) => openPage(browser, app)))
+  await check('page shows its own branch, revision, marker and source text', async () => {
+    for (const [i, { page }] of pages.entries()) {
+      assert.equal(await page.getByTestId('branch').textContent(), apps[i].branch)
+      assert.equal(await page.getByTestId('revision').textContent(), apps[i].revision)
+      assert.equal(await page.getByTestId('marker').textContent(), markers[i].marker)
+      assert.equal(await page.getByTestId('hot-edit').textContent(), apps[i].text)
+    }
+  })
+
+  await check('hot reload and assets use the expected paths', () => {
+    const prefix = assetPrefix || basePath
+    for (const { sockets, requests } of pages) {
+      assert.deepEqual([...new Set(sockets)], [hotReload(prefix)])
+      if (!fixture.startsWith('next')) continue
+      const assets = requests.filter((path) => path.includes('/_next/'))
+      assert.ok(assets.length, 'no Next.js assets were requested')
+      for (const path of assets) assert.ok(path.startsWith(`${prefix}/_next/`), `asset at ${path}`)
+    }
+    return hotReload(prefix)
+  })
+
+  await check('write button increments the same count', async () => {
+    await pages[0].page.getByTestId('write').click()
+    await pages[0].page.locator('[data-testid=writes]', { hasText: '3' }).waitFor()
+    assert.equal((await getJson(`${apps[0].app}/api/writes`)).count, 3)
+  })
+
+  await check('an edit appears without a page load, in one worktree only', async () => {
+    for (const { page } of pages) await page.evaluate(() => (window.keptAcrossEdit = true))
+    const edited = `${apps[0].branch} edit-1`
+    const began = performance.now()
+    await replaceInFile(apps[0].hotEditPath, apps[0].text, edited)
+    await pages[0].page.getByText(edited, { exact: true }).waitFor()
+    const ms = Math.round(performance.now() - began)
+    for (const { page } of pages) assert.equal(await page.evaluate(() => window.keptAcrossEdit), true)
+    assert.equal(await pages[1].page.getByTestId('hot-edit').textContent(), apps[1].text)
+    // Vite 8.4.6's file watcher drops a change that lands within 50 ms of the previous one.
+    await sleep(250)
+    await replaceInFile(apps[0].hotEditPath, edited, apps[0].text)
+    await pages[0].page.getByText(apps[0].text, { exact: true }).waitFor()
+    return { ms }
+  })
+
+  await check('no failed requests or page errors', () => {
+    assert.deepEqual(pages.flatMap(({ failures }) => failures), [])
+  })
+
+  await check('SIGTERM with a page open ends every process and frees the port', async () => {
+    return Promise.all(apps.map((app) => assertStopped(app)))
+  })
+
+  await check('write count and marker survive a restart, and the second stop is clean too', async () => {
+    const again = await start(workspace.worktrees[0], 'PORT')
+    assert.equal((await getJson(`${again.app}/api/writes`)).count, 3)
+    const marker = await getJson(`${again.origin}/__bdev_marker`)
+    assert.notEqual(marker.pid, markers[0].pid)
+    assert.deepEqual(marker, { ...markers[0], pid: marker.pid })
+    return assertStopped(again)
+  })
+
+  await check('dev:no-exec stops completely when its process group gets SIGTERM', async () => {
+    const grouped = await start(workspace.worktrees[0], 'PORT', 'dev:no-exec')
+    await assertStopped(grouped, { group: true })
+    // Reported and not asserted, because it depends on the system shell.
+    const rootOnly = await start(workspace.worktrees[0], 'PORT', 'dev:no-exec')
+    const { survivors } = await rootOnly.server.terminate({ timeoutMs: 3000 })
+    await rootOnly.server.kill()
+    return { leftRunningWhenOnlyNpmIsSignalled: survivors.length }
+  })
+
+  await check('running the fixture leaves the checkout clean', async () => {
+    for (const { dir } of workspace.worktrees) assert.equal(await git(dir, 'status', '--porcelain'), '')
+  })
+} catch (error) {
+  process.exitCode = 1
+  results.push({ name: 'failed', detail: String(error) })
+  console.error('FAIL', error)
+  for (const server of running) console.error(server.output())
+} finally {
+  await browser?.close()
+  for (const server of running) {
+    try {
+      const left = await server.owned()
+      if (!left.length) continue
+      // Reported before the kill, so cleanup never hides a leak.
+      console.error('still running at the end', left)
+      await server.kill()
+    } catch (error) {
+      console.error('cleanup failed', error)
+      server.killGroup()
+    }
+    process.exitCode = 1
+  }
+  await workspace?.remove()
+}
+
+if (workspace) {
+  assert.ok(await access(workspace.root).then(() => false, () => true), 'workspace was not removed')
+}
+if (options.evidence) {
+  const lock = JSON.parse(await readFile(join(import.meta.dirname, '..', fixture, 'package-lock.json'), 'utf8'))
+  const framework = fixture.startsWith('next') ? 'next' : 'vite'
+  const evidence = {
+    fixture,
+    basePath,
+    assetPrefix,
+    versions: {
+      node: process.version,
+      [framework]: lock.packages[`node_modules/${framework}`].version,
+      chromium: browser?.version(),
+    },
+    platform: `${process.platform} ${process.arch}`,
+    passed: !process.exitCode,
+    results,
+  }
+  await writeFile(options.evidence, `${JSON.stringify(evidence, null, 2)}\n`)
+}
