@@ -1,0 +1,203 @@
+/// Pure lifecycle decisions over small inputs.
+///
+/// Each function answers one policy question and changes nothing, so a caller that keeps its
+/// own records can ask the same question without building a `ServiceRecord`. `step` calls all
+/// of them. The daemon does not call any of them yet.
+namespace bdev.kernel
+
+/// What the admission rule needs to know about one service and one arriving request.
+@derive(Copy, Eq, Hash)
+pub struct AdmissionInput {
+    pub state: InternalState,
+    /// Why the current stop began. Only read while `state` is `Stopping`.
+    pub stop_target: StopTarget,
+    /// Whether a running service may be sent requests right now. No kernel state produces
+    /// `false` for a running service yet.
+    pub route_open: bool,
+    pub restartable: bool,
+    pub kind: RequestKind,
+}
+
+/// What to do with one arriving request.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AdmissionDecision {
+    Forward,
+    CancelDrainAndForward,
+    /// Join the start already in progress, bounded by its startup deadline.
+    WaitForCurrentStart,
+    /// The service is stopping in order to sleep; wait for the launch that follows.
+    WaitForNextStart,
+    StartAndWait,
+    Reject { status: u16, code: RejectCode },
+}
+
+/// Decides one request. A page request wakes a service only if it is asleep or on its way
+/// there. Stopped and failed services stay down until an explicit start.
+///
+/// Every state is named, so adding one does not compile until this rule covers it.
+pub fn decide_admission(input: AdmissionInput) -> AdmissionDecision {
+    let hot_reload = input.kind.is_hmr()
+    match input.state {
+        InternalState.Removed => AdmissionDecision.Reject { status: 410u16, code: RejectCode.WorktreeRemoved },
+        InternalState.Orphaned => unavailable(RejectCode.ServiceOrphaned),
+        InternalState.Ready => {
+            if input.route_open { AdmissionDecision.Forward } else { refuse(hot_reload, RejectCode.ServiceNotReady) }
+        },
+        InternalState.Draining => {
+            if hot_reload || !input.route_open {
+                refuse(hot_reload, RejectCode.ServiceNotReady)
+            } else {
+                AdmissionDecision.CancelDrainAndForward
+            }
+        },
+        InternalState.Starting => {
+            if hot_reload { unavailable(RejectCode.HmrRefusedWhileInactive) } else { AdmissionDecision.WaitForCurrentStart }
+        },
+        InternalState.Sleeping => {
+            if hot_reload || !input.restartable {
+                refuse(hot_reload, RejectCode.WakeNotAllowed)
+            } else {
+                AdmissionDecision.StartAndWait
+            }
+        },
+        InternalState.Stopping => match input.stop_target {
+            StopTarget.Sleep => {
+                if hot_reload || !input.restartable {
+                    refuse(hot_reload, RejectCode.WakeNotAllowed)
+                } else {
+                    AdmissionDecision.WaitForNextStart
+                }
+            },
+            StopTarget.Fail => refuse(hot_reload, RejectCode.ServiceFailed),
+            StopTarget.Stop => refuse(hot_reload, RejectCode.ServiceStopped),
+        },
+        InternalState.Failed => refuse(hot_reload, RejectCode.ServiceFailed),
+        InternalState.Stopped => refuse(hot_reload, RejectCode.ServiceStopped),
+    }
+}
+
+/// Hot-reload traffic is refused with its own code, whatever the state.
+priv fn refuse(hot_reload: bool, page_code: RejectCode) -> AdmissionDecision {
+    unavailable(if hot_reload { RejectCode.HmrRefusedWhileInactive } else { page_code })
+}
+
+priv fn unavailable(code: RejectCode) -> AdmissionDecision {
+    AdmissionDecision.Reject { status: 503u16, code }
+}
+
+/// The latest background-job report for the current run.
+@derive(Copy, Eq, Hash)
+pub struct JobSample {
+    pub running_jobs: Option<u64>,
+    /// When `running_jobs` was reported; `.None` if it never was.
+    pub observed_at: Option<u64>,
+    pub trusted: bool,
+}
+
+/// Everything that can keep one service from being put to sleep.
+@derive(Eq, Hash)
+pub struct EvictionInput {
+    pub state: InternalState,
+    pub restartable: bool,
+    pub pinned: bool,
+    pub is_worker: bool,
+    pub active_http: u64,
+    pub active_sse: u64,
+    pub stateful_ws: u64,
+    pub jobs: JobSample,
+    pub now_tick: u64,
+    pub max_job_sample_age: u64,
+}
+
+/// Reasons a service that is ready or draining must keep running, in a fixed order.
+///
+/// Job activity blocks when jobs are running and also when it is unknown: reports are not
+/// trusted, a worker has not reported, or the last report is too old.
+/// Hot-reload sockets and probes never block.
+pub fn keep_running_reasons(input: EvictionInput) -> Vec<EvictionBlocker> {
+    let reasons: Vec<EvictionBlocker> = []
+    if !input.restartable { reasons.push(EvictionBlocker.NotRestartable) }
+    if input.pinned { reasons.push(EvictionBlocker.Pinned) }
+    if input.active_http > 0u64 { reasons.push(EvictionBlocker.ActiveHttp) }
+    if input.active_sse > 0u64 { reasons.push(EvictionBlocker.ActiveSse) }
+    if input.stateful_ws > 0u64 { reasons.push(EvictionBlocker.StatefulWebSocket) }
+    let never_reported = input.jobs.running_jobs is .None
+    if !input.jobs.trusted
+        || (never_reported && input.is_worker)
+        || (!never_reported && job_sample_is_stale(input))
+    {
+        reasons.push(EvictionBlocker.JobVisibilityUnavailable)
+    } else if input.jobs.running_jobs is .Some(n) && n > 0u64 {
+        reasons.push(EvictionBlocker.RunningJobs)
+    }
+    reasons
+}
+
+priv fn job_sample_is_stale(input: EvictionInput) -> bool {
+    match input.jobs.observed_at {
+        .Some(at) => input.now_tick > at && input.now_tick - at > input.max_job_sample_age,
+        .None => true,
+    }
+}
+
+/// Reasons a service cannot be chosen for eviction. Empty means eligible.
+pub fn decide_eviction_blockers(input: EvictionInput) -> Vec<EvictionBlocker> {
+    let blockers: Vec<EvictionBlocker> = []
+    if !(input.state is InternalState.Ready) { blockers.push(EvictionBlocker.NotReady) }
+    let reasons = keep_running_reasons(input)
+    for i: u64 in 0u64..reasons.len() { blockers.push(reasons[i]) }
+    blockers
+}
+
+/// A fired drain timer compared with the service it was armed for.
+@derive(Copy, Eq, Hash)
+pub struct DrainExpiryInput {
+    pub state: InternalState,
+    pub same_incarnation: bool,
+    pub same_timer: bool,
+    pub must_keep_running: bool,
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DrainExpiryDecision {
+    Ignore { reason: StaleReason },
+    CancelDrain,
+    StopForSleep,
+}
+
+/// Decides what a fired drain timer does. Work that appeared during the drain cancels it.
+pub fn decide_drain_expiry(input: DrainExpiryInput) -> DrainExpiryDecision {
+    if input.state is InternalState.Removed {
+        DrainExpiryDecision.Ignore { reason: StaleReason.ServiceRemoved }
+    } else if !(input.state is InternalState.Draining) {
+        DrainExpiryDecision.Ignore { reason: StaleReason.DrainCancelled }
+    } else if !input.same_incarnation {
+        DrainExpiryDecision.Ignore { reason: StaleReason.IncarnationMismatch }
+    } else if !input.same_timer {
+        DrainExpiryDecision.Ignore { reason: StaleReason.EffectIdMismatch }
+    } else if input.must_keep_running {
+        DrainExpiryDecision.CancelDrain
+    } else {
+        DrainExpiryDecision.StopForSleep
+    }
+}
+
+/// Something that happened to a service and may restart its idle clock.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ActivityEvent {
+    LaunchReady,
+    RequestAdmitted { kind: LeaseKind },
+    RequestQueued { kind: LeaseKind },
+    RequestFinished { kind: LeaseKind },
+}
+
+/// Whether an event restarts the idle clock. Hot-reload traffic never does, so an open
+/// browser tab cannot keep a service awake.
+pub fn counts_as_activity(event: ActivityEvent) -> bool {
+    match event {
+        ActivityEvent.LaunchReady => true,
+        ActivityEvent.RequestAdmitted { kind }
+            | ActivityEvent.RequestQueued { kind }
+            | ActivityEvent.RequestFinished { kind } => !kind.is_hmr(),
+    }
+}

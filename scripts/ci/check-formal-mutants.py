@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Checks that every formal mutant test still runs its own mutant.
+
+A test can keep its name and pass while its body does nothing. This reads the source and requires
+each `formal_mutant_NN` body, and the aggregate test, to be exactly: build the reference space,
+run the pinned mutant against it, and assert that the pinned operation fails with the pinned kind.
+Any other statement fails the check.
+"""
+import re
+import sys
+
+# Position is the mutant number: name, SUT mutant, operation that must fail, failure kind.
+MUTANTS = [
+    ("mutant_drop_incarnation_check", "WakeMutant.DropIncarnationCheck", "stale_readiness_inc1", "ConformDrift"),
+    ("mutant_wrong_lru_victim", "EvictMutant.WrongLruVictim", "budget_tick", "ConformDrift"),
+    ("mutant_retry_post_after_commit", "WriteMutant.RetryPostAfterCommit", "upstream_fail_r0", "ConformDrift"),
+    ("mutant_publish_before_listener_ownership", "ProcIdMutant.PublishBeforeListenerOwnership", "readiness_not_listening", "ConformDrift"),
+    ("mutant_cancelled_leader_kills_flight", "WakeMutant.CancelledLeaderKillsFlight", "cancel_c0", "ConformDrift"),
+    ("mutant_signal_pid_only", "ProcIdMutant.SignalPidOnly", "readiness_pid_reused_diff_start_unix", "ConformDrift"),
+    ("mutant_deleted_worktree_fallback_to_main", "RoutingMutant.DeletedWorktreeFallbackToMain", "route_s2_removed", "ConformOutput"),
+    ("mutant_unknown_ws_classified_as_hmr", "EvictMutant.UnknownWsClassifiedAsHmr", "attach_stateful_ws_s1", "ConformDrift"),
+    ("mutant_double_lease_release", "WriteMutant.DoubleLeaseRelease", "release_dup_r0", "ConformDrift"),
+    ("mutant_stale_readiness_after_removal_or_replacement", "ComposedMutant.StaleReadinessAfterRemovalOrReplacement", "s0_stale_readiness_after_remove_or_replace", "ConformDrift"),
+    ("mutant_mark_sleeping_before_confirmed_exit", "WakeMutant.MarkSleepingBeforeConfirmedExit", "drain_expire", "ConformDrift"),
+    ("mutant_count_pending_reclaim_as_freed", "EvictMutant.CountPendingReclaimAsFreed", "budget_tick", "ConformOutput"),
+    ("mutant_duplicate_forward_on_readiness", "WakeMutant.DuplicateForwardOnReadiness", "readiness_ok", "ConformOutput"),
+    ("mutant_swapped_crash_outcomes", "WriteMutant.SwappedCrashOutcomes", "crash_inc1", "ConformOutput"),
+    ("mutant_omitted_release_effect", "EvictMutant.OmittedReleaseEffect", "drain_cancel_s0", "ConformOutput"),
+    ("mutant_wrong_blocked_service_identity", "EvictMutant.WrongBlockedServiceIdentity", "budget_tick", "ConformOutput"),
+    ("mutant_signal_orphaned_on_remove", "ComposedMutant.SignalOrphanedOnRemove", "s0_remove_worktree", "ConformOutput"),
+    ("mutant_stale_worker_zero_survives_replacement", "WorkerMetricsMutant.StaleWorkerZeroSurvivesReplacement", "confirm_exit", "ConformDrift"),
+    ("mutant_wrong_kind_completion_accepted", "ProcIdMutant.WrongKindCompletionAccepted", "wrong_kind_port_reserved_during_probe", "ConformDrift"),
+    ("mutant_reprobe_invalidates_startup_deadline", "ProcIdMutant.ReprobeInvalidatesStartupDeadline", "startup_timed_out", "ConformDrift"),
+    ("mutant_prespawn_worker_metric_accepted", "WorkerMetricsMutant.PreSpawnWorkerMetricAccepted", "premature_pending_spawn_metrics", "ConformDrift"),
+    ("mutant_reprobe_emits_stale_effect_token", "ProcIdMutant.ReprobeEmitsStaleEffectToken", "readiness_not_listening", "ConformOutput"),
+    ("mutant_wrong_signal_expected_process", "ComposedMutant.WrongSignalExpectedProcess", "s0_remove_worktree", "ConformOutput"),
+    ("mutant_extra_intervening_effect_on_orphan", "ProcIdMutant.ExtraInterveningEffectOnOrphan", "live_inspect_mismatch", "ConformOutput"),
+    ("mutant_wrong_eviction_signal_target", "EvictMutant.WrongEvictionSignalTarget", "drain_expire_s0", "ConformOutput"),
+    ("mutant_extra_replacement_effect", "WriteMutant.ExtraReplacementEffect", "replace_inc2", "ConformOutput"),
+    ("mutant_wrong_retry_port", "WriteMutant.WrongRetryPort", "upstream_fail_r0", "ConformOutput"),
+    ("mutant_omit_late_port_reserved_release", "ProcIdMutant.OmitLatePortReservedRelease", "late_port_reserved_after_timeout", "ConformOutput"),
+    ("mutant_release_already_held_port_on_stale_reserved", "ProcIdMutant.ReleaseAlreadyHeldPortOnStaleReserved", "replay_port_reserved_while_held", "ConformOutput"),
+    ("mutant_drop_quarantined_port_retention", "ComposedMutant.DropQuarantinedPortRetention", "s0_replay_port_reserved_quarantined", "ConformOutput"),
+    ("mutant_descendant_bad_root_identity", "ProcIdMutant.DescendantBadRootAccepted", "readiness_descendant_bad_root", "ConformDrift"),
+    ("mutant_descendant_wrong_inc_or_port", "ProcIdMutant.DescendantWrongIncOrPortAccepted", "readiness_descendant_wrong_inc_or_port", "ConformDrift"),
+    ("mutant_descendant_pre_root_start_time", "ProcIdMutant.DescendantPreRootStartAccepted", "readiness_descendant_pre_root_start", "ConformDrift"),
+    ("mutant_signal_foreign_listener_on_collision", "ProcIdMutant.SignalForeignListenerOnCollision", "readiness_foreign_owner", "ConformDrift"),
+    ("mutant_collision_retry_drops_waiters", "ProcIdMutant.CollisionRetryDropsWaiters", "readiness_foreign_owner", "ConformDrift"),
+    ("mutant_collision_retry_ignores_retry_bound", "ProcIdMutant.CollisionRetryIgnoresRetryBound", "readiness_foreign_owner", "ConformDrift"),
+    ("mutant_stale_collided_exit_finalizes_retry", "ProcIdMutant.StaleCollidedExitFinalizesRetry", "stale_collided_exit_after_retry", "ConformDrift"),
+    ("mutant_stale_collided_metrics_accepted", "ProcIdMutant.StaleCollidedMetricsAccepted", "stale_collided_metrics_after_retry", "ConformOutput"),
+    ("mutant_stale_collided_listener_kills_retry", "ProcIdMutant.StaleCollidedListenerKillsRetry", "stale_collided_listener_after_retry", "ConformDrift"),
+    ("mutant_suppress_unknown_rss_budget_uncertainty", "EvictMutant.SuppressUnknownRssBudgetUncertainty", "budget_tick", "ConformOutput"),
+    ("mutant_hmr_socket_cancels_drain", "DecMutant.HmrSocketCancelsDrain", "hmr_socket", "ConformDrift"),
+    ("mutant_request_during_startup_rejected", "DecMutant.RequestDuringStartupRejected", "page_request", "ConformDrift"),
+    ("mutant_request_restarts_stopped_service", "DecMutant.RequestRestartsStoppedService", "page_request", "ConformDrift"),
+    ("mutant_hmr_probe_wakes_sleeping_service", "DecMutant.HmrProbeWakesSleepingService", "hmr_probe", "ConformDrift"),
+    ("mutant_stale_job_sample_allows_eviction", "DecMutant.StaleJobSampleAllowsEviction", "drain_expire", "ConformDrift"),
+    ("mutant_lost_job_trust_restored_on_restart", "DecMutant.LostJobTrustRestoredOnRestart", "launch_ok", "ConformDrift"),
+    ("mutant_finished_work_not_activity", "DecMutant.FinishedWorkNotActivity", "finish_page", "ConformDrift"),
+    ("mutant_orphan_keeps_rss", "DecMutant.OrphanKeepsRss", "lose_control", "ConformDrift"),
+]
+
+AGGREGATE = f"formal_mutants_all_{len(MUTANTS)}: verify.assert_all_break catches all {len(MUTANTS)} pinned mutants"
+
+SPACE = (
+    r"let sp = verify\.spec<(?P<model>\w+), (?P<abs>\w+), (?P<act>\w+)>\((?P=model) \{\}\) "
+    r'let explored = sp\.try_explore\(\.\{ name: "\w+", deadlock: true \}\) '
+    r"let _ = assert_exact_graph_proved\(explored\.verdict\) "
+)
+REFINE_ARGS = (
+    r'\.\{ name: "\w+", max_stutter: 0u64 \}, '
+    r"\|(?P<o>\w+): \w+\| -> \w+ \{ project_\w+\((?P=o)\) \}, "
+    r"\|(?P<s>\w+): \w+, (?P<a>\w+): \w+, (?P<c>\w+): \w+\| -> bool \{ check_\w+_out\((?P=s), (?P=a), (?P=c)\) \}"
+)
+
+
+class Drift(Exception):
+    pass
+
+
+def pin(op: str, kind: str) -> str:
+    return rf'\.\{{ op: \.Some\("{op}"\), kind: \.Some\(verify\.FailureKind\.{kind}\) \}}'
+
+
+def single_body(name: str, mutant: str, op: str, kind: str) -> str:
+    sut = re.escape(mutant.split(".")[0].removesuffix("Mutant") + "Sut")
+    mutant = re.escape(mutant)
+    judged = rf'verify\.breaks\( "{name}", (?P=proof), {pin(op, kind)}, \)\.assert_caught\(\)'
+    long_form = SPACE + (
+        rf"let sut = {sut}\.new\({mutant}\) "
+        rf"let (?P<proof>\w+) = sp\.try_refine_out\( explored\.space, mut sut, {REFINE_ARGS}, \) "
+    )
+    short_form = rf'let (?P<proof>\w+) = dec_refine\("\w+", {mutant}, true\) '
+    return (short_form if mutant.startswith("Dec") else long_form) + judged
+
+
+def aggregate_statement(number: int, name: str, mutant: str, op: str, kind: str) -> str:
+    sut = re.escape(mutant.split(".")[0].removesuffix("Mutant") + "Sut")
+    mutant = re.escape(mutant)
+    if mutant.startswith("Dec"):
+        return rf'let v{number} = verify\.breaks\("{name}", dec_refine\("\w+", {mutant}, true\), {pin(op, kind)}\) '
+    return (
+        rf"let s{number} = {sut}\.new\({mutant}\) "
+        rf'let v{number} = verify\.breaks\("{name}", sp_(?P<g>\w+)\.try_refine_out\(g_(?P=g), mut s{number}, {REFINE_ARGS}\), '
+        rf"{pin(op, kind)}\) "
+    )
+
+
+def body_of(source: str, title: str) -> str:
+    # The quoted title may appear only here, so an unusual header cannot hide behind a copy.
+    head = f'\ntest "{title}" {{\n'
+    if source.count(f'"{title}"') != 1 or source.count(head) != 1:
+        raise Drift(f'expected "{title}" exactly once, as the header: test "{title}" {{')
+    start = source.index(head) + len(head)
+    end = source.find("\n}\n", start)
+    if end < 0:
+        raise Drift(f'found no closing brace on its own line, followed by a newline, for test "{title}"')
+    lines = (line.strip() for line in source[start:end].split("\n"))
+    return " ".join(" ".join(line for line in lines if line and not line.startswith("//")).split())
+
+
+def check(source: str) -> None:
+    for number, row in enumerate(MUTANTS, 1):
+        title = f"formal_mutant_{number:02d}: {row[0]}"
+        if not re.fullmatch(single_body(*row), body_of(source, title)):
+            raise Drift(f'test "{title}" no longer runs exactly {row[1]} pinned to {row[2]} / {row[3]}')
+
+    rest = body_of(source, AGGREGATE)
+    spaces = re.match(
+        r'(let sp_(\w+) = verify\.spec<(\w+), \w+, \w+>\(\3 \{\}\) let g_\2 = sp_\2\.explore\(\.\{ name: "\w+", deadlock: true \}\) )+',
+        rest,
+    )
+    if not spaces:
+        raise Drift("the aggregate test no longer explores its reference spaces first")
+    rest = rest[spaces.end():]
+    for number, row in enumerate(MUTANTS, 1):
+        found = re.match(aggregate_statement(number, *row), rest)
+        if not found:
+            raise Drift(f"the aggregate test no longer runs mutant {number:02d} ({row[1]}) pinned to {row[2]} / {row[3]}")
+        rest = rest[found.end():]
+    listed = ", ".join(f"v{number}" for number in range(1, len(MUTANTS) + 1))
+    tail = (
+        f"let verdicts: Vec<verify.BreakVerdict> = [ {listed}, ] "
+        f"assert verify.all_break(verdicts.clone()) == Result.Ok({len(MUTANTS)}u64) verify.assert_all_break(verdicts)"
+    )
+    if rest != tail:
+        raise Drift(f"the aggregate test no longer asserts exactly verdicts v1 to v{len(MUTANTS)}")
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print("usage: check-formal-mutants.py FORMAL_TESTS", file=sys.stderr)
+        return 2
+    with open(sys.argv[1], encoding="utf-8") as f:
+        source = f.read()
+    try:
+        check(source)
+    except Drift as drift:
+        print(f"error: {drift}", file=sys.stderr)
+        return 1
+    print(f"ok: all {len(MUTANTS)} mutant test bodies run their pinned mutants, alone and in the aggregate")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

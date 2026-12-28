@@ -1,0 +1,856 @@
+/// Parser and validator for `bdev.json`.
+///
+/// Parsing runs in four stages: JSON syntax, then secrets, then the shape of every value, then
+/// the group as a whole. A stage reports all of its problems at once and stops the ones after
+/// it, so no message is a side effect of an earlier mistake. Checking secrets early also means
+/// that later messages, which quote names and paths, never see a file with a known password.
+namespace bdev.groups
+
+priv const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 30_000
+priv const MAX_TIMEOUT_MS: u64 = 3_600_000
+priv const PASSWORD_FIX: str = "write $${env.NAME} in its place, such as $${env.DB_PASSWORD}, and set that variable in your own environment. A command cannot use the reference, so let the program read the variable"
+
+/// Names that hostnames and `${group.key}` or `${env.NAME}` already use, plus two for later.
+priv fn reserved_names() -> Vec<str> {
+    ["p", "default", "bdev", "self", "group", "env"]
+}
+
+/// Parses and validates `text`. `file` is used only in diagnostics.
+pub fn parse_group(text: str, file: str) -> GroupConfig fails { ConfigError } {
+    let problems: Vec<Problem> = []
+    let root: Result<std.json.Value, std.json.Bad> = try { .Ok(std.json.Value.parse(text)?) } catch {
+        bad => .Err(bad),
+    }
+    let doc = match move root {
+        .Ok(v) => v,
+        .Err(bad) => {
+            report(mut problems, .InvalidJson, "", bad.format_in(std.bytes.of_str(text)), "correct the JSON syntax. Comments and trailing commas are not allowed")
+            fail ConfigError { file: file.clone(), problems }
+        },
+    }
+
+    check_secrets(doc, "", mut problems)
+    if !problems.is_empty() || !check_schema(doc, mut problems) {
+        fail ConfigError { file: file.clone(), problems }
+    }
+    check_keys(doc, "", ["$$schema", "schema", "services", "isolation"], mut problems)
+    let _ = read_str(doc, "", "$$schema", false, mut problems)
+    let services = read_services(doc, mut problems)
+    let isolation = read_isolation(doc, mut problems)
+    if !problems.is_empty() {
+        fail ConfigError { file: file.clone(), problems }
+    }
+
+    check_names(services, mut problems)
+    check_ports(services, mut problems)
+    check_dependencies(services, mut problems)
+    check_references(services, mut problems)
+    check_isolation(services, isolation, mut problems)
+    if !problems.is_empty() {
+        fail ConfigError { file: file.clone(), problems }
+    }
+    GroupConfig { services, isolation, validated: true }
+}
+
+// ---- Services ----
+
+priv fn read_services(doc: std.json.Value, mut problems: Vec<Problem>) -> Vec<ServiceConfig> {
+    let out: Vec<ServiceConfig> = []
+    let count = read_list(doc, "", "services", true, mut problems)
+    if count == 0 && doc.get_first_view("services") is .Some(v) && v.is_array() {
+        report(mut problems, .InvalidValue, "services", "the group has no services", "declare at least one service")
+    }
+    if count > MAX_SERVICES {
+        report(mut problems, .InvalidValue, "services", "the group has ${count} services, more than the limit of ${MAX_SERVICES}", "split the group")
+        return out
+    }
+    for i in 0..count {
+        if list_item(doc, "services", i) is .Some(v) {
+            if read_service(v, "services[${i}]", mut problems) is .Some(s) {
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn read_service(v: std.json.Value, at: str, mut problems: Vec<Problem>) -> Option<ServiceConfig> {
+    let known: Vec<str> = ["name", "kind", "adapter", "command", "cwd_rel", "depends_on", "preferred_port", "readiness", "jobs", "restartable", "pinned", "env"]
+    if !check_keys(v, at, known, mut problems) {
+        return .None
+    }
+    let before = problems.len()
+    let name = read_name(v, at, mut problems)
+    let kind_name = read_choice(v, at, "kind", ["web", "api", "worker"], mut problems)
+    let kind = match kind_name.trim() {
+        "web" => ServiceKind.Web,
+        "api" => ServiceKind.Api,
+        _ => ServiceKind.Worker,
+    }
+    let adapter_name = read_choice(v, at, "adapter", ["vite", "nextjs", "custom", "raw"], mut problems)
+    let adapter = match adapter_name.trim() {
+        "vite" => bdev.adapters.AdapterKind.Vite,
+        "nextjs" => bdev.adapters.AdapterKind.NextJs,
+        "raw" => bdev.adapters.AdapterKind.Raw,
+        _ => bdev.adapters.AdapterKind.Custom,
+    }
+    let command = read_command(v, at, "command", mut problems)
+    let cwd_rel = read_cwd(v, at, mut problems)
+    let depends_on = read_str_list(v, at, "depends_on", false, mut problems)
+    let port = read_u64(v, at, "preferred_port", 0, 1, 65535, mut problems)
+    let restartable = read_bool(v, at, "restartable", true, mut problems)
+    let pinned = read_bool(v, at, "pinned", false, mut problems)
+    let env = read_env(v, at, kind, adapter, mut problems)
+    // The remaining rules depend on both choices.
+    if kind_name.is_empty() || adapter_name.is_empty() {
+        return .None
+    }
+    let readiness = read_readiness(v, at, kind, adapter, mut problems)
+    let jobs = read_jobs(v, at, kind, mut problems)
+    if kind is .Worker {
+        if adapter is .Vite | .NextJs {
+            report(mut problems, .InvalidValue, "${at}.adapter", "a worker cannot use the ${adapter.wire_name()} adapter", "use \"custom\" or \"raw\", or change \"kind\"")
+        }
+        if v.get_first_view("preferred_port") is .Some(_) {
+            report(mut problems, .InvalidValue, "${at}.preferred_port", "a worker does not listen on a port", "remove \"preferred_port\", or change \"kind\" to \"api\"")
+        }
+    } else if adapter is .Raw && v.get_first_view("preferred_port") is .None {
+        report(mut problems, .MissingKey, "${at}.preferred_port", "the raw adapter cannot tell the command which port to use", "set \"preferred_port\" to the port the command binds")
+    }
+    if problems.len() > before {
+        return .None
+    }
+    .Some(ServiceConfig {
+        name,
+        kind,
+        adapter,
+        command,
+        cwd_rel,
+        depends_on,
+        preferred_port: if port == 0 { .None } else { .Some(port.to_u16()) },
+        readiness,
+        jobs,
+        restartable,
+        pinned,
+        env,
+    })
+}
+
+priv fn read_name(v: std.json.Value, at: str, mut problems: Vec<Problem>) -> str {
+    let place = "${at}.name"
+    let .Some(name) = read_str(v, at, "name", true, mut problems) else { return "" }
+    let slug = service_slug(name)
+    if name.trim().is_empty() {
+        report(mut problems, .InvalidServiceName, place, "the service name is blank", "choose a name such as \"web\" or \"api\"")
+    } else if reserved_names().contains(slug) {
+        report(mut problems, .ReservedServiceName, place, "service name ${quoted(name)} is reserved", "choose a descriptive name such as \"web\" or \"api\"")
+    } else if slug.is_empty() {
+        report(mut problems, .InvalidServiceName, place, "service name ${quoted(name)} has no ASCII letter or digit", "use lowercase letters, digits and single hyphens")
+    } else if slug.len() > MAX_SERVICE_NAME_LEN {
+        report(mut problems, .InvalidServiceName, place, "service name ${quoted(name)} is longer than ${MAX_SERVICE_NAME_LEN} characters", "shorten it so that its hostname is never cut")
+    }
+    name
+}
+
+/// The hostname form of a service name, or `""` when it has none.
+priv fn service_slug(name: str) -> str {
+    let slug: Result<str, bdev.identity.Error> = try { .Ok(bdev.identity.normalize_service_name(name)?) } catch {
+        err => .Err(err),
+    }
+    match slug {
+        .Ok(s) => s,
+        // The identity module refuses only names without a letter or digit, and "p".
+        .Err(_) => if bdev.transport.ascii_lower_owned(name).contains("p") { "p" } else { "" },
+    }
+}
+
+priv fn read_command(v: std.json.Value, at: str, key: str, mut problems: Vec<Problem>) -> Vec<str> {
+    let args = read_str_list(v, at, key, true, mut problems)
+    let is_list = v.get_first_view(key) is .Some(list) && list.is_array()
+    if is_list && list_item(v, key, 0) is .None {
+        report(mut problems, .InvalidValue, "${at}.${key}", "the command is empty", "list the program and its arguments, such as [\"npm\", \"run\", \"dev\"]")
+    }
+    for i in 0..args.len() {
+        if args[i].contains("\0") || (i == 0 && is_blank(args[i])) {
+            report(mut problems, .InvalidValue, "${at}.${key}[${i}]", "the argument is blank or contains a NUL byte", "write the program name or argument as plain text")
+        }
+    }
+    args
+}
+
+priv fn read_cwd(v: std.json.Value, at: str, mut problems: Vec<Problem>) -> str {
+    let place = "${at}.cwd_rel"
+    let raw = read_str(v, at, "cwd_rel", false, mut problems) ?? "."
+    if has_control(raw) || raw.contains("\\") || raw.is_empty() {
+        report(mut problems, .InvalidValue, place, "the directory is empty or contains a backslash or control character", "write a path such as \"apps/web\"")
+        return "."
+    }
+    // Any ".." is refused, even in "a/../b": after a symlink, ".." can leave the worktree.
+    if raw.starts_with("/") || raw.starts_with("~") || raw.split("/").contains("..") {
+        report(mut problems, .CwdEscapesWorktree, place, "directory ${quoted(raw)} can leave the worktree", "write a path under the worktree root, without a leading \"/\" or \"~\" and without \"..\"")
+        return "."
+    }
+    let clean = std.path.normalize_in(.Posix, raw)
+    if clean.is_empty() { "." } else { clean }
+}
+
+/// Reports whether `resolved_cwd` is `worktree_root` or below it. Both must already be real
+/// paths. The daemon calls this after it resolves symlinks, which `parse_group` cannot see, for
+/// each `cwd_rel` and each relative `file:` locator.
+pub fn cwd_is_inside(worktree_root: str, resolved_cwd: str) -> bool {
+    if !worktree_root.starts_with("/") || !resolved_cwd.starts_with("/") || resolved_cwd.split("/").contains("..") {
+        return false
+    }
+    let root = worktree_root.clone()
+    while root.ends_with("/") {
+        root = root[0..root.len() - 1].clone()
+    }
+    "${resolved_cwd}/".starts_with("${root}/")
+}
+
+priv fn read_readiness(
+    v: std.json.Value,
+    at: str,
+    kind: ServiceKind,
+    adapter: bdev.adapters.AdapterKind,
+    mut problems: Vec<Problem>,
+) -> Readiness {
+    let place = "${at}.readiness"
+    let fallback = Readiness.Http { path: .None, min_status: 200, max_status: 399, startup_timeout_ms: DEFAULT_STARTUP_TIMEOUT_MS }
+    let adapter_probes = kind.has_listener() && adapter is .Vite | .NextJs
+    let .Some(r) = v.get_first_view("readiness") else {
+        if kind is .Worker {
+            report(mut problems, .MissingKey, place, "a worker has no port to probe, so its readiness rule must be written out", "add {\"type\": \"log_line\", \"contains\": \"...\"} or {\"type\": \"stays_alive\", \"for_ms\": 2000}")
+        } else if !adapter_probes {
+            report(mut problems, .MissingKey, place, "the ${adapter.wire_name()} adapter has no default readiness check", "add {\"type\": \"http\", \"path\": \"/healthz\"}")
+        }
+        return fallback
+    }
+    let choices: Vec<str> = if kind is .Worker { ["log_line", "stays_alive"] } else { ["http"] }
+    let mark = problems.len()
+    let kind_name = if r.is_object() { read_choice(r, place, "type", choices, mut problems) } else { "" }
+    if problems.len() > mark {
+        return fallback
+    }
+    match kind_name.trim() {
+        "http" => {
+            check_keys(r, place, ["type", "path", "min_status", "max_status", "startup_timeout_ms"], mut problems)
+            let path = read_str(r, place, "path", !adapter_probes, mut problems)
+            if path is .Some(p) && (!p.starts_with("/") || has_control(p) || p.contains(" ")) {
+                report(mut problems, .InvalidValue, "${place}.path", "the readiness path must start with \"/\" and contain no spaces", "write a path such as \"/healthz\"")
+            }
+            let min_status = read_u64(r, place, "min_status", 200, 100, 599, mut problems)
+            let max_status = read_u64(r, place, "max_status", 399, 100, 599, mut problems)
+            if min_status > max_status {
+                report(mut problems, .InvalidValue, "${place}.min_status", "min_status ${min_status} is greater than max_status ${max_status}", "swap or correct the two values")
+            }
+            Readiness.Http {
+                path,
+                min_status: min_status.to_u16(),
+                max_status: max_status.to_u16(),
+                startup_timeout_ms: read_timeout(r, place, "startup_timeout_ms", DEFAULT_STARTUP_TIMEOUT_MS, mut problems),
+            }
+        },
+        "log_line" => {
+            check_keys(r, place, ["type", "contains", "startup_timeout_ms"], mut problems)
+            let contains = read_str(r, place, "contains", true, mut problems) ?? "-"
+            if is_blank(contains) || char_count(contains) > 256 || has_control(contains) {
+                report(mut problems, .InvalidValue, "${place}.contains", "the text to find must be 1 to 256 characters on one line and not blank", "copy a distinctive part of the line the worker logs when it is ready")
+            }
+            Readiness.LogLine { contains, startup_timeout_ms: read_timeout(r, place, "startup_timeout_ms", DEFAULT_STARTUP_TIMEOUT_MS, mut problems) }
+        },
+        "stays_alive" => {
+            check_keys(r, place, ["type", "for_ms"], mut problems)
+            if r.get_first_view("for_ms") is .None {
+                report(mut problems, .MissingKey, "${place}.for_ms", "required key \"for_ms\" is missing", "set how long the worker must stay alive, such as 2000")
+            }
+            Readiness.StaysAlive { for_ms: read_timeout(r, place, "for_ms", 2_000, mut problems) }
+        },
+        _ => {
+            check_keys(r, place, ["type"], mut problems)
+            fallback
+        },
+    }
+}
+
+priv fn read_jobs(v: std.json.Value, at: str, kind: ServiceKind, mut problems: Vec<Problem>) -> Option<JobReporting> {
+    let place = "${at}.jobs"
+    let .Some(j) = v.get_first_view("jobs") else {
+        if kind is .Worker {
+            report(mut problems, .MissingKey, place, "a worker must say how it reports running jobs", "add {\"type\": \"command\", \"command\": [...]} with a command that prints the count, or {\"type\": \"unreported\"} to never stop it automatically")
+        }
+        return .None
+    }
+    if !j.is_object() {
+        check_keys(j, place, [], mut problems)
+        return .None
+    }
+    match read_choice(j, place, "type", ["command", "unreported"], mut problems).trim() {
+        "command" => {
+            check_keys(j, place, ["type", "command", "interval_ms", "timeout_ms"], mut problems)
+            .Some(JobReporting.Command {
+                command: read_command(j, place, "command", mut problems),
+                interval_ms: read_timeout(j, place, "interval_ms", 5_000, mut problems),
+                timeout_ms: read_timeout(j, place, "timeout_ms", 2_000, mut problems),
+            })
+        },
+        "unreported" => {
+            check_keys(j, place, ["type"], mut problems)
+            .Some(JobReporting.Unreported)
+        },
+        _ => .None,
+    }
+}
+
+priv fn read_env(
+    v: std.json.Value,
+    at: str,
+    kind: ServiceKind,
+    adapter: bdev.adapters.AdapterKind,
+    mut problems: Vec<Problem>,
+) -> Vec<EnvEntry> {
+    let out: Vec<EnvEntry> = []
+    let place = "${at}.env"
+    let .Some(env) = v.get_first_view("env") else { return out }
+    match env {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key: str = keys.get(i).clone()
+                let spot = "${place}.${path_key(key)}"
+                if sets_variable(out, key) {
+                    report(mut problems, .DuplicateKey, spot, "${quoted(key)} appears twice", "keep one of them")
+                    continue
+                }
+                check_variable_name(key, spot, mut problems)
+                if key == "PORT" && kind.has_listener() && !(adapter is .Raw) {
+                    report(mut problems, .ReservedVariable, spot, "PORT is set from the port reserved for this service", "remove it, and use \"preferred_port\" to ask for a port")
+                }
+                let .Some(raw) = values.get(i).as_str() else {
+                    report(mut problems, .WrongType, spot, "the value is not a string", "put the value in double quotes")
+                    continue
+                }
+                if raw.contains("\0") {
+                    report(mut problems, .InvalidValue, spot, "the value contains a NUL byte", "remove it")
+                }
+                match parse_env_value(raw) {
+                    .Ok(parts) => {
+                        if is_password_variable(key) && !is_env_reference(raw) {
+                            report(mut problems, .EmbeddedPassword, spot, "the value of a password variable can only be empty or one $${env.NAME}, because this file is committed", PASSWORD_FIX)
+                        }
+                        out.push(EnvEntry { key, parts: parts.clone() })
+                    },
+                    .Err(why) => report(mut problems, .InvalidReference, spot, why, "write $${service.http_url}, $${service.https_url}, $${service.direct_url}, $${group.key} or $${env.NAME}, and write \"$$$$\" for a plain \"$$\""),
+                }
+            }
+        },
+        _ => report(mut problems, .WrongType, place, "expected an object", "write {\"NAME\": \"value\"}"),
+    }
+    out
+}
+
+priv fn sets_variable(entries: Vec<EnvEntry>, key: str) -> bool {
+    for e in entries {
+        if e.key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_variable_name(key: str, at: str, mut problems: Vec<Problem>) {
+    if !is_variable_name(key) {
+        report(mut problems, .InvalidValue, at, "${quoted(key)} is not a variable name", "use letters, digits and \"_\", and do not start with a digit")
+    }
+    if is_reserved_variable(key) {
+        report(mut problems, .ReservedVariable, at, "variables that start with BDEV_ belong to Blood Localhost", "choose another prefix")
+    }
+}
+
+/// A resource can never set `PORT`, whatever its services are.
+priv fn check_resource_variable(key: str, at: str, mut problems: Vec<Problem>) {
+    check_variable_name(key, at, mut problems)
+    if key == "PORT" {
+        report(mut problems, .ReservedVariable, at, "PORT is only for the port a service listens on", "choose another name")
+    }
+}
+
+// ---- Isolation ----
+
+priv fn read_isolation(doc: std.json.Value, mut problems: Vec<Problem>) -> IsolationConfig {
+    let out = IsolationConfig {
+        mode: .Standard,
+        resources: [],
+        not_used: [],
+    }
+    let .Some(iso) = doc.get_first_view("isolation") else { return out }
+    if !check_keys(iso, "isolation", ["mode", "resources", "not_used"], mut problems) {
+        return out
+    }
+    if read_choice(iso, "isolation", "mode", ["standard", "strict"], mut problems) == "strict" {
+        out.mode = .Strict
+    }
+    for i in 0..read_list(iso, "isolation", "resources", false, mut problems) {
+        if list_item(iso, "resources", i) is .Some(r) {
+            if read_resource(r, "isolation.resources[${i}]", mut problems) is .Some(res) {
+                out.resources.push(res.clone())
+            }
+        }
+    }
+    let skipped = read_str_list(iso, "isolation", "not_used", false, mut problems)
+    for i in 0..skipped.len() {
+        match resource_kind(skipped[i]) {
+            .Some(k) => {
+                if out.not_used.contains(k) {
+                    report(mut problems, .DuplicateEntry, "isolation.not_used[${i}]", "${k.wire_name()} is listed twice", "remove the repeated entry")
+                }
+                out.not_used.push(k)
+            },
+            .None => report(mut problems, .InvalidValue, "isolation.not_used[${i}]", "${quoted(skipped[i])} is not a resource kind", "use browser_context, database, redis_namespace or queue_destination"),
+        }
+    }
+    out
+}
+
+priv fn resource_kind(name: str) -> Option<ResourceKind> {
+    for kind in [ResourceKind.BrowserContext, ResourceKind.Database, ResourceKind.RedisNamespace, ResourceKind.QueueDestination] {
+        if kind.wire_name() == name {
+            return .Some(kind)
+        }
+    }
+    .None
+}
+
+priv fn read_resource(v: std.json.Value, at: str, mut problems: Vec<Problem>) -> Option<ResourceConfig> {
+    if !check_keys(v, at, ["name", "kind", "used_by", "env", "namespace_env", "locator", "namespace"], mut problems) {
+        return .None
+    }
+    let before = problems.len()
+    let name = read_str(v, at, "name", true, mut problems) ?? ""
+    if !bdev.contract.is_opaque_token(name) && problems.len() == before {
+        report(mut problems, .InvalidValue, "${at}.name", "${quoted(name)} is not a resource name", "use letters, digits, \".\", \"_\", \"~\" and \"-\"")
+    }
+    let kind_name = read_choice(v, at, "kind", ["browser_context", "database", "redis_namespace", "queue_destination"], mut problems)
+    let used_by = read_str_list(v, at, "used_by", true, mut problems)
+    let env = read_str(v, at, "env", false, mut problems)
+    if env is .Some(key) {
+        check_resource_variable(key, "${at}.env", mut problems)
+    }
+    let namespace_env = read_str(v, at, "namespace_env", false, mut problems)
+    if namespace_env is .Some(key) {
+        check_resource_variable(key, "${at}.namespace_env", mut problems)
+    }
+    let locator = read_str(v, at, "locator", true, mut problems) ?? ""
+    if has_control(locator) {
+        report(mut problems, .InvalidValue, "${at}.locator", "the locator contains a control character", "remove it")
+    }
+    let ns = read_str(v, at, "namespace", false, mut problems)
+    if problems.len() > before {
+        return .None
+    }
+    let kind = resource_kind(kind_name) ?? ResourceKind.Database
+
+    if used_by.is_empty() {
+        report(mut problems, .InvalidValue, "${at}.used_by", "no service uses this resource", "name at least one service, or remove the resource")
+    }
+    if env is .Some(key) && is_password_variable(key) && !is_env_reference(locator) {
+        report(mut problems, .EmbeddedPassword, "${at}.env", "a password variable cannot receive a locator", "choose a name such as \"DATABASE_URL\"")
+    }
+    if namespace_env is .Some(key) && is_password_variable(key) && !is_env_reference(ns ?? "") {
+        report(mut problems, .EmbeddedPassword, "${at}.namespace_env", "a password variable cannot receive a namespace", "choose a name such as \"REDIS_PREFIX\"")
+    }
+    if namespace_env is .Some(_) && kind is .BrowserContext | .Database {
+        report(mut problems, .InvalidValue, "${at}.namespace_env", "a ${kind.wire_name()} has no namespace", "remove \"namespace_env\"")
+    }
+    if env is .Some(a) && namespace_env is .Some(b) && a == b {
+        report(mut problems, .VariableConflict, "${at}.namespace_env", "\"env\" and \"namespace_env\" name the same variable", "use two variables")
+    }
+    if namespace_env is .Some(_) && ns is .None {
+        report(mut problems, .MissingKey, "${at}.namespace", "\"namespace_env\" has no namespace to pass on", "add \"namespace\", or remove \"namespace_env\"")
+    }
+    if check_locator(kind, locator, ns) is .Some(reason) {
+        report(mut problems, .InvalidResource, "${at}.locator", reason, "write a locator that names one resource, such as \"postgres://127.0.0.1:5432/app_$${group.key}\" or \"file:dev.db\"")
+    }
+    if problems.len() > before {
+        return .None
+    }
+    .Some(ResourceConfig { name, kind, used_by, env, namespace_env, locator, ns })
+}
+
+// ---- Whole-group checks ----
+
+priv fn check_names(services: Vec<ServiceConfig>, mut problems: Vec<Problem>) {
+    for i in 0..services.len() {
+        let name = services[i].name.clone()
+        let at = "services[${i}].name"
+        let slug = service_slug(name)
+        let clash = false
+        for j in 0..i {
+            let other = services[j].name.clone()
+            if other == name {
+                clash = true
+                report(mut problems, .DuplicateServiceName, at, "service name ${quoted(name)} is already used by services[${j}]", "give each service its own name")
+                break
+            }
+            if service_slug(other) == slug {
+                clash = true
+                report(mut problems, .HostnameCollision, at, "${quoted(name)} and ${quoted(other)} (services[${j}]) both become the hostname label ${quoted(slug)}", "rename one of them")
+                break
+            }
+        }
+        if !clash && slug != name {
+            report(mut problems, .InvalidServiceName, at, "service name ${quoted(name)} is not in hostname form", "write it as ${quoted(slug)}")
+        }
+    }
+}
+
+priv fn check_ports(services: Vec<ServiceConfig>, mut problems: Vec<Problem>) {
+    for i in 0..services.len() {
+        let .Some(port) = services[i].preferred_port else { continue }
+        for j in 0..i {
+            if services[j].preferred_port == .Some(port) {
+                report(mut problems, .PortConflict, "services[${i}].preferred_port", "port ${port} is already preferred by ${quoted(services[j].name)}", "choose another port, or remove one preference")
+                break
+            }
+        }
+    }
+}
+
+priv fn check_dependencies(services: Vec<ServiceConfig>, mut problems: Vec<Problem>) {
+    for i in 0..services.len() {
+        check_service_names(services, services[i].depends_on, "services[${i}].depends_on", mut problems)
+    }
+    for cycle in find_cycles(dependency_indexes(services)) {
+        let names: Vec<str> = []
+        for n in cycle {
+            names.push(services[n].name.clone())
+        }
+        report(mut problems, .DependencyCycle, "services[${cycle[0]}].depends_on", "dependency cycle: ${std.text.join(names, " -> ")}", "remove one of these dependencies. A service can use another's URL in \"env\" without depending on it")
+    }
+}
+
+/// Checks that a list of service names has no unknown or repeated entry.
+priv fn check_service_names(services: Vec<ServiceConfig>, names: Vec<str>, at: str, mut problems: Vec<Problem>) {
+    for k in 0..names.len() {
+        if !has_service(services, names[k]) {
+            report(mut problems, .UnknownService, "${at}[${k}]", "no service is named ${quoted(names[k])}", known_services(services))
+        } else {
+            for m in 0..k {
+                if names[m] == names[k] {
+                    report(mut problems, .DuplicateEntry, "${at}[${k}]", "${quoted(names[k])} is listed twice", "remove the repeated entry")
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn has_service(services: Vec<ServiceConfig>, name: str) -> bool {
+    for s in services {
+        if s.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn known_services(services: Vec<ServiceConfig>) -> str {
+    let names: Vec<str> = []
+    for s in services {
+        names.push(s.name.clone())
+    }
+    "use one of: ${std.text.join(names, ", ")}"
+}
+
+priv fn check_references(services: Vec<ServiceConfig>, mut problems: Vec<Problem>) {
+    for i in 0..services.len() {
+        for entry in services[i].env {
+            for part in entry.parts {
+                let .Reference { service, field: _ } = part else { continue }
+                let at = "services[${i}].env.${entry.key}"
+                let target: Option<ServiceKind> = .None
+                for s in services {
+                    if s.name == service {
+                        target = .Some(s.kind)
+                    }
+                }
+                match target {
+                    .None => report(mut problems, .UnknownService, at, "the value refers to ${quoted(service)}, which is not in this group", known_services(services)),
+                    .Some(.Worker) => report(mut problems, .InvalidReference, at, "the value refers to ${quoted(service)}, a worker, which has no URL", "refer to a web or api service"),
+                    .Some(_) => {},
+                }
+            }
+        }
+    }
+}
+
+priv fn check_isolation(services: Vec<ServiceConfig>, iso: IsolationConfig, mut problems: Vec<Problem>) {
+    let strict = iso.mode == bdev.contract.IsolationMode.Strict
+    for i in 0..iso.resources.len() {
+        let r = iso.resources[i].clone()
+        let at = "isolation.resources[${i}]"
+        check_service_names(services, r.used_by, "${at}.used_by", mut problems)
+        for j in 0..i {
+            if iso.resources[j].name == r.name {
+                report(mut problems, .DuplicateEntry, "${at}.name", "resource ${quoted(r.name)} is declared twice", "give each resource its own name")
+                break
+            }
+        }
+        if iso.not_used.contains(r.kind) {
+            report(mut problems, .IncompleteIsolation, "${at}.kind", "${r.kind.wire_name()} is declared here but listed in \"not_used\"", "remove it from \"not_used\", or remove this resource")
+        }
+        if strict && !is_per_group(r.kind, r.locator, r.ns) {
+            report(mut problems, .IncompleteIsolation, "${at}.locator", "strict mode needs one resource per group, but this locator is the same in every group", "add $${group.key} to the database name, the namespace or an absolute file path, or use a file path relative to the worktree")
+        }
+        check_resource_variables(services, iso.resources, i, mut problems)
+    }
+    if strict {
+        for kind in [ResourceKind.BrowserContext, ResourceKind.Database, ResourceKind.RedisNamespace, ResourceKind.QueueDestination] {
+            let covered = iso.not_used.contains(kind)
+            for r in iso.resources {
+                covered = covered || r.kind == kind
+            }
+            if !covered {
+                report(mut problems, .IncompleteIsolation, "isolation.resources", "strict mode does not say how ${kind.wire_name()} is isolated", "declare a ${kind.wire_name()} resource, or add \"${kind.wire_name()}\" to \"not_used\"")
+            }
+        }
+    }
+}
+
+/// Reports a variable that resource `i` sets in a service that already gets it elsewhere.
+priv fn check_resource_variables(services: Vec<ServiceConfig>, resources: Vec<ResourceConfig>, i: u64, mut problems: Vec<Problem>) {
+    let at = "isolation.resources[${i}]"
+    for key in resource_variables(resources[i]) {
+        for s in services {
+            if !resources[i].used_by.contains(s.name) {
+                continue
+            }
+            if sets_variable(s.env, key) {
+                report(mut problems, .VariableConflict, at, "${key} is also set in the env of ${quoted(s.name)}", "remove one of the two")
+            }
+            for j in 0..i {
+                if resources[j].used_by.contains(s.name) && resource_variables(resources[j]).contains(key) {
+                    report(mut problems, .VariableConflict, at, "${key} is also set for ${quoted(s.name)} by resource ${quoted(resources[j].name)}", "use a different variable")
+                }
+            }
+        }
+    }
+}
+
+priv fn resource_variables(r: ResourceConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    if r.env is .Some(key) {
+        out.push(key.clone())
+    }
+    if r.namespace_env is .Some(key) {
+        out.push(key.clone())
+    }
+    out
+}
+
+// ---- Document-wide checks ----
+
+priv fn check_schema(doc: std.json.Value, mut problems: Vec<Problem>) -> bool {
+    let fix = "set \"schema\" to \"${GROUP_SCHEMA_VERSION}\""
+    if !doc.is_object() {
+        report(mut problems, .WrongType, "", "expected an object", "wrap the file in { }")
+        return false
+    }
+    let .Some(found) = doc.get_first_view("schema") else {
+        report(mut problems, .MissingKey, "schema", "required key \"schema\" is missing", fix)
+        return false
+    }
+    if found.as_str() == .Some(GROUP_SCHEMA_VERSION) {
+        return true
+    }
+    report(mut problems, .UnsupportedSchema, "schema", "this version of bdev does not support the schema named here", fix)
+    false
+}
+
+/// Refuses passwords, and any mention of an internal launch secret, in every key and string of
+/// the file. This covers `env`, locators, references and commands with one rule.
+priv fn check_secrets(v: std.json.Value, at: str, mut problems: Vec<Problem>) {
+    match v {
+        .Str { value } => if names_secret(value) {
+            report(mut problems, .InternalSecret, at, "the value mentions an internal launch secret", "remove it. No setting can read or replace these secrets")
+        } else if embeds_password(value) {
+            report(mut problems, .EmbeddedPassword, at, "the value contains a password, or a URL whose port is not a number, and this file is committed", PASSWORD_FIX)
+        },
+        .List { items } => for i in 0..items.len() {
+            check_secrets(items.get(i), "${at}[${i}]", mut problems)
+        },
+        .Object { keys, values } => for i in 0..keys.len() {
+            let key: str = keys.get(i).clone()
+            if embeds_password(key) {
+                // Name the parent, because the path would repeat the key.
+                report(mut problems, .EmbeddedPassword, at, "a key here contains a password, and this file is committed", PASSWORD_FIX)
+                continue
+            }
+            let place = join_path(at, path_key(key))
+            if names_secret(key) {
+                report(mut problems, .InternalSecret, place, "the key names an internal launch secret", "remove it. No setting can read or replace these secrets")
+            } else {
+                check_secrets(values.get(i), place, mut problems)
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } => {},
+    }
+}
+
+// ---- JSON readers. Each one reports its own problems and returns a usable placeholder. ----
+
+priv fn report(mut problems: Vec<Problem>, code: ProblemCode, path: str, message: str, fix: str) {
+    problems.push(Problem { code, path: path.clone(), message: message.clone(), fix: fix.clone() })
+}
+
+priv fn join_path(at: str, key: str) -> str {
+    if at.is_empty() { key.clone() } else { "${at}.${key}" }
+}
+
+/// A key as it appears in a path: as is when plain, quoted otherwise.
+priv fn path_key(key: str) -> str {
+    let plain = !key.is_empty() && key.len() <= 80
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        plain = plain && ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '$')
+    }
+    if plain { key.clone() } else { quoted(key) }
+}
+
+/// Checks that `v` is an object with only known, unrepeated keys. Returns `false` when it is not
+/// an object at all.
+priv fn check_keys(v: std.json.Value, at: str, known: Vec<str>, mut problems: Vec<Problem>) -> bool {
+    match v {
+        .Object { keys, values: _ } => {
+            for i in 0..keys.len() {
+                let key: str = keys.get(i).clone()
+                if !known.contains(key) {
+                    report(mut problems, .UnknownKey, join_path(at, path_key(key)), "unknown key ${quoted(key)}", "remove it, or use one of: ${std.text.join(known, ", ")}")
+                    continue
+                }
+                for j in 0..i {
+                    if keys.get(j) == key {
+                        report(mut problems, .DuplicateKey, join_path(at, key), "key ${quoted(key)} appears twice", "keep one of them")
+                        break
+                    }
+                }
+            }
+            true
+        },
+        _ => {
+            report(mut problems, .WrongType, at, "expected an object", "write { ... } here")
+            false
+        },
+    }
+}
+
+priv fn missing(at: str, key: str, mut problems: Vec<Problem>) {
+    report(mut problems, .MissingKey, join_path(at, key), "required key \"${key}\" is missing", "add \"${key}\"")
+}
+
+priv fn read_str(v: std.json.Value, at: str, key: str, required: bool, mut problems: Vec<Problem>) -> Option<str> {
+    let .Some(x) = v.get_first_view(key) else {
+        if required {
+            missing(at, key, mut problems)
+        }
+        return .None
+    }
+    let s = x.as_str()
+    if s is .None {
+        report(mut problems, .WrongType, join_path(at, key), "expected a string", "put the value in double quotes")
+    }
+    s
+}
+
+/// Reads a required string that must be one of `choices`. Returns `""` when it is not.
+priv fn read_choice(v: std.json.Value, at: str, key: str, choices: Vec<str>, mut problems: Vec<Problem>) -> str {
+    let .Some(s) = read_str(v, at, key, true, mut problems) else { return "" }
+    if choices.contains(s) {
+        return s
+    }
+    report(mut problems, .InvalidValue, join_path(at, key), "${quoted(s)} is not allowed here", "use one of: ${std.text.join(choices, ", ")}")
+    ""
+}
+
+priv fn read_bool(v: std.json.Value, at: str, key: str, fallback: bool, mut problems: Vec<Problem>) -> bool {
+    let .Some(x) = v.get_first_view(key) else { return fallback }
+    let .Some(b) = x.as_bool() else {
+        report(mut problems, .WrongType, join_path(at, key), "expected true or false", "write true or false without quotes")
+        return fallback
+    }
+    b
+}
+
+priv fn read_u64(v: std.json.Value, at: str, key: str, fallback: u64, lo: u64, hi: u64, mut problems: Vec<Problem>) -> u64 {
+    let .Some(x) = v.get_first_view(key) else { return fallback }
+    // JSON Schema calls 80.0 and 8e1 integers, so read them as such. An f64 is exact in this range.
+    if x.as_f64() is .Some(f) && f >= lo.to_f64() && f <= hi.to_f64() && f.to_u64().to_f64() == f {
+        return f.to_u64()
+    }
+    let code: ProblemCode = if x.is_number() { .InvalidValue } else { .WrongType }
+    report(mut problems, code, join_path(at, key), "expected a whole number from ${lo} to ${hi}", "write a number in that range without quotes")
+    fallback
+}
+
+priv fn read_timeout(v: std.json.Value, at: str, key: str, fallback: u64, mut problems: Vec<Problem>) -> u64 {
+    read_u64(v, at, key, fallback, 1, MAX_TIMEOUT_MS, mut problems)
+}
+
+/// Checks that `key` is a list and returns its length.
+priv fn read_list(v: std.json.Value, at: str, key: str, required: bool, mut problems: Vec<Problem>) -> u64 {
+    let .Some(x) = v.get_first_view(key) else {
+        if required {
+            missing(at, key, mut problems)
+        }
+        return 0
+    }
+    if !x.is_array() {
+        report(mut problems, .WrongType, join_path(at, key), "expected a list", "write [ ... ] here")
+        return 0
+    }
+    x.len()
+}
+
+priv fn list_item(v: std.json.Value, key: str, i: u64) -> Option<view std.json.Value> {
+    match v.get_first_view(key) {
+        .Some(list) => list.at_view(i),
+        .None => .None,
+    }
+}
+
+priv fn read_str_list(v: std.json.Value, at: str, key: str, required: bool, mut problems: Vec<Problem>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..read_list(v, at, key, required, mut problems) {
+        let item: Option<str> = match list_item(v, key, i) {
+            .Some(x) => x.as_str(),
+            .None => .None,
+        }
+        match item {
+            .Some(s) => out.push(s.clone()),
+            .None => report(mut problems, .WrongType, "${join_path(at, key)}[${i}]", "expected a string", "put the value in double quotes"),
+        }
+    }
+    out
+}
+
+/// Reports whether `s` is empty or only ASCII white space, as the JSON schema defines blank.
+priv fn is_blank(s: str) -> bool {
+    skip_blank(s, 0) == s.len()
+}
+
+/// Number of Unicode characters, which is how JSON Schema measures length.
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+priv fn has_control(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < 0x20 || s.byte(i) == 0x7f {
+            return true
+        }
+    }
+    false
+}
