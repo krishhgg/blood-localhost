@@ -5,11 +5,11 @@ description: Formal verification skill for the Blood Localhost pure lifecycle ke
 
 # Verify Blood Localhost formal properties
 
-This skill runs exhaustive native Blood `pkg/verify` checks against the production lifecycle reducer in `src/kernel/`. Every reference `Model<S, A>` and signal-authorization check in `src/kernel/formal_tests.blood` is written without calling production helpers and checked against `bdev.kernel.step` using `try_explore`, `try_liveness`, `try_refine_out` (`max_stutter: 0`, verifying full exact ordered `Vec<Effect>` outputs across all seven models with zero partial wildcards on semantic fields), `try_linearizable`, `ReachTracker`, and `verify.breaks`.
+This skill runs exhaustive native Blood `pkg/verify` checks against the pure lifecycle reducer in `src/kernel/`. The live daemon does not call `bdev.kernel.step` yet, so these proofs and pinned mutants do not verify daemon behavior. Every reference `Model<S, A>` and signal-authorization check in `src/kernel/formal_tests.blood` is written without calling production helpers and checked against `bdev.kernel.step` using `try_explore`, `try_liveness`, `try_refine_out` (`max_stutter: 0`, verifying full exact ordered `Vec<Effect>` outputs across all seven models with zero partial wildcards on semantic fields), `try_linearizable`, `ReachTracker`, and `verify.breaks`.
 
 ## Tool choice
 
-This suite uses Blood's first-party `pkg/verify` package (`test_deps` only, `Blood 0.0.23`, `caps: []`, `allow_ffi: false`). Every developer and CI runner already installs `blood 0.0.23`, so checks need no external model checker, run in under two seconds per model, and verify the real production reducer state and exact ordered `Vec<Effect>` output stream instead of a hand-translated model.
+This suite uses Blood's first-party `pkg/verify` package (`test_deps` only, `Blood 0.0.23`, `caps: []`, `allow_ffi: false`). Every developer and CI runner already installs `blood 0.0.23`, so checks need no external model checker, run in under two seconds per model, and verify the real `src/kernel/` reducer state and exact ordered `Vec<Effect>` output stream instead of a hand-translated model.
 
 ## Coverage record and sync commit
 
@@ -21,12 +21,12 @@ This suite uses Blood's first-party `pkg/verify` package (`test_deps` only, `Blo
 - Formal suite and gate files:
   - `src/kernel/formal_tests.blood` (`@tag("formal")`)
   - `scripts/ci/verify-formal-inventory.sh`
-- Sync commit (`src/kernel/` last verified true to the formal models): `b318e721159a3dbb5984de4393fe16cadc82d7ee`
+- Sync commit (`src/kernel/` last verified true to the formal models): `50f9b60e4d58986aa2ef5f2f9db9a4644e83958f`
 
 Before trusting a change to `src/kernel/`, check whether production kernel code moved past the sync commit:
 
 ```sh
-git diff b318e721159a3dbb5984de4393fe16cadc82d7ee..HEAD -- src/kernel/types.blood src/kernel/effects.blood src/kernel/eviction.blood src/kernel/reducer.blood
+git diff 50f9b60e4d58986aa2ef5f2f9db9a4644e83958f..HEAD -- src/kernel/types.blood src/kernel/effects.blood src/kernel/eviction.blood src/kernel/reducer.blood
 ```
 
 If that diff is non-empty, inspect every changed transition, update the models or production code until they agree, run the full formal gate, and advance `Sync commit` only after confirming model-to-code fidelity. For broader drift recovery across changes that did not recheck this skill, use `/maintain-formal-verification-skill`.
@@ -46,8 +46,8 @@ If that diff is non-empty, inspect every changed transition, update the models o
    - Property: Publishing `Ready` requires verified 5-tuple process identity `(pid, pgid, start_unix, start_usec, launch_nonce)`, `control_capable`, verified loopback (`127.0.0.1` or `::1`, never wildcard) listener ownership (`ListenerRelationship.Root` matching root PID/start time or `ListenerRelationship.VerifiedDescendant` with distinct PID, `(listener_start_unix, listener_start_usec) >= (root_start_unix, root_start_usec)`, matching root 5-tuple, matching incarnation, and matching reserved port) while preserving exact verified `LoopbackEndpoint` on `Effect.ForwardRequest`, and a passing probe. Route authorization stays strictly separate from signal authorization. Host-supplied non-zero CSPRNG `launch_nonce` values are passed through `PortReserved` into every spawn and collision-retry replacement. When `ReadinessObserved` reports `ForeignOwner` during startup, the kernel cleanly stops ONLY its verified owned child (never signaling the foreign listener), preserves waiters and incarnation startup deadline accounting, and retries on a fresh port + launch nonce up to `max_port_retries` before failing cleanly. Unsolicited `ProcessInspectionObserved`, `ListenerOwnershipObserved`, and `UpdateMetrics` correlate with the active process's `launch_nonce` so delayed observations from a collided launch cannot finalize, poison, or kill its replacement. Failed startup cleanup does not require listener ownership. Unverified or mismatched identities transition to `Orphaned` with signal authorization revoked and emit zero `SendSignal` commands. Solicited completions validate both `incarnation` and `(PendingOpKind, effect_id)` using the exact emitted effect tokens, unsolicited observations enforce monotonic `watch_seq`, pre-spawn `ConfirmedExited` cannot finalize startup, re-probes emit fresh full `ProbeReadiness` tokens while preserving the incarnation-scoped `startup_deadline_id`, live orphan transitions emit exact ordered `Vec<Effect>` lists with no extra intervening effects, stale `PortReserved` events dispose of unheld tentative ports with `ReleasePort`, and replayed `PortReserved` events for already-held `Reserved`, `BoundByIncarnation`, or `Quarantined` ports emit `IgnoreStaleEvent` alone with no `ReleasePort`.
    - Harm if broken: `bdev` routes user traffic to a foreign server or wildcard/mismatched endpoint, kills an unrelated OS process or foreign listener on port collision, drops waiters or loops infinitely on collision retries, allows a delayed exit/metric/listener event from a collided launch to kill its live replacement, accepts a probe completion as a port reservation, loses the startup timeout after transient readiness retries, leaks an unrecorded port reservation after a timeout, or releases a port still owned by a live or quarantined service.
 5. **Deterministic LRU eviction, blockers, unknown RSS, and pending-reclamation accounting (`formal_eviction`).**
-   - Property: Eviction selects eligible `Ready` services by oldest `last_active_at` with smallest `service_id` tie-breaking, blocks on pins, non-restartable flags, active HTTP or SSE, stateful WebSockets, running jobs, or missing worker job visibility, ignores allowlisted HMR sockets, keeps `Draining` and `Stopping` services in physical RSS until `ConfirmedExited`, tracks pending reclamation separately so repeated budget ticks neither over-evict nor double-signal, and emits exact `ArmDrainTimer`, `ReleaseLease`, and `BudgetUnmetReport` service identities.
-   - Harm if broken: Memory pressure kills pinned services, drops live stateful WebSockets or unobserved background jobs, kills newly used previews before idle ones, misreports blocked services, or kills extra servers while earlier victims are still shutting down.
+   - Property: Eviction selects eligible `Ready` services by oldest `last_active_at` with smallest `service_id` tie-breaking, blocks on pins, non-restartable flags, active HTTP or SSE, stateful WebSockets, running jobs, or missing worker job visibility, ignores allowlisted HMR sockets, keeps `Draining` and `Stopping` services in physical RSS until `ConfirmedExited`, tracks pending reclamation separately so repeated budget ticks neither over-evict nor double-signal, emits `BudgetUnmet` whenever any live service has unknown RSS even if known RSS is within budget (with `remaining_deficit_bytes == 0`), and emits exact `ArmDrainTimer`, `ReleaseLease`, and `BudgetUnmetReport` service identities.
+   - Harm if broken: Memory pressure kills pinned services, drops live stateful WebSockets or unobserved background jobs, kills newly used previews before idle ones, misreports blocked services, reports the budget as met when a live service's memory was never measured, or kills extra servers while earlier victims are still shutting down.
 6. **Worker metric resets, pre-spawn rejection, and correlated sample monotonicity (`formal_worker_incarnation_metrics`).**
    - Property: `Event.UpdateMetrics` requires `process != .None` and an eligible live state (`Starting`, `Ready`, `Draining`, or `Stopping`), rejecting pre-reservation, pending-spawn, `Stopped`, `Sleeping`, `Failed`, `Orphaned`, and `Removed` samples with `IgnoreStaleEvent` without advancing `last_metrics_seq`. Confirmed exit and incarnation replacement clear `rss_bytes`, reset worker `running_jobs` to `.None`, and clear sample sequence tracking so every new worker incarnation starts blocked with `JobVisibilityUnavailable`. Obsolete incarnations and non-increasing `sample_seq` values are rejected with `IgnoreStaleEvent`, and every intermediate startup and replacement step emits exact ordered `Vec<Effect>` commands.
    - Harm if broken: A pre-spawn or restarted worker inherits `running_jobs: Some(0)` before a real process is observed, or accepts a delayed metric sample and gets evicted while running an unobserved background job.
@@ -63,7 +63,7 @@ Run the mandatory uncached formal and inventory gate from the repository root:
 BLOOD_NO_VERDICT_CACHE=1 ./scripts/ci/verify-formal-inventory.sh
 ```
 
-This script verifies `blood pkg info verify --json` (`test_only: true`, `caps: []`, `allow_ffi: false`) and parses `package.blood` with a balanced-bracket scan to keep `verify` out of runtime `deps`. It then runs `BLOOD_NO_VERDICT_CACHE=1 blood test --json --tag formal`, checks that all 50 required tests executed without verdict caching, and rejects any missing, skipped, refused, or failed test.
+This script verifies `blood pkg info verify --json` (`test_only: true`, `caps: []`, `allow_ffi: false`) and parses `package.blood` with a balanced-bracket scan to keep `verify` out of runtime `deps`. It then runs `BLOOD_NO_VERDICT_CACHE=1 blood test --json --tag formal`, checks that all 51 required tests executed without verdict caching, and rejects any missing, skipped, refused, or failed test.
 
 Run the tagged suite directly during local iteration:
 
@@ -100,7 +100,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 
 ## Measured exact verification coverage
 
-Measured with `BLOOD_NO_VERDICT_CACHE=1 blood test --tag formal --slowest 50` on Apple Silicon macOS (`blood 0.0.23`, native engine, exact unfolded state spaces, `max_stutter: 0`):
+Measured with `BLOOD_NO_VERDICT_CACHE=1 blood test --tag formal --slowest 51` on Apple Silicon macOS (`blood 0.0.23`, native engine, exact unfolded state spaces, `max_stutter: 0`):
 
 | Model | Abstract states | Abstract edges | Depth | Tarjan SCCs | Concrete `refine_out` states | Concrete `refine_out` edges | Concrete depth | Runtime |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -108,15 +108,15 @@ Measured with `BLOOD_NO_VERDICT_CACHE=1 blood test --tag formal --slowest 50` on
 | `formal_wake` | 664 | 1310 | 22 | 152 | 951 | 1824 | 21 | 46 ms |
 | `formal_write_safety` | 187 | 611 | 9 | 112 | 1101 | 3003 | 11 | 274 ms |
 | `formal_process_identity` | 404 | 1104 | 17 | 90 | 1884 | 3949 | 21 | 352 ms |
-| `formal_eviction` | 2172 | 4968 | 14 | 448 | 6360 | 14052 | 14 | 566 ms |
+| `formal_eviction` | 2172 | 5040 | 14 | 448 | 6360 | 14264 | 14 | 566 ms |
 | `formal_worker_incarnation_metrics` | 290 | 405 | 22 | N/A | 290 | 405 | 21 | 235 ms |
 | `formal_composed_lifecycle` | 2515 | 10014 | 18 | 972 | 8739 | 32717 | 17 | 853 ms |
 
 Additional formal checks in the same `@tag("formal")` run:
 - `formal_linearizability`: Wing-Gong linearizability with Lowe memoization driven by real `bdev.kernel.step` executions. Covers five positive linearizability scenarios (concurrent wake, leader cancel, indeterminate `:info` arrival, cross-service budget LRU with indeterminate touches, and 2-key coupled per-client program order) organized into three independently checked positive `try_linearizable` histories (`formal_lin_wake`, `formal_lin_budget`, and `formal_lin_coupled`), plus two production-driven negative controls (`prod_mutant_non_linearizable_wrong_lru_victim`, `prod_mutant_non_linearizable_leader_cancel_drops_follower`) and one synthetic verifier self-test (`verifier_selftest_non_linearizable_stale_read`).
 - `formal_liveness_negative_control`: Temporal liveness negative control proving a deliberately stranded waiter fails liveness with a concrete `Witness.Lasso` counterexample.
-- `formal_reachability`: `verify.ReachTracker` asserting 59 exercised guards (57 reachable sites and 2 invariants) across all seven models plus 1 intentionally unreached negative control.
-- `formal_mutants_all_39`: `verify.assert_all_break` asserting `Result.Ok(39)` across all 39 pinned mutants.
+- `formal_reachability`: `verify.ReachTracker` asserting 61 exercised guards (59 reachable sites and 2 invariants) across all seven models plus 1 intentionally unreached negative control.
+- `formal_mutants_all_40`: `verify.assert_all_break` asserting `Result.Ok(40)` across all 40 pinned mutants.
 
 ## Pinned fail-first mutant catalog
 
@@ -163,6 +163,7 @@ Every mutant is pinned by exact `op` and typed `FailureKind` via `verify.breaks`
 | 37 | `mutant_stale_collided_exit_finalizes_retry` | `formal_process_identity` | `stale_collided_exit_after_retry` | `conform.drift` | `port_reserved -> spawn_capable -> readiness_foreign_owner -> signal_already_exited -> port_reserved -> spawn_capable -> stale_collided_exit_after_retry` |
 | 38 | `mutant_stale_collided_metrics_accepted` | `formal_process_identity` | `stale_collided_metrics_after_retry` | `conform.output` | `port_reserved -> spawn_capable -> readiness_foreign_owner -> signal_already_exited -> port_reserved -> spawn_capable -> stale_collided_exit_after_retry -> stale_collided_metrics_after_retry` |
 | 39 | `mutant_stale_collided_listener_kills_retry` | `formal_process_identity` | `stale_collided_listener_after_retry` | `conform.drift` | `port_reserved -> spawn_capable -> readiness_foreign_owner -> signal_already_exited -> port_reserved -> spawn_capable -> readiness_verified_owned -> stale_collided_listener_after_retry` |
+| 40 | `mutant_suppress_unknown_rss_budget_uncertainty` | `formal_eviction` | `budget_tick` | `conform.output` | `budget_tick -> drain_expire_s0 -> confirm_exit_s0 -> budget_tick` |
 
 ## Bounds, fairness assumptions, and what is not covered
 
@@ -180,6 +181,7 @@ Every mutant is pinned by exact `op` and typed `FailureKind` via `verify.breaks`
   - Memory budget ticks and reclamation steps eventually fire when enabled.
   - Optional user commands (`S0RemoveWorktree`) are separated from environmental progress laws so liveness never depends on a user deleting a worktree.
 - **Not covered by this formal suite:**
+  - The live daemon (`src/daemon/`). It does not call `bdev.kernel.step` yet and makes its own lifecycle decisions, which integration tests cover instead.
   - Real OS process spawning, `proc_pidinfo` and `/proc` start-time extraction, `lsof` and socket inode listener inspection, POSIX signal delivery, TCP loopback binding, and disk persistence. Phase 3 host runtime integration tests and `.cursor/skills/verify-blood-localhost/SKILL.md` cover those layers.
   - Unbounded `N`-service scaling beyond the finite domains listed above (Blood runtime checks and unit tests still enforce checked arithmetic overflow and slice bounds).
 
@@ -190,7 +192,7 @@ When `BLOOD_NO_VERDICT_CACHE=1 ./scripts/ci/verify-formal-inventory.sh` fails, r
 - **`conform.drift` or `conform.output` on a production `refine_out` test:**
   1. Replay the shortest witness action sequence step by step against `src/kernel/reducer.blood` and `src/kernel/eviction.blood`.
   2. Check `docs/contract.md` and the seven properties above. If the production reducer broke a contract promise (for example publishing `Ready` without `VerifiedOwned`, retrying after `Committed`, miscounting `pending_reclaim_bytes`, accepting pre-spawn or stale worker metrics, leaving signal authorization active after `Unavailable` or `control_capable: false`, emitting stale effect tokens, or falling back on `Removed`), fix `src/kernel/`. Never weaken the model or `check_out` to make a real bug pass.
-  3. If an intentional contract or effect-ordering change was made (for example adding a new `Effect` variant or changing an intentional error code), update the reference model, `check_out`, and `docs/contract.md` together, confirm all 39 mutants still trip their pinned `(op, FailureKind)`, and only then advance `Sync commit`.
+  3. If an intentional contract or effect-ordering change was made (for example adding a new `Effect` variant or changing an intentional error code), update the reference model, `check_out`, and `docs/contract.md` together, confirm all 40 mutants still trip their pinned `(op, FailureKind)`, and only then advance `Sync commit`.
 - **`conform.accepted` or `conform.refused`:**
   - `conform.accepted` means the production reducer accepted an action the model marks illegal (`Model.step == .None`). Check missing `RevisionMismatch`, `ServiceRemoved`, `OperationKindMismatch`, or state-precondition guards in `src/kernel/reducer.blood`.
   - `conform.refused` means the production reducer rejected a legal transition. Check whether an over-strict precondition or test SUT mapping drifted.
