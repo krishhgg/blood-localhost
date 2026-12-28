@@ -26,7 +26,7 @@ The items below are target architecture and are not implemented yet:
 
 - **Loopback HTTP, HTTPS, and WebSocket routing daemon.** Wire the transport proxy, framework adapters, process supervisor, and lifecycle kernel into a resident `*.bdev.localhost` daemon with optional local HTTPS via explicit certificate trust.
 - **Automatic sleep, wake, and memory budgets.** Evict idle eligible servers under idle timeout or memory pressure while respecting pins, active requests, running jobs, and stateful sockets. Coalesce concurrent wake requests without blindly retrying unsafe writes.
-- **Service groups and strict isolation.** Orchestrate multi-service groups per worktree with intra-group URL resolution and verified browser context, database, Redis namespace, and queue destination isolation.
+- **Service groups and strict isolation.** Orchestrate multi-service groups per worktree with intra-group URL resolution and verified browser context, database, Redis namespace, and queue destination isolation. The `bdev.json` parser, startup planner and URL resolution exist as a library ([docs/service-groups.md](docs/service-groups.md)), but no command uses them and groups do not run yet.
 - **Preview grid UI, loopback HTTP API, and MCP server.** Expose the shared control and snapshot contract through a local `bdev.localhost` browser UI, loopback HTTP control API, and stdio MCP server.
 
 ## Requirements

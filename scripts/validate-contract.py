@@ -1000,6 +1000,29 @@ def validate_document(
     return schema_errs, semantic_errs
 
 
+def validate_group_examples(repo: Path, require_jsonschema: bool) -> int:
+    """Check contracts/bdev-group-v1.schema.json and its examples. Returns the failure count.
+
+    `invalid-config` examples pass the schema on purpose: only `bdev.groups.parse_group` can refuse
+    them, and `blood test src/groups` checks that it does.
+    """
+    validator = load_draft202012_validator(repo / "contracts" / "bdev-group-v1.schema.json", require_jsonschema)
+    failures = 0
+    for folder, want_valid in (("valid", True), ("invalid-schema", False), ("invalid-config", True)):
+        paths = sorted((repo / "contracts" / "examples" / "groups" / folder).glob("*.json"))
+        if not paths:
+            failures += 1
+            print(f"error: no group examples found under {folder}", file=sys.stderr)
+        for path in paths:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            if validator is not None and validator.is_valid(doc) != want_valid:
+                failures += 1
+                print(f"error: group example {folder}/{path.name}: expected schema valid={want_valid}", file=sys.stderr)
+        mode = "draft-2020-12" if validator is not None else "JSON syntax only, jsonschema is not installed"
+        print(f"ok: checked {len(paths)} group examples in {folder} ({mode})")
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate blood-localhost/v1 schema, vendored DevTools schema, examples, and CLI parity.")
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parent.parent)
@@ -1103,6 +1126,8 @@ def main() -> int:
                 print(
                     f"ok: invalid example rejected ({len(schema_errs)} {schema_kind}, {len(semantic_errs)} semantic): {path.name}"
                 )
+
+        failures += validate_group_examples(repo, args.require_jsonschema)
 
     for extra_path in args.payload:
         doc = json.loads(extra_path.read_text(encoding="utf-8"))
