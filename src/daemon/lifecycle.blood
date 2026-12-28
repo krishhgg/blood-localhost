@@ -32,6 +32,8 @@ priv enum WaitReadyPhaseOutcome {
         handle: bdev.runtime.SupervisedLaunch,
         failure: bdev.contract.FailureDetail,
     },
+    /// The deadline passed while the root could not be read, so the launch is held.
+    Unverified { handle: bdev.runtime.SupervisedLaunch },
     CancelledByLifecycle,
 }
 
@@ -295,18 +297,7 @@ pub fn execute_run_service_shared(
         Result.Err(err) => return Result.Err(err),
     }
 
-    let phase2_out = phase2_wait_for_readiness(shared_rt, launched)
-
-    std.sync.Shared.with_mutex<RuntimeState, Result<(bdev.contract.ServiceSnapshot, bool), Error>>(
-        shared_rt,
-        |mut rt: RuntimeState| -> Result<(bdev.contract.ServiceSnapshot, bool), Error> {
-            try {
-                Result.Ok(phase3_finalize_launch_locked(mut rt, launched, phase2_out)?)
-            } catch {
-                err => Result.Err(err),
-            }
-        },
-    )
+    finish_launch_shared(shared_rt, launched)
 }
 
 /// Executes a full 3-phase `POST /v1/services/start` for a stopped or failed configured service.
@@ -339,18 +330,7 @@ pub fn execute_start_service_shared(
         Result.Err(err) => return Result.Err(err),
     }
 
-    let phase2_out = phase2_wait_for_readiness(shared_rt, launched)
-
-    std.sync.Shared.with_mutex<RuntimeState, Result<(bdev.contract.ServiceSnapshot, bool), Error>>(
-        shared_rt,
-        |mut rt: RuntimeState| -> Result<(bdev.contract.ServiceSnapshot, bool), Error> {
-            try {
-                Result.Ok(phase3_finalize_launch_locked(mut rt, launched, phase2_out)?)
-            } catch {
-                err => Result.Err(err),
-            }
-        },
-    )
+    finish_launch_shared(shared_rt, launched)
 }
 
 /// Apply the preference before building adapter arguments. The resulting launch
@@ -723,9 +703,51 @@ priv fn spawn_prepared_phase1_locked(
     }
 }
 
+/// Wait outside the mutex and publish under it. When the last check before publication does not
+/// hold, look again, so that only the startup deadline or a confirmed loss ends the start.
+priv fn finish_launch_shared(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    launched: LaunchedForWait,
+) -> Result<(bdev.contract.ServiceSnapshot, bool), Error> needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    let startup_deadline_ns = std.sys.Clock.now() + launched.spec.readiness.startup_timeout_ms * 1_000_000u64
+    loop {
+        let phase2_out = phase2_wait_for_readiness(shared_rt, launched, startup_deadline_ns)
+        let finished: Result<Option<(bdev.contract.ServiceSnapshot, bool)>, Error> = std.sync.Shared.with_mutex<RuntimeState, Result<Option<(bdev.contract.ServiceSnapshot, bool)>, Error>>(
+            shared_rt,
+            |mut rt: RuntimeState| -> Result<Option<(bdev.contract.ServiceSnapshot, bool)>, Error> {
+                try {
+                    Result.Ok(phase3_finalize_launch_locked(mut rt, launched, phase2_out)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+            },
+        )
+        match finished {
+            Result.Ok(.Some(done)) => return Result.Ok(done),
+            Result.Ok(.None) => std.sys.Clock.sleep(std.time.nanos(readiness_poll_ms(launched.spec) * 1_000_000u64)),
+            Result.Err(err) => return Result.Err(err),
+        }
+    }
+}
+
+priv fn readiness_poll_ms(spec: bdev.adapters.LaunchSpec) -> u64 {
+    if spec.readiness.probe_interval_ms == 0u64 { 25u64 } else { spec.readiness.probe_interval_ms }
+}
+
 priv fn phase2_wait_for_readiness(
     shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
     launched: LaunchedForWait,
+    startup_deadline_ns: u64,
 ) -> WaitReadyPhaseOutcome needs {
     std.sys.Fs,
     std.os.Libc,
@@ -739,10 +761,7 @@ priv fn phase2_wait_for_readiness(
     let handle = launched.handle.clone()
     let spec = launched.spec.clone()
     let cfg = launched.sup_cfg.clone()
-    let start_ns = std.sys.Clock.now()
-    let startup_deadline_ns = start_ns + spec.readiness.startup_timeout_ms * 1_000_000u64
-    let poll_ms = if spec.readiness.probe_interval_ms == 0u64 { 25u64 } else { spec.readiness.probe_interval_ms }
-    let consecutive_unavailable: u64 = 0u64
+    let poll_ms = readiness_poll_ms(spec)
 
     loop {
         // Check under brief lock whether service was stopped/removed/superseded or daemon shutting down.
@@ -757,8 +776,9 @@ priv fn phase2_wait_for_readiness(
         }
 
         let tree_status = bdev.runtime.inspect_execution_tree(mut handle)
-        match tree_status {
-            bdev.runtime.TreeExitStatus.ConfirmedExited { .. } => {
+        let standing = bdev.runtime.launch_standing(handle, tree_status)
+        match standing {
+            bdev.runtime.LaunchStanding.Exited => {
                 bdev.runtime.collect_confirmed_exit(mut handle)
                 let root_exit_code = handle.root_exit_code
                 let root_signal = handle.root_signal
@@ -793,34 +813,7 @@ priv fn phase2_wait_for_readiness(
                     },
                 }
             },
-            bdev.runtime.TreeExitStatus.Unavailable => {
-                // Retry bounded transient OS inspection glitches (e.g. macOS KERN_PROCARGS2
-                // mid-execve or brief zombie window before waitpid reaps) before failing closed!
-                consecutive_unavailable += 1u64
-                if consecutive_unavailable >= 8u64 {
-                    let secrets = collect_secrets_for_handle(shared_rt, handle)
-                    let (cursor, tail) = bdev.runtime.read_redacted_log_tail(
-                        handle.log_dir,
-                        cfg.failure_tail_bytes,
-                        cfg.failure_tail_lines,
-                        secrets,
-                    )
-                    return WaitReadyPhaseOutcome.Failed {
-                        handle: handle.clone(),
-                        failure: bdev.contract.FailureDetail {
-                            code: "PROCESS_UNVERIFIABLE",
-                            stage: "verify_process",
-                            message: "process identity became unverifiable during startup",
-                            redacted_command: .Some(handle.redacted_command.clone()),
-                            exit_code: handle.root_exit_code,
-                            signal: handle.root_signal,
-                            log_cursor: cursor,
-                            log_tail: tail,
-                        },
-                    }
-                }
-            },
-            bdev.runtime.TreeExitStatus.IdentityMismatch { .. } => {
+            bdev.runtime.LaunchStanding.Lost => {
                 let secrets = collect_secrets_for_handle(shared_rt, handle)
                 let (cursor, tail) = bdev.runtime.read_redacted_log_tail(
                     handle.log_dir,
@@ -842,40 +835,40 @@ priv fn phase2_wait_for_readiness(
                     },
                 }
             },
-            bdev.runtime.TreeExitStatus.Running { root_alive, .. } => {
-                consecutive_unavailable = 0u64
-                if root_alive {
-                    let known_pids = collect_tracked_member_identities(handle.known_descendants)
-                    let ownership = bdev.runtime.inspect_listener_ownership_with_tracked(
-                        handle.root_process,
-                        handle.incarnation,
-                        spec.port,
-                        known_pids,
-                    )
-                    if ownership is bdev.kernel.ListenerOwnership.VerifiedOwned { endpoint, .. } {
-                        if ownership.authorizes_route_publish(handle.root_process, handle.incarnation, spec.port) {
-                            let now = std.sys.Clock.now()
-                            if now < startup_deadline_ns {
-                                let probe_cap = now + spec.readiness.probe_timeout_ms * 1_000_000u64
-                                let probe_dl = if probe_cap < startup_deadline_ns { probe_cap } else { startup_deadline_ns }
-                                match bdev.runtime.probe_http_readiness_until(endpoint, spec.readiness, probe_dl) {
-                                    bdev.runtime.ReadinessProbeOutcome.Passed { status } => {
-                                        return WaitReadyPhaseOutcome.Ready {
-                                            handle, endpoint, http_status: status,
-                                            probe_deadline_ns: probe_dl, startup_deadline_ns,
-                                        }
-                                    },
-                                    _ => (),
-                                }
+            bdev.runtime.LaunchStanding.Controlled => {
+                let known_pids = collect_tracked_member_identities(handle.known_descendants)
+                let ownership = bdev.runtime.inspect_listener_ownership_with_tracked(
+                    handle.root_process,
+                    handle.incarnation,
+                    spec.port,
+                    known_pids,
+                )
+                if ownership is bdev.kernel.ListenerOwnership.VerifiedOwned { endpoint, .. } {
+                    if ownership.authorizes_route_publish(handle.root_process, handle.incarnation, spec.port) {
+                        let now = std.sys.Clock.now()
+                        if now < startup_deadline_ns {
+                            let probe_cap = now + spec.readiness.probe_timeout_ms * 1_000_000u64
+                            let probe_dl = if probe_cap < startup_deadline_ns { probe_cap } else { startup_deadline_ns }
+                            match bdev.runtime.probe_http_readiness_until(endpoint, spec.readiness, probe_dl) {
+                                bdev.runtime.ReadinessProbeOutcome.Passed { status } => {
+                                    return WaitReadyPhaseOutcome.Ready {
+                                        handle, endpoint, http_status: status,
+                                        probe_deadline_ns: probe_dl, startup_deadline_ns,
+                                    }
+                                },
+                                _ => (),
                             }
                         }
                     }
                 }
             },
+            // An unreadable root is not a failed one. Nothing is counted against the start.
+            bdev.runtime.LaunchStanding.Unreadable | bdev.runtime.LaunchStanding.RootExited => (),
         }
 
         let now = std.sys.Clock.now()
         if now >= startup_deadline_ns {
+            if standing is bdev.runtime.LaunchStanding.Unreadable { return WaitReadyPhaseOutcome.Unverified { handle } }
             let secrets = collect_secrets_for_handle(shared_rt, handle)
             let (cursor, tail) = bdev.runtime.read_redacted_log_tail(
                 handle.log_dir,
@@ -919,11 +912,12 @@ priv fn can_complete_start(rt: RuntimeState, launched: LaunchedForWait) -> bool 
     false
 }
 
+/// `.None` means the last check before publication did not hold and the start must look again.
 priv fn phase3_finalize_launch_locked(
     mut rt: RuntimeState,
     launched: LaunchedForWait,
     outcome: WaitReadyPhaseOutcome,
-) -> (bdev.contract.ServiceSnapshot, bool) needs {
+) -> Option<(bdev.contract.ServiceSnapshot, bool)> needs {
     std.sys.Fs,
     std.os.Libc,
     std.sys.Clock,
@@ -945,7 +939,7 @@ priv fn phase3_finalize_launch_locked(
     }
     let h = launched.handle.clone()
     let failure = launch_failure("READINESS_TIMEOUT", "readiness_probe",
-        "Listener ownership or the startup deadline changed before publication.")
+        "The service did not become ready before its startup deadline.")
     if outcome is WaitReadyPhaseOutcome.Ready { handle, endpoint, http_status, probe_deadline_ns, startup_deadline_ns } {
         h = handle.clone()
         let verified: Result<Option<bdev.kernel.LoopbackEndpoint>, bdev.runtime.SupervisorError> = try {
@@ -963,9 +957,20 @@ priv fn phase3_finalize_launch_locked(
                 fail store_sync_degraded_error(rt)
             }
             let snap = resolve_live_target(mut rt, launched.preview_id)?
-            if !snap.ready { return (snap, false) }
+            if !snap.ready { return .Some((snap, false)) }
             let _ = try_publish_daemon_event(mut rt, "service.ready", std.json.encode(snap))
-            return (snap, true)
+            return .Some((snap, true))
+        }
+        return .None
+    }
+    if outcome is WaitReadyPhaseOutcome.Unverified { handle } {
+        h = handle.clone()
+        let loss = bdev.runtime.ReadinessLoss.IdentityUnreadable
+        let _ = withdraw_launch_readiness(mut rt, launched.service_id, mut h, loss)
+        fail Error.HttpRejected {
+            status: 503u16, code: loss.code(),
+            message: "The app was not ready within ${launched.spec.readiness.startup_timeout_ms}ms. ${loss.message(h.root_process.pid)}",
+            hint: .None,
         }
     }
     if outcome is WaitReadyPhaseOutcome.Failed { handle, failure: detail } {
@@ -987,7 +992,7 @@ priv fn phase3_finalize_launch_locked(
         }
     }
     let snap = resolve_live_target(mut rt, launched.preview_id)?
-    (snap, false)
+    .Some((snap, false))
 }
 
 /// Commit the phase before releasing the mutex. Even a complete but unsynced
