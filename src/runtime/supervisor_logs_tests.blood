@@ -126,6 +126,33 @@ priv fn wait_until_file_exists(path: str, max_ms: u64) -> bool needs { std.sys.F
     }
 }
 
+/// True once the kernel no longer knows `pid`. An orphaned child can be a zombie until init reaps it.
+priv fn wait_until_pid_gone(pid: i32, max_ms: u64) -> bool needs { std.sys.ProcSys, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + max_ms * 1_000_000u64
+    loop {
+        let gone = try { std.sys.ProcSys.send_signal(pid, 0i32)?; false } catch {
+            std.os.Errno { code } => code == std.os.ESRCH,
+        }
+        if gone || std.sys.Clock.now() >= deadline {
+            return gone
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
+/// One `wait_for_log_writer_eof` call can return while the exiting writer is gone but not yet
+/// waitable, so this repeats it until the writer is reaped or `max_ms` passes.
+priv fn wait_until_writer_reaped(
+    mut handle: SupervisedLaunch,
+    max_ms: u64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, OsProcSys } {
+    let deadline = std.sys.Clock.now() + max_ms * 1_000_000u64
+    while !handle.log_writer_reaped && std.sys.Clock.now() < deadline {
+        wait_for_log_writer_eof(mut handle, 100u64)
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+}
+
 priv fn wait_until_log_rotates(
     dir: str,
     min_cursor: u64,
@@ -355,6 +382,124 @@ test "supervisor escalates SIGTERM to verified SIGKILL when process ignores SIGT
             },
         }
         assert final_status is TreeExitStatus.ConfirmedExited { .. }
+    }
+}
+
+test "supervised child starts with default signals and an empty mask whatever its parent ignores or blocks" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        for ignores_term in 0u64..2u64 {
+            let tmp = try { std.r#test.TempDir.with_prefix("bdev-sup-sigdef-")? } catch {
+                err => { std.test.fail_msg("TempDir failed: ${err}"); return }
+            }
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root_dir = tmp.path()
+            let writer_exe = try { prepare_test_log_writer(root_dir)? } catch {
+                err => { std.test.fail_msg("prepare_test_log_writer failed: ${err}"); return }
+            }
+            // The child reports what it inherited before touching any handler. CPython installs
+            // `default_int_handler` only when SIGINT starts as SIG_DFL. Its own child starts last, so
+            // it ignores SIGTERM too when the parent does. The report waits until that child runs,
+            // because macOS cannot read a process's environment while it is still in `exec`.
+            let report = std.path.join(root_dir, "signals.txt")
+            let py = "import os, signal, subprocess, sys, time\ndef state(s, default): return 'DFL' if signal.getsignal(s) is default or signal.getsignal(s) == default else 'IGN'\nseen = f'TERM={state(signal.SIGTERM, signal.SIG_DFL)} INT={state(signal.SIGINT, signal.default_int_handler)} HUP={state(signal.SIGHUP, signal.SIG_DFL)} QUIT={state(signal.SIGQUIT, signal.SIG_DFL)}'\nmask = sorted(int(n) for n in signal.pthread_sigmask(signal.SIG_BLOCK, []))\nif sys.argv[2] == '1': signal.signal(signal.SIGTERM, signal.SIG_IGN)\nchild = subprocess.Popen([sys.executable, '-c', 'import os, time; print(os.getpid(), flush=True); time.sleep(30)'], stdout=subprocess.PIPE, text=True)\nchild_pid = child.stdout.readline().strip()\ndef write(path, text):\n    with open(path + '.tmp', 'w') as f: f.write(text)\n    os.replace(path + '.tmp', path)\nwrite(sys.argv[1] + '.child', child_pid)\nwrite(sys.argv[1], f'{seen} MASK={mask}')\ntime.sleep(30)\n"
+            let spec = try {
+                bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                    command: ["python3", "-u", "-c", py, report.clone(), "${ignores_term}"],
+                    cwd: root_dir.clone(),
+                    expected_port: 49160u16,
+                    readiness: bdev.adapters.HttpReadinessContract { path: "/", startup_timeout_ms: 5_000u64 },
+                })?
+            } catch {
+                err => { std.test.fail_msg("raw spec failed: ${err}"); return }
+            }
+
+            // Ignore all four signals, then open the daemon's watcher and block SIGUSR1 on this thread.
+            let ignored = [std.os.SIGTERM, std.os.SIGINT, std.os.SIGHUP, std.os.SIGQUIT]
+            let handlers: Vec<u64> = []
+            for i in 0u64..ignored.len() {
+                handlers.push(std.sys.ProcSys.signal(ignored[i], 1u64))
+            }
+            let watcher = try {
+                std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+            } catch {
+                err => { std.test.fail_msg("signal watcher failed: ${err}"); return }
+            }
+            let usr1 = std.os.SIGUSR1.to_u64()
+            let block = std.sys.SigSet { words: [0u64; 16] }
+            block.words[0u64] = 1u64 << (usr1 - 1u64)
+            let previous = std.sys.SigSet { words: [0u64; 16] }
+            let ignored_old = std.sys.SigSet { words: [0u64; 16] }
+            let (how_block, how_set) = if std.os.linux() { (0i32, 2i32) } else { (1i32, 3i32) }
+            let blocked = std.sys.ProcSys.sigmask(how_block, mut block, mut previous) == 0i32
+            let launched: Result<SupervisedLaunch, SupervisorError> = try {
+                Result.Ok(spawn_supervised_launch(
+                    bdev.kernel.ServiceId { value: 60u64 + ignores_term },
+                    bdev.kernel.Incarnation { value: 1u64 },
+                    spec,
+                    std.path.join(root_dir, "logs"),
+                    SupervisorConfig { log_writer: writer_exe },
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let restored = std.sys.ProcSys.sigmask(how_set, mut previous, mut ignored_old) == 0i32
+            std.sys.Signals.close(move watcher) ?? ()
+            for i in 0u64..ignored.len() {
+                let _ = std.sys.ProcSys.signal(ignored[i], handlers[i])
+            }
+            let handle = match launched {
+                .Ok(h) => h,
+                .Err(err) => { std.test.fail_msg("spawn failed: ${err}"); return },
+            }
+
+            let reported = wait_until_file_exists(report, 4_000u64)
+            let inherited = try { std.sys.Fs.read_text(report)? } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => "unreadable report",
+            }
+            let child_text = try { std.sys.Fs.read_text("${report}.child")? } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => "unreadable child PID",
+            }
+            let child_pid = child_text.parse_u64() ?? 0u64
+            let root_pid = handle.root_process.pid
+            let grace_ms = if ignores_term == 1u64 { 300u64 } else { 3_000u64 }
+            let started = std.sys.Clock.now()
+            let shut = terminate_execution_tree(mut handle, grace_ms, 2_000u64, 15u64)
+            let stop_ms = (std.sys.Clock.now() - started) / 1_000_000u64
+            let final_status = inspect_execution_tree(mut handle)
+            wait_until_writer_reaped(mut handle, 2_000u64)
+
+            assert blocked && restored && reported
+            if inherited != "TERM=DFL INT=DFL HUP=DFL QUIT=DFL MASK=[]" {
+                std.test.fail_msg("child inherited signal state '${inherited}', stop took ${stop_ms}ms: ${shut}")
+                return
+            }
+            assert child_pid > 1u64
+            let signaled = match shut {
+                ShutdownOutcome.GracefulExit { root_signal, signaled_pids, .. } => {
+                    assert ignores_term == 0u64
+                    assert root_signal == .Some(15i32)
+                    assert stop_ms < 1_500u64
+                    signaled_pids
+                },
+                ShutdownOutcome.KilledAfterGrace { root_signal, signaled_pids, .. } => {
+                    assert ignores_term == 1u64
+                    assert root_signal == .Some(9i32)
+                    assert stop_ms >= grace_ms
+                    signaled_pids
+                },
+                other => {
+                    std.test.fail_msg("unexpected shutdown after ${stop_ms}ms: ${other}")
+                    return
+                },
+            }
+            assert final_status is TreeExitStatus.ConfirmedExited { .. }
+            assert handle.log_writer_reaped
+            assert signaled.len() == 2u64
+            assert signaled.contains(root_pid)
+            assert signaled.contains(child_pid.to_u32())
+            assert wait_until_pid_gone(root_pid.to_i32(), 2_000u64)
+            assert wait_until_pid_gone(child_pid.to_i32(), 2_000u64)
+        }
     }
 }
 
