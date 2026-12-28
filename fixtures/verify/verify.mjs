@@ -132,6 +132,8 @@ try {
       assert.equal(marker.branch, app.branch)
       assert.equal(marker.revision, app.revision)
       assert.match(marker.marker, /^wt-[0-9a-f]{12}$/)
+      // These fixtures use none of the three, so anything here is wrong and could be a credential.
+      for (const key of ['database', 'redisNamespace', 'queue']) assert.equal(marker[key], null, `${key} is set`)
       for (const path of [workspace.root, homedir()]) assert.ok(!JSON.stringify(marker).includes(path), 'holds a path')
       assert.ok((await app.server.owned()).some(({ pid }) => pid === marker.pid), 'PID is outside the process tree')
     }

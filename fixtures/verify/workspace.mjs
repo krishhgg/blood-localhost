@@ -65,5 +65,10 @@ export async function replaceInFile(path, from, to) {
   const before = await readFile(path, 'utf8')
   if (before.split(from).length !== 2) throw new Error(`expected exactly one "${from}" in ${path}`)
   await writeFile(`${path}.tmp`, before.replace(from, () => to))
-  await rename(`${path}.tmp`, path)
+  try {
+    await rename(`${path}.tmp`, path)
+  } catch (error) {
+    await rm(`${path}.tmp`, { force: true })
+    throw error
+  }
 }
