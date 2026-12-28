@@ -31,6 +31,14 @@ from pathlib import Path
 root = Path.cwd()
 class App(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/" and len(sys.argv) == 3:
+            gate = Path(sys.argv[2])
+            if gate.exists():
+                gate.with_suffix(".waiting").write_text(str(os.getpid()))
+                self.send_error(503)
+                return
+            if gate.with_suffix(".waiting").exists():
+                gate.with_suffix(".released").write_text(str(os.getpid()))
         if self.path != "/":
             with open(sys.argv[1], "a") as out:
                 print(os.getpid(), self.command, self.path, file=out)
@@ -150,6 +158,53 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_foreve
     projection(restarted, relocated, True)
     cli("stop", service["preview_id"])
     print("PASS read-only list and status follow the projected checkout and relative cwd")
+
+    # Hold the surviving child's probe at 503 until its launch path has
+    # been reused. The old child can still answer 200 from the wrong files.
+    gate = repo.parent / "probe-gate"
+    pending = repo.with_name("pending")
+    destination = repo.with_name("after-probe")
+    add(pending, "pending")
+    adopted = cli("run", "--cwd", pending, "--adapter", "custom", "--ready-timeout-ms", "15000",
+                  command=("--", "python3", "-u", "app.py", hits, gate))
+    original_pid = adopted["process"]["pid"]
+    assert get(adopted, 200) == [original_pid, "pending"]
+    gate.touch()
+    crash_restart()
+    wait_until(lambda: gate.with_suffix(".waiting").exists())
+    assert int(gate.with_suffix(".waiting").read_text()) == original_pid
+    git("worktree", "move", pending, destination)
+    add(pending, "pending-replacement")
+    moved = cli("resolve", adopted["preview_id"])
+    assert Path(moved["worktree_path"]) == destination.resolve() and not moved["ready"]
+    gate.unlink()
+    wait_until(lambda: gate.with_suffix(".released").exists())
+    assert int(gate.with_suffix(".released").read_text()) == original_pid
+    projection(adopted, destination, False)
+    get(adopted, 503)
+    get(adopted, 503, method="POST")
+    get(adopted, 503, tls=True)
+    sock = json.loads((state / "discovery.json").read_text())["control_socket"]
+
+    def ready_events():
+        stream = subprocess.check_output([
+            "curl", "--silent", "--show-error", "--fail", "--noproxy", "*", "--max-time", "5",
+            "--unix-socket", sock, "http://localhost/v1/events?follow=false",
+        ], text=True)
+        return [json.loads(line[6:]) for frame in stream.split("\n\n") if "event: service.ready\n" in frame
+                for line in frame.splitlines() if line.startswith("data: ")]
+
+    events = ready_events()
+    assert any(e["service_id"] == main["service_id"] for e in events)
+    assert not any(e["service_id"] == adopted["service_id"] for e in events)
+    replacement = cli("start", adopted["preview_id"])
+    assert replacement["url"] == adopted["url"] and replacement["process"]["pid"] != original_pid
+    assert get(adopted, 200) == [replacement["process"]["pid"], "pending"]
+    ready = [e for e in ready_events() if e["service_id"] == adopted["service_id"]]
+    assert len(ready) == 1 and ready[0]["process"]["pid"] == replacement["process"]["pid"]
+    wait_until(lambda: exited(original_pid))
+    cli("stop", adopted["preview_id"])
+    print("PASS move during adoption blocks stale events and traffic until a matching restart")
 
     linked = repo.with_name("live-linked")
     add(linked, "original")

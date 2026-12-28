@@ -41,6 +41,8 @@ Preconditions:
 
 ### Failure checks
 
+- Run `BLOOD_NO_VERDICT_CACHE=1 blood test -k "adoption requires the registered cwd" -k "resident daemon automatically"`. A launch at the destination must retain its PID and emit the relocated generation after resolve. A mismatched launch or a move after spawn must leave readiness unpublished. Drive 12 holds a real probe at 503 during a move and checks the event stream and upstream hit log before and after restart.
+
 - Run `BLOOD_NO_VERDICT_CACHE=1 blood test -k "unsynced running phase" -k "timeout quarantine" -k "rejects upstream 101"`. An unsynced phase write must leave the route unavailable and the event stream unpublished until replay cleans up the same attempt. A stale worker and daemon shutdown must respect orphan quarantine. A malformed upgrade after a committed write must preserve the original failure reason and block retries.
 
 - Run `BLOOD_NO_VERDICT_CACHE=1 blood test -k "isolated TLS trust" -k "authenticated HTTP control" -k "secret-free diagnostics" -k "crash recovery boundary 4"`. These fixtures use disposable directories and real processes. They cover duplicate Origin and token headers, bracketed DNS names, named pipes at allowlisted config paths, and unpublished or mismatched process records.
