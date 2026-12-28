@@ -1,17 +1,20 @@
 // Runs the shared fixture contract against a real dev server and a real Chromium.
 //   node verify.mjs vite-app
 //   node verify.mjs next-app/16.5 --base-path /app --asset-prefix /cdn --evidence out.json
-//   REDIS_URL=redis://127.0.0.1:6379 node verify.mjs messaging-app --postgres-url postgres://...
+//   node verify.mjs messaging-app --redis-url redis://127.0.0.1:6379 --postgres-url postgres://...
 import assert from 'node:assert/strict'
 import { access, readFile, writeFile } from 'node:fs/promises'
 import { connect } from 'node:net'
 import { homedir, networkInterfaces } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import { chromium } from 'playwright'
-import { messagingChecks, messagingEnvironments } from './messaging.mjs'
+import { runEach } from './cleanup.mjs'
+import { childEnvironment } from './environment.mjs'
+import { messagingChecks } from './messaging.mjs'
 import { freePort, startProcess, waitFor } from './processes.mjs'
+import { messagingServices } from './services.mjs'
 import { createWorkspace, git, replaceInFile } from './workspace.mjs'
 
 const FIXTURES = {
@@ -29,6 +32,8 @@ const { values: options, positionals } = parseArgs({
     channel: { type: 'string' },
     evidence: { type: 'string' },
     'postgres-url': { type: 'string' },
+    'redis-url': { type: 'string' },
+    'fixture-dir': { type: 'string' },
   },
 })
 const [fixture] = positionals
@@ -37,10 +42,20 @@ const { hotEdit, hotReload } = FIXTURES[fixture]
 const basePath = options['base-path']
 const assetPrefix = options['asset-prefix']
 const messaging = fixture === 'messaging-app'
+const fixtureDir = resolve(options['fixture-dir'] ?? join(import.meta.dirname, '..', fixture))
+// Never taken from the environment, where it could be anyone's.
+if (messaging && !options['redis-url']) throw new Error('messaging-app needs --redis-url')
 
 const results = []
+let failed = 'setup'
 async function check(name, body) {
-  const detail = await body()
+  let detail
+  try {
+    detail = await body()
+  } catch (error) {
+    failed = name
+    throw error
+  }
   results.push({ name, ...(detail === undefined ? {} : { detail }) })
   console.log(`ok   ${name}${detail === undefined ? '' : ` ${JSON.stringify(detail)}`}`)
 }
@@ -58,8 +73,7 @@ const accepts = (host, port) =>
     socket.on('connect', finish(true)).on('error', finish(false)).on('timeout', finish(false))
   })
 
-const env = { ...process.env, NEXT_TELEMETRY_DISABLED: '1', BASE_PATH: basePath, ASSET_PREFIX: assetPrefix }
-delete env.PORT
+const env = childEnvironment({ NEXT_TELEMETRY_DISABLED: '1', BASE_PATH: basePath, ASSET_PREFIX: assetPrefix })
 
 async function start(worktree, portFrom, { env: extraEnv = {}, script = 'dev' } = {}) {
   const serverEnv = { ...env, ...worktree.env, ...extraEnv }
@@ -70,15 +84,23 @@ async function start(worktree, portFrom, { env: extraEnv = {}, script = 'dev' } 
       : startProcess('npm', ['run', script, '--', '--port', String(port)], { cwd: worktree.dir, env: serverEnv })
   running.push(server)
   const origin = `http://127.0.0.1:${port}`
+  let exit
+  server.exited.then((value) => (exit = value))
   try {
-    await waitFor(`${origin}/healthz`, async () => (await fetch(`${origin}/healthz`)).status === 200)
+    const healthy = async () => (await fetch(`${origin}/healthz`)).status === 200
+    await waitFor(`${origin}/healthz`, async () => exit || healthy())
+    if (exit) throw new Error(`exited with ${JSON.stringify(exit)}`)
   } catch (error) {
     throw new Error(`${worktree.branch} did not start:\n${server.output()}`, { cause: error })
   }
   // Another checker running at the same time can be given the same free port.
-  const { pid } = await getJson(`${origin}/__bdev_marker`)
-  assert.ok((await server.owned()).some((entry) => entry.pid === pid), `port ${port} answers from another process`)
-  return { ...worktree, server, port, origin, app: origin + basePath }
+  const { pid, services = {} } = await getJson(`${origin}/__bdev_marker`)
+  assert.deepEqual(Object.keys(services), messaging ? ['api', 'worker', 'modelStub'] : [])
+  const own = new Set((await server.owned()).map((entry) => entry.pid))
+  for (const [name, service] of Object.entries({ web: { pid }, ...services })) {
+    assert.ok(own.has(service.pid), `${name} is served by a process outside the group started for port ${port}`)
+  }
+  return { ...worktree, server, port, origin, services, app: origin + basePath }
 }
 
 // The messaging app also lists its other processes, which have their own PIDs and checks.
@@ -93,31 +115,45 @@ async function assertStopped({ server, port }, options) {
   return { ...exit, processes, ms }
 }
 
-async function openPage(browser, app) {
-  const page = await browser.newPage()
+// Works for a browser and for a browser context.
+async function openPage(opener, app, path = '') {
+  const page = await opener.newPage()
   const sockets = []
   const requests = []
   const failures = []
-  page.on('websocket', (socket) => sockets.push(new URL(socket.url()).pathname))
+  let requestFailed = false
+  const fail = (text) => {
+    requestFailed = true
+    failures.push(text)
+  }
+  page.on('websocket', (socket) => sockets.push(new URL(socket.url())))
   page.on('request', (request) => requests.push(new URL(request.url()).pathname))
   page.on('pageerror', (error) => failures.push(String(error)))
-  page.on('requestfailed', (request) => failures.push(`${request.url()} ${request.failure()?.errorText}`))
+  page.on('requestfailed', (request) => fail(`${request.url()} ${request.failure()?.errorText}`))
   page.on('response', (response) => {
-    if (response.status() >= 400) failures.push(`${response.url()} ${response.status()}`)
+    if (response.status() >= 400) fail(`${response.url()} ${response.status()}`)
   })
-  await page.goto(app.app || '/')
-  await page.locator('[data-testid=page][data-ready=true]').waitFor()
+  await page.goto(app.app + path)
+  // A failed request can leave the page waiting for ever, so it ends the wait.
+  await waitFor(`${app.branch} page`, async () => {
+    return requestFailed || (await page.locator('[data-testid=page][data-ready=true]').count())
+  }).catch((error) => {
+    throw new Error(`${error.message}: ${JSON.stringify(failures)}`)
+  })
+  if (requestFailed) throw new Error(`the page failed to load: ${JSON.stringify(failures)}`)
   return { page, sockets, requests, failures }
 }
 
 const running = []
 let workspace
 let browser
-let environments
+let services
 try {
-  const fixtureDir = join(import.meta.dirname, '..', fixture)
   workspace = await createWorkspace(fixtureDir, { branches: ['competing'], hotEditFile: hotEdit })
-  if (messaging) environments = await messagingEnvironments(workspace.worktrees, options['postgres-url'])
+  if (messaging) {
+    services = messagingServices({ redisUrl: options['redis-url'], postgresUrl: options['postgres-url'] })
+    await services.create(workspace.worktrees)
+  }
   browser = await chromium.launch({ channel: options.channel })
   const apps = await Promise.all([start(workspace.worktrees[0], 'PORT'), start(workspace.worktrees[1], 'flag')])
 
@@ -128,11 +164,19 @@ try {
     const usable = interfaces.filter(({ address, scopeid }) => address !== '127.0.0.1' && !scopeid)
     assert.ok(usable.some(({ internal }) => !internal), 'this check needs a non-loopback address')
     const others = usable.map(({ address }) => address)
-    for (const { port } of apps) {
-      assert.equal(await accepts('127.0.0.1', port), true)
-      for (const address of others) assert.equal(await accepts(address, port), false, 'reachable off loopback')
+    let ports = 0
+    for (const app of apps) {
+      const origins = Object.entries({ web: { url: app.origin }, ...app.services })
+      for (const [name, { url }] of origins) {
+        const port = Number(new URL(url).port)
+        assert.equal(await accepts('127.0.0.1', port), true)
+        for (const address of others) {
+          assert.equal(await accepts(address, port), false, `${name} is reachable off loopback`)
+        }
+        ports += 1
+      }
     }
-    return { otherAddressesTried: others.length }
+    return { ports, otherAddressesTried: others.length }
   })
 
   const markers = []
@@ -189,10 +233,13 @@ try {
     }
   })
 
-  await check('hot reload and assets use the expected paths', () => {
+  await check('hot reload and assets use the right server and paths', () => {
     const prefix = assetPrefix || basePath
-    for (const { sockets, requests } of pages) {
-      assert.deepEqual([...new Set(sockets)], [hotReload(prefix)])
+    for (const [i, { sockets, requests }] of pages.entries()) {
+      const { host } = new URL(apps[i].origin)
+      const expected = `ws://${host}${hotReload(prefix)}`
+      const opened = sockets.map(({ protocol, host, pathname }) => `${protocol}//${host}${pathname}`)
+      assert.deepEqual([...new Set(opened)], [expected])
       if (!fixture.startsWith('next')) continue
       const assets = requests.filter((path) => path.includes('/_next/'))
       assert.ok(assets.length, 'no Next.js assets were requested')
@@ -209,17 +256,22 @@ try {
 
   await check('an edit appears without a page load, in one worktree only', async () => {
     for (const { page } of pages) await page.evaluate(() => (window.keptAcrossEdit = true))
-    const edited = `${apps[0].branch} edit-1`
-    const began = performance.now()
-    await replaceInFile(apps[0].hotEditPath, apps[0].text, edited)
-    await pages[0].page.getByText(edited, { exact: true }).waitFor()
-    const ms = Math.round(performance.now() - began)
-    for (const { page } of pages) assert.equal(await page.evaluate(() => window.keptAcrossEdit), true)
-    assert.equal(await pages[1].page.getByTestId('hot-edit').textContent(), apps[1].text)
-    // Vite 8.4.6's file watcher drops a change that lands within 50 ms of the previous one.
-    await sleep(250)
-    await replaceInFile(apps[0].hotEditPath, edited, apps[0].text)
-    await pages[0].page.getByText(apps[0].text, { exact: true }).waitFor()
+    const ms = []
+    for (const [i, app] of apps.entries()) {
+      const { page } = pages[i]
+      const other = 1 - i
+      const edited = `${app.branch} edit-1`
+      const began = performance.now()
+      await replaceInFile(app.hotEditPath, app.text, edited)
+      await page.getByText(edited, { exact: true }).waitFor()
+      ms.push(Math.round(performance.now() - began))
+      assert.equal(await pages[other].page.getByTestId('hot-edit').textContent(), apps[other].text)
+      // Vite 8.4.6's file watcher drops a change that lands within 50 ms of the previous one.
+      await sleep(250)
+      await replaceInFile(app.hotEditPath, edited, app.text)
+      await page.getByText(app.text, { exact: true }).waitFor()
+      for (const { page } of pages) assert.equal(await page.evaluate(() => window.keptAcrossEdit), true)
+    }
     return { ms }
   })
 
@@ -250,43 +302,53 @@ try {
     return { leftRunningWhenOnlyNpmIsSignalled: survivors.length }
   })
 
-  if (messaging) await messagingChecks({ check, start, browser, worktrees: workspace.worktrees, markers })
+  if (messaging) {
+    const redisUrl = options['redis-url']
+    await messagingChecks({ check, start, openPage, browser, worktrees: workspace.worktrees, markers, redisUrl })
+  }
 
   await check('running the fixture leaves the checkout clean', async () => {
     for (const { dir } of workspace.worktrees) assert.equal(await git(dir, 'status', '--porcelain'), '')
   })
 } catch (error) {
   process.exitCode = 1
-  results.push({ name: 'failed', detail: String(error) })
-  console.error('FAIL', error)
+  results.push({ name: 'failed', check: failed, detail: String(error) })
+  console.error(`FAIL ${failed}`)
+  console.error(error)
   for (const server of running) console.error(server.output())
-} finally {
-  await browser?.close()
-  for (const server of running) {
-    try {
-      const left = await server.owned()
-      if (!left.length) continue
-      // Reported before the kill, so cleanup never hides a leak.
-      console.error('still running at the end', left)
-      await server.kill()
-    } catch (error) {
-      console.error('cleanup failed', error)
-      server.killGroup()
-    }
-    process.exitCode = 1
-  }
-  try {
-    await environments?.remove()
-  } finally {
-    await workspace?.remove()
-  }
 }
 
-if (workspace) {
-  assert.ok(await access(workspace.root).then(() => false, () => true), 'workspace was not removed')
+// Everything below runs whatever happened above, and one failure does not stop the rest.
+const stopServer = async (server) => {
+  try {
+    const left = await server.owned()
+    if (!left.length) return
+    // Reported before the kill, so cleanup never hides a leak.
+    console.error('still running at the end', left)
+    process.exitCode = 1
+    await server.kill()
+  } catch (error) {
+    server.killGroup()
+    throw error
+  }
+}
+const notRemoved = [
+  ...(await runEach([
+    ['the browser', async () => browser?.close()],
+    ...running.map((server) => [`process group ${server.pid}`, () => stopServer(server)]),
+  ])),
+  ...(await runEach([...(services?.removals() ?? []), ['the temporary folder', async () => workspace?.remove()]])),
+]
+if (workspace && (await access(workspace.root).then(() => true, () => false))) {
+  console.error(`left behind: ${workspace.root}`)
+  process.exitCode = 1
+}
+for (const failure of notRemoved) {
+  console.error(`NOT REMOVED ${failure}`)
+  process.exitCode = 1
 }
 if (options.evidence) {
-  const lock = JSON.parse(await readFile(join(import.meta.dirname, '..', fixture, 'package-lock.json'), 'utf8'))
+  const lock = JSON.parse(await readFile(join(fixtureDir, 'package-lock.json'), 'utf8'))
   const framework = fixture.startsWith('next') ? 'next' : 'vite'
   const evidence = {
     fixture,
@@ -299,6 +361,9 @@ if (options.evidence) {
     platform: `${process.platform} ${process.arch}`,
     passed: !process.exitCode,
     results,
+    notRemoved,
   }
   await writeFile(options.evidence, `${JSON.stringify(evidence, null, 2)}\n`)
 }
+// A step that ran out of time can still hold the process open.
+if (notRemoved.length) process.exit()

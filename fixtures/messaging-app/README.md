@@ -9,6 +9,8 @@ REDIS_URL=redis://127.0.0.1:6379 PORT=4100 npm run dev
 
 This uses SQLite. Set `DATABASE_URL` to use PostgreSQL. Tables and seed data are created on first start. `npm run reset` restores them and clears this app's Redis keys. Stop the app before running it.
 
+The app marks a database and a Redis namespace as its own when it first uses them. It refuses to start on a database or namespace that already holds something else, and `reset` only touches ones that carry this worktree's mark.
+
 ## Processes
 
 | Package | Role |
@@ -20,7 +22,7 @@ This uses SQLite. Set `DATABASE_URL` to use PostgreSQL. Tables and seed data are
 
 `npm run dev` starts all four. `web` gets `PORT` or `--port`. The others take a free port and report it to the launcher. If one stops unexpectedly, the launcher stops the rest and exits with status 1. To run a process alone, use `npm start -w packages/api` and pass the URLs it needs.
 
-Each process answers `/healthz` and `/__bdev_marker`. The web marker also lists the API and worker it is connected to under `services`, and takes the database, Redis and queue names from that API. A web server wired to another worktree's API therefore shows it.
+Each process answers `/healthz` and `/__bdev_marker`. The web marker also lists the API, worker and model stub it is connected to under `services`, and takes the database, Redis and queue names from that API. A web server wired to another worktree's API therefore shows it.
 
 ## Settings
 
@@ -31,7 +33,8 @@ Each process answers `/healthz` and `/__bdev_marker`. The web marker also lists 
 | `API_URL`, `WORKER_URL`, `MODEL_URL` | Set by the launcher |
 | `DATABASE_URL` | Unset, which means SQLite |
 | `SQLITE_PATH` | `.fixture-data/messaging-<marker>.sqlite` |
-| `REDIS_URL` | `redis://127.0.0.1:6379` |
+| `REDIS_URL` | None. The app does not start without it. |
+| `FIXTURE_RUN` | `<marker>`. The mark that `reset` looks for. |
 | `REDIS_NAMESPACE` | `messaging:<marker>` |
 | `QUEUE_NAME` | `<namespace>:jobs` |
 | `DELETE_MODE` | `deleteMode` in `fixture.config.json` |

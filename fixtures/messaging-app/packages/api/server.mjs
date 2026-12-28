@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { openDatabase } from '@fixture/shared/database.mjs'
-import { openRedis, sidebarKey } from '@fixture/shared/redis.mjs'
+import { claimNamespace, openRedis, sidebarKey } from '@fixture/shared/redis.mjs'
 import { HttpError, serve } from '@fixture/shared/service.mjs'
 import { readDeleteMode, readSettings } from '@fixture/shared/settings.mjs'
 import { seedIfEmpty } from './seed.mjs'
@@ -10,7 +10,8 @@ const { redisNamespace, queue } = settings
 const deleteMode = await readDeleteMode()
 const db = await openDatabase(settings)
 const redis = await openRedis(settings.redisUrl)
-await db.migrate()
+await db.claim(settings.owner)
+await claimNamespace(redis, settings)
 await seedIfEmpty(db)
 
 async function currentUser(req) {

@@ -43,4 +43,4 @@ async function start(name, env) {
 const MODEL_URL = await start('model-stub', { PORT: process.env.MODEL_PORT ?? '0' })
 const API_URL = await start('api', { PORT: process.env.API_PORT ?? '0' })
 const WORKER_URL = await start('worker', { PORT: process.env.WORKER_PORT ?? '0', MODEL_URL })
-await start('web', { PORT: port, API_URL, WORKER_URL })
+await start('web', { PORT: port, API_URL, WORKER_URL, MODEL_URL })

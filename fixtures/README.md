@@ -62,13 +62,26 @@ npm ci
 npx playwright install chromium --only-shell
 node verify.mjs vite-app
 node verify.mjs next-app/16.5 --base-path /app --asset-prefix /cdn
-REDIS_URL=redis://127.0.0.1:6379 node verify.mjs messaging-app
-REDIS_URL=redis://127.0.0.1:6379 node verify.mjs messaging-app \
+node verify.mjs messaging-app --redis-url redis://127.0.0.1:6379
+node verify.mjs messaging-app --redis-url redis://127.0.0.1:6379 \
   --postgres-url postgres://user:password@127.0.0.1:5432/postgres
 node check-copies.mjs
 ```
 
-With `--postgres-url`, the check creates one database per worktree on that server and drops them at the end. Point it at a disposable server.
+`messaging-app` needs `--redis-url`. With `--postgres-url` it uses PostgreSQL, otherwise SQLite. The servers come from these flags only. `DATABASE_URL`, `REDIS_URL` and similar variables in your shell are not passed on.
+
+A run creates databases and Redis keys whose names start with `fixture_` and a random ID, and removes only those. Anything it could not remove is printed as `NOT REMOVED` and fails the run. Stopping it with Ctrl-C skips the cleanup, so use disposable servers.
+
+Two more scripts check the checker:
+
+```sh
+# Existing data survives, and nothing is left behind when a server is unreachable
+CHECK_REDIS_URL=redis://127.0.0.1:6379 \
+  CHECK_POSTGRES_URL=postgres://user:password@127.0.0.1:5432/postgres \
+  node --test services-check.mjs
+# Breaks a copy of a fixture in 15 ways. Each must fail at the check meant for it.
+node breaks.mjs --redis-url redis://127.0.0.1:6379
+```
 
 Add `--evidence out.json` to save the results, or `--channel chrome` to use an installed Chrome. The fixtures are self-contained, so a few files exist more than once. `check-copies.mjs` fails when the copies drift apart.
 

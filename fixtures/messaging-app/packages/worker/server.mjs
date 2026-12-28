@@ -13,7 +13,7 @@ const settings = await readSettings()
 const { redisNamespace, queue } = settings
 const processing = `${queue}:processing`
 const db = await openDatabase(settings)
-await db.migrate()
+await db.claim(settings.owner)
 const redis = await openRedis(settings.redisUrl)
 const blocking = await openRedis(settings.redisUrl)
 

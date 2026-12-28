@@ -93,10 +93,14 @@ export function startProcess(command, args, { cwd, env }) {
       ours = rootIsOurs()
       table = await processTable()
     } while (ours !== rootIsOurs())
-    // From here on the PID can be anyone's, even with the same start second.
-    if (!ours) for (const [key, { pid }] of seen) if (pid === child.pid) seen.delete(key)
-    const reused = !ours && table.some(({ pid }) => pid === child.pid)
+    // A PID that left the table can come back as someone else's. So can the root's, even within the
+    // same start second.
+    const live = new Set(table.map(({ key }) => key))
+    for (const [key, { pid }] of seen) if (!live.has(key) || (!ours && pid === child.pid)) seen.delete(key)
     const inGroup = ({ pgid }) => pgid === child.pid
+    // A stranger that leads a group with this number. One that only has the PID proves nothing about
+    // the group, which can still hold children of ours.
+    const reused = !ours && table.some((entry) => entry.pid === child.pid && inGroup(entry))
     // A known member proves that the group is still ours. Without one, its members are only reported.
     const proven = ours || (!reused && table.some((entry) => inGroup(entry) && seen.has(entry.key)))
     const found = new Set(table.filter((entry) => seen.has(entry.key) || (proven && inGroup(entry))))
@@ -138,10 +142,22 @@ export function startProcess(command, args, { cwd, env }) {
       if (rootIsOurs()) signal(-child.pid, 'SIGKILL')
     },
     // Cleanup after a check, never part of one.
-    async kill() {
-      for (const { pid, key } of await owned()) if (seen.has(key)) signal(pid, 'SIGKILL')
-      const left = await waitUntilGone(5000)
-      if (left.length) throw new Error(`could not kill ${JSON.stringify(left)}`)
+    // Repeats the signal, because a process can start another one while it is being killed.
+    async kill(timeoutMs = 5000) {
+      const deadline = performance.now() + timeoutMs
+      let left = await owned()
+      while (left.length) {
+        if (performance.now() >= deadline) throw new Error(`could not kill ${JSON.stringify(left)}`)
+        for (const { pid, key } of left) if (seen.has(key)) signal(pid, 'SIGKILL')
+        await sleep(50)
+        left = await owned()
+      }
+    },
+    // Signals one process, after checking again that it belongs to this server.
+    async signal(pid, name) {
+      const entry = (await owned()).find((candidate) => candidate.pid === pid)
+      if (!entry || !seen.has(entry.key)) throw new Error(`PID ${pid} does not belong to this server`)
+      signal(pid, name)
     },
   }
 }

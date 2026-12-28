@@ -4,11 +4,12 @@ import { copyFile, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } f
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
+import { childEnvironment } from './environment.mjs'
 
 const run = promisify(execFile)
 
 export async function git(dir, ...args) {
-  const { stdout } = await run('git', ['-C', dir, ...args])
+  const { stdout } = await run('git', ['-C', dir, ...args], { env: childEnvironment() })
   return stdout.trimEnd()
 }
 
@@ -54,7 +55,7 @@ async function createWorktrees(root, fixtureDir, { branches, hotEditFile }) {
     worktree.revision = await git(worktree.dir, 'rev-parse', 'HEAD')
   }
   const install = ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline']
-  const installs = await Promise.allSettled(worktrees.map(({ dir }) => run('npm', install, { cwd: dir })))
+  const installs = await Promise.allSettled(worktrees.map(({ dir }) => run('npm', install, { cwd: dir, env: childEnvironment() })))
   for (const { reason } of installs) if (reason) throw reason
   return worktrees
 }

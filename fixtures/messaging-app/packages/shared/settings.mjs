@@ -10,11 +10,14 @@ export const DELETE_MODES = ['bug', 'fixed', 'cosmetic']
 
 export async function readSettings(env = process.env) {
   const { marker } = await readIdentity(appDir)
+  if (!env.REDIS_URL) throw new Error('REDIS_URL is required')
   const redisNamespace = env.REDIS_NAMESPACE || `messaging:${marker}`
   return {
+    // Written into the database and the namespace when they are created. A reset needs the same one.
+    owner: env.FIXTURE_RUN || marker,
     databaseUrl: env.DATABASE_URL || null,
     sqlitePath: env.SQLITE_PATH || join(appDir, '.fixture-data', `messaging-${marker}.sqlite`),
-    redisUrl: env.REDIS_URL || 'redis://127.0.0.1:6379',
+    redisUrl: env.REDIS_URL,
     redisNamespace,
     queue: env.QUEUE_NAME || `${redisNamespace}:jobs`,
   }

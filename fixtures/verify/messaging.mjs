@@ -1,39 +1,15 @@
 // Checks that only apply to messaging-app: isolation, the service group, and the delete scenario.
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
 import { connect } from 'node:net'
-import { promisify } from 'node:util'
-import pg from 'pg'
+import { isDeepStrictEqual, promisify } from 'node:util'
+import { childEnvironment } from './environment.mjs'
 import { waitFor } from './processes.mjs'
+import { keysIn, withRedis } from './services.mjs'
 import { git, replaceInFile } from './workspace.mjs'
 
 const run = promisify(execFile)
-const reset = ({ dir, env }) => run('npm', ['run', 'reset'], { cwd: dir, env: { ...process.env, ...env } })
-
-// SQLite and Redis names isolate themselves. PostgreSQL needs one database per worktree.
-export async function messagingEnvironments(worktrees, postgresUrl) {
-  const databases = []
-  const admin = postgresUrl && new pg.Client({ connectionString: postgresUrl })
-  if (admin) {
-    await admin.connect()
-    for (const worktree of worktrees) {
-      const name = `fixture_${randomBytes(6).toString('hex')}`
-      await admin.query(`create database ${name}`)
-      databases.push(name)
-      const url = new URL(postgresUrl)
-      url.pathname = `/${name}`
-      worktree.env = { DATABASE_URL: url.href }
-    }
-  }
-  return {
-    async remove() {
-      await Promise.all(worktrees.map(reset)) // clears this run's Redis keys
-      for (const name of databases) await admin.query(`drop database ${name} with (force)`)
-      await admin?.end()
-    },
-  }
-}
+const reset = ({ dir, env }) => run('npm', ['run', 'reset'], { cwd: dir, env: childEnvironment(env) })
 
 async function getJson(url, init) {
   const response = await fetch(url, init)
@@ -48,40 +24,144 @@ const isClosed = (url) =>
     socket.on('connect', () => (socket.destroy(), resolve(false))).on('error', () => resolve(true))
   })
 
-// What the seed leaves for user 1 after conversation 42 is gone.
-const EXPECTED_JOB = {
+const stop = async ({ server }) => assert.deepEqual((await server.terminate()).survivors, [])
+const jobsOf = ({ origin }) => getJson(`${origin}/api/jobs`)
+const usageOf = ({ services }) => getJson(`${services.modelStub.url}/v1/usage`)
+const deleteConversation = ({ origin }, id) => getJson(`${origin}/api/conversations/${id}`, { method: 'DELETE' })
+const withoutId = ({ id, ...job }) => job
+
+// What the seed leaves for user 1 after conversation 42 is gone, at the published price.
+const COST = 34 * 3 + 3 * 15
+const finishedJob = (attempts) => ({
   status: 'done',
-  attempts: 2,
+  attempts,
   summary: '6 messages remain.',
   input_tokens: 34,
   output_tokens: 3,
-  cost_microusd: 34 * 3 + 3 * 15,
-}
+  cost_microusd: COST,
+})
 
-export async function messagingChecks({ check, start, browser, worktrees, markers }) {
+export async function messagingChecks({ check, start, openPage, browser, worktrees, markers, redisUrl }) {
   const [main, competing] = worktrees
+  const redis = (use) => withRedis(redisUrl, use)
   const sidebar = (page) => page.locator('[data-testid^=conversation-]').allTextContents()
   const has42 = (page) => page.getByTestId('conversation-42').count().then(Boolean)
   const ready = (page) => page.locator('[data-testid=page][data-ready=true]').waitFor()
 
-  await check('worktrees use different databases, Redis namespaces and queues', () => {
-    for (const key of ['database', 'redisNamespace', 'queue']) assert.notEqual(markers[0][key], markers[1][key])
-    const text = JSON.stringify(markers)
-    for (const { env } of worktrees) {
-      const password = env?.DATABASE_URL && new URL(env.DATABASE_URL).password
-      if (password) assert.equal(text.includes(password), false, 'marker contains a credential')
+  const queueLengths = ({ env }) =>
+    redis(async (client) => {
+      const queue = `${env.REDIS_NAMESPACE}:jobs`
+      return { waiting: await client.lLen(queue), taken: await client.lLen(`${queue}:processing`) }
+    })
+  // A job is in one of the two lists until it is finished, and a retry moves it in one step.
+  const idle = (app) =>
+    waitFor('an empty queue', async () => isDeepStrictEqual(await queueLengths(app), { waiting: 0, taken: 0 }))
+
+  async function assertOneJob(app, attempts) {
+    await idle(app)
+    assert.deepEqual((await jobsOf(app)).map(withoutId), [finishedJob(attempts)], 'not exactly one finished job')
+    const usage = { calls: attempts, failed: attempts - 1, cost_microusd: COST }
+    assert.deepEqual(await usageOf(app), usage, 'model calls or cost')
+    return usage
+  }
+
+  await check('worktrees use the database, Redis namespace and queue they were given', async () => {
+    for (const [i, { env }] of worktrees.entries()) {
+      assert.equal(markers[i].redisNamespace, env.REDIS_NAMESPACE)
+      assert.equal(markers[i].queue, `${env.REDIS_NAMESPACE}:jobs`)
+      if (env.DATABASE_URL) {
+        const { pathname, password } = new URL(env.DATABASE_URL)
+        assert.equal(markers[i].database, `postgres:${pathname.slice(1)}`)
+        if (password) assert.equal(JSON.stringify(markers).includes(password), false, 'marker contains a credential')
+      }
     }
-    assert.equal(/redis:\/\/|postgres:\/\//.test(text), false, 'marker contains a connection string')
+    assert.notEqual(markers[0].database, markers[1].database)
+    assert.equal(/redis:\/\/|postgres(ql)?:\/\//.test(JSON.stringify(markers)), false, 'marker contains a connection string')
+  })
+
+  await check('names differ per worktree when none are given', async () => {
+    const script = `
+      import { readSettings } from '@fixture/shared/settings.mjs'
+      const { sqlitePath, redisNamespace, queue } = await readSettings()
+      console.log(JSON.stringify([sqlitePath, redisNamespace, queue]))`
+    const env = childEnvironment({ REDIS_URL: redisUrl })
+    const names = await Promise.all(
+      worktrees.map(async ({ dir }) => {
+        const { stdout } = await run('node', ['--input-type=module', '--eval', script], { cwd: `${dir}/packages/api`, env })
+        return JSON.parse(stdout)
+      }),
+    )
+    for (const [i, name] of names[0].entries()) assert.notEqual(name, names[1][i])
+  })
+
+  // Everything a worktree could notice. Redis comes first, because reading the sidebar fills the cache.
+  async function observe(app) {
+    const stored = await redis(async (client) => {
+      const entries = {}
+      for (const key of await keysIn(client, app.env.REDIS_NAMESPACE)) {
+        entries[key] = (await client.type(key)) === 'list' ? await client.lRange(key, 0, -1) : await client.get(key)
+      }
+      return entries
+    })
+    const response = await fetch(`${app.origin}/api/conversations`)
+    return {
+      stored,
+      cache: response.headers.get('x-cache'),
+      sidebar: await response.json(),
+      jobs: await jobsOf(app),
+      usage: await usageOf(app),
+    }
+  }
+
+  await check('deletes and jobs in one running worktree change nothing in the other', async () => {
+    await Promise.all(worktrees.map(reset))
+    const env = { DELETE_MODE: 'fixed' }
+    const apps = await Promise.all([start(main, 'PORT', { env }), start(competing, 'PORT', { env })])
+    const warm = async (app) => {
+      await observe(app)
+      const state = await observe(app)
+      assert.equal(state.cache, 'hit')
+      assert.ok(state.stored[`${app.env.REDIS_NAMESPACE}:sidebar:1`], 'the sidebar is not cached in its own namespace')
+      return state
+    }
+    for (const app of apps) assert.equal((await observe(app)).cache, 'miss', 'the cache was filled by someone else')
+
+    const deleted = apps.map(() => [])
+    for (const [i, acting] of apps.entries()) {
+      const other = apps[1 - i]
+      const before = await warm(other)
+      await warm(acting)
+      // Two in a row, because workers that share a queue by mistake take turns.
+      for (const id of [42, 43]) {
+        deleted[i].push((await deleteConversation(acting, id)).jobId)
+        await waitFor('the job, or a change in the other worktree', async () => {
+          const done = (await jobsOf(acting)).filter(({ status }) => status === 'done').map((job) => job.id)
+          return deleted[i].every((job) => done.includes(job)) || !isDeepStrictEqual(await observe(other), before)
+        })
+        assert.deepEqual(await observe(other), before, `${other.branch} changed after a delete in ${acting.branch}`)
+      }
+      assert.deepEqual((await observe(acting)).sidebar.map(({ id }) => id), [40, 41])
+    }
+
+    // And both at the same moment.
+    await Promise.all(apps.map(async (app, i) => deleted[i].push((await deleteConversation(app, 40)).jobId)))
+    for (const [i, app] of apps.entries()) {
+      await waitFor('the jobs of both worktrees', async () => {
+        const done = (await jobsOf(app)).filter(({ status }) => status === 'done').map(({ id }) => id)
+        return deleted[i].every((job) => done.includes(job))
+      })
+      assert.deepEqual((await observe(app)).sidebar.map(({ id }) => id), [41])
+    }
+    await Promise.all(apps.map(stop))
+    return { deletesPerWorktree: 3 }
   })
 
   // Opens conversation 42, deletes it, and reports what the sidebar shows before and after a refresh.
-  async function deleteScenario(worktree, env) {
+  async function deleteScenario(worktree, env, attempts = 1) {
     await reset(worktree)
     const app = await start(worktree, 'PORT', { env })
     const context = await browser.newContext()
-    const page = await context.newPage()
-    await page.goto(`${app.origin}/conversations/42`)
-    await ready(page)
+    const { page, failures } = await openPage(context, app, '/conversations/42')
     assert.equal(await has42(page), true)
     const [response] = await Promise.all([
       page.waitForResponse((candidate) => candidate.request().method() === 'DELETE'),
@@ -96,22 +176,20 @@ export async function messagingChecks({ check, start, browser, worktrees, marker
     const afterRefresh = await has42(page)
     // The row is really gone in every mode. Only the cached list is wrong.
     assert.equal((await fetch(`${app.origin}/api/conversations/42`)).status, 404)
-    const [job] = await waitFor('the summary job', async () => {
-      const jobs = await getJson(`${app.origin}/api/jobs`)
-      return jobs[0]?.status === 'done' && jobs
-    })
-    return { app, context, page, afterDelete, afterRefresh, job }
+    const usage = await assertOneJob(app, attempts)
+    return { app, context, page, failures, afterDelete, afterRefresh, usage }
   }
-  const finish = async ({ app, context }) => {
+  const finish = async ({ app, context, failures }) => {
+    assert.deepEqual(failures, [])
     await context.close()
-    assert.deepEqual((await app.server.terminate()).survivors, [])
+    await stop(app)
   }
 
-  await check('bug: delete returns 200 and the sidebar still shows conversation 42', async () => {
+  await check('bug: delete returns 200, the sidebar still shows conversation 42, and one job runs', async () => {
     const result = await deleteScenario(main, {})
     assert.deepEqual([result.afterDelete, result.afterRefresh], [true, true])
-    assert.equal(result.job.attempts, 1)
     await finish(result)
+    return result.usage
   })
 
   await check('cosmetic fix: hidden in the tab, back after a refresh', async () => {
@@ -124,15 +202,12 @@ export async function messagingChecks({ check, start, browser, worktrees, marker
     const config = `${competing.dir}/fixture.config.json`
     await replaceInFile(config, '"bug"', '"fixed"')
     await git(competing.dir, 'commit', '--quiet', '--all', '--message', 'fix delete')
-    const result = await deleteScenario(competing, { MODEL_FAIL_FIRST: '1' })
+    // The first model call fails, so the worker has to retry.
+    const result = await deleteScenario(competing, { MODEL_FAIL_FIRST: '1' }, 2)
     assert.deepEqual([result.afterDelete, result.afterRefresh], [false, false])
 
-    // The first model call failed, so the worker retried. The cost is the published price.
-    const { job, app } = result
-    const { id, ...measured } = job
-    assert.deepEqual(measured, EXPECTED_JOB)
-
     // Accounts are separate, and one browser session does not change another.
+    const { app } = result
     await Promise.all([
       result.page.waitForURL(`${app.origin}/`),
       result.page.waitForEvent('load'),
@@ -141,54 +216,53 @@ export async function messagingChecks({ check, start, browser, worktrees, marker
     await ready(result.page)
     assert.deepEqual(await sidebar(result.page), ['Invoice questions', 'Team photo'])
     const other = await browser.newContext()
-    const page = await other.newPage()
-    await page.goto(app.origin)
-    await ready(page)
+    const { page } = await openPage(other, app)
     assert.deepEqual(await sidebar(page), ['Launch checklist', 'Office plants', 'Lunch on Friday'])
     await other.close()
     await finish(result)
-    return measured
+    return result.usage
   })
 
-  await check('web, API and worker are separate processes on the same data', async () => {
+  await check('the four services are separate processes on the same data', async () => {
     const app = await start(main, 'PORT')
-    const marker = await getJson(`${app.origin}/__bdev_marker`)
-    const services = Object.values(marker.services)
-    assert.equal(new Set([marker.pid, ...services.map(({ pid }) => pid)]).size, 3)
-    const tree = await app.server.owned()
-    for (const service of services) {
+    const { services, ...web } = await getJson(`${app.origin}/__bdev_marker`)
+    assert.equal(new Set([web, ...Object.values(services)].map(({ pid }) => pid)).size, 4)
+    for (const [name, service] of Object.entries(services)) {
       assert.equal((await fetch(`${service.url}/healthz`)).status, 200)
-      assert.ok(tree.some(({ pid }) => pid === service.pid), `${JSON.stringify(service)} is not in ${JSON.stringify(tree)}`)
-      for (const key of ['branch', 'revision', 'marker', 'database', 'redisNamespace', 'queue']) {
-        assert.equal(service[key], marker[key])
-      }
+      const data = name === 'modelStub' ? [] : ['database', 'redisNamespace', 'queue']
+      for (const key of ['branch', 'revision', 'marker', ...data]) assert.equal(service[key], web[key], `${name} ${key}`)
     }
-    const { survivors } = await app.server.terminate()
-    assert.deepEqual(survivors, [])
-    for (const { url } of services) assert.equal(await isClosed(url), true)
+    await stop(app)
+    for (const { url } of Object.values(services)) assert.equal(await isClosed(url), true)
   })
 
-  await check('services exit when the launcher is killed outright', async () => {
+  await check('every process exits when the launcher is killed outright', async () => {
     const app = await start(main, 'PORT')
     const tree = await app.server.owned()
-    const launcher = tree.find(({ command }) => command.endsWith('dev.mjs'))
-    process.kill(launcher.pid, 'SIGKILL')
-    const { survivors } = await app.server.terminate()
-    assert.deepEqual(survivors, [])
+    const launchers = tree.filter(({ command }) => command.endsWith('dev.mjs'))
+    assert.equal(launchers.length, 1)
+    await app.server.signal(launchers[0].pid, 'SIGKILL')
+    // No SIGTERM here, because it would hide a process that does not notice.
+    await waitFor('every process to exit', async () => !(await app.server.owned()).length, 10_000)
     return { processes: tree.length }
   })
 
-  await check('a job survives a killed worker', async () => {
+  await check('a job that a killed worker had taken runs exactly once after a restart', async () => {
     await reset(main)
-    // Stop the worker's process, queue a job, kill it, and let the next start finish the job.
     const first = await start(main, 'PORT')
-    const { services } = await getJson(`${first.origin}/__bdev_marker`)
-    process.kill(services.worker.pid, 'SIGSTOP')
-    await getJson(`${first.origin}/api/conversations/42`, { method: 'DELETE' })
-    process.kill(services.worker.pid, 'SIGKILL')
-    assert.deepEqual((await first.server.terminate()).survivors, [])
+    const { pid } = first.services.worker
+    await first.server.signal(pid, 'SIGSTOP')
+    await deleteConversation(first, 42)
+    // Redis hands the job to the stopped worker, which can do nothing with it.
+    await waitFor('the worker to take the job', async () => {
+      return isDeepStrictEqual(await queueLengths(first), { waiting: 0, taken: 1 })
+    })
+    assert.equal((await usageOf(first)).calls, 0)
+    await first.server.signal(pid, 'SIGKILL')
+    await stop(first)
     const second = await start(main, 'PORT')
-    await waitFor('the recovered job', async () => (await getJson(`${second.origin}/api/jobs`))[0].status === 'done')
-    assert.deepEqual((await second.server.terminate()).survivors, [])
+    const usage = await assertOneJob(second, 1)
+    await stop(second)
+    return usage
   })
 }

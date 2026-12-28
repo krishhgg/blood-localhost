@@ -3,7 +3,7 @@ import { createHandler, onStop } from '@fixture/shared/service.mjs'
 import react from '@vitejs/plugin-react'
 import { createServer } from 'vite'
 
-const { API_URL: api, WORKER_URL: worker } = process.env
+const { API_URL: api, WORKER_URL: worker, MODEL_URL: modelStub } = process.env
 if (!api) throw new Error('API_URL is required')
 
 const markerOf = async (url) => {
@@ -17,6 +17,7 @@ const handle = createHandler({
   extendMarker: async () => {
     const services = { api: await markerOf(api) }
     if (worker) services.worker = await markerOf(worker)
+    if (modelStub) services.modelStub = await markerOf(modelStub)
     const { database, redisNamespace, queue } = services.api
     return { database, redisNamespace, queue, services }
   },

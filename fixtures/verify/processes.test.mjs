@@ -1,11 +1,11 @@
 // A PID can be reused after a server exits. These checks put a stand-in `ps` first on PATH that
 // reports such a process, and record every signal instead of sending it.
 import assert from 'node:assert/strict'
-import { mkdirSync, rmSync } from 'node:fs'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { access, chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
-import { after, before, beforeEach, mock, test } from 'node:test'
+import { after, afterEach, before, beforeEach, mock, test } from 'node:test'
 import { startProcess, waitFor } from './processes.mjs'
 import { replaceInFile } from './workspace.mjs'
 
@@ -16,6 +16,8 @@ const row = (pid, ppid, pgid, started) => `${pid} ${ppid} ${pgid} ${started} S p
 const { PATH } = process.env
 let bin
 let signals
+let onSignal
+let waiting = []
 
 before(async () => {
   bin = await mkdtemp(join(tmpdir(), 'bdev-fixture-ps-'))
@@ -26,9 +28,20 @@ before(async () => {
   )
   await chmod(join(bin, 'ps'), 0o755)
   process.env.PATH = `${bin}${delimiter}${PATH}`
-  mock.method(process, 'kill', (pid, name) => signals.push([pid, name]))
+  mock.method(process, 'kill', (pid, name) => {
+    signals.push([pid, name])
+    onSignal?.()
+  })
 })
-beforeEach(() => (signals = []))
+beforeEach(() => {
+  signals = []
+  onSignal = null
+})
+// Also when a test failed half way, so no child is left waiting for a flag that never comes.
+afterEach(async () => {
+  await Promise.all(waiting.map((server) => server.finish()))
+  waiting = []
+})
 after(() => rm(bin, { recursive: true, force: true }))
 
 const table = (...rows) => writeFile(join(bin, 'table'), `${rows.join('\n')}\n`)
@@ -44,13 +57,13 @@ async function startAndExit() {
 // Runs until `finish` is called, so no test depends on how long something takes.
 function startAndWait() {
   const flag = `finish-${flags++}`
-  const server = start('sh', '-c', `until [ -e ${flag} ]; do sleep 0.02; done`)
-  return Object.assign(server, {
-    async finish() {
-      await writeFile(join(bin, flag), '')
-      await server.exited
-    },
-  })
+  const server = start('sh', '-c', `until [ -e ${flag} ] || [ ! -e '${bin}' ]; do sleep 0.02; done`)
+  server.finish = async () => {
+    await writeFile(join(bin, flag), '')
+    await server.exited
+  }
+  waiting.push(server)
+  return server
 }
 let flags = 0
 
@@ -101,8 +114,56 @@ test('a proven child is killed after the root has exited', async () => {
   await server.finish()
   await table(row(STRANGER, 1, server.pid, OLD))
   // The recorded signal does not end the stand-in, so `kill` also has to say that it is still there.
-  await assert.rejects(server.kill(), /could not kill/)
-  assert.deepEqual(signals, [[STRANGER, 'SIGKILL']])
+  // It is signalled again for as long as it is there, and nothing else is.
+  await assert.rejects(server.kill(300), /could not kill/)
+  assert.ok(signals.length > 1)
+  for (const signal of signals) assert.deepEqual(signal, [STRANGER, 'SIGKILL'])
+})
+
+test('a process that appears during the kill is killed too', async () => {
+  const server = startAndWait()
+  const root = row(server.pid, 1, server.pid, OLD)
+  await table(root, row(STRANGER, server.pid, server.pid, OLD))
+  await server.owned()
+  await server.finish()
+  await table(row(STRANGER, 1, server.pid, OLD))
+  const late = STRANGER + 1
+  onSignal = () => {
+    const rows = {
+      1: [row(STRANGER, 1, server.pid, OLD), row(late, STRANGER, server.pid, NEW)],
+      2: [row(late, 1, server.pid, NEW)],
+      3: [row(late, 1, server.pid, NEW)],
+    }[signals.length] ?? [row(1, 0, 1, OLD)]
+    writeFileSync(join(bin, 'table'), `${rows.join('\n')}\n`)
+  }
+  await server.kill()
+  assert.deepEqual(signals.map(([pid]) => pid), [STRANGER, STRANGER, late, late])
+})
+
+test('a child that is gone is forgotten, so a reused PID and start second is not ours', async () => {
+  const server = startAndWait()
+  const root = row(server.pid, 1, server.pid, OLD)
+  await table(root, row(STRANGER, server.pid, server.pid, OLD))
+  assert.deepEqual(pids(await server.owned()), [server.pid, STRANGER])
+  await table(root)
+  assert.deepEqual(pids(await server.owned()), [server.pid])
+  await table(root, row(STRANGER, 1, STRANGER, OLD))
+  assert.deepEqual(pids(await server.owned()), [server.pid])
+  await assert.rejects(server.signal(STRANGER, 'SIGKILL'), /does not belong/)
+  assert.deepEqual(signals, [])
+})
+
+test('a known child proves the group when the root PID is reused in another group', async () => {
+  const server = startAndWait()
+  await table(row(server.pid, 1, server.pid, OLD), row(STRANGER, server.pid, server.pid, OLD))
+  await server.owned()
+  await server.finish()
+  const reusedRoot = row(server.pid, 1, 77, NEW)
+  await table(reusedRoot, row(STRANGER, 1, server.pid, OLD), row(STRANGER + 1, 1, server.pid, NEW))
+  assert.deepEqual(pids(await server.owned()), [STRANGER, STRANGER + 1])
+  await assert.rejects(server.signal(server.pid, 'SIGKILL'), /does not belong/)
+  await server.signal(STRANGER + 1, 'SIGKILL')
+  assert.deepEqual(signals, [[STRANGER + 1, 'SIGKILL']])
 })
 
 test('a failed rename leaves no temporary file behind', async () => {
@@ -141,7 +202,7 @@ test('a group member that cannot be proven is reported and never signalled', asy
   const server = await startAndExit()
   await table(row(STRANGER, 1, server.pid, NEW))
   assert.deepEqual(pids(await server.owned()), [STRANGER])
-  await assert.rejects(server.kill(), /could not kill/)
+  await assert.rejects(server.kill(300), /could not kill/)
   assert.deepEqual(signals, [])
 })
 

@@ -19,16 +19,36 @@ const SCHEMA = [
 export async function openDatabase({ databaseUrl, sqlitePath }) {
   const database = databaseUrl ? await openPostgres(databaseUrl) : await openSqlite(sqlitePath)
   const query = async (sql, params = []) => (await database.batch([[sql, params]]))[0]
-  return { ...database, query, migrate: () => database.batch(SCHEMA.map((sql) => [sql, []])) }
+  const hasOwner = async () => (await database.tables()).includes('fixture_owner')
+  return {
+    ...database,
+    query,
+    owner: async () => ((await hasOwner()) ? (await query('select owner from fixture_owner'))[0]?.owner : undefined),
+    // Creates the tables in an empty database and marks it as created by this fixture. Refuses a
+    // database that holds anything else.
+    async claim(owner) {
+      const statements = SCHEMA.map((sql) => [sql, []])
+      if (!(await hasOwner())) {
+        if ((await database.tables()).length) {
+          throw new Error(`${database.name} holds tables that this fixture did not create`)
+        }
+        statements.push(
+          ['create table fixture_owner (owner text primary key)', []],
+          ['insert into fixture_owner (owner) values ($1)', [owner]],
+        )
+      }
+      await database.batch(statements)
+    },
+  }
 }
 
 async function openSqlite(path) {
   const { DatabaseSync } = await import('node:sqlite')
   await mkdir(dirname(path), { recursive: true })
   const db = new DatabaseSync(path, { timeout: 5000 })
-  db.exec('pragma journal_mode = wal')
   return {
     name: `sqlite:${basename(path)}`,
+    tables: async () => db.prepare('select name from sqlite_master').all().map(({ name }) => name),
     async batch(statements) {
       db.exec('begin immediate')
       try {
@@ -51,11 +71,17 @@ async function openSqlite(path) {
 
 async function openPostgres(connectionString) {
   const { default: pg } = await import('pg')
-  const pool = new pg.Pool({ connectionString, max: 4 })
+  const pool = new pg.Pool({ connectionString, max: 4, connectionTimeoutMillis: 5000 })
   pool.on('error', (error) => console.error('postgres connection lost:', error.message))
   const { rows } = await pool.query('select current_database() as name')
   return {
     name: `postgres:${rows[0].name}`,
+    tables: async () => {
+      const { rows } = await pool.query(
+        "select tablename as name from pg_tables where schemaname not in ('pg_catalog', 'information_schema')",
+      )
+      return rows.map(({ name }) => name)
+    },
     async batch(statements) {
       const client = await pool.connect()
       try {
