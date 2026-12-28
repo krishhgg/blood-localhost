@@ -50,7 +50,7 @@ bdev.json: services[0].depends_on: dependency cycle: web -> api -> web [DEPENDEN
 ## Services
 
 - `name` becomes the start of the hostname. Use lowercase letters, digits and single hyphens, up to 30 characters. `p`, `default`, `bdev`, `self`, `group` and `env` are reserved.
-- `cwd_rel` is a directory under the worktree root. The daemon must also check it after resolving symlinks, with `cwd_is_inside`.
+- `cwd_rel` is a directory under the worktree root, without `..`. Symlinks are not checked yet. The daemon must resolve them and call `cwd_is_inside` before it starts the service.
 - `depends_on` lists services that must be ready first. Services whose dependencies are all ready start together. Shutdown uses the reverse order.
 - `preferred_port` is a hint, except with the `raw` adapter, where it is the port the command binds.
 - `web` and `api` services are ready when an HTTP check passes. A worker does not listen, so it must declare `log_line` or `stays_alive`.
@@ -81,13 +81,13 @@ A reference does not create a dependency. This lets `api` name `web` as an allow
 
 ## Passwords
 
-`bdev.json` is committed, so a password in it is an error. This covers `user:password@` in a URL, `password=` and similar settings, and a literal value for a variable whose name ends in `PASSWORD`, `PASSWD` or `PASSPHRASE`. Write `${env.DB_PASSWORD}` and set `DB_PASSWORD` in your environment.
+`bdev.json` is committed, so a password in it is an error. This covers `user:password@` in a URL and settings such as `password=`, `passwd=`, `passphrase=`, `pwd=` and `pass=`. A variable whose name ends in `PASSWORD`, `PASSWD` or `PASSPHRASE` can only be empty or exactly one `${env.NAME}`. Write `${env.DB_PASSWORD}` and set `DB_PASSWORD` in your environment.
 
 The check looks for patterns. It cannot recognise every secret, such as an API key under another name.
 
 ## Isolation
 
-Every worktree has the same `bdev.json`, so a fixed database, Redis or queue address is shared by all of them. The `isolation` block says which resources the services use:
+Every worktree has the same `bdev.json`, so a fixed database, Redis or queue address is shared by all of them. The `isolation` block names the resources that the services use. Your project creates them. Blood Localhost only compares them and passes on their addresses:
 
 ```json
 "isolation": {
@@ -98,7 +98,6 @@ Every worktree has the same `bdev.json`, so a fixed database, Redis or queue add
       "kind": "database",
       "used_by": ["api", "worker"],
       "env": "DATABASE_URL",
-      "source": "fixed",
       "locator": "postgres://app:${env.DB_PASSWORD}@127.0.0.1/app_${group.key}"
     }
   ],
@@ -108,13 +107,16 @@ Every worktree has the same `bdev.json`, so a fixed database, Redis or queue add
 
 To give each group its own resource:
 
-- Put `${group.key}` in the database name, the Redis `namespace` or the queue `namespace`. It is not allowed in the host.
-- For SQLite, use a path relative to the worktree, such as `file:data/dev`. It needs no reference.
-- Set `source` to `provision` and declare `provision` and `teardown` hooks. What a hook receives and how it returns the address are not defined yet.
-- For a browser context, set `source` to `managed`.
+- Put `${group.key}` in the database name, the Redis `namespace` or the queue `namespace`. It is not allowed in the host or port.
+- For SQLite or a browser profile, use a path relative to the worktree, such as `file:data/dev`. It needs no reference.
+- For a file outside the worktree, put `${group.key}` in the absolute path.
 
-`${group.key}` only names a database. Something in the project must still create it.
+`${group.key}` only names a database. Something in the project must still create it. Hooks that create and remove resources are planned for a later version.
 
-In `standard` mode, shared resources are allowed, and `find_overlaps` reports them. In `strict` mode, a fixed resource that every group would share is an error, and each of the four kinds must be declared or listed in `not_used`.
+A relative `file:` path always starts from the worktree root, even when the service has another `cwd_rel`. The service receives the absolute path, so both mean the same file. A path cannot contain `..`. As with `cwd_rel`, the daemon must resolve symlinks in a relative path and call `cwd_is_inside`.
 
-Resources are compared by what they point to, not by their text. `postgres://localhost/app` and `postgresql://me@127.0.0.1:5432/app` are the same database. A match proves sharing. No match means only that there is **no known sharing**, because two host names or a symlink can lead to the same place. A live check is planned.
+`env` names the variable that receives the locator in each `used_by` service, and `namespace_env` the one that receives the namespace. Neither can be `PORT`. If the value of an `${env.NAME}` would change the host or database, it is refused.
+
+In `standard` mode, shared resources are allowed, and `find_overlaps` reports them. In `strict` mode, a resource that every group would share is an error, and each of the four kinds must be declared or listed in `not_used`.
+
+Resources are compared by what they point to, not by their text. `postgres://localhost/app` and `postgresql://me@127.0.0.1:5432/app` are the same database. An address with more than one reading, such as `127.1`, is refused. A match proves sharing. No match means only that there is **no known sharing**, because two host names or a symlink can lead to the same place. A live check is planned.
