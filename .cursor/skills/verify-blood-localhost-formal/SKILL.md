@@ -53,6 +53,13 @@ Say which of these a claim rests on. A proof about a function says something abo
 
 `decide_admission` answers `503 ServiceNotReady` at once for a page request to a service that is running but cannot take requests, and `503 HmrRefusedWhileInactive` for hot-reload traffic to it. The kernel says so with the states `ListenerLost` and `RootUnreadable`. A caller without those states can pass `route_open: false` for the same answer. The kernel never does, so no model reaches that input, and none sends hot-reload traffic in those two states. A unit test in `src/kernel/kernel_tests.blood` checks the function directly.
 
+The public API names two kernel answers differently. The daemon must translate them:
+
+| Kernel answer | Public answer |
+| --- | --- |
+| `StartService` for a service that is already running (`Starting`, `Ready`, `ListenerLost`, or `RootUnreadable`) is accepted and changes nothing | `409 SERVICE_ALREADY_RUNNING` |
+| `RejectCode.ServiceNotReady` for a start whose process still cannot be identified at its deadline | `503 SERVICE_IDENTITY_UNREADABLE` |
+
 ## Properties and harms in plain language
 
 1. **Exact host routing and permanent removal tombstones (`formal_routing`).**
@@ -269,7 +276,8 @@ Each rule was broken once in a scratch copy of `src/kernel/`, and each break mad
   - Optional user commands (`S0RemoveWorktree`) are separated from environmental progress laws so liveness never depends on a user deleting a worktree.
 - **Not covered by this formal suite:**
   - Marking a service as a worker for good after its first job report, or after a report marked as untrusted. The kernel does not have this rule yet: only registration sets `is_worker`.
-  - A root process that exits while descendants we cannot verify are still running. The contract calls that orphaned, and the kernel has no input for it yet. Until it does, the host must not report such an exit as confirmed. The port then stays held, and no signal goes to a process we cannot verify.
+  - A root process that exits while a descendant survives. The kernel has no input for it. A verified app that its wrapper leaves behind is not orphaned, and a descendant we cannot verify or control means orphaned. Until the input exists, the host must not report such an exit as confirmed. The port then stays held, and no signal goes to a process we cannot verify.
+  - A new process that cannot be identified right after it is spawned. `ProcessSpawned` needs a full identity, and `SpawnFailed` releases the port, so neither fits. The rule is the same as for any other unreadable process: keep the launch and the port, and send no signal.
   - How often the host probes and checks, and that the abort timer really lasts at least 10 seconds.
   - The live daemon (`src/daemon/`). It does not call `bdev.kernel.step` or the shared decision functions yet and makes its own lifecycle decisions, which integration tests cover instead.
   - Real OS process spawning, `proc_pidinfo` and `/proc` start-time extraction, `lsof` and socket inode listener inspection, POSIX signal delivery, TCP loopback binding, and disk persistence. Phase 3 host runtime integration tests and `.cursor/skills/verify-blood-localhost/SKILL.md` cover those layers.
