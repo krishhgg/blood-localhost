@@ -1,0 +1,577 @@
+/// Canonical identities for the databases, Redis namespaces, queues and browser contexts that
+/// services bind.
+///
+/// Two locators for one resource can differ in credentials, host spelling, default port or
+/// percent-encoding, so comparing them as text misses sharing. These functions compare parsed
+/// identities instead. When a locator is ambiguous they refuse it, and when two uses might
+/// overlap they report that they do.
+///
+/// An overlap proves sharing. No overlap means only that there is no known sharing: two DNS names,
+/// a port forward or a symlink can still lead to one resource. Pass real paths where possible.
+namespace bdev.groups
+
+@derive(Copy, Eq, Show)
+pub enum ResourceBackend {
+    Postgres,
+    Mysql,
+    Sqlite,
+    Redis,
+    Amqp,
+    BrowserContext,
+}
+
+/// Part of a container that a use covers.
+@derive(Eq, Show)
+pub enum ResourceScope {
+    Whole,
+    /// Every Redis key that starts with `prefix`.
+    KeyPrefix { prefix: str },
+    /// One queue.
+    Queue { name: str },
+}
+
+/// Holds no credentials, so it is safe to print.
+@derive(Eq, Show)
+pub struct ResourceIdentity {
+    pub backend: ResourceBackend,
+    /// `host:port`, or `""` for a file or a browser context.
+    pub server: str,
+    /// Database name, Redis database number, AMQP virtual host, file path or context ID.
+    pub container: str,
+    pub scope: ResourceScope,
+}
+
+/// The locator cannot be turned into one identity. `reason` never repeats the locator.
+@derive(Eq, Show)
+pub struct UnclearResource {
+    pub reason: str,
+}
+
+/// Reports whether two uses can touch the same data. `false` means no known sharing.
+///
+/// A Redis key prefix and a queue in one Redis database count as overlapping, because the queue
+/// library chooses its own key names.
+pub fn ResourceIdentity.overlaps(a: ResourceIdentity, b: ResourceIdentity) -> bool {
+    if a.backend != b.backend || a.server != b.server || a.container != b.container {
+        return false
+    }
+    match (a.scope, b.scope) {
+        (.KeyPrefix { prefix: p }, .KeyPrefix { prefix: q }) => p.starts_with(q) || q.starts_with(p),
+        (.Queue { name: n }, .Queue { name: m }) => n == m,
+        _ => true,
+    }
+}
+
+/// One service's use of one resource in one group.
+@derive(Eq, Show)
+pub struct ResourceUse {
+    pub group_id: str,
+    pub service: str,
+    pub resource: str,
+    pub identity: ResourceIdentity,
+}
+
+/// Indexes into the list given to `find_overlaps`, with `first < second`.
+@derive(Copy, Eq, Show)
+pub struct Overlap {
+    pub first: u64,
+    pub second: u64,
+    /// `true` when the two uses belong to different groups.
+    pub across_groups: bool,
+}
+
+/// Lists every pair of uses, by different services or different groups, that overlap.
+pub fn find_overlaps(uses: Vec<ResourceUse>) -> Vec<Overlap> {
+    let out: Vec<Overlap> = []
+    for j in 0..uses.len() {
+        for i in 0..j {
+            let across_groups = uses[i].group_id != uses[j].group_id
+            let same_owner = !across_groups && uses[i].service == uses[j].service
+            if !same_owner && uses[i].identity.overlaps(uses[j].identity) {
+                out.push(Overlap { first: i, second: j, across_groups })
+            }
+        }
+    }
+    out
+}
+
+/// Builds the canonical identity of one resource.
+///
+/// `worktree_root` is the absolute path that relative `file:` locators start from, whatever the
+/// service's own directory is. `ns` is the Redis key prefix or the queue name.
+pub fn resource_identity(
+    kind: ResourceKind,
+    locator: str,
+    ns: Option<str>,
+    worktree_root: str,
+) -> ResourceIdentity fails { UnclearResource } {
+    let name = ns.clone() ?? ""
+    if name.is_empty() && ns is .Some(_) {
+        fail UnclearResource { reason: "namespace is empty" }
+    }
+    if has_control(name) {
+        fail UnclearResource { reason: "a namespace has a control character or an environment variable" }
+    }
+    let scope = match kind {
+        .RedisNamespace => if name.is_empty() { ResourceScope.Whole } else { ResourceScope.KeyPrefix { prefix: name } },
+        .QueueDestination => {
+            if name.is_empty() {
+                fail UnclearResource { reason: "a queue needs a namespace that names it" }
+            }
+            if name.len() > 255 {
+                fail UnclearResource { reason: "the queue name is longer than 255 bytes" }
+            }
+            ResourceScope.Queue { name }
+        },
+        .Database | .BrowserContext => {
+            if !name.is_empty() {
+                fail UnclearResource { reason: "only redis_namespace and queue_destination take a namespace" }
+            }
+            ResourceScope.Whole
+        },
+    }
+    if is_file(locator) {
+        let backend = match kind {
+            .Database => ResourceBackend.Sqlite,
+            .BrowserContext => ResourceBackend.BrowserContext,
+            _ => fail UnclearResource { reason: "a file: locator fits only a database or a browser context" },
+        }
+        return ResourceIdentity { backend, server: "", container: file_path(locator, worktree_root)?, scope }
+    }
+    if kind is .BrowserContext {
+        if !bdev.contract.is_opaque_token(locator) {
+            fail UnclearResource { reason: "a browser context is a file: path or an ID of letters, digits, '.', '_', '~' and '-'" }
+        }
+        return ResourceIdentity { backend: .BrowserContext, server: "", container: locator.clone(), scope }
+    }
+    let url = split_url(locator)?
+    let (backend, default_port) = match (kind, url.scheme.trim()) {
+        (.Database, "postgres" | "postgresql") => (ResourceBackend.Postgres, "5432"),
+        (.Database, "mysql" | "mariadb") => (ResourceBackend.Mysql, "3306"),
+        (.RedisNamespace | .QueueDestination, "redis" | "rediss") => (ResourceBackend.Redis, "6379"),
+        (.QueueDestination, "amqp" | "amqps") => (ResourceBackend.Amqp, "5672"),
+        _ => fail UnclearResource { reason: "this URL scheme is not supported for ${kind.wire_name()}" },
+    }
+    ResourceIdentity {
+        backend,
+        server: canonical_server(url.authority, default_port, backend)?,
+        container: canonical_container(url.path, backend)?,
+        scope,
+    }
+}
+
+/// Replaces `${group.key}` in a locator or namespace from the file. Each `${env.NAME}` becomes a
+/// byte that is valid only in the parts of a locator that `resource_identity` drops, so a
+/// variable can supply a credential but never the target.
+priv fn expand_fixed(raw: str, key: str) -> str fails { UnclearResource } {
+    let parts = match parse_env_value(raw) {
+        .Ok(p) => p.clone(),
+        .Err(why) => fail UnclearResource { reason: why },
+    }
+    let out = ""
+    for part in parts {
+        match part {
+            .Literal { text } => out.push(text),
+            .GroupKey => out.push(key),
+            .UserVariable { .. } => out.push("\u{1}"),
+            .Reference { .. } => fail UnclearResource { reason: "a locator or namespace cannot refer to a service" },
+        }
+    }
+    out
+}
+
+/// Identity of a fixed resource in the group with `key`.
+priv fn fixed_identity(
+    kind: ResourceKind,
+    locator: str,
+    ns: Option<str>,
+    key: str,
+    worktree_root: str,
+) -> ResourceIdentity fails { UnclearResource } {
+    let space: Option<str> = match ns {
+        .Some(n) => .Some(expand_fixed(n, key)?),
+        .None => .None,
+    }
+    resource_identity(kind, expand_fixed(locator, key)?, space, worktree_root)?
+}
+
+/// Says why a fixed resource is not valid, or `.None` when it is.
+priv fn check_locator(kind: ResourceKind, locator: str, ns: Option<str>) -> Option<str> {
+    try {
+        let _ = fixed_identity(kind, locator, ns, group_key("a"), "/worktrees/a")?
+        // Compare the texts, because different names can all mean this machine.
+        let is_url = !is_file(locator) && !(kind is .BrowserContext)
+        if is_url && split_url(expand_fixed(locator, group_key("a"))?)?.authority != split_url(expand_fixed(locator, group_key("b"))?)?.authority {
+            return .Some("the host and port cannot contain $${group.key}")
+        }
+        .None
+    } catch {
+        UnclearResource { reason } => .Some(reason),
+    }
+}
+
+/// Reports whether two groups with the same file get resources with no known overlap.
+priv fn is_per_group(kind: ResourceKind, locator: str, ns: Option<str>) -> bool {
+    try {
+        let a = fixed_identity(kind, locator, ns, group_key("a"), "/worktrees/a")?
+        let b = fixed_identity(kind, locator, ns, group_key("b"), "/worktrees/b")?
+        !a.overlaps(b)
+    } catch {
+        UnclearResource { .. } => false,
+    }
+}
+
+/// Lists every use of a fixed resource by one group. To find what two groups share, join their
+/// lists and call `find_overlaps`.
+pub fn fixed_resource_uses(
+    config: GroupConfig,
+    group_id: str,
+    worktree_root: str,
+) -> Vec<ResourceUse> fails { UnclearResource } {
+    let out: Vec<ResourceUse> = []
+    for r in config.isolation.resources {
+        let identity = fixed_identity(r.kind, r.locator, r.ns, group_key(group_id), worktree_root)?
+        for service in r.used_by {
+            out.push(ResourceUse {
+                group_id: group_id.clone(),
+                service: service.clone(),
+                resource: r.name.clone(),
+                identity: identity.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Resolves the variables that resources set in each service in `services`, one entry per service.
+/// Add them to the result of `resolve_env`. `parse_group` ensures that the two never set the same
+/// variable.
+///
+/// A `file:` locator becomes an absolute one. A relative path starts from `worktree_root`, not
+/// from the service's own directory, so the service opens the file that `fixed_resource_uses`
+/// reports.
+///
+/// The results can hold credentials from `user_env`, so do not log or store them. A value that
+/// could change where a locator points is refused.
+pub fn resolve_resource_env(
+    config: GroupConfig,
+    group_id: str,
+    services: Vec<str>,
+    worktree_root: str,
+    user_env: Vec<bdev.adapters.EnvPair>,
+) -> Vec<ServiceEnv> fails { EnvError } {
+    let out: Vec<ServiceEnv> = []
+    for name in services {
+        if config.index_of(name) is .None {
+            fail EnvError.UnknownService { service: name.clone() }
+        }
+        let vars: Vec<bdev.adapters.EnvPair> = []
+        for r in config.isolation.resources {
+            if !r.used_by.contains(name) {
+                continue
+            }
+            if r.env is .Some(key) {
+                let parts = parts_of(r, r.locator)?
+                let text = expand_parts(parts, group_id, name, key, [], user_env)?
+                let value = try {
+                    check_user_values(parts, user_env)?
+                    service_locator(r, text, group_key(group_id), worktree_root)?
+                } catch {
+                    UnclearResource { reason } => fail EnvError.InvalidResource { resource: r.name.clone(), reason },
+                }
+                vars.push(bdev.adapters.EnvPair { key: key.clone(), value })
+            }
+            if r.namespace_env is .Some(key) {
+                let value = expand_parts(parts_of(r, r.ns ?? "")?, group_id, name, key, [], user_env)?
+                vars.push(bdev.adapters.EnvPair { key: key.clone(), value })
+            }
+        }
+        out.push(ServiceEnv { service: name.clone(), vars })
+    }
+    out
+}
+
+priv fn parts_of(r: ResourceConfig, raw: str) -> Vec<EnvPart> fails { EnvError } {
+    match parse_env_value(raw) {
+        .Ok(parts) => parts.clone(),
+        .Err(why) => fail EnvError.InvalidResource { resource: r.name.clone(), reason: why },
+    }
+}
+
+/// Checks that each `${env.NAME}` in a locator fills exactly one value, so that it can never add a
+/// query key or move the host. `parse_group` allows a reference only in the credentials and in
+/// query values of a URL.
+priv fn check_user_values(parts: Vec<EnvPart>, user_env: Vec<bdev.adapters.EnvPair>) fails { UnclearResource } {
+    let in_query = false
+    for part in parts {
+        if part is .Literal { text } {
+            in_query = in_query || text.contains("?")
+        }
+        let .UserVariable { name } = part else { continue }
+        let value = lookup(user_env, name) ?? ""
+        let stops = if in_query { "&;=#?@" } else { "@:/?#" }
+        if has_blank_or_control(value) || token(value, stops).len() < value.len() {
+            fail UnclearResource { reason: "the value of ${name} has a character that must be percent-encoded in a URL: white space, a control character or one of ${stops}" }
+        }
+    }
+}
+
+/// Covers Unicode white space and control characters, not only ASCII.
+priv fn has_blank_or_control(s: str) -> bool {
+    for c in s.chars() {
+        if c <= 0x20 || (c >= 0x7f && c <= 0xa0) || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 {
+            return true
+        }
+    }
+    false
+}
+
+/// The text a service receives for `r`, given its locator with every reference filled in.
+priv fn service_locator(r: ResourceConfig, text: str, key: str, worktree_root: str) -> str fails { UnclearResource } {
+    let space: Option<str> = match r.ns {
+        .Some(n) => .Some(expand_fixed(n, key)?),
+        .None => .None,
+    }
+    let identity = resource_identity(r.kind, text, space, worktree_root)?
+    if !is_file(text) {
+        return text.clone()
+    }
+    let (_, query) = cut(text, "?")
+    let path = escape_path(identity.container)
+    if query.is_empty() { "file:${path}" } else { "file:${path}?${query}" }
+}
+
+/// Escapes only what would end or change a `file:` path, because some readers never decode it.
+priv fn escape_path(path: str) -> str {
+    path.replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+}
+
+priv fn is_file(locator: str) -> bool {
+    bdev.transport.ascii_lower_owned(locator).starts_with("file:")
+}
+
+/// Absolute path that a `file:` locator names. Any `..` is refused, because after a symlink it can
+/// leave the worktree. The daemon must still resolve symlinks and check a relative path with
+/// `cwd_is_inside`.
+priv fn file_path(locator: str, worktree_root: str) -> str fails { UnclearResource } {
+    let rest: str = locator[5..].clone()
+    let (raw_path, query) = cut(rest, "?")
+    if rest.contains("#") {
+        fail UnclearResource { reason: "a file: locator cannot have a fragment" }
+    }
+    let path = decode_percent(raw_path)?
+    if has_control(query) {
+        fail UnclearResource { reason: "the query of a file: locator has a control character or an environment variable" }
+    }
+    if path.starts_with("//") {
+        if !path.starts_with("///") {
+            fail UnclearResource { reason: "a file: locator cannot name a host" }
+        }
+        path = path[2..].clone()
+    }
+    for pair in query.split("&") {
+        let (name, value) = cut(pair, "=")
+        if decode_percent(name)? == "mode" && decode_percent(value)? == "memory" {
+            fail UnclearResource { reason: "a file: locator must name a file on disk, not a database in memory" }
+        }
+    }
+    if path.is_empty() || path.ends_with("/") || path.contains(":memory:") {
+        fail UnclearResource { reason: "a file: locator must name a file or directory on disk, without a trailing '/'" }
+    }
+    if path.starts_with("~") || path.split("/").contains("..") {
+        fail UnclearResource { reason: "a file: path cannot contain '..' or start with '~'" }
+    }
+    if !worktree_root.starts_with("/") {
+        fail UnclearResource { reason: "the worktree root is not an absolute path" }
+    }
+    std.path.normalize_in(.Posix, if path.starts_with("/") { path } else { "${worktree_root}/${path}" })
+}
+
+priv struct UrlParts {
+    scheme: str,
+    authority: str,
+    path: str,
+}
+
+/// Splits `scheme://[credentials@]authority[/path][?query]` and drops the credentials.
+priv fn split_url(locator: str) -> UrlParts fails { UnclearResource } {
+    let (scheme, rest) = cut(locator, "://")
+    if rest.is_empty() {
+        fail UnclearResource { reason: "the locator is not a file: path or a URL with a host" }
+    }
+    if rest.contains("#") {
+        fail UnclearResource { reason: "percent-encode '#' in the locator" }
+    }
+    let (address, query) = cut(rest, "?")
+    let (authority, path) = cut(address, "/")
+    if path.contains("@") || query.contains("@") {
+        fail UnclearResource { reason: "percent-encode '/', '?' and '@' in the locator's credentials" }
+    }
+    let retargets: Vec<str> = ["host", "hostaddr", "port", "db", "dbname", "database", "service", "servicefile", "socket", "socketpath", "unix_socket", "unix_sock", "path", "vhost", "virtual_host"]
+    for pair in query.split("&") {
+        let (raw_key, _) = cut(pair, "=")
+        let key = decode_percent(raw_key)?
+        if retargets.contains(bdev.transport.ascii_lower_owned(key)) {
+            fail UnclearResource { reason: "put the host, port and database in the URL itself, not in its query" }
+        }
+    }
+    let host_start: u64 = 0
+    for i in 0..authority.len() {
+        if authority.byte(i) == '@' {
+            // Clients disagree on whether the first or the last '@' starts the host.
+            if host_start > 0 {
+                fail UnclearResource { reason: "percent-encode '/', '?' and '@' in the locator's credentials" }
+            }
+            host_start = i + 1
+        }
+    }
+    UrlParts {
+        scheme: bdev.transport.ascii_lower_owned(scheme),
+        authority: authority[host_start..].clone(),
+        path,
+    }
+}
+
+priv fn canonical_server(authority: str, default_port: str, backend: ResourceBackend) -> str fails { UnclearResource } {
+    let host = bdev.transport.ascii_lower_owned(authority)
+    let port = default_port.clone()
+    let ipv6 = host.starts_with("[")
+    if ipv6 {
+        let bare: str = host[1..].clone()
+        let (inner, after) = cut(bare, "]")
+        if !bare.contains("]") || (!after.is_empty() && !after.starts_with(":")) {
+            fail UnclearResource { reason: "the locator has an invalid host" }
+        }
+        if !after.is_empty() {
+            port = after[1..].clone()
+        }
+        host = inner
+    } else if host.contains(":") {
+        let (name, number) = cut(host, ":")
+        host = name
+        port = number
+    }
+    let parsed: u64 = parse_digits(port) ?? 0
+    if parsed == 0 || parsed > 65535 {
+        fail UnclearResource { reason: "the locator has an invalid port" }
+    }
+    // RabbitMQ serves one broker on 5672 and, with TLS, on 5671.
+    if backend is .Amqp && parsed == 5671 {
+        parsed = 5672
+    }
+    "${canonical_host(host, ipv6)?}:${parsed}"
+}
+
+/// Every loopback and wildcard spelling becomes `loopback`, because each reaches this machine.
+priv fn canonical_host(raw: str, ipv6: bool) -> str fails { UnclearResource } {
+    let host: str = if raw.ends_with(".") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+    if ipv6 {
+        let local: Vec<str> = ["::1", "::", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1"]
+        if local.contains(host) {
+            return "loopback"
+        }
+        fail UnclearResource { reason: "use a host name or an IPv4 address instead of this IPv6 address" }
+    }
+    let clean = !host.is_empty()
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        let digit = b >= '0' && b <= '9'
+        clean = clean && (digit || (b >= 'a' && b <= 'z') || b == '.' || b == '-' || b == '_')
+    }
+    if !clean {
+        fail UnclearResource { reason: "the locator needs exactly one plain host name or IPv4 address" }
+    }
+    if host == "localhost" || host.ends_with(".localhost") {
+        return "loopback"
+    }
+    let octets = host.split(".")
+    let last = octets[octets.len() - 1].clone()
+    if octets.contains("") {
+        fail UnclearResource { reason: "the host has an empty part between, before or after its dots" }
+    }
+    // The system resolver reads forms such as "127.1" and "127.0.0.0x1" as addresses.
+    if is_digits(last) || is_hex_number(last) {
+        let canonical = octets.len() == 4
+        for o in octets {
+            let n: u64 = parse_digits(o) ?? 256
+            canonical = canonical && n <= 255 && "${n}" == o
+        }
+        if !canonical {
+            fail UnclearResource { reason: "write the IPv4 address as four decimal numbers" }
+        }
+        if octets[0] == "127" || host == "0.0.0.0" {
+            return "loopback"
+        }
+    }
+    host
+}
+
+priv fn is_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' {
+            return false
+        }
+    }
+    !s.is_empty()
+}
+
+/// Reports whether `s` is `0x` and hex digits, in lowercase. A bare `0x` counts as zero.
+priv fn is_hex_number(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if i >= 2 && !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+            return false
+        }
+    }
+    s.starts_with("0x")
+}
+
+priv fn canonical_container(raw_path: str, backend: ResourceBackend) -> str fails { UnclearResource } {
+    let name = decode_percent(raw_path)?
+    match backend {
+        .Redis => {
+            if name.is_empty() {
+                return "0"
+            }
+            let .Some(n) = parse_digits(name) else {
+                fail UnclearResource { reason: "the Redis database is not a number" }
+            }
+            "${n}"
+        },
+        // Clients disagree on whether an empty path means the default virtual host "/".
+        .Amqp => if name.is_empty() { "/" } else { name },
+        .Postgres | .Mysql | .Sqlite | .BrowserContext => {
+            if name.is_empty() || raw_path.contains("/") {
+                fail UnclearResource { reason: "the locator must name exactly one database" }
+            }
+            // PostgreSQL silently cuts a longer name, which could make two names equal.
+            let limit: u64 = if backend is .Mysql { 64 } else { 63 }
+            if name.len() > limit {
+                fail UnclearResource { reason: "the database name is longer than ${limit} bytes" }
+            }
+            // MySQL on macOS and Windows ignores case in database names.
+            if backend is .Mysql { bdev.transport.ascii_lower_owned(name) } else { name }
+        },
+    }
+}
+
+priv fn decode_percent(s: str) -> str fails { UnclearResource } {
+    let decoded = try {
+        std.text.from_utf8(std.enc.percent_decode_bytes(std.bytes.of_str(s))?)?
+    } catch {
+        std.Malformed { .. } => fail UnclearResource { reason: "the locator has invalid percent-encoding" },
+    }
+    if has_control(decoded) {
+        fail UnclearResource { reason: "the locator has a control character, or an environment variable outside its user name and password" }
+    }
+    decoded
+}
+
+/// Splits at the first `sep`. Without one, the second part is empty.
+priv fn cut(s: str, sep: str) -> (str, str) {
+    let at: Option<u64> = try { .Some(s.find(sep)?) } catch { std.NotFound {} => .None }
+    match at {
+        .Some(i) => (s[0..i].clone(), s[i + sep.len()..].clone()),
+        .None => (s.clone(), ""),
+    }
+}
