@@ -223,7 +223,17 @@ required_tests = [
     "bdev.kernel.formal_mutant_46: mutant_lost_job_trust_restored_on_restart",
     "bdev.kernel.formal_mutant_47: mutant_finished_work_not_activity",
     "bdev.kernel.formal_mutant_48: mutant_orphan_keeps_rss",
-    "bdev.kernel.formal_mutants_all_48: verify.assert_all_break catches all 48 pinned mutants",
+    "bdev.kernel.formal_not_ready: exact explore and production refine_out",
+    "bdev.kernel.formal_mutant_49: mutant_unreadable_check_orphans",
+    "bdev.kernel.formal_mutant_50: mutant_unreadable_start_times_out",
+    "bdev.kernel.formal_mutant_51: mutant_streams_aborted_by_count_alone",
+    "bdev.kernel.formal_mutant_52: mutant_unreadable_count_not_reset",
+    "bdev.kernel.formal_mutant_53: mutant_lost_listener_stops_app",
+    "bdev.kernel.formal_mutant_54: mutant_recovery_skips_listener_proof",
+    "bdev.kernel.formal_mutant_55: mutant_removal_signals_unreadable_process",
+    "bdev.kernel.formal_mutant_56: mutant_unsent_removal_signal_not_retried",
+    "bdev.kernel.formal_mutant_57: mutant_unsent_signal_orphans",
+    "bdev.kernel.formal_mutants_all_57: verify.assert_all_break catches all 57 pinned mutants",
 ]
 
 for key in ("executed", "passed", "cached", "failed", "skipped", "refused", "omitted"):

@@ -59,6 +59,15 @@ MUTANTS = [
     ("mutant_lost_job_trust_restored_on_restart", "DecMutant.LostJobTrustRestoredOnRestart", "launch_ok", "ConformDrift"),
     ("mutant_finished_work_not_activity", "DecMutant.FinishedWorkNotActivity", "finish_page", "ConformDrift"),
     ("mutant_orphan_keeps_rss", "DecMutant.OrphanKeepsRss", "lose_control", "ConformDrift"),
+    ("mutant_unreadable_check_orphans", "NrMutant.UnreadableCheckOrphans", "check_unreadable", "ConformDrift"),
+    ("mutant_unreadable_start_times_out", "NrMutant.UnreadableStartTimesOut", "startup_deadline", "ConformDrift"),
+    ("mutant_streams_aborted_by_count_alone", "NrMutant.StreamsAbortedByCountAlone", "check_unreadable", "ConformDrift"),
+    ("mutant_unreadable_count_not_reset", "NrMutant.UnreadableCountNotReset", "check_verified", "ConformDrift"),
+    ("mutant_lost_listener_stops_app", "NrMutant.LostListenerStopsApp", "lose_listener", "ConformDrift"),
+    ("mutant_recovery_skips_listener_proof", "NrMutant.RecoverySkipsListenerProof", "check_verified", "ConformDrift"),
+    ("mutant_removal_signals_unreadable_process", "NrMutant.RemovalSignalsUnreadableProcess", "remove_worktree", "ConformDrift"),
+    ("mutant_unsent_removal_signal_not_retried", "NrMutant.UnsentRemovalSignalNotRetried", "signal_unverifiable", "ConformDrift"),
+    ("mutant_unsent_signal_orphans", "NrMutant.UnsentSignalOrphans", "signal_unverifiable", "ConformDrift"),
 ]
 
 AGGREGATE = f"formal_mutants_all_{len(MUTANTS)}: verify.assert_all_break catches all {len(MUTANTS)} pinned mutants"
@@ -75,6 +84,10 @@ REFINE_ARGS = (
 )
 
 
+# These models have one helper that builds the space and refines it, so their tests only call it.
+SHORT_FORMS = {"DecMutant": r'dec_refine\("\w+", {}, true\)', "NrMutant": r'nr_refine\("\w+", {}\)'}
+
+
 class Drift(Exception):
     pass
 
@@ -83,7 +96,13 @@ def pin(op: str, kind: str) -> str:
     return rf'\.\{{ op: \.Some\("{op}"\), kind: \.Some\(verify\.FailureKind\.{kind}\) \}}'
 
 
+def short_call(mutant: str) -> "str | None":
+    form = SHORT_FORMS.get(mutant.split(".")[0])
+    return form and form.replace("{}", re.escape(mutant))
+
+
 def single_body(name: str, mutant: str, op: str, kind: str) -> str:
+    call = short_call(mutant)
     sut = re.escape(mutant.split(".")[0].removesuffix("Mutant") + "Sut")
     mutant = re.escape(mutant)
     judged = rf'verify\.breaks\( "{name}", (?P=proof), {pin(op, kind)}, \)\.assert_caught\(\)'
@@ -91,15 +110,16 @@ def single_body(name: str, mutant: str, op: str, kind: str) -> str:
         rf"let sut = {sut}\.new\({mutant}\) "
         rf"let (?P<proof>\w+) = sp\.try_refine_out\( explored\.space, mut sut, {REFINE_ARGS}, \) "
     )
-    short_form = rf'let (?P<proof>\w+) = dec_refine\("\w+", {mutant}, true\) '
-    return (short_form if mutant.startswith("Dec") else long_form) + judged
+    short_form = rf"let (?P<proof>\w+) = {call} "
+    return (short_form if call else long_form) + judged
 
 
 def aggregate_statement(number: int, name: str, mutant: str, op: str, kind: str) -> str:
+    call = short_call(mutant)
+    if call:
+        return rf'let v{number} = verify\.breaks\("{name}", {call}, {pin(op, kind)}\) '
     sut = re.escape(mutant.split(".")[0].removesuffix("Mutant") + "Sut")
     mutant = re.escape(mutant)
-    if mutant.startswith("Dec"):
-        return rf'let v{number} = verify\.breaks\("{name}", dec_refine\("\w+", {mutant}, true\), {pin(op, kind)}\) '
     return (
         rf"let s{number} = {sut}\.new\({mutant}\) "
         rf'let v{number} = verify\.breaks\("{name}", sp_(?P<g>\w+)\.try_refine_out\(g_(?P=g), mut s{number}, {REFINE_ARGS}\), '
