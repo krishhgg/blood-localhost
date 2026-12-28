@@ -23,12 +23,12 @@ This suite uses Blood's first-party `pkg/verify` package (`test_deps` only, `Blo
   - `src/kernel/formal_tests.blood` (`@tag("formal")`)
   - `scripts/ci/verify-formal-inventory.sh`
   - `scripts/ci/check-formal-mutants.py`
-- Sync commit (`src/kernel/` last verified true to the formal models): `128578dfb2091ef988f0fc93854434b9f1bca916`
+- Sync commit (`src/kernel/` last verified true to the formal models): `c75e1fca59be432a00094ee9ff729c13f3a4f120`
 
 Before trusting a change to `src/kernel/`, check whether production kernel code moved past the sync commit:
 
 ```sh
-git diff 128578dfb2091ef988f0fc93854434b9f1bca916..HEAD -- src/kernel/types.blood src/kernel/effects.blood src/kernel/eviction.blood src/kernel/decisions.blood src/kernel/reducer.blood
+git diff c75e1fca59be432a00094ee9ff729c13f3a4f120..HEAD -- src/kernel/types.blood src/kernel/effects.blood src/kernel/eviction.blood src/kernel/decisions.blood src/kernel/reducer.blood
 ```
 
 If that diff is non-empty, inspect every changed transition, update the models or production code until they agree, run the full formal gate, and advance `Sync commit` only after confirming model-to-code fidelity. For broader drift recovery across changes that did not recheck this skill, use `/maintain-formal-verification-skill`.
@@ -269,7 +269,7 @@ Each rule was broken once in a scratch copy of `src/kernel/`, and each break mad
   - Optional user commands (`S0RemoveWorktree`) are separated from environmental progress laws so liveness never depends on a user deleting a worktree.
 - **Not covered by this formal suite:**
   - Marking a service as a worker for good after its first job report, or after a report marked as untrusted. The kernel does not have this rule yet: only registration sets `is_worker`.
-  - A root process that exits while descendants we cannot verify are still running. The contract calls that orphaned, and the kernel has no input for it yet.
+  - A root process that exits while descendants we cannot verify are still running. The contract calls that orphaned, and the kernel has no input for it yet. Until it does, the host must not report such an exit as confirmed. The port then stays held, and no signal goes to a process we cannot verify.
   - How often the host probes and checks, and that the abort timer really lasts at least 10 seconds.
   - The live daemon (`src/daemon/`). It does not call `bdev.kernel.step` or the shared decision functions yet and makes its own lifecycle decisions, which integration tests cover instead.
   - Real OS process spawning, `proc_pidinfo` and `/proc` start-time extraction, `lsof` and socket inode listener inspection, POSIX signal delivery, TCP loopback binding, and disk persistence. Phase 3 host runtime integration tests and `.cursor/skills/verify-blood-localhost/SKILL.md` cover those layers.
