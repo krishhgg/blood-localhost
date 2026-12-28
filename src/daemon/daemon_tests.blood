@@ -1666,7 +1666,7 @@ priv fn stat_size_and_mtime_ns(path: str) -> (u64, i64, u64) needs { std.sys.Fs 
     (st.len, st.modified.ns, st.inode)
 }
 
-test "resident daemon automatically revalidates adopted launches from starting to ready and fails closed to orphaned with port quarantine on ownership timeout" {
+test "resident daemon automatically revalidates adopted launches from starting to ready and keeps a launch without a listener refused, unsignaled and recoverable after its deadline" {
     provide {
         std.sys.Host,
         std.tasks.PoolTasks,
@@ -1734,18 +1734,12 @@ test "resident daemon automatically revalidates adopted launches from starting t
         let expected_start_unix = spawned_ok.root_process.start_unix
         let expected_start_usec = spawned_ok.root_process.start_usec
 
-        // Spawn 2: Real surviving child that NEVER opens a listener (bounded 600ms timeout -> orphaned + quarantined!).
+        // Spawn 2: Real surviving child without a listener until told otherwise. Its 600ms deadline
+        // passes, which makes it not ready but proves no loss of ownership.
         let port_bad = pick_free_test_port()?
-        let spec_bad = bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
-            command: ["python3", "-u", "-c", "import time; time.sleep(30)"],
-            cwd: reg_bad.worktree_path.clone(),
-            expected_port: port_bad,
-            readiness: bdev.adapters.HttpReadinessContract {
-                path: "/",
-                startup_timeout_ms: 600u64,
-                probe_timeout_ms: 200u64,
-            },
-        })?
+        let control_bad = std.path.join(root, "bad-control")
+        std.sys.write_text(control_bad, "closed")?
+        let spec_bad = make_steerable_http_spec(reg_bad.worktree_path, port_bad, control_bad, 600u64)?
         let inc_bad = store.next_incarnation_for(reg_bad.service_id)
         let prep_bad = prepare_and_persist_launch_intent(
             mut store,
@@ -1776,10 +1770,10 @@ test "resident daemon automatically revalidates adopted launches from starting t
         let resumed_ready = false
         let exited = false
         let auto_ready_ok = false
-        let auto_orphaned_ok = false
+        let refused_not_orphaned = ""
+        let recovered = false
         let sse_ready_seen = false
         let state_disk_never_ready = false
-        let bad_port_quarantined = false
 
         scope {
             let srv_task = fork {
@@ -1848,27 +1842,17 @@ test "resident daemon automatically revalidates adopted launches from starting t
                             }
                         }
 
-                        // Unready adopted process MUST automatically fail closed to orphaned within bounded deadline!
-                        let orph_snap_opt = wait_service_snapshot_matching(
-                            client,
-                            reg_bad.preview_id,
-                            bdev.contract.LifecycleState.Orphaned,
-                            4_000u64,
-                        )
-                        auto_orphaned_ok = match orph_snap_opt {
-                            .Some(s) => {
-                                let fail_ok = match s.failure {
-                                    .Some(f) => f.code == "ADOPTED_OWNERSHIP_FAILED",
-                                    .None => false,
-                                }
-                                !s.ready && s.readiness.is_none() && fail_ok
-                            },
-                            .None => false,
-                        }
+                        // Past its deadline the unready process is refused with the reason, keeps its
+                        // record and port, and becomes ready once it listens.
+                        refused_not_orphaned = check_refused_not_orphaned(client, ctrl.http_port(), state_dir, reg_bad,
+                            port_bad, "SERVICE_LISTENER_MISSING", spawned_bad.root_process)?
+                        recovered = steer(control_bad, "serve")
+                            && returns_to_ready(client, reg_bad.preview_id, spawned_bad.root_process)
 
                         let sse_txt = try { client.events_once(0u64)? } catch { e => fail TestFail { msg: e.message() } }
                         sse_ready_seen = sse_txt.contains("event: service.ready")
-                            && sse_txt.contains("event: service.orphaned")
+                            && sse_txt.contains("event: service.not_ready")
+                            && !sse_txt.contains("event: service.orphaned")
                             && !sse_txt.contains("launch_nonce")
 
                         let raw_state = try {
@@ -1897,12 +1881,8 @@ test "resident daemon automatically revalidates adopted launches from starting t
             let _ = srv_res?
         }
 
-        // Verify persisted launch record for the orphaned service retained its quarantined_port!
+        let bad_stopped = stopped_with_daemon(state_dir, reg_bad.service_id, spawned_bad.root_process)?
         let (post_store, _) = StateStore.open(state_dir)?
-        bad_port_quarantined = match post_store.find_launch_record(reg_bad.service_id) {
-            .Some(rec) => rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned && rec.quarantined_port == .Some(port_bad),
-            .None => false,
-        }
 
         // Always terminate BOTH real test processes cleanly BEFORE asserting!
         kill_verified_handle_quiet(mut spawned_ok)
@@ -1910,14 +1890,13 @@ test "resident daemon automatically revalidates adopted launches from starting t
 
         assert http_up
         assert auto_ready_ok
-        assert auto_orphaned_ok
+        assert refused_not_orphaned == "refused"
+        assert recovered
         assert sse_ready_seen
         assert state_disk_never_ready
-        assert bad_port_quarantined
+        assert bad_stopped
         assert resumed_ready
         assert exited && post_store.find_launch_record(reg_ok.service_id).is_none()
-        assert post_store.find_launch_record(reg_bad.service_id) is .Some(orphan)
-            && orphan.generation == prep_bad.intent.generation + 1u64
     }
 }
 
@@ -2259,7 +2238,7 @@ priv fn make_status_http_fixture_spec(
         .Some(h) => h.clone(),
         .None => "",
     }
-    let py = "import http.server, os, socketserver, sys\nport = int(sys.argv[1])\nmarker = sys.argv[2]\ncode = int(sys.argv[3])\nreq_host = sys.argv[4]\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        h = self.headers.get('Host', '')\n        st = code if (not req_host or h == req_host) else 302\n        self.send_response(st)\n        self.end_headers()\n        self.wfile.write(b'STATUS_CHECK')\n    def log_message(self, *a):\n        pass\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1', port), H) as srv:\n    tmp = marker + '.tmp'\n    with open(tmp, 'w') as f: f.write(str(os.getpid()))\n    os.replace(tmp, marker)\n    srv.serve_forever()\n"
+    let py = "import http.server, os, socketserver, sys\nport = int(sys.argv[1])\nmarker = sys.argv[2]\ncode = int(sys.argv[3])\nreq_host = sys.argv[4]\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        h = self.headers.get('Host', '')\n        st = (200 if os.path.exists(marker + '.fixed') else code) if (not req_host or h == req_host) else 302\n        self.send_response(st)\n        self.end_headers()\n        self.wfile.write(b'STATUS_CHECK')\n    def log_message(self, *a):\n        pass\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1', port), H) as srv:\n    tmp = marker + '.tmp'\n    with open(tmp, 'w') as f: f.write(str(os.getpid()))\n    os.replace(tmp, marker)\n    srv.serve_forever()\n"
     bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
         command: ["python3", "-u", "-c", py, "${port}", ready_file.clone(), "${status_code}", req_host_arg.clone()],
         cwd: root_dir.clone(),
@@ -2480,7 +2459,8 @@ test "adopted readiness enforces persisted exact HTTP status contract and record
         let up_302 = wait_file_present(ready_302, 4_000u64)
         let up_200 = wait_file_present(ready_200, 4_000u64)
 
-        let rejected_302_ok = false
+        let rejected_302_ok = ""
+        let recovered_302 = false
         let accepted_200_ok = false
         let checked_at_stable_and_distinct = false
 
@@ -2517,15 +2497,12 @@ test "adopted readiness enforces persisted exact HTTP status contract and record
                             .None => "",
                         }
 
-                        // Service 1 (returns 302 against exact-200 contract) MUST fail closed to Orphaned (never ready!).
-                        let s302_opt = wait_service_snapshot_matching(client, reg_302.preview_id, bdev.contract.LifecycleState.Orphaned, 4_000u64)
-                        rejected_302_ok = match s302_opt {
-                            .Some(s) => match s.failure {
-                                .Some(f) => !s.ready && s.readiness.is_none() && f.code == "ADOPTED_READINESS_TIMEOUT",
-                                .None => false,
-                            },
-                            .None => false,
-                        }
+                        // Service 1 (returns 302 against exact-200 contract) is NEVER ready while it does,
+                        // and is not given up either: it is ready as soon as it answers 200.
+                        rejected_302_ok = check_refused_not_orphaned(client, ctrl.http_port(), state_dir, reg_302,
+                            port_302, "SERVICE_PROBE_FAILING", spawned_302.root_process)?
+                        let _ = try { std.sys.write_text("${ready_302}.fixed", "1")?; true } catch { std.sys.IoError { .. } => fail TestFail { msg: "fix 302" } }
+                        recovered_302 = returns_to_ready(client, reg_302.preview_id, spawned_302.root_process)
 
                         // Wait >1s so live `revision.observed_at` advances while `readiness.checked_at`
                         // remains pinned to the actual readiness verification timestamp!
@@ -2553,13 +2530,15 @@ test "adopted readiness enforces persisted exact HTTP status contract and record
         }
 
         // Always terminate BOTH real test servers BEFORE asserting!
+        let stopped_302 = stopped_with_daemon(state_dir, reg_302.service_id, spawned_302.root_process)?
         kill_verified_handle_quiet(mut spawned_302)
         kill_verified_handle_quiet(mut spawned_200)
 
         assert up_302
         assert up_200
         assert accepted_200_ok
-        assert rejected_302_ok
+        assert rejected_302_ok == "refused"
+        assert recovered_302 && stopped_302
         assert checked_at_stable_and_distinct
     }
 }
@@ -3488,7 +3467,7 @@ priv fn make_delayed_http_fixture_spec(
     delay_ms: u64,
     readiness: bdev.adapters.HttpReadinessContract,
 ) -> bdev.adapters.LaunchSpec fails { bdev.adapters.AdapterError } {
-    let py = "import http.server, os, socketserver, sys, time\nport = int(sys.argv[1])\nmarker = sys.argv[2]\ndelay_s = float(sys.argv[3]) / 1000.0\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        time.sleep(delay_s)\n        try:\n            self.send_response(200)\n            self.end_headers()\n            self.wfile.write(b'LATE_OK')\n        except OSError:\n            pass\n    def log_message(self, *a):\n        pass\nclass Srv(socketserver.ThreadingMixIn, socketserver.TCPServer):\n    allow_reuse_address = True\n    daemon_threads = True\nwith Srv(('127.0.0.1', port), H) as srv:\n    tmp = marker + '.tmp'\n    with open(tmp, 'w') as f: f.write(str(os.getpid()))\n    os.replace(tmp, marker)\n    srv.serve_forever()\n"
+    let py = "import http.server, os, socketserver, sys, time\nport = int(sys.argv[1])\nmarker = sys.argv[2]\ndelay_s = float(sys.argv[3]) / 1000.0\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        if not os.path.exists(marker + '.fixed'): time.sleep(delay_s)\n        try:\n            self.send_response(200)\n            self.end_headers()\n            self.wfile.write(b'LATE_OK')\n        except OSError:\n            pass\n    def log_message(self, *a):\n        pass\nclass Srv(socketserver.ThreadingMixIn, socketserver.TCPServer):\n    allow_reuse_address = True\n    daemon_threads = True\nwith Srv(('127.0.0.1', port), H) as srv:\n    tmp = marker + '.tmp'\n    with open(tmp, 'w') as f: f.write(str(os.getpid()))\n    os.replace(tmp, marker)\n    srv.serve_forever()\n"
     bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
         command: ["python3", "-u", "-c", py, "${port}", ready_file.clone(), "${delay_ms}"],
         cwd: root_dir.clone(),
@@ -3575,16 +3554,17 @@ test "adopted readiness rejects HTTP 200 responses delayed beyond persisted prob
         let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
         let ready_file = std.path.join(root, "slow.ready")
         let port = pick_free_test_port()?
-        // Persisted probe_timeout_ms is 25ms while the server delays every HTTP 200 by 140ms!
+        // Persisted probe_timeout_ms is 100ms while the server delays every HTTP 200 by 560ms. The
+        // limit also covers the listener recheck, which must fit once the server answers at once.
         let contract = bdev.adapters.HttpReadinessContract {
             path: "/healthz",
             min_status: 200u16,
             max_status: 200u16,
             startup_timeout_ms: 500u64,
             probe_interval_ms: 25u64,
-            probe_timeout_ms: 25u64,
+            probe_timeout_ms: 100u64,
         }
-        let spec = make_delayed_http_fixture_spec(reg.worktree_path, port, ready_file, 140u64, contract)?
+        let spec = make_delayed_http_fixture_spec(reg.worktree_path, port, ready_file, 560u64, contract)?
         let prep = prepare_and_persist_launch_intent(
             mut store,
             mut alloc,
@@ -3599,7 +3579,8 @@ test "adopted readiness rejects HTTP 200 responses delayed beyond persisted prob
         store.compact()?
         let up = wait_file_present(ready_file, 4_000u64)
 
-        let timed_out_orphaned = false
+        let late_refused = ""
+        let recovered = false
         let zero_ready_events = false
 
         let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
@@ -3621,16 +3602,12 @@ test "adopted readiness rejects HTTP 200 responses delayed beyond persisted prob
                     defer stop_and_release_server_ctrl(move ctrl)
                     let rt_chk: Result<bool, TestFail> = try {
                         let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
-                        let fin_opt = wait_service_snapshot_matching(client, reg.preview_id, bdev.contract.LifecycleState.Orphaned, 4_000u64)
-                        timed_out_orphaned = match fin_opt {
-                            .Some(s) => match s.failure {
-                                .Some(f) => !s.ready && s.readiness.is_none() && f.code == "ADOPTED_READINESS_TIMEOUT",
-                                .None => false,
-                            },
-                            .None => false,
-                        }
+                        late_refused = check_refused_not_orphaned(client, ctrl.http_port(), state_dir, reg,
+                            port, "SERVICE_PROBE_FAILING", spawned.root_process)?
                         let evs = try { client.events_once(0u64)? } catch { e => fail TestFail { msg: e.message() } }
                         zero_ready_events = !evs.contains("event: service.ready")
+                        let _ = try { std.sys.write_text("${ready_file}.fixed", "1")?; true } catch { std.sys.IoError { .. } => fail TestFail { msg: "speed up" } }
+                        recovered = returns_to_ready(client, reg.preview_id, spawned.root_process)
                         Result.Ok(true)
                     } catch {
                         err_val => Result.Err(err_val),
@@ -3642,10 +3619,12 @@ test "adopted readiness rejects HTTP 200 responses delayed beyond persisted prob
             let _ = srv_res?
         }
 
+        let stopped = stopped_with_daemon(state_dir, reg.service_id, spawned.root_process)?
         kill_verified_handle_quiet(mut spawned)
 
         assert up
-        assert timed_out_orphaned
+        assert late_refused == "refused"
+        assert recovered && stopped
         assert zero_ready_events
     }
 }
@@ -5284,7 +5263,8 @@ test "prolonged degraded store mode bounds poll timeout and recovery retries des
         let up_ok = wait_file_present(rdy_ok, 4_000u64)
 
         let stayed_fenced_during_window = false
-        let exp_timed_out_after_recovery = false
+        let exp_timed_out_after_recovery = ""
+        let exp_ready_once_it_answers = false
         let ok_ready_after_recovery = false
 
         let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
@@ -5325,8 +5305,10 @@ test "prolonged degraded store mode bounds poll timeout and recovery retries des
                         let _ = try { std.sys.write_text(gate_ok, "1")?; true } catch { std.sys.IoError { .. } => fail TestFail { msg: "write gate_ok failed" } }
                         let _ = try { let _ = test_run_cmd(["chmod", "0600", state_json.clone()])?; true } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => fail TestFail { msg: "chmod 0600 failed" } }
 
-                        let s_exp = wait_service_snapshot_matching(client, reg_exp.preview_id, bdev.contract.LifecycleState.Orphaned, 4_000u64)
-                        exp_timed_out_after_recovery = s_exp is .Some(s) && !s.ready
+                        exp_timed_out_after_recovery = check_refused_not_orphaned(client, ctrl.http_port(), state_live, reg_exp,
+                            port_exp, "SERVICE_PROBE_FAILING", spawned_exp.root_process)?
+                        let _ = try { std.sys.write_text(gate_exp, "1")?; true } catch { std.sys.IoError { .. } => fail TestFail { msg: "write gate_exp failed" } }
+                        exp_ready_once_it_answers = returns_to_ready(client, reg_exp.preview_id, spawned_exp.root_process)
                         let s_ok = wait_service_snapshot_matching(client, reg_ok.preview_id, bdev.contract.LifecycleState.Ready, 4_000u64)
                         ok_ready_after_recovery = s_ok is .Some(s) && s.ready
                         Result.Ok(true)
@@ -5349,7 +5331,8 @@ test "prolonged degraded store mode bounds poll timeout and recovery retries des
         assert up_exp
         assert up_ok
         assert stayed_fenced_during_window
-        assert exp_timed_out_after_recovery
+        assert exp_timed_out_after_recovery == "refused"
+        assert exp_ready_once_it_answers
         assert ok_ready_after_recovery
     }
 }
@@ -5383,7 +5366,311 @@ test "standalone acquisition after a daemon wins election returns immediately fo
     }
 }
 
-test "timeout quarantine survives missing, torn and complete unsynced phase writes with one generation advance after relocation" {
+/// A real HTTP app driven by a control file. `closed` drops its listener, `hide` makes its own
+/// launch nonce unreadable, `other` shows a different valid nonce and `serve` undoes all of them.
+/// `family` starts a parent and a worker, and `detach` leaves the worker alone in its own
+/// session with an unreadable nonce, so the tree cannot be scanned completely.
+/// The process stays the same throughout, and every state is acknowledged in `<control>.ack`.
+priv fn make_steerable_http_spec(
+    root_dir: str, port: u16, control: str, startup_timeout_ms: u64,
+) -> bdev.adapters.LaunchSpec fails { bdev.adapters.AdapterError } {
+    let py = "import ctypes, http.server, os, socketserver, sys, time\nport, control = int(sys.argv[1]), sys.argv[2]\nc = ctypes.CDLL(None)\nc.getenv.restype = ctypes.c_void_p\nnonce = c.getenv(b'BDEV_LAUNCH_NONCE')\nfirst = ctypes.string_at(nonce)[:1]\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(b'STEERED')\n    def log_message(self, *a):\n        pass\nsocketserver.TCPServer.allow_reuse_address = True\nsrv, mode = None, ''\ndef wanted():\n    try: return open(control).read()\n    except OSError: return 'serve'\ndef family():\n    if os.fork(): return\n    srv.socket.close()\n    worker = os.fork() == 0\n    while wanted() != 'detach': time.sleep(0.02)\n    if not worker: os._exit(0)\n    os.setsid()\n    ctypes.memmove(nonce, b'z', 1)\n    while os.getppid() != 1 and time.sleep(0.02) is None and wanted() in ('', 'detach'): pass\n    with open(control + '.tmp', 'w') as f: f.write('detached')\n    os.replace(control + '.tmp', control + '.worker')\n    while wanted() in ('', 'detach'): time.sleep(0.02)\n    os._exit(0)\nwhile True:\n    want = wanted()\n    if want and want != mode:\n        mode = want\n        fake = {'hide': b'z', 'other': b'2' if first == b'1' else b'1'}\n        ctypes.memmove(nonce, fake.get(mode, first), 1)\n        if mode == 'closed':\n            if srv: srv.server_close()\n            srv = None\n        elif srv is None:\n            srv = socketserver.TCPServer(('127.0.0.1', port), H)\n            srv.timeout = 0.02\n        if mode == 'family': family()\n        if mode == 'detach': os.wait()\n        with open(control + '.new', 'w') as f: f.write(mode)\n        os.replace(control + '.new', control + '.ack')\n    if srv: srv.handle_request()\n    else: time.sleep(0.02)\n"
+    bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+        command: ["python3", "-u", "-c", py, "${port}", control.clone()],
+        cwd: root_dir.clone(),
+        expected_port: port,
+        readiness: bdev.adapters.HttpReadinessContract { path: "/", startup_timeout_ms, probe_timeout_ms: 1_000u64 },
+    })?
+}
+
+priv fn steer(control: str, mode: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000u64
+    try {
+        std.sys.write_text(control, mode)?
+        while std.sys.Clock.now() < deadline {
+            if std.sys.Fs.exists("${control}.ack")? && std.sys.Fs.read_text("${control}.ack")? == mode { return true }
+            std.sys.Clock.sleep(std.time.millis(10i64))
+        }
+        false
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => false,
+    }
+}
+
+/// The rule for an app that is still ours but not usable: not ready, the reason shown, 503,
+/// still running (so nothing signaled it), and never announced as orphaned.
+priv fn check_refused_not_orphaned(
+    client: Client, http_port: u16, state_dir: str, reg: bdev.contract.ServiceSnapshot, port: u16, code: str,
+    root: bdev.kernel.ProcessEvidence,
+) -> str needs {
+    bdev.identity.Store,
+    std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Process, bdev.runtime.OsProcSys, PeerAuth,
+} fails { TestFail } {
+    let deadline = std.sys.Clock.now() + 4_000_000_000u64
+    let reported = false
+    while !reported && std.sys.Clock.now() < deadline {
+        let s = wait_service_snapshot_matching(client, reg.preview_id, bdev.contract.LifecycleState.Starting, 1_000u64)
+        reported = s is .Some(snap) && !snap.ready && snap.readiness.is_none() && snap.failure is .Some(f) && f.code == code
+        wait_ms_helper(30i64)
+    }
+    // Hold well past the deadline that used to orphan the app.
+    wait_ms_helper(1_000i64)
+    let resp = try { send_tcp_http_raw(http_port, "GET / HTTP/1.1\r\nHost: ${reg.host}:${http_port}\r\nConnection: close\r\n\r\n")? } catch {
+        e => fail TestFail { msg: "proxy: ${e}" },
+    }
+    let held = wait_service_snapshot_matching(client, reg.preview_id, bdev.contract.LifecycleState.Starting, 1_000u64)
+    let evs = try { client.events_once(0u64)? } catch { e => fail TestFail { msg: e.message() } }
+    // Still recorded as running with its port, so a restarted daemon would own it too.
+    let disk = try { bdev.identity.load_state(state_dir)? } catch { _ => fail TestFail { msg: "load state" } }
+    let kept = for i in 0u64..disk.state.launch_records.len() {
+        let rec = disk.state.launch_records[i]
+        if rec.service_id == reg.service_id {
+            break rec.port == port && rec.quarantined_port.is_none() && rec.root_pid == root.pid
+                && (rec.phase is bdev.identity.PersistedLaunchPhase.Starting | bdev.identity.PersistedLaunchPhase.Running)
+        }
+    } else { false }
+    let alive = bdev.runtime.is_process_identity_alive(root.pid, root.start_unix, root.start_usec) == .Some(true)
+    let still = held is .Some(h) && !h.ready && h.failure is .Some(f) && f.code == code
+    let told = evs.contains("event: service.not_ready") && !evs.contains("event: service.orphaned")
+    let refused = resp.starts_with("HTTP/1.1 503") && resp.contains(code)
+    if reported && still && kept && refused && told && alive { return "refused" }
+    "reported=${reported} still=${still} kept=${kept} told=${told} alive=${alive} resp=${resp}"
+}
+
+/// The app becomes usable by itself, in the same process.
+priv fn returns_to_ready(client: Client, preview_id: str, root: bdev.kernel.ProcessEvidence) -> bool needs {
+    std.os.Libc, std.sys.Poll, std.sys.Clock, PeerAuth,
+} {
+    wait_service_snapshot_matching(client, preview_id, bdev.contract.LifecycleState.Ready, 5_000u64) is .Some(s)
+        && s.ready && s.failure.is_none() && s.process is .Some(p) && p.pid == root.pid
+}
+
+/// Stopping the daemon still stops the app, so the right to signal it was never given up.
+priv fn stopped_with_daemon(state_dir: str, service_id: str, root: bdev.kernel.ProcessEvidence) -> bool needs {
+    bdev.identity.Store, std.sys.Fs, std.sys.Process, std.os.Libc, bdev.runtime.OsProcSys,
+} fails { TestFail } {
+    let disk = try { bdev.identity.load_state(state_dir)? } catch { _ => fail TestFail { msg: "load state" } }
+    let recorded = for i in 0u64..disk.state.launch_records.len() {
+        if disk.state.launch_records[i].service_id == service_id { break true }
+    } else { false }
+    !recorded && bdev.runtime.is_process_identity_alive(root.pid, root.start_unix, root.start_usec) != .Some(true)
+}
+
+test "a ready app that is briefly unreadable or closes its port is refused, never orphaned, and recovers by itself" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.FsSys, std.sys.ProcSys,
+        bdev.runtime.OsProcSys, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        // (state, reported reason, whether the state is already present when the daemon starts)
+        let cases: Vec<(str, str, bool)> = [
+            ("hide", "SERVICE_IDENTITY_UNREADABLE", false),
+            ("closed", "SERVICE_LISTENER_MISSING", false),
+            ("hide", "SERVICE_IDENTITY_UNREADABLE", true),
+            ("closed", "SERVICE_LISTENER_MISSING", true),
+        ]
+        let results: Vec<str> = []
+        let wanted: Vec<str> = []
+        for c in 0u64..cases.len() {
+            let (mode, code, before_start) = cases[c]
+            let tmp = std.r#test.TempDir.with_prefix("bdev-not-ready-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.path()
+            let state_dir = std.path.join(root, "state")
+            let repo = std.path.join(root, "app")
+            init_test_git_repo(repo, "feat/steer")?
+            let writer_exe = prepare_daemon_test_log_writer(root)?
+            let sup_cfg = bdev.runtime.SupervisorConfig { log_writer: writer_exe.clone() }
+            let reg = bdev.identity.register(state_dir, repo, "default")?
+            let (store, _) = StateStore.open(state_dir)?
+            let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+            let port = pick_free_test_port()?
+            let control = std.path.join(root, "control")
+            let spec = make_steerable_http_spec(reg.worktree_path, port, control, 600u64)?
+            let prep = prepare_and_persist_launch_intent(mut store, mut alloc, reg.service_id, reg.generation + 1u64, spec,
+                store.incarnation_log_dir(reg.service_id, store.next_incarnation_for(reg.service_id)), 1u64, LaunchCrashFault.None)?
+            let spawned = spawn_and_record_launch(mut store, mut alloc, prep, spec, sup_cfg, LaunchCrashFault.None)?
+            errdefer kill_verified_handle_quiet(mut spawned)
+            store.compact()?
+            let up = steer(control, "serve") && (!before_start || steer(control, mode))
+
+            let seen: Vec<str> = []
+            let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+            defer close_server_ctrl_ch(move ctrl_ch)
+            scope {
+                let srv_task = fork {
+                    let (srv, ctrl) = Server.bind(ServerConfig {
+                        state_dir: state_dir.clone(), install_signals: false, log_writer: writer_exe.clone(),
+                    })?
+                    send_server_ctrl(ctrl_ch, move ctrl)
+                    srv.run(.None)
+                }
+                let ctrl_opt = recv_server_ctrl(ctrl_ch)
+                match move ctrl_opt {
+                    .None => (),
+                    .Some(ctrl) => {
+                        defer stop_and_release_server_ctrl(move ctrl)
+                        let run: Result<bool, TestFail> = try {
+                            let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+                            let http_port = ctrl.http_port()
+                            let req = "GET / HTTP/1.1\r\nHost: ${reg.host}:${http_port}\r\nConnection: close\r\n\r\n"
+                            if !before_start {
+                                if wait_service_snapshot_matching(client, reg.preview_id, bdev.contract.LifecycleState.Ready, 5_000u64).is_some() {
+                                    seen.push("ready")
+                                }
+                                if steer(control, mode) { seen.push("steered") }
+                            }
+                            // Well past the 600 ms startup deadline, the state may only be "not ready, and why".
+                            let refused = 0u64
+                            let until = std.sys.Clock.now() + 2_500_000_000u64
+                            while std.sys.Clock.now() < until {
+                                let listed = try { client.state()? } catch { e => fail TestFail { msg: e.message() } }
+                                let s = listed.services[0u64]
+                                if s.state == bdev.contract.LifecycleState.Orphaned { seen.push("orphaned"); break }
+                                if s.failure is .Some(f) && f.code == code {
+                                    if s.ready || s.readiness.is_some() || s.state != bdev.contract.LifecycleState.Starting {
+                                        seen.push("reason shown on a ready service")
+                                        break
+                                    }
+                                    let resp = try { send_tcp_http_raw(http_port, req)? } catch { e => fail TestFail { msg: "proxy: ${e}" } }
+                                    if !resp.starts_with("HTTP/1.1 503") || resp.contains("STEERED") || !resp.contains(code) {
+                                        seen.push("not refused: ${resp}")
+                                        break
+                                    }
+                                    refused += 1u64
+                                }
+                                wait_ms_helper(50i64)
+                            }
+                            if refused > 5u64 { seen.push("refused") }
+                            if bdev.runtime.is_process_identity_alive(spawned.root_process.pid, spawned.root_process.start_unix,
+                                spawned.root_process.start_usec) == .Some(true) { seen.push("alive") }
+                            if steer(control, "serve") { seen.push("restored") }
+                            let back = wait_service_snapshot_matching(client, reg.preview_id, bdev.contract.LifecycleState.Ready, 5_000u64)
+                            if back is .Some(s) && s.ready && s.failure.is_none() && s.process is .Some(p) && p.pid == spawned.root_process.pid {
+                                seen.push("ready again")
+                            }
+                            let resp = try { send_tcp_http_raw(http_port, req)? } catch { e => fail TestFail { msg: "proxy: ${e}" } }
+                            if resp.starts_with("HTTP/1.1 200") && resp.contains("STEERED") { seen.push("forwarded") }
+                            let evs = try { client.events_once(0u64)? } catch { e => fail TestFail { msg: e.message() } }
+                            if evs.contains("event: service.not_ready") && !evs.contains("event: service.orphaned") { seen.push("announced") }
+                            // The right to stop the app was kept.
+                            let stopped = try { client.stop_service(StopServiceRequest { target: reg.preview_id.clone() })?; true } catch {
+                                e => fail TestFail { msg: "stop: ${e.message()}" },
+                            }
+                            if stopped && bdev.runtime.is_process_identity_alive(spawned.root_process.pid, spawned.root_process.start_unix,
+                                spawned.root_process.start_usec) != .Some(true) { seen.push("stopped") }
+                            Result.Ok(true)
+                        } catch { e => Result.Err(e) }
+                        if run is Result.Err(TestFail { msg }) { seen.push(msg) }
+                    },
+                }
+                let srv_res = srv_task.join()
+                let _ = srv_res?
+            }
+            kill_verified_handle_quiet(mut spawned)
+            let expected = if before_start { "" } else { "ready,steered," }
+            assert up
+            results.push("${mode} ${before_start}: ${std.text.join(seen, ",")}")
+            wanted.push("${mode} ${before_start}: ${expected}refused,alive,restored,ready again,forwarded,announced,stopped")
+        }
+        assert std.text.join(results, "\n") == std.text.join(wanted, "\n")
+    }
+}
+
+test "a partial descendant scan keeps a verified app ready and a foreign listener only refuses it" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.FsSys, std.sys.ProcSys,
+        bdev.runtime.OsProcSys, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-partial-scan-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "app")
+        init_test_git_repo(repo, "feat/partial")?
+        let writer_exe = prepare_daemon_test_log_writer(root)?
+        let sup_cfg = bdev.runtime.SupervisorConfig { log_writer: writer_exe.clone() }
+        let reg = bdev.identity.register(state_dir, repo, "default")?
+        let (store, _) = StateStore.open(state_dir)?
+        let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let port = pick_free_test_port()?
+        let control = std.path.join(root, "control")
+        let spec = make_steerable_http_spec(reg.worktree_path, port, control, 5_000u64)?
+        let prep = prepare_and_persist_launch_intent(mut store, mut alloc, reg.service_id, reg.generation + 1u64, spec,
+            store.incarnation_log_dir(reg.service_id, store.next_incarnation_for(reg.service_id)), 1u64, LaunchCrashFault.None)?
+        let spawned = spawn_and_record_launch(mut store, mut alloc, prep, spec, sup_cfg, LaunchCrashFault.None)?
+        errdefer kill_verified_handle_quiet(mut spawned)
+        store.compact()?
+        let up = steer(control, "serve") && steer(control, "family")
+        let foreign = "import http.server, socketserver, sys, time\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(b'FOREIGN')\nsocketserver.TCPServer.allow_reuse_address = True\ns = socketserver.TCPServer(('127.0.0.1', int(sys.argv[1])), H)\ns.timeout = 0.1\nopen(sys.argv[2], 'w').close()\nend = time.time() + 3\nwhile time.time() < end: s.handle_request()\ns.server_close()\nopen(sys.argv[2] + '.gone', 'w').close()\n"
+
+        let seen: Vec<str> = []
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(), install_signals: false, log_writer: writer_exe.clone(),
+                })?
+                send_server_ctrl(ctrl_ch, move ctrl)
+                srv.run(.None)
+            }
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let run: Result<bool, TestFail> = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+                        let http_port = ctrl.http_port()
+                        let req = "GET / HTTP/1.1\r\nHost: ${reg.host}:${http_port}\r\nConnection: close\r\n\r\n"
+                        if returns_to_ready(client, reg.preview_id, spawned.root_process) { seen.push("ready") }
+                        // Both descendants must be tracked before one of them becomes unverifiable.
+                        let until = std.sys.Clock.now() + 5_000_000_000u64
+                        while std.sys.Clock.now() < until {
+                            let disk = try { bdev.identity.load_state(state_dir)? } catch { _ => fail TestFail { msg: "load state" } }
+                            if disk.state.launch_records[0u64].known_descendants.len() == 2u64 { seen.push("tracked"); break }
+                            wait_ms_helper(30i64)
+                        }
+                        if steer(control, "detach") && wait_file_present("${control}.worker", 4_000u64) { seen.push("detached") }
+                        let served = 0u64
+                        for _ in 0u64..12u64 {
+                            let listed = try { client.state()? } catch { e => fail TestFail { msg: e.message() } }
+                            let resp = try { send_tcp_http_raw(http_port, req)? } catch { e => fail TestFail { msg: "proxy: ${e}" } }
+                            if listed.services[0u64].ready && resp.contains("STEERED") { served += 1u64 }
+                            else { seen.push("${listed.services[0u64].state.wire_name()} ${resp}"); break }
+                            wait_ms_helper(100i64)
+                        }
+                        if served == 12u64 { seen.push("served") }
+                        let evs = try { client.events_once(0u64)? } catch { e => fail TestFail { msg: e.message() } }
+                        if !evs.contains("service.not_ready") && !evs.contains("service.orphaned") { seen.push("quiet") }
+
+                        if steer(control, "closed") { seen.push("closed") }
+                        let taken = std.path.join(root, "taken")
+                        run_cmd_tf(["sh", "-c", "python3 -c \"$1\" \"$2\" \"$3\" >/dev/null 2>&1 &", "sh", foreign, "${port}", taken.clone()])?
+                        if wait_file_present(taken, 2_000u64) { seen.push("taken") }
+                        seen.push(check_refused_not_orphaned(client, http_port, state_dir, reg, port, "SERVICE_LISTENER_FOREIGN",
+                            spawned.root_process)?)
+                        let resp = try { send_tcp_http_raw(http_port, req)? } catch { e => fail TestFail { msg: "proxy: ${e}" } }
+                        if resp.starts_with("HTTP/1.1 503") && !resp.contains("FOREIGN\n") && !resp.ends_with("FOREIGN") { seen.push("not forwarded") }
+                        if wait_file_present("${taken}.gone", 6_000u64) { seen.push("released") }
+                        if steer(control, "serve") && returns_to_ready(client, reg.preview_id, spawned.root_process) { seen.push("recovered") }
+                        Result.Ok(true)
+                    } catch { e => Result.Err(e) }
+                    if run is Result.Err(TestFail { msg }) { seen.push(msg) }
+                },
+            }
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+        let stopped = stopped_with_daemon(state_dir, reg.service_id, spawned.root_process)?
+        kill_verified_handle_quiet(mut spawned)
+        assert up
+        assert std.text.join(seen, ",") == "ready,tracked,detached,served,quiet,closed,taken,refused,not forwarded,released,recovered"
+        assert stopped
+    }
+}
+
+test "quarantine of a confirmed identity mismatch survives missing, torn and complete unsynced phase writes with one generation advance after relocation" {
     provide {
         std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
         bdev.identity.Store.Live,
@@ -5403,13 +5690,13 @@ test "timeout quarantine survives missing, torn and complete unsynced phase writ
             let (store, _) = StateStore.open(dir)?
             let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
             let port = pick_free_test_port()?
-            let marker = std.path.join(root, "up")
-            let spec = make_http_fixture_spec(reg.worktree_path, port, marker)?
+            let control = std.path.join(root, "control")
+            let spec = make_steerable_http_spec(reg.worktree_path, port, control, 5_000u64)?
             let prep = prepare_and_persist_launch_intent(mut store, mut alloc, reg.service_id,
                 reg.generation + 1u64, spec, std.path.join(root, "logs"), 1u64, LaunchCrashFault.None)?
             let spawned = spawn_and_record_launch(mut store, mut alloc, prep, spec, cfg, LaunchCrashFault.None)?
             errdefer kill_verified_handle_quiet(mut spawned)
-            let up = wait_file_present(marker, 4_000u64)
+            let up = steer(control, "serve")
             let (loaded, _) = StateStore.open(dir)?
             let sup = bdev.runtime.ServiceSupervisor.new(cfg)
             let ports = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
@@ -5425,6 +5712,9 @@ test "timeout quarantine survives missing, torn and complete unsynced phase writ
             let handle = rt.supervisor.get_launch(spawned.service_id, spawned.incarnation)?
             tasks[0u64].ever_verified_owner = true
             tasks[0u64].deadline_ns = std.sys.Clock.now()
+            // The process now shows another valid launch identity, which is a confirmed loss. It
+            // shows its own again right after, and must stay quarantined all the same.
+            let impostor = steer(control, "other")
             if fault == 0u64 {
                 let _ = test_run_cmd(["chmod", "0400", journal.clone()])?
                 finalize_adopted_timeout(mut rt, mut poller, mut conns, mut tasks, 0u64, mut handle)
@@ -5438,6 +5728,7 @@ test "timeout quarantine survives missing, torn and complete unsynced phase writ
                     finalize_adopted_timeout_with_store(mut rt, mut poller, mut conns, mut tasks, 0u64, mut handle)
                 }
             }
+            let verifiable_again = steer(control, "serve")
             std.sys.Poll.close(mut poller) ?? ()
             let size_after = std.sys.Fs.stat(journal)?.len
             let disk = bdev.identity.load_state(dir)?
@@ -5514,13 +5805,13 @@ test "timeout quarantine survives missing, torn and complete unsynced phase writ
                 removed is ControlResponse.Json { status: 200u16, body, .. } && body.contains("removed")
             }
             let retained = rt.supervisor.get_launch(spawned.service_id, spawned.incarnation)?
-            // A stale copy from before the timeout must inherit the revocation.
+            // A stale copy from before the mismatch must inherit the revocation.
             let stale = spawned.clone()
             stale.root_is_direct_child = false
             stale.log_writer_is_direct_child = false
             rt.supervisor.retain_unresolved_cleanup(bdev.runtime.CleanupRecord {
                 handle: stale, quarantined_port: .Some(port), reason: "unresolved service",
-                last_outcome: bdev.runtime.ShutdownOutcome.Orphaned { reason: "verification timed out" },
+                last_outcome: bdev.runtime.ShutdownOutcome.Orphaned { reason: "identity mismatch" },
             })
             let _ = rt.supervisor.reconcile_pending_cleanups()
             let retained_stop = rt.supervisor.stop_incarnation(spawned.service_id, spawned.incarnation)?
@@ -5557,12 +5848,12 @@ test "timeout quarantine survives missing, torn and complete unsynced phase writ
             assert removed_snapshot.launch_records[0u64].phase is bdev.identity.PersistedLaunchPhase.Orphaned
             assert restarted.ports.quarantined_count() == 1u64
             assert restarted.live_service_list()?.services[0u64].state == bdev.contract.LifecycleState.Removed
-            assert up && still_live && fault_seen && fenced
+            assert up && impostor && verifiable_again && still_live && fault_seen && fenced
             assert recovered && !rt.is_store_fenced() && rt.ports.quarantined_count() == 1u64
             assert moved.generation == prep.intent.generation + 1u64
             assert latest.generation == moved.generation + 1u64 && !latest.ready
             assert latest.state == bdev.contract.LifecycleState.Orphaned
-            assert latest.failure is .Some(f) && f.code == "ADOPTED_READINESS_TIMEOUT"
+            assert latest.failure is .Some(f) && f.code == "ADOPTED_OWNERSHIP_FAILED"
             assert old_guard is Result.Err(Error.Conflict { code: "GENERATION_CONFLICT", .. })
             assert after_restart.launch_records[0u64].generation == latest.generation
             assert after_restart.launch_records[0u64].quarantined_port == .Some(port)

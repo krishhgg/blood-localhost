@@ -1574,6 +1574,9 @@ priv fn overlay_live_service_snapshot(
                             bdev.identity.PersistedLaunchPhase.Draining | bdev.identity.PersistedLaunchPhase.Stopping => bdev.contract.LifecycleState.Draining,
                             bdev.identity.PersistedLaunchPhase.Orphaned => bdev.contract.LifecycleState.Orphaned,
                         }
+                        if snap.state == bdev.contract.LifecycleState.Starting && handle.readiness_loss is .Some(loss) {
+                            snap.failure = .Some(launch_failure(loss.code(), "runtime", loss.message()))
+                        }
                     }
                 }
             },
@@ -1823,6 +1826,9 @@ priv enum AdoptedProbePhase {
     },
 }
 
+priv const LOST_READINESS_FIRST_RETRY_NS: u64 = 250_000_000u64
+priv const LOST_READINESS_MAX_RETRY_NS: u64 = 2_000_000_000u64
+
 priv struct AdoptedRevalidation {
     service_id: str,
     numeric_service_id: u64,
@@ -1837,6 +1843,13 @@ priv struct AdoptedRevalidation {
     next_attempt_ns: u64,
     attempt_deadline_ns: u64,
     ever_verified_owner: bool,
+    /// What stopped the latest attempt. Reported once the launch counts as not ready.
+    blocked: bdev.runtime.ReadinessLoss = bdev.runtime.ReadinessLoss.ListenerMissing,
+    /// The launch was ready before, so a confirmed loss is not a failed start.
+    was_ready: bool = false,
+    /// Set once clients were told the launch is not ready. After a daemon restart the last
+    /// event they saw may still say it is.
+    announced: bool = false,
     phase: AdoptedProbePhase,
 }
 
@@ -2712,6 +2725,7 @@ priv fn run_server_with_barrier(
                         let _ = try_recover_store_sync(mut rt)
                     }
                     let _ = rt.maintain_ready_launch()
+                    queue_lost_readiness(rt, mut adopted_tasks)
                     if !rt.needs_store_recovery() && rt.supervisor.pending_cleanup_count() > 0u64 {
                         let _ = rt.supervisor.reconcile_pending_cleanups()
                     }
@@ -2857,6 +2871,105 @@ priv fn run_server_with_barrier(
     std.sync.Shared.release_atomic<bool>(move stop_flag)
 }
 
+priv fn adopted_revalidation_for(
+    rec: bdev.identity.PersistedLaunchRecord, now_ns: u64,
+) -> AdoptedRevalidation {
+    let raw_timeout = if rec.startup_timeout_ms == 0u64 {
+        ADOPTED_REVAL_DEFAULT_TIMEOUT_MS
+    } else if rec.startup_timeout_ms > ADOPTED_REVAL_MAX_TIMEOUT_MS {
+        ADOPTED_REVAL_MAX_TIMEOUT_MS
+    } else {
+        rec.startup_timeout_ms
+    }
+    let path = if rec.readiness_path.starts_with("/") {
+        rec.readiness_path.clone()
+    } else {
+        "/"
+    }
+    let min_st = if rec.readiness_min_status >= 100u16 && rec.readiness_min_status <= 599u16 {
+        rec.readiness_min_status
+    } else {
+        200u16
+    }
+    let max_st = if rec.readiness_max_status >= min_st && rec.readiness_max_status <= 599u16 {
+        rec.readiness_max_status
+    } else if min_st <= 399u16 {
+        399u16
+    } else {
+        min_st
+    }
+    let interval_ms = if rec.readiness_probe_interval_ms == 0u64 {
+        50u64
+    } else {
+        rec.readiness_probe_interval_ms
+    }
+    let probe_timeout_ms = if rec.readiness_probe_timeout_ms == 0u64 {
+        1_000u64
+    } else {
+        rec.readiness_probe_timeout_ms
+    }
+    let contract = bdev.adapters.HttpReadinessContract {
+        path,
+        min_status: min_st,
+        max_status: max_st,
+        startup_timeout_ms: raw_timeout,
+        probe_interval_ms: interval_ms,
+        probe_timeout_ms,
+        host_header: rec.readiness_host_header.clone(),
+    }
+    AdoptedRevalidation {
+        service_id: rec.service_id.clone(),
+        numeric_service_id: rec.numeric_service_id,
+        incarnation: rec.incarnation,
+        attempt: rec.attempt,
+        app_nonce_hex: rec.app_nonce_hex.clone(),
+        port: rec.port,
+        readiness: contract,
+        retry_interval_ns: interval_ms * 1_000_000u64,
+        attempt_timeout_ns: probe_timeout_ms * 1_000_000u64,
+        deadline_ns: now_ns + raw_timeout * 1_000_000u64,
+        next_attempt_ns: now_ns,
+        attempt_deadline_ns: 0u64,
+        ever_verified_owner: false,
+        phase: AdoptedProbePhase.WaitingRetry,
+    }
+}
+
+/// Keep checking every launch that was reported as not ready until it verifies again, exits
+/// or is confirmed lost. A fresh start has no reported reason and stays with its own worker.
+priv fn queue_lost_readiness(
+    rt: RuntimeState, mut tasks: Vec<AdoptedRevalidation>,
+) needs { std.sys.Clock } {
+    let launches = rt.supervisor.launches_snapshot()
+    for i in 0u64..launches.len() {
+        let h = launches[i]
+        if h.readiness_loss.is_none() || h.ready_published || h.orphaned || h.confirmed_exited { continue }
+        let queued = for q in 0u64..tasks.len() {
+            if tasks[q].numeric_service_id == h.service_id.value && tasks[q].incarnation == h.incarnation.value
+                && tasks[q].attempt == h.launch_attempt { break true }
+        } else { false }
+        if queued { continue }
+        let rec_opt: Option<bdev.identity.PersistedLaunchRecord> = for r in 0u64..rt.store.state.launch_records.len() {
+            if matches_launch_record(rt.store.state.launch_records[r], h) { break .Some(rt.store.state.launch_records[r].clone()) }
+        } else { .None }
+        let .Some(rec) = rec_opt else { continue }
+        if !(rec.phase is bdev.identity.PersistedLaunchPhase.Starting | bdev.identity.PersistedLaunchPhase.Running) { continue }
+        let task = adopted_revalidation_for(rec, std.sys.Clock.now())
+        task.was_ready = true
+        task.announced = true
+        begin_open_ended_checks(mut task)
+        tasks.push(task)
+    }
+}
+
+/// There is no deadline after which a launch we still control is given up. Checks start
+/// quickly and slow down, because each one scans processes under the runtime lock.
+priv fn begin_open_ended_checks(mut task: AdoptedRevalidation) needs { std.sys.Clock } {
+    if task.retry_interval_ns < LOST_READINESS_FIRST_RETRY_NS { task.retry_interval_ns = LOST_READINESS_FIRST_RETRY_NS }
+    task.deadline_ns = u64.MAX
+    task.next_attempt_ns = std.sys.Clock.now() + task.retry_interval_ns
+}
+
 priv fn build_initial_adopted_revalidations(
     store: StateStore,
     report: RecoveryReport,
@@ -2897,65 +3010,7 @@ priv fn build_initial_adopted_revalidations(
         {
             continue
         }
-        let raw_timeout = if rec.startup_timeout_ms == 0u64 {
-            ADOPTED_REVAL_DEFAULT_TIMEOUT_MS
-        } else if rec.startup_timeout_ms > ADOPTED_REVAL_MAX_TIMEOUT_MS {
-            ADOPTED_REVAL_MAX_TIMEOUT_MS
-        } else {
-            rec.startup_timeout_ms
-        }
-        let path = if rec.readiness_path.starts_with("/") {
-            rec.readiness_path.clone()
-        } else {
-            "/"
-        }
-        let min_st = if rec.readiness_min_status >= 100u16 && rec.readiness_min_status <= 599u16 {
-            rec.readiness_min_status
-        } else {
-            200u16
-        }
-        let max_st = if rec.readiness_max_status >= min_st && rec.readiness_max_status <= 599u16 {
-            rec.readiness_max_status
-        } else if min_st <= 399u16 {
-            399u16
-        } else {
-            min_st
-        }
-        let interval_ms = if rec.readiness_probe_interval_ms == 0u64 {
-            50u64
-        } else {
-            rec.readiness_probe_interval_ms
-        }
-        let probe_timeout_ms = if rec.readiness_probe_timeout_ms == 0u64 {
-            1_000u64
-        } else {
-            rec.readiness_probe_timeout_ms
-        }
-        let contract = bdev.adapters.HttpReadinessContract {
-            path,
-            min_status: min_st,
-            max_status: max_st,
-            startup_timeout_ms: raw_timeout,
-            probe_interval_ms: interval_ms,
-            probe_timeout_ms,
-            host_header: rec.readiness_host_header.clone(),
-        }
-        out.push(AdoptedRevalidation {
-            service_id: rec.service_id.clone(),
-            numeric_service_id: rec.numeric_service_id,
-            incarnation: rec.incarnation,
-            attempt: rec.attempt,
-            app_nonce_hex: rec.app_nonce_hex.clone(),
-            port: rec.port,
-            readiness: contract,
-            retry_interval_ns: interval_ms * 1_000_000u64,
-            attempt_timeout_ns: probe_timeout_ms * 1_000_000u64,
-            deadline_ns: now_ns + raw_timeout * 1_000_000u64,
-            next_attempt_ns: now_ns,
-            attempt_deadline_ns: 0u64,
-            ever_verified_owner: false,
-            phase: AdoptedProbePhase.WaitingRetry,
-        })
+        out.push(adopted_revalidation_for(rec, now_ns))
     }
     out
 }
@@ -3305,16 +3360,21 @@ pub fn RuntimeState.maintain_ready_launch(
     if !handle.ready_published || handle.orphaned || handle.confirmed_exited || !matches_launch_record(rec, handle) {
         return .None
     }
+    // An incomplete scan clears readiness on this copy, so keep what was published.
+    let published = handle.published_endpoint
     let tree = bdev.runtime.inspect_execution_tree(mut handle)
-    if tree is bdev.runtime.TreeExitStatus.Running { root_alive: true, .. } {
+    let standing = bdev.runtime.launch_standing(handle, tree)
+    if standing is bdev.runtime.LaunchStanding.Controlled {
         let ownership = bdev.runtime.inspect_listener_ownership_with_tracked(
             handle.root_process, handle.incarnation, handle.port, collect_tracked_member_identities(handle.known_descendants),
         )
-        if handle.published_endpoint is .Some(ep)
+        if published is .Some(ep)
             && bdev.runtime.readiness_publish_endpoint_matches(
                 ep, ownership, handle.root_process, handle.incarnation, handle.port,
             ).is_some()
         {
+            // Root and listener are ours. A partial view of the descendants changes nothing.
+            if !(tree is bdev.runtime.TreeExitStatus.Running { .. }) { return .None }
             update_supervisor_launch_quiet(mut rt.supervisor, handle)
             let tracked = map_descendants_for_store(handle.known_descendants)
             if tracked != rec.known_descendants {
@@ -3333,15 +3393,48 @@ pub fn RuntimeState.maintain_ready_launch(
         // Exit may have raced the listener check. Only a second complete tree
         // inspection can distinguish exit from a lost listener or surviving child.
         tree = bdev.runtime.inspect_execution_tree(mut handle)
+        standing = bdev.runtime.launch_standing(handle, tree)
+        if standing is bdev.runtime.LaunchStanding.Controlled {
+            return withdraw_launch_readiness(mut rt, rec.service_id, mut handle,
+                bdev.runtime.readiness_loss_for_ownership(ownership))
+        }
     }
-    if tree is bdev.runtime.TreeExitStatus.ConfirmedExited { .. } {
-        return record_unexpected_exit(mut rt, rec.service_id, handle,
-            launch_failure("SERVICE_EXITED", "runtime", "Service execution tree exited after readiness."))
+    match standing {
+        bdev.runtime.LaunchStanding.Exited => record_unexpected_exit(mut rt, rec.service_id, handle,
+            launch_failure("SERVICE_EXITED", "runtime", "Service execution tree exited after readiness.")),
+        bdev.runtime.LaunchStanding.Unreadable | bdev.runtime.LaunchStanding.Controlled => {
+            withdraw_launch_readiness(mut rt, rec.service_id, mut handle, bdev.runtime.ReadinessLoss.IdentityUnreadable)
+        },
+        bdev.runtime.LaunchStanding.Lost | bdev.runtime.LaunchStanding.RootExited => {
+            provide { bdev.identity.Store.AlreadyLocked } {
+                quarantine_launch_with_store(mut rt, rec.service_id, mut handle, ownership_lost_failure())
+            }
+        },
     }
-    provide { bdev.identity.Store.AlreadyLocked } {
-        quarantine_launch_with_store(mut rt, rec.service_id, mut handle,
-            launch_failure("SERVICE_OWNERSHIP_LOST", "runtime", "Service process or listener ownership could no longer be verified."))
-    }
+}
+
+priv fn ownership_lost_failure() -> bdev.contract.FailureDetail {
+    launch_failure("SERVICE_OWNERSHIP_LOST", "runtime", "Service process or listener ownership could no longer be verified.")
+}
+
+/// Report a launch we still control as not ready. Its record, port and the right to stop it
+/// stay. Nothing is persisted, because a restarted daemon verifies the launch from scratch.
+priv fn withdraw_launch_readiness(
+    mut rt: RuntimeState, service_id: str, mut handle: bdev.runtime.SupervisedLaunch, loss: bdev.runtime.ReadinessLoss,
+) -> Option<Event> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let changed = handle.ready_published || handle.readiness_loss != .Some(loss)
+    handle.withdraw_readiness(loss)
+    update_supervisor_launch_quiet(mut rt.supervisor, handle)
+    if !changed { return .None }
+    announce_not_ready(mut rt, service_id, handle)
+}
+
+priv fn announce_not_ready(
+    mut rt: RuntimeState, service_id: str, handle: bdev.runtime.SupervisedLaunch,
+) -> Option<Event> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    try_publish_daemon_event(mut rt, "service.not_ready",
+        format_reval_event_json(service_id, handle.incarnation.value, rt.store.generation_for(service_id),
+            "starting", .Some(handle.root_process.pid)))
 }
 
 priv fn finalize_adopted_exited(
@@ -3352,8 +3445,12 @@ priv fn finalize_adopted_exited(
     idx: u64,
     handle: bdev.runtime.SupervisedLaunch,
 ) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Poll } {
-    let detail = launch_failure("ADOPTED_PROCESS_EXITED", "revalidation",
-        "Adopted service process exited before passing readiness revalidation.")
+    let detail = if tasks[idx].was_ready {
+        launch_failure("SERVICE_EXITED", "runtime", "Service execution tree exited after readiness.")
+    } else {
+        launch_failure("ADOPTED_PROCESS_EXITED", "revalidation",
+            "Adopted service process exited before passing readiness revalidation.")
+    }
     let _ = record_unexpected_exit(mut runtime, tasks[idx].service_id, handle, detail)
     remove_adopted_task(mut poller, mut tasks, idx)
 }
@@ -3365,11 +3462,12 @@ priv fn finalize_adopted_orphaned(
     mut tasks: Vec<AdoptedRevalidation>,
     idx: u64,
     mut handle: bdev.runtime.SupervisedLaunch,
-    code: str,
-    message: str,
 ) needs { bdev.identity.Store, std.sys.Clock, std.sys.Poll, std.os.Libc } {
-    let _ = quarantine_launch_with_store(mut runtime, tasks[idx].service_id, mut handle,
-        launch_failure(code, "revalidation", message))
+    let detail = if tasks[idx].was_ready { ownership_lost_failure() } else {
+        launch_failure("ADOPTED_OWNERSHIP_FAILED", "revalidation",
+            "Adopted service failed process ownership verification during revalidation.")
+    }
+    let _ = quarantine_launch_with_store(mut runtime, tasks[idx].service_id, mut handle, detail)
     remove_adopted_task(mut poller, mut tasks, idx)
 }
 
@@ -3413,40 +3511,38 @@ priv fn finalize_adopted_timeout_with_store(
 } {
     close_adopted_probe_fd(mut poller, mut tasks, idx)
     let tree = bdev.runtime.inspect_execution_tree(mut handle)
-    match tree {
-        bdev.runtime.TreeExitStatus.ConfirmedExited { .. } => {
+    match bdev.runtime.launch_standing(handle, tree) {
+        bdev.runtime.LaunchStanding.Exited => {
             finalize_adopted_exited(mut runtime, mut poller, mut conns, mut tasks, idx, handle)
         },
-        bdev.runtime.TreeExitStatus.IdentityMismatch { .. } => {
-            finalize_adopted_orphaned(
-                mut runtime,
-                mut poller,
-                mut conns,
-                mut tasks,
-                idx,
-                mut handle,
-                "ADOPTED_OWNERSHIP_FAILED",
-                "Adopted service failed process ownership verification during revalidation.",
-            )
+        bdev.runtime.LaunchStanding.Lost | bdev.runtime.LaunchStanding.RootExited => {
+            finalize_adopted_orphaned(mut runtime, mut poller, mut conns, mut tasks, idx, mut handle)
         },
-        bdev.runtime.TreeExitStatus.Running { .. } | bdev.runtime.TreeExitStatus.Unavailable => {
-            let (code, msg): (str, str) = if tasks[idx].ever_verified_owner {
-                ("ADOPTED_READINESS_TIMEOUT", "Adopted service did not pass bounded HTTP readiness revalidation before deadline.")
-            } else {
-                ("ADOPTED_OWNERSHIP_FAILED", "Adopted service did not establish verified loopback listener ownership before deadline.")
-            }
-            finalize_adopted_orphaned(
-                mut runtime,
-                mut poller,
-                mut conns,
-                mut tasks,
-                idx,
-                mut handle,
-                code,
-                msg,
-            )
+        // A slow or unreadable app is not a lost one. Say why it is not ready and keep checking.
+        bdev.runtime.LaunchStanding.Controlled => {
+            let _ = withdraw_launch_readiness(mut runtime, tasks[idx].service_id, mut handle, tasks[idx].blocked)
+            begin_open_ended_checks(mut tasks[idx])
+        },
+        bdev.runtime.LaunchStanding.Unreadable => {
+            let _ = withdraw_launch_readiness(mut runtime, tasks[idx].service_id, mut handle,
+                bdev.runtime.ReadinessLoss.IdentityUnreadable)
+            begin_open_ended_checks(mut tasks[idx])
         },
     }
+}
+
+/// Schedule the next attempt and, once the launch counts as not ready, report why.
+priv fn retry_blocked_adoption(
+    mut runtime: RuntimeState, mut tasks: Vec<AdoptedRevalidation>, idx: u64,
+    mut handle: bdev.runtime.SupervisedLaunch, loss: bdev.runtime.ReadinessLoss,
+) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    tasks[idx].blocked = loss
+    if handle.readiness_loss.is_some() {
+        let event = withdraw_launch_readiness(mut runtime, tasks[idx].service_id, mut handle, loss)
+        if event.is_none() && !tasks[idx].announced { let _ = announce_not_ready(mut runtime, tasks[idx].service_id, handle) }
+        tasks[idx].announced = true
+    }
+    tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
 }
 
 priv fn advance_adopted_revalidations(
@@ -3502,35 +3598,38 @@ priv fn advance_adopted_revalidations(
             continue
         }
 
+        if handle.readiness_loss.is_some() && tasks[idx].retry_interval_ns < LOST_READINESS_MAX_RETRY_NS {
+            let slower = tasks[idx].retry_interval_ns * 2u64
+            tasks[idx].retry_interval_ns = if slower < LOST_READINESS_MAX_RETRY_NS { slower } else { LOST_READINESS_MAX_RETRY_NS }
+        }
+
         // Step 1: Verify live process identity before probing loopback listener.
         let tree = bdev.runtime.inspect_execution_tree(mut handle)
-        match tree {
-            bdev.runtime.TreeExitStatus.ConfirmedExited { .. } => {
+        let standing = bdev.runtime.launch_standing(handle, tree)
+        match standing {
+            bdev.runtime.LaunchStanding.Exited => {
                 finalize_adopted_exited(mut runtime, mut poller, mut conns, mut tasks, idx, handle)
                 continue
             },
-            bdev.runtime.TreeExitStatus.IdentityMismatch { .. } => {
-                provide { bdev.identity.Store.AlreadyLocked } {
-                    finalize_adopted_orphaned(
-                        mut runtime,
-                        mut poller,
-                        mut conns,
-                        mut tasks,
-                        idx,
-                        mut handle,
-                        "ADOPTED_OWNERSHIP_FAILED",
-                        "Adopted service failed process identity verification during revalidation.",
-                    )
-                }
-                continue
-            },
-            bdev.runtime.TreeExitStatus.Running { root_alive: true, .. } => {
+            bdev.runtime.LaunchStanding.Controlled => {
                 update_supervisor_launch_quiet(mut runtime.supervisor, handle)
             },
-            bdev.runtime.TreeExitStatus.Running { root_alive: false, .. } | bdev.runtime.TreeExitStatus.Unavailable => {
+            bdev.runtime.LaunchStanding.Unreadable => {
+                retry_blocked_adoption(mut runtime, mut tasks, idx, mut handle, bdev.runtime.ReadinessLoss.IdentityUnreadable)
+                idx += 1u64
+                continue
+            },
+            bdev.runtime.LaunchStanding.RootExited if handle.readiness_loss.is_none() => {
+                // Within its startup deadline an adopted tree may still finish exiting.
                 update_supervisor_launch_quiet(mut runtime.supervisor, handle)
                 tasks[idx].next_attempt_ns = now + tasks[idx].retry_interval_ns
                 idx += 1u64
+                continue
+            },
+            bdev.runtime.LaunchStanding.Lost | bdev.runtime.LaunchStanding.RootExited => {
+                provide { bdev.identity.Store.AlreadyLocked } {
+                    finalize_adopted_orphaned(mut runtime, mut poller, mut conns, mut tasks, idx, mut handle)
+                }
                 continue
             },
         }
@@ -3544,7 +3643,7 @@ priv fn advance_adopted_revalidations(
             collect_tracked_member_identities(handle.known_descendants),
         )
         if !ownership.authorizes_route_publish(handle.root_process, handle.incarnation, handle.port) {
-            tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
+            retry_blocked_adoption(mut runtime, mut tasks, idx, mut handle, bdev.runtime.readiness_loss_for_ownership(ownership))
             idx += 1u64
             continue
         }
@@ -3559,6 +3658,12 @@ priv fn advance_adopted_revalidations(
             continue
         }
         tasks[idx].ever_verified_owner = true
+        // The first probe after a lost listener usually passes, so only a repeated
+        // failure is reported as one.
+        if tasks[idx].blocked is bdev.runtime.ReadinessLoss.ProbeFailing && handle.readiness_loss.is_some() {
+            let _ = withdraw_launch_readiness(mut runtime, tasks[idx].service_id, mut handle, tasks[idx].blocked)
+        }
+        tasks[idx].blocked = bdev.runtime.ReadinessLoss.ProbeFailing
 
         let probe_start_ns = std.sys.Clock.now()
         if probe_start_ns >= tasks[idx].deadline_ns {

@@ -326,6 +326,95 @@ priv struct VerifiedReadinessEvidence {
     endpoint: bdev.kernel.LoopbackEndpoint,
 }
 
+/// Why a launch that is still ours must not receive requests right now. It lives in memory
+/// only: a restarted daemon has to prove identity, listener and readiness again anyway.
+@derive(Copy, Eq, Show)
+pub enum ReadinessLoss {
+    IdentityUnreadable,
+    ListenerMissing,
+    ListenerForeign,
+    ListenerUnreadable,
+    ProbeFailing,
+}
+
+pub fn ReadinessLoss.code(loss: ReadinessLoss) -> str {
+    match loss {
+        ReadinessLoss.IdentityUnreadable => "SERVICE_IDENTITY_UNREADABLE",
+        ReadinessLoss.ListenerMissing => "SERVICE_LISTENER_MISSING",
+        ReadinessLoss.ListenerForeign => "SERVICE_LISTENER_FOREIGN",
+        ReadinessLoss.ListenerUnreadable => "SERVICE_LISTENER_UNREADABLE",
+        ReadinessLoss.ProbeFailing => "SERVICE_PROBE_FAILING",
+    }
+}
+
+pub fn ReadinessLoss.message(loss: ReadinessLoss) -> str {
+    match loss {
+        ReadinessLoss.IdentityUnreadable => "The service's process identity cannot be read right now. Requests are refused and nothing is signaled until it can.",
+        ReadinessLoss.ListenerMissing => "The service is running but does not listen on its port. Requests are refused until it does.",
+        ReadinessLoss.ListenerForeign => "Another process listens on the service's port. Requests are refused until the service holds it.",
+        ReadinessLoss.ListenerUnreadable => "The owner of the service's port cannot be read right now. Requests are refused until it can.",
+        ReadinessLoss.ProbeFailing => "The service listens on its port but has not passed its readiness check.",
+    }
+}
+
+/// The reason to report when `ownership` does not allow publication.
+pub fn readiness_loss_for_ownership(ownership: bdev.kernel.ListenerOwnership) -> ReadinessLoss {
+    match ownership {
+        bdev.kernel.ListenerOwnership.NotListening => ReadinessLoss.ListenerMissing,
+        bdev.kernel.ListenerOwnership.ForeignOwner { .. } => ReadinessLoss.ListenerForeign,
+        bdev.kernel.ListenerOwnership.Unavailable => ReadinessLoss.ListenerUnreadable,
+        // Ours, but on another address than the one that passed the probe.
+        bdev.kernel.ListenerOwnership.VerifiedOwned { .. } => ReadinessLoss.ProbeFailing,
+    }
+}
+
+/// What a tree inspection proves about our authority over the launch.
+@derive(Copy, Eq, Show)
+pub enum LaunchStanding {
+    /// The root is verified and ours to signal. The descendant scan may still be incomplete.
+    Controlled,
+    /// The root cannot be verified at this moment. Nothing is confirmed lost.
+    Unreadable,
+    /// A different process, or one we may not signal.
+    Lost,
+    /// The root exited while verified descendants survive.
+    RootExited,
+    Exited,
+}
+
+/// An incomplete scan of descendants says nothing about the root, so the root is checked
+/// on its own before its authority is questioned.
+pub fn launch_standing(
+    handle: SupervisedLaunch, tree: TreeExitStatus,
+) -> LaunchStanding needs { std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys } {
+    match tree {
+        TreeExitStatus.ConfirmedExited { .. } => LaunchStanding.Exited,
+        TreeExitStatus.IdentityMismatch { .. } => LaunchStanding.Lost,
+        TreeExitStatus.Running { root_alive: false, .. } => LaunchStanding.RootExited,
+        TreeExitStatus.Running { .. } => {
+            if handle.root_process.control_capable { LaunchStanding.Controlled } else { LaunchStanding.Lost }
+        },
+        TreeExitStatus.Unavailable => {
+            if handle.root_reaped { return LaunchStanding.Unreadable }
+            match inspect_process(handle.root_process) {
+                bdev.kernel.InspectionOutcome.Observed { process } => {
+                    if process.control_capable { LaunchStanding.Controlled } else { LaunchStanding.Lost }
+                },
+                bdev.kernel.InspectionOutcome.IdentityMismatch { .. } => LaunchStanding.Lost,
+                // An exit is only acted on once the whole tree confirms it.
+                bdev.kernel.InspectionOutcome.ConfirmedExited { .. }
+                | bdev.kernel.InspectionOutcome.Unavailable => LaunchStanding.Unreadable,
+            }
+        },
+    }
+}
+
+/// Stops routing to the launch without giving up the port or the right to stop it.
+pub fn SupervisedLaunch.withdraw_readiness(mut handle: SupervisedLaunch, loss: ReadinessLoss) {
+    clear_handle_readiness(mut handle)
+    handle.readiness_loss = .Some(loss)
+}
+
 /// Active supervised launch handle for one `(service_id, incarnation)`.
 @derive(Eq, Show)
 pub struct SupervisedLaunch {
@@ -354,6 +443,8 @@ pub struct SupervisedLaunch {
     pub confirmed_exited: bool,
     pub orphaned: bool = false,
     pub ready_published: bool,
+    /// Set while a launch we still control may not receive requests. Cleared by publication.
+    pub readiness_loss: Option<ReadinessLoss> = .None,
     pub readiness_checked_at: Option<str> = .None,
     priv verified_readiness: Option<VerifiedReadinessEvidence> = .None,
     pub last_rss_bytes: Option<u64>,
@@ -1873,11 +1964,67 @@ pub fn load_persisted_launch_handle(
     parsed
 }
 
+priv fn adopt_unpublished(
+    record: PersistedLaunchHandle, root: bdev.kernel.ProcessEvidence, loss: Option<ReadinessLoss>,
+) -> AdoptOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, OsProcSys } {
+    let writer_nonce = parse_launch_nonce_value(record.log_writer_nonce_hex) ?? 0u64
+    let writer_ev = bdev.kernel.ProcessEvidence {
+        pid: record.log_writer_pid,
+        pgid: record.log_writer_pgid,
+        start_unix: record.log_writer_start_unix,
+        start_usec: record.log_writer_start_usec,
+        launch_nonce: writer_nonce,
+        control_capable: writer_nonce != 0u64 && record.log_writer_pid > 0u32,
+    }
+    let adapter = parse_adapter_kind_wire(record.adapter)
+    let restored_attempt = if record.launch_attempt == 0u32 { 1u32 } else { record.launch_attempt }
+    let restored_eff: Option<bdev.kernel.EffectId> = match record.spawn_effect_id {
+        .Some(v) => .Some(bdev.kernel.EffectId { value: v }),
+        .None => .None,
+    }
+    // Always restore adopted launches unpublished (`ready_published: false`,
+    // `published_endpoint: .None`) until fresh listener ownership AND HTTP readiness
+    // checks succeed against the currently running process!
+    let handle = SupervisedLaunch {
+        service_id: bdev.kernel.ServiceId { value: record.service_id },
+        incarnation: bdev.kernel.Incarnation { value: record.incarnation },
+        launch_attempt: restored_attempt,
+        spawn_effect_id: restored_eff,
+        adapter,
+        program: record.program.clone(),
+        args: record.args.clone(),
+        redacted_command: record.redacted_command.clone(),
+        port: record.port,
+        published_endpoint: .None,
+        root_process: root,
+        root_is_direct_child: false,
+        root_reaped: false,
+        root_exit_code: .None,
+        root_signal: .None,
+        known_descendants: record.known_descendants.clone(),
+        log_dir: record.log_dir.clone(),
+        log_writer_process: writer_ev,
+        log_writer_is_direct_child: false,
+        log_writer_reaped: false,
+        log_writer_exit_code: .None,
+        log_writer_signal: .None,
+        confirmed_exited: false,
+        ready_published: false,
+        readiness_loss: loss,
+        last_rss_bytes: .None,
+        last_cpu_ns: .None,
+    }
+    let writer_health = check_log_writer_health(mut handle)
+    AdoptOutcome.Adopted { handle, log_writer_health: writer_health }
+}
+
 /// Attempts to adopt a still-running launch after a daemon crash/restart.
 ///
 /// Adopts ONLY when ALL five fields `(pid, pgid, start_unix, start_usec, launch_nonce)` verify
 /// via `inspect_process` AND `control_capable == true` AND `pgid == pid`.
-/// Fails closed to `AdoptOutcome.Orphaned` on any mismatch, missing nonce, or unavailable read!
+/// Fails closed to `AdoptOutcome.Orphaned` on any mismatch or missing nonce. An unreadable
+/// process is not a confirmed loss: it is adopted unpublished with `readiness_loss` set, so
+/// its record and port are kept and no request or signal reaches it until it verifies.
 pub fn adopt_persisted_launch(
     record: PersistedLaunchHandle,
 ) -> AdoptOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, OsProcSys } {
@@ -1907,57 +2054,7 @@ pub fn adopt_persisted_launch(
                     reason: "5-tuple identity or control capability verification failed during adoption",
                 }
             }
-            let writer_nonce = parse_launch_nonce_value(record.log_writer_nonce_hex) ?? 0u64
-            let writer_ev = bdev.kernel.ProcessEvidence {
-                pid: record.log_writer_pid,
-                pgid: record.log_writer_pgid,
-                start_unix: record.log_writer_start_unix,
-                start_usec: record.log_writer_start_usec,
-                launch_nonce: writer_nonce,
-                control_capable: writer_nonce != 0u64 && record.log_writer_pid > 0u32,
-            }
-            let adapter = parse_adapter_kind_wire(record.adapter)
-            let restored_attempt = if record.launch_attempt == 0u32 { 1u32 } else { record.launch_attempt }
-            let restored_eff: Option<bdev.kernel.EffectId> = match record.spawn_effect_id {
-                .Some(v) => .Some(bdev.kernel.EffectId { value: v }),
-                .None => .None,
-            }
-            // Always restore adopted launches unpublished (`ready_published: false`,
-            // `published_endpoint: .None`) until fresh listener ownership AND HTTP readiness
-            // checks succeed against the currently running process!
-            let handle = SupervisedLaunch {
-                service_id: bdev.kernel.ServiceId { value: record.service_id },
-                incarnation: bdev.kernel.Incarnation { value: record.incarnation },
-                launch_attempt: restored_attempt,
-                spawn_effect_id: restored_eff,
-                adapter,
-                program: record.program.clone(),
-                args: record.args.clone(),
-                redacted_command: record.redacted_command.clone(),
-                port: record.port,
-                published_endpoint: .None,
-                root_process: obs,
-                root_is_direct_child: false,
-                root_reaped: false,
-                root_exit_code: .None,
-                root_signal: .None,
-                known_descendants: record.known_descendants.clone(),
-                log_dir: record.log_dir.clone(),
-                log_writer_process: writer_ev,
-                log_writer_is_direct_child: false,
-                log_writer_reaped: false,
-                log_writer_exit_code: .None,
-                log_writer_signal: .None,
-                confirmed_exited: false,
-                ready_published: false,
-                last_rss_bytes: .None,
-                last_cpu_ns: .None,
-            }
-            let writer_health = check_log_writer_health(mut handle)
-            AdoptOutcome.Adopted {
-                handle,
-                log_writer_health: writer_health,
-            }
+            adopt_unpublished(record, obs, .None)
         },
         bdev.kernel.InspectionOutcome.ConfirmedExited { .. } => {
             // Confirm no owned descendants still survive before calling it AlreadyExited!
@@ -2004,16 +2101,19 @@ pub fn adopt_persisted_launch(
                 TreeExitStatus.Running { surviving_descendants, .. } => AdoptOutcome.Orphaned {
                     reason: "root process exited while ${surviving_descendants.len()} owned descendant(s) survived",
                 },
-                TreeExitStatus.IdentityMismatch { .. } | TreeExitStatus.Unavailable => AdoptOutcome.Orphaned {
-                    reason: "root exited and descendant tree inspection was unavailable",
+                TreeExitStatus.IdentityMismatch { .. } => AdoptOutcome.Orphaned {
+                    reason: "root exited and descendant tree inspection found another process",
+                },
+                TreeExitStatus.Unavailable => {
+                    adopt_unpublished(record, expected_root, .Some(ReadinessLoss.IdentityUnreadable))
                 },
             }
         },
         bdev.kernel.InspectionOutcome.IdentityMismatch { .. } => AdoptOutcome.Orphaned {
             reason: "5-tuple process identity mismatch (PID recycled or launch_nonce changed)",
         },
-        bdev.kernel.InspectionOutcome.Unavailable => AdoptOutcome.Orphaned {
-            reason: "process inspection unavailable during adoption (fail closed)",
+        bdev.kernel.InspectionOutcome.Unavailable => {
+            adopt_unpublished(record, expected_root, .Some(ReadinessLoss.IdentityUnreadable))
         },
     }
 }
@@ -3227,6 +3327,7 @@ pub fn ServiceSupervisor.publish_readiness(
     }
     sup.launches[idx].published_endpoint = .Some(verified_ep)
     sup.launches[idx].ready_published = true
+    sup.launches[idx].readiness_loss = .None
 }
 
 priv fn has_verified_live_root_evidence(ev: bdev.kernel.ProcessEvidence) -> bool {
