@@ -286,6 +286,7 @@ priv enum ExchangeStage {
     ReadingRequestHead,
     ReadingLocalBody,
     AwaitingLocalResponse,
+    AwaitingAdmission,
     UpstreamConnecting,
     Proxying,
     Tunneling,
@@ -321,6 +322,7 @@ priv struct ProxyConn {
     client: ClientSide,
     upstream: UpstreamSide,
     stage: ExchangeStage,
+    admission: Option<(ParsedRequestHead, str)> = .None,
     request_id: str,
     req_host: str,
     route_preview_id: str,
@@ -478,9 +480,11 @@ pub fn BoundProxy.run_with_local<R: RouteResolver + ?Discard, L: LocalHttpHandle
         }
 
         let after_ns = std.sys.Clock.now()
+        let woke = false
         for i in 0u64..ready.len() {
             let ev = ready[i]
             if ev.token.raw == TOKEN_WAKE {
+                woke = true
                 continue
             } else if ev.token.raw == TOKEN_LISTENER_V4 {
                 engine_accept_all<R, L, O>(mut eng, v4_listener, false, after_ns, mut resolver, mut local_handler, mut observer)
@@ -505,7 +509,18 @@ pub fn BoundProxy.run_with_local<R: RouteResolver + ?Discard, L: LocalHttpHandle
             }
         }
         engine_drain_local_completions<L, O>(mut eng, after_ns, mut local_handler, mut observer)
-        engine_sweep_deadlines<O>(mut eng, after_ns, mut observer)
+        let resume_ns = std.sys.Clock.now()
+        engine_sweep_deadlines<O>(mut eng, resume_ns, mut observer)
+        if !woke { continue }
+        for i in 0u64..eng.conns.len_linear() {
+            let waiting = match eng.conns.view_linear()[i] {
+                ConnSlot.Empty => false,
+                ConnSlot.Live { conn } => conn.stage is ExchangeStage.AwaitingAdmission,
+            }
+            if !waiting { continue }
+            let .Some(conn) = take_conn(mut eng, i.to_u32()) else { continue }
+            resume_admission<R, L, O>(mut eng, move conn, resume_ns, mut resolver, mut local_handler, mut observer)
+        }
     }
 
     // Clean teardown of every active connection, listeners, TLS server, and poller.
@@ -760,7 +775,7 @@ priv fn engine_sweep_deadlines<O: RequestObserver + ?Discard>(
                 "application/json",
                 req_id,
                 [],
-                "{\"schema\":\"blood-localhost/v1\",\"error\":{\"code\":\"BUSY\",\"message\":\"Timed out awaiting daemon control response.\",\"http_status\":503,\"hint\":null,\"candidates\":[]}}\n",
+                "{\"schema\":\"blood-localhost/v1\",\"error\":{\"code\":\"BUSY\",\"message\":\"Timed out awaiting daemon response.\",\"http_status\":503,\"hint\":null,\"candidates\":[]}}\n",
                 TerminalOutcome.TimedOut,
                 mut observer,
             )
@@ -939,8 +954,10 @@ priv fn engine_on_event<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Disc
                         put_conn(mut eng, move conn)
                     }
                 },
-                ExchangeStage.UpstreamConnecting => {
-                    if ev.hangup || ev.error {
+                ExchangeStage.AwaitingAdmission | ExchangeStage.UpstreamConnecting => {
+                    let cancelled = ev.hangup || ev.error || (conn.stage is ExchangeStage.AwaitingAdmission
+                        && role is PollRole.ClientOpen && ev.readable && !buffer_waiting_client(mut conn, eng.config.max_head_bytes))
+                    if cancelled {
                         teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
                     } else {
                         sync_interests(mut eng, conn)
@@ -1278,7 +1295,22 @@ priv fn drive_reading_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?D
         is_ipv6: conn.is_ipv6,
     })
 
+    route_head<R, L, O>(mut eng, move conn, parsed, traceparent, now_ns, mut resolver, mut local_handler, mut observer)
+}
+
+/// Retain the parsed head while waiting. Resumption must never mint a second
+/// request ID, consume body bytes twice or reconnect a committed exchange.
+priv fn route_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, O: RequestObserver + ?Discard>(
+    mut eng: Engine, move conn: ProxyConn, parsed: ParsedRequestHead, traceparent: str,
+    now_ns: u64, mut resolver: R, mut local_handler: L, mut observer: O,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let request_id = conn.request_id.clone()
+    let head_end = parsed.end
+    let connected = conn.upstream is UpstreamSide.Open { .. }
+    let resuming = conn.stage is ExchangeStage.AwaitingAdmission
     let route_req = RouteRequest {
+        request_id: request_id.clone(), conn_idx: conn.conn_idx, conn_gen: conn.conn_id.gen,
+        now_ns, connected, resuming,
         host: parsed.host.clone(),
         hostname: parsed.hostname.clone(),
         public_port: eng.public_port,
@@ -1290,7 +1322,16 @@ priv fn drive_reading_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?D
         ws_protocols: parsed.ws_protocols.clone(),
     }
     let decision = resolver.resolve(route_req)
+    if !(decision is RouteDecision.WaitForAdmission { .. }) { conn.local_wait_deadline_ns = 0u64 }
     let target = match decision {
+        RouteDecision.WaitForAdmission { timeout_ms } => {
+            if !resuming { conn.local_wait_deadline_ns = now_ns + timeout_ms * NS_PER_MS }
+            conn.stage = ExchangeStage.AwaitingAdmission
+            conn.admission = .Some((parsed.clone(), traceparent.clone()))
+            sync_interests(mut eng, conn)
+            put_conn(mut eng, move conn)
+            return
+        },
         RouteDecision.Forward { target } => target,
         RouteDecision.Reject { status, code, message } => {
             queue_error_and_drain<O>(
@@ -1367,12 +1408,19 @@ priv fn drive_reading_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?D
             return
         },
     }
+    if connected {
+        conn.admission = .None
+        conn.stage = ExchangeStage.Proxying
+        drive_proxying<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
+        return
+    }
+    if resuming { conn.admission = .Some((parsed.clone(), traceparent.clone())) }
     conn.route_preview_id = target.linkage.preview_id.clone()
     conn.route_service_id = target.linkage.service_id.clone()
     conn.route_generation = target.linkage.generation
     conn.route_has_linkage = true
     conn.route_ws_policy = target.ws_policy.clone()
-    let tracestate = build_tracestate(parsed.inbound_tracestate.clone(), target.linkage, request_id)
+    let tracestate = build_tracestate(parsed.inbound_tracestate, target.linkage, request_id)
     observer.on_event(RequestEvent.RouteResolved {
         request_id: request_id.clone(),
         target: RouteTarget {
@@ -1559,8 +1607,7 @@ priv fn drive_reading_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?D
                     conn.upstream_slot = slot
                     let up_duplex = http.Duplex.from_fd(conn.conn_id, move fd, std.bytes.Bytes.new())
                     set_upstream_side(mut conn, UpstreamSide.Open { duplex: move up_duplex })
-                    conn.stage = ExchangeStage.Proxying
-                    drive_proxying<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
+                    resume_admission<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
                 },
             }
         },
@@ -1817,6 +1864,49 @@ priv fn drive_draining_local_response<O: RequestObserver + ?Discard>(
 // Stage 3: Completing non-blocking upstream TCP connect
 // ---------------------------------------------------------------------------
 
+/// Watch the parked client for cancellation. Preserve early body, pipelined
+/// or upgrade bytes within the existing head buffer budget.
+priv fn buffer_waiting_client(mut conn: ProxyConn, limit: u64) -> bool needs { std.sys.Net } {
+    let used = conn.req_rx.len() + conn.client_post_upgrade.len()
+    if used >= limit { return true }
+    let client = std.mem.replace<ClientSide>(mut conn.client, ClientSide.Closed)
+    match move client {
+        ClientSide.Open { duplex } => {
+            let (next, flow) = if conn.req_is_ws_upgrade && conn.upstream is UpstreamSide.Open { .. } {
+                duplex.read(mut conn.client_post_upgrade, limit - used)
+            } else {
+                duplex.read(mut conn.req_rx, limit - used)
+            }
+            set_client_side(mut conn, ClientSide.Open { duplex: move next })
+            !(flow is http.DuplexFlow.Ended | http.DuplexFlow.Failed { .. })
+        },
+        other => {
+            set_client_side(mut conn, move other)
+            false
+        },
+    }
+}
+
+/// A parked resolver owns an admission across connect. Recheck its exact
+/// target before any upstream bytes are written. Synchronous resolvers keep
+/// their original single-pass behavior.
+priv fn resume_admission<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, O: RequestObserver + ?Discard>(
+    mut eng: Engine, move conn: ProxyConn, now_ns: u64,
+    mut resolver: R, mut local_handler: L, mut observer: O,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if conn.admission is .Some((parsed, traceparent)) {
+        let head = parsed.clone()
+        let trace = traceparent.clone()
+        if conn.stage is ExchangeStage.AwaitingAdmission && conn.local_wait_deadline_ns == 0u64 {
+            conn.stage = ExchangeStage.UpstreamConnecting
+        }
+        route_head<R, L, O>(mut eng, move conn, head, trace, now_ns, mut resolver, mut local_handler, mut observer)
+        return
+    }
+    conn.stage = ExchangeStage.Proxying
+    drive_proxying<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
+}
+
 priv fn drive_upstream_connecting<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, O: RequestObserver + ?Discard>(
     mut eng: Engine,
     move conn: ProxyConn,
@@ -1894,8 +1984,7 @@ priv fn drive_upstream_connecting<R: RouteResolver + ?Discard, L: LocalHttpHandl
                 )
                 return
             }
-            conn.stage = ExchangeStage.Proxying
-            drive_proxying<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
+            resume_admission<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
         },
         other => {
             set_upstream_side(mut conn, move other)
@@ -3186,6 +3275,7 @@ priv fn sync_interests(mut eng: Engine, conn: ProxyConn) needs { std.sys.Poll } 
                     ExchangeStage.ReadingRequestHead => conn.req_rx.len() < eng.config.max_head_bytes + 4u64,
                     ExchangeStage.ReadingLocalBody => conn.req_rx.len() < conn.local_body_expected,
                     ExchangeStage.AwaitingLocalResponse | ExchangeStage.UpstreamConnecting => false,
+                    ExchangeStage.AwaitingAdmission => conn.req_rx.len() + conn.client_post_upgrade.len() < eng.config.max_head_bytes,
                     ExchangeStage.Proxying => {
                         !conn.client_read_eof
                             && !response_head_accepted(conn.resp_phase)
@@ -3232,7 +3322,8 @@ priv fn sync_interests(mut eng: Engine, conn: ProxyConn) needs { std.sys.Poll } 
                     ExchangeStage.Tunneling => conn.resp_rx.len() == 0u64 && !conn.upstream_read_eof && conn.u2c.available() > 0u64,
                     _ => false,
                 }
-                let stop_up_write = (conn.stage is ExchangeStage.Proxying) && response_head_accepted(conn.resp_phase)
+                let stop_up_write = (conn.stage is ExchangeStage.AwaitingAdmission)
+                    || ((conn.stage is ExchangeStage.Proxying) && response_head_accepted(conn.resp_phase))
                 let want_write = !conn.upstream_write_shutdown && !stop_up_write && (conn.c2u.pending() > 0u64 || duplex.wants_write())
                 let _ = eng.poll_table.update(
                     mut eng.poller,

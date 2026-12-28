@@ -7412,3 +7412,163 @@ test "preferred service port fallback preserves quarantine and propagates invali
         assert invalid && ports.quarantined_count() == 1u64 && ports.active_reservation_count() == 0u64
     }
 }
+
+test "checkout admission rechecks a connected request before writing and keeps siblings live during cleanup" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let host_env = bdev.runtime.snapshot_host_environ()
+        let tmp = std.r#test.TempDir.with_prefix("bdev-admission-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo-app")
+        init_test_git_repo(repo, "feat/admission")?
+        let writer_exe = prepare_segmenting_test_log_writer(root)?
+        let srv_py = make_echo_upstream_script(root, "srv_async.py", false)?
+
+        let linked = std.path.join(root, "linked")
+        let _ = test_run_cmd(["git", "-C", repo.clone(), "worktree", "add", "-q", "-b", "before", linked.clone()])?
+        let hit = std.path.join(root, "hit")
+        let retiring = std.path.join(root, "retiring")
+        let done = std.path.join(root, "done")
+        let py = "import http.server,os,pathlib,signal,sys,time\nroot = pathlib.Path.cwd()\ndef stop(*args):\n    open(sys.argv[2],'w').close()\n    while not os.path.exists(sys.argv[3]): time.sleep(.005)\n    sys.exit(0)\nsignal.signal(signal.SIGTERM,stop)\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        if self.path != '/':\n            open(sys.argv[1],'w').close()\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write((root / 'marker').read_bytes())\nhttp.server.HTTPServer(('127.0.0.1',int(os.environ['PORT'])),H).serve_forever()\n"
+        std.sys.write_text(std.path.join(linked, "marker"), "original")?
+
+        let http_entered = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        let http_release = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        let https_entered = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        let https_release = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        defer {
+            release_shared_waitflag(move http_entered)
+            release_shared_waitflag(move http_release)
+            release_shared_waitflag(move https_entered)
+            release_shared_waitflag(move https_release)
+        }
+
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        let test_res: Result<bool, TestFail> = Result.Err(TestFail { msg: "daemon did not start" })
+
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig {
+                    state_dir: state_dir.clone(),
+                    enable_tls: false,
+                    install_signals: false,
+                    inherited_env: host_env.clone(),
+                    log_writer: writer_exe.clone(),
+                })?
+                let barrier = ControlTestBarrier {
+                    target_path: "/v1/health",
+                    http_entered: http_entered.share(),
+                    http_release: http_release.share(),
+                    https_entered: https_entered.share(),
+                    https_release: https_release.share(),
+                    timeout_ns: 10_000_000_000u64,
+                }
+                send_server_ctrl(ctrl_ch, move ctrl)
+                run_server_with_barrier(move srv, .None, .Some(move barrier))
+            }
+
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let http_port = ctrl.http_port()
+                    assert http_port > 0u16
+
+                    test_res = try {
+                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+                        let snap = try {
+                            client.run_service(RunServiceRequest {
+                                cwd: repo.clone(),
+                                service: .Some("default"),
+                                adapter: .Some("custom"),
+                                command: ["python3", "-u", srv_py.clone()],
+                                ready_path: .Some("/"),
+                                ready_timeout_ms: .Some(8_000u64),
+                            })?
+                        } catch { e => fail TestFail { msg: "run_service: ${e.message()}" } }
+                        assert snap.ready
+                        let preview_host = snap.host.clone()
+
+                        let old = try {
+                            client.run_service(RunServiceRequest {
+                                cwd: linked.clone(), adapter: .Some("custom"),
+                                command: ["python3", "-u", "-c", py, hit.clone(), retiring.clone(), done.clone()],
+                                ready_path: .Some("/"), ready_timeout_ms: .Some(8_000u64),
+                            })?
+                        } catch { e => fail TestFail { msg: e.message() } }
+                        assert old.ready
+                        let .Some(proc) = old.process else { fail TestFail { msg: "expected live process" } }
+                        let host = old.host.clone()
+                        let held = std.sync.Shared.new_mutex<str>("")
+                        defer std.sync.Shared.release_mutex<str>(move held)
+                        scope {
+                            let request = fork {
+                                let reply = try {
+                                    send_tcp_http_raw(http_port, "GET /v1/health?hold=http HTTP/1.1\r\nHost: ${host}:${http_port}\r\nConnection: close\r\n\r\n")?
+                                } catch { std.sys.IoError { .. } => "io_error" }
+                                std.sync.Shared.with_mutex<str, ()>(held, |mut slot: str| { slot = reply.clone() })
+                            }
+                            let entered = std.sync.Shared.with<std.sync.WaitFlag, bool>(
+                                http_entered, |wf: std.sync.WaitFlag| -> bool { wf.wait_timeout(5_000_000_000u64) },
+                            )
+                            assert entered
+                            let sibling = "GET /sibling HTTP/1.1\r\nHost: ${preview_host}:${http_port}\r\nConnection: close\r\n\r\n"
+                            let first = try { send_tcp_http_raw(http_port, sibling)? } catch {
+                                std.sys.IoError { .. } => "io_error",
+                            }
+                            assert first.starts_with("HTTP/1.1 200 OK")
+                            let replaced = try {
+                                let _ = test_run_cmd(["git", "-C", repo.clone(), "worktree", "remove", "--force", linked.clone()])?
+                                let _ = test_run_cmd(["git", "-C", repo.clone(), "worktree", "add", "-q", "-b", "after", linked.clone()])?
+                                std.sys.write_text(std.path.join(linked, "marker"), "replacement")?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } | std.sys.Nonzero { .. } => false,
+                            }
+                            std.sync.Shared.with<std.sync.WaitFlag, ()>(http_release, |wf: std.sync.WaitFlag| { wf.notify_all() })
+                            let _ = request.join()
+                            assert replaced
+                            let response = std.sync.Shared.with_mutex<str, str>(held, |mut slot: str| -> str { slot.clone() })
+                            assert response.starts_with("HTTP/1.1 410 Gone") && response.contains("WORKTREE_REMOVED")
+                            assert wait_file_present(retiring, 1500u64)
+                            let second = try { send_tcp_http_raw(http_port, sibling)? } catch {
+                                std.sys.IoError { .. } => fail TestFail { msg: "sibling blocked on launch cleanup" },
+                            }
+                            assert second.starts_with("HTTP/1.1 200 OK")
+                            let alive = try { test_run_cmd(["kill", "-0", "${proc.pid}"])? } catch {
+                                std.sys.IoError { .. } | std.sys.Nonzero { .. } => fail TestFail { msg: "cleanup barrier timed out" },
+                            }
+                            assert alive.is_empty()
+                            try { std.sys.write_text(done, "exit")? } catch {
+                                std.sys.IoError { .. } => fail TestFail { msg: "could not release cleanup barrier" },
+                            }
+                        }
+                        assert !wait_file_present(hit, 20u64)
+                        Result.Ok(true)
+                    } catch {
+                        tf => Result.Err(tf),
+                    }
+                },
+            }
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+
+        if test_res is Result.Err(tf) {
+            std.test.fail_msg(tf.msg)
+        }
+        assert test_res is Result.Ok(true)
+    }
+}

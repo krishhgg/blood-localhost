@@ -1360,6 +1360,13 @@ python3 "${REPO_ROOT}/scripts/verify-linked-ports.py" "${BDEV_BIN}" "${LIVE_PROX
 record_scenario "drive-12-linked-ports" "Concurrent linked previews with an occupied preferred port and reuse on restart" 0 "passed" \
   "49-linked-ports.txt"
 
+CHECKOUT_REPO="${SCRATCH_DIR}/repos/admission-main"
+init_repo "${CHECKOUT_REPO}" main
+python3 "${REPO_ROOT}/scripts/verify-checkout-admission.py" "${BDEV_BIN}" "${LIVE_PROXY_STATE_DIR}" "${CHECKOUT_REPO}" \
+  >"${EVIDENCE_DIR}/49-checkout-admission.txt"
+record_scenario "drive-12-checkout-admission" "Live metadata recovery, linked moves, replacement before CLI, zero stale upstream hits and crash recovery" 0 "passed" \
+  "49-checkout-admission.txt"
+
 echo "==> [drive 13/13] Live daemon SIGKILL restart -> automatic adopted-process proxy traffic restoration with exact surviving PID & process_run_id"
 ADOPT_REPO="${SCRATCH_DIR}/repo-adopt-restart"
 mkdir -p "${ADOPT_REPO}"

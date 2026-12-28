@@ -1,0 +1,113 @@
+namespace bdev.identity
+
+/// A route probe never walks parents, enumerates files or reads revision data.
+/// A missing old root can also mean a move. Follow the original admin directory
+/// first, then verify its reciprocal links and the registered anchor or inodes.
+@derive(std.Eq)
+pub enum RouteCheckout {
+    Live,
+    Unavailable,
+    Removed,
+    Moved { root: str, root_id: DirIdentity, common_id: DirIdentity },
+}
+
+@derive(Copy)
+priv enum RouteDirectory {
+    Found { id: DirIdentity },
+    Missing,
+    Unavailable,
+}
+
+priv fn route_directory(path: str) -> RouteDirectory needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if is_absent_io_kind(kind) { return RouteDirectory.Missing }
+            return RouteDirectory.Unavailable
+        },
+    }
+    if !(st.kind is std.sys.FileKind.Dir) { return RouteDirectory.Unavailable }
+    RouteDirectory.Found { id: DirIdentity { dev: st.dev, inode: st.inode, inode_hi: st.inode_hi } }
+}
+
+/// Git path pointers, HEAD and the anchor must be small regular files. Open
+/// nonblocking and inspect the descriptor itself, including after a path swap.
+priv fn route_metadata(path: str) -> Option<str> needs { std.os.Libc } {
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd = try { std.os.open(path, flags, 0u32)? } catch { std.os.Errno { .. } => return .None }
+    defer std.os.close_quiet(move fd)
+    let raw = fd.borrow().raw_fd()
+    let st = std.sys.zero_stat()
+    try { let _ = std.os.Libc.fstat(raw, mut st)? } catch { std.os.Errno { .. } => return .None }
+    if (std.sys.stat_mode(st) & STAT_FILE_TYPE_MASK) != STAT_REG_TYPE { return .None }
+    let data = std.bytes.Bytes.new()
+    let buf = Vec.filled<u8>(1024u64, 0u8)
+    loop {
+        let n = try { std.os.Libc.read(raw, mut buf.items.slice_mut(0u64, 1024u64))? } catch {
+            std.os.Errno { .. } => return .None,
+        }
+        if n == 0i64 { break }
+        if n < 0i64 || data.len() + n.to_u64() > 8192u64 { return .None }
+        data.push_bytes(buf.view_of()[0u64..n.to_u64()])
+    }
+    let value = try { std.text.from_utf8_slice(data.view_of())? } catch { std.Malformed { .. } => return .None }
+    if value.trim().is_empty() || value.contains("\0") { return .None }
+    .Some(value)
+}
+
+priv fn route_path(base: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let name = path.trim()
+    if name.is_empty() || name.contains("\n") { return .None }
+    let full = if name.starts_with("/") { name } else { std.path.join(base, name) }
+    try { .Some(std.sys.Fs.resolve(full)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+pub fn probe_route_checkout(entry: WorktreeRecord) -> RouteCheckout needs { std.sys.Fs, std.os.Libc } {
+    let target = registered_target_of(entry)
+    let linked = target.git_dir != target.common_dir
+    let admin = route_directory(target.git_dir)
+    if admin is RouteDirectory.Unavailable { return RouteCheckout.Unavailable }
+    if admin is RouteDirectory.Missing {
+        if !linked && route_directory(target.worktree_root) is RouteDirectory.Found { id } && id == target.root_id {
+            return RouteCheckout.Unavailable
+        }
+        return RouteCheckout.Removed
+    }
+    let RouteDirectory.Found { id: git_id } = admin else { return RouteCheckout.Unavailable }
+    if git_id != target.git_dir_id { return RouteCheckout.Removed }
+    if route_path("", target.git_dir) != .Some(target.git_dir.clone()) { return RouteCheckout.Unavailable }
+    if route_metadata(std.path.join(target.git_dir, "HEAD")).is_none() { return RouteCheckout.Unavailable }
+    if target.anchor_written {
+        let .Some(raw) = route_metadata(std.path.join(target.git_dir, WORKTREE_ID_FILENAME)) else {
+            return RouteCheckout.Unavailable
+        }
+        let .Some(anchor) = parse_anchor_file(raw) else { return RouteCheckout.Unavailable }
+        if anchor != target.worktree_id { return RouteCheckout.Removed }
+    }
+    let root = target.worktree_root.clone()
+    if linked {
+        let .Some(back) = route_metadata(std.path.join(target.git_dir, "gitdir")) else { return RouteCheckout.Unavailable }
+        let .Some(pointer) = route_path(target.git_dir, back) else { return RouteCheckout.Unavailable }
+        let parent = try { std.path.parent(pointer)? } catch { std.NotFound => return RouteCheckout.Unavailable }
+        if pointer != std.path.join(parent, ".git") { return RouteCheckout.Unavailable }
+        let .Some(front) = route_metadata(pointer) else { return RouteCheckout.Unavailable }
+        if !front.starts_with("gitdir:") || route_path(parent, front[7u64..front.len()]) != .Some(target.git_dir.clone()) {
+            return RouteCheckout.Unavailable
+        }
+        let .Some(common) = route_metadata(std.path.join(target.git_dir, "commondir")) else { return RouteCheckout.Unavailable }
+        if route_path(target.git_dir, common) != .Some(target.common_dir.clone()) { return RouteCheckout.Unavailable }
+        root = parent
+    } else if target.git_dir != std.path.join(root, ".git") {
+        // Separate git directories have a forward pointer but no worktree backlink.
+        let .Some(front) = route_metadata(std.path.join(root, ".git")) else { return RouteCheckout.Unavailable }
+        if !front.starts_with("gitdir:") || route_path(root, front[7u64..front.len()]) != .Some(target.git_dir.clone()) {
+            return RouteCheckout.Unavailable
+        }
+    }
+    let RouteDirectory.Found { id: root_id } = route_directory(root) else { return RouteCheckout.Unavailable }
+    if root == target.worktree_root {
+        return if root_id == target.root_id { RouteCheckout.Live } else { RouteCheckout.Removed }
+    }
+    if !target.anchor_written && root_id != target.root_id { return RouteCheckout.Unavailable }
+    let RouteDirectory.Found { id: common_id } = route_directory(target.common_dir) else { return RouteCheckout.Unavailable }
+    RouteCheckout.Moved { root, root_id, common_id }
+}

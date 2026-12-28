@@ -1,0 +1,309 @@
+namespace bdev.daemon
+
+priv const ADMISSION_MS: u64 = 2000u64
+
+/// One ticket belongs to one request, even on a reused connection. A successful
+/// dial consumes a second observation of the same registration and launch.
+priv struct Admission {
+    id: str,
+    idx: u32,
+    gen: u32,
+    group: str,
+    entry: bdev.identity.WorktreeRecord,
+    launch: bdev.identity.PersistedLaunchRecord,
+    endpoint: VerifiedEndpointInfo,
+    deadline: u64,
+    connected: bool,
+    dialing: bool,
+    outcome: Option<bdev.identity.RouteCheckout>,
+    path: str,
+}
+
+priv fn admission_unavailable() -> bdev.transport.RouteDecision {
+    respond_daemon_error(Error.HttpRejected {
+        status: 503u16, code: "WORKTREE_METADATA_UNAVAILABLE",
+        message: "Cannot verify the registered checkout for this request.",
+        hint: .Some("Check Git metadata and retry."),
+    })
+}
+
+priv fn moved_launch_response() -> bdev.transport.RouteDecision {
+    respond_daemon_error(Error.HttpRejected {
+        status: 503u16, code: "SERVICE_NOT_READY",
+        message: "The active process was launched before this checkout moved.",
+        hint: .Some("Stop and start this preview to use the relocated checkout."),
+    })
+}
+
+priv fn forget_admission(mut rt: RuntimeState, id: str) {
+    for i in 0u64..rt.admissions.len() {
+        if rt.admissions[i].id == id {
+            let _ = try { let _ = rt.admissions.remove(i)?; true } catch { std.NotFound {} => false }
+            return
+        }
+    }
+}
+
+priv fn same_publication(rt: RuntimeState, ticket: Admission) -> bool {
+    if rt.shutdown_requested || rt.needs_store_recovery() { return false }
+    let entry = ticket.entry
+    let .Some(rec) = rt.store.find_launch_record(entry.service_id) else { return false }
+    rec == ticket.launch && rt.store.state.entries.contains(entry)
+        && verified_endpoint_for_service(rt, entry.service_id) == .Some(ticket.endpoint.clone())
+}
+
+priv fn admit_route(
+    mut rt: RuntimeState, resolver: RouteResolver, req: bdev.transport.RouteRequest, hostname: str,
+) -> bdev.transport.RouteDecision {
+    let verdict = resolve_preview_route_locked(rt, hostname, req.target)
+    let bdev.transport.RouteDecision.Forward { target } = verdict else { return verdict }
+    let sid = target.linkage.service_id
+    let group = ""
+    if req.resuming || req.connected {
+        let idx = for i in 0u64..rt.admissions.len() {
+            if rt.admissions[i].id == req.request_id { break i }
+        } else { return admission_unavailable() }
+        let ticket = rt.admissions[idx].clone()
+        if ticket.gen != req.conn_gen || ticket.idx != req.conn_idx || ticket.entry.service_id != sid
+            || req.now_ns >= ticket.deadline || !same_publication(rt, ticket) {
+            return admission_unavailable()
+        }
+        if req.resuming {
+            if ticket.dialing || ticket.connected != req.connected { return admission_unavailable() }
+            let .Some(outcome) = ticket.outcome else {
+                return bdev.transport.RouteDecision.WaitForAdmission { timeout_ms: ADMISSION_MS }
+            }
+            if !(outcome is bdev.identity.RouteCheckout.Live) { return admission_unavailable() }
+            if req.connected {
+                forget_admission(mut rt, req.request_id)
+            } else {
+                rt.admissions[idx].dialing = true
+            }
+            return verdict
+        }
+        if !ticket.dialing || ticket.connected { return admission_unavailable() }
+        rt.admissions[idx].dialing = false
+        rt.admissions[idx].connected = true
+        rt.admissions[idx].outcome = .None
+        group = ticket.group.clone()
+    } else {
+        let .Some(rec) = rt.store.find_launch_record(sid) else { return admission_unavailable() }
+        let .Some(endpoint) = verified_endpoint_for_service(rt, sid) else { return admission_unavailable() }
+        let entry = for i in 0u64..rt.store.state.entries.len() {
+            if rt.store.state.entries[i].service_id == sid { break rt.store.state.entries[i].clone() }
+        } else { return admission_unavailable() }
+        let count = 0u64
+        for i in 0u64..rt.admissions.len() {
+            if rt.admissions[i].entry.worktree_id == entry.worktree_id { count += 1u64 }
+        }
+        if count >= 32u64 || rt.admissions.len() >= 128u64 { return admission_unavailable() }
+        group = "${resolver.bound_port}/${entry.worktree_id}"
+        rt.admissions.push(Admission {
+            id: req.request_id.clone(), idx: req.conn_idx, gen: req.conn_gen,
+            group: group.clone(), entry, launch: rec, endpoint,
+            deadline: req.now_ns + ADMISSION_MS * 1000000u64,
+            connected: false, dialing: false, outcome: .None, path: req.target.clone(),
+        })
+    }
+    // One worker per checkout per listener. A slow checkout cannot occupy the pool.
+    if !rt.admission_groups.contains(group) {
+        let sent = std.sync.Shared.with<std.sync.Channel<ControlWorkItem>, bool>(
+            resolver.work_ch, |ch: std.sync.Channel<ControlWorkItem>| -> bool {
+                let item = ControlWorkItem {
+                    admission_group: group.clone(), is_unix: false, unix_conn_token: 0u64,
+                    req: ControlRequest { method: "", path: "", query: "", headers: [], body: "" },
+                    transport: ControlTransport.LoopbackHttp { is_tls: resolver.is_tls, bound_port: resolver.bound_port },
+                    http_conn_idx: req.conn_idx, http_conn_gen: req.conn_gen, http_sink: .None,
+                    proxy_waker: .Some(resolver.proxy_waker.share()),
+                }
+                match ch.try_send(move item) {
+                    .Ok(_) => true,
+                    .Err(.Full { item: dropped }) | .Err(.Closed { item: dropped }) => {
+                        release_control_work_item(move dropped)
+                        false
+                    },
+                }
+            },
+        )
+        if !sent {
+            forget_admission(mut rt, req.request_id)
+            return admission_unavailable()
+        }
+        rt.admission_groups.push(group)
+    }
+    bdev.transport.RouteDecision.WaitForAdmission { timeout_ms: ADMISSION_MS }
+}
+
+priv fn remove_group(mut groups: Vec<str>, group: str) {
+    for i in 0u64..groups.len() {
+        if groups[i] == group {
+            let _ = try { let _ = groups.remove(i)?; true } catch { std.NotFound {} => false }
+            return
+        }
+    }
+}
+
+priv fn next_admission(mut rt: RuntimeState, group: str) -> Option<Admission> {
+    for i in 0u64..rt.admissions.len() {
+        let ticket = rt.admissions[i]
+        if ticket.group == group && !ticket.dialing && ticket.outcome.is_none() { return .Some(ticket.clone()) }
+    }
+    remove_group(mut rt.admission_groups, group)
+    .None
+}
+
+priv fn run_admissions(
+    shared: std.sync.Shared<std.sync.Mutex<RuntimeState>>, item: ControlWorkItem,
+    barrier: Option<ControlTestBarrier>, closed: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, bdev.runtime.OsProcSys } {
+    let group = item.admission_group.clone()
+    loop {
+        let ticket_opt = std.sync.Shared.with_mutex<RuntimeState, Option<Admission>>(
+            shared, |mut rt: RuntimeState| -> Option<Admission> { next_admission(mut rt, group) },
+        )
+        let .Some(ticket) = ticket_opt else { break }
+        let observed = bdev.identity.RouteCheckout.Unavailable
+        if std.sys.Clock.now() < ticket.deadline {
+            if ticket.connected && barrier.is_some() {
+                let (path, query) = split_target_path_query(ticket.path)
+                maybe_wait_on_control_test_barrier(barrier,
+                    ControlRequest { method: "", path, query, headers: [], body: "" }, closed)
+            }
+            observed = bdev.identity.probe_route_checkout(ticket.entry)
+            if observed is bdev.identity.RouteCheckout.Removed | bdev.identity.RouteCheckout.Moved { .. } {
+                if bdev.identity.probe_route_checkout(ticket.entry) != observed {
+                    observed = bdev.identity.RouteCheckout.Unavailable
+                }
+            }
+        }
+        let cleanups = std.sync.Shared.with_mutex<RuntimeState, Vec<CheckoutCleanup>>(
+            shared, |mut rt: RuntimeState| -> Vec<CheckoutCleanup> {
+                provide { bdev.identity.Store.AlreadyLocked } {
+                    complete_admission(mut rt, ticket, observed)
+                }
+            },
+        )
+        if item.proxy_waker is .Some(w) {
+            std.sync.Shared.with<std.sys.Waker, ()>(w, |wk: std.sys.Waker| { wk.wake() })
+        }
+        for i in 0u64..cleanups.len() { finish_checkout_cleanup(shared, cleanups[i]) }
+    }
+}
+
+priv struct CheckoutCleanup {
+    service: str,
+    handle: bdev.runtime.SupervisedLaunch,
+    config: bdev.runtime.SupervisorConfig,
+}
+
+priv fn complete_admission(
+    mut rt: RuntimeState, ticket: Admission, observed: bdev.identity.RouteCheckout,
+) -> Vec<CheckoutCleanup> needs { std.sys.Clock, bdev.identity.Store } {
+    let idx = for i in 0u64..rt.admissions.len() {
+        let cur = rt.admissions[i]
+        if cur.id == ticket.id && cur.idx == ticket.idx && cur.gen == ticket.gen
+            && cur.connected == ticket.connected && !cur.dialing && cur.outcome.is_none() {
+            break i
+        }
+    } else { return [] }
+    rt.admissions[idx].outcome = .Some(bdev.identity.RouteCheckout.Unavailable)
+    if std.sys.Clock.now() >= ticket.deadline || !same_publication(rt, ticket) { return [] }
+    if observed is bdev.identity.RouteCheckout.Live | bdev.identity.RouteCheckout.Unavailable {
+        rt.admissions[idx].outcome = .Some(observed.clone())
+        return []
+    }
+
+    // Scope this commit to the exact checkout, including all named services.
+    // Keep the launch's original cwd immutable when the saved spec relocates.
+    let ops: Vec<bdev.identity.JournalOp> = []
+    let jobs: Vec<CheckoutCleanup> = []
+    let entries = rt.store.state.entries.clone()
+    let cursor = rt.store.event_cursor()
+    let at = std.time.format_rfc3339(std.sys.Clock.wall())
+    for i in 0u64..entries.len() {
+        let entry = entries[i]
+        if entry.worktree_id != ticket.entry.worktree_id || entry.git_dir_id != ticket.entry.git_dir_id
+            || entry.root_id != ticket.entry.root_id || entry.worktree_root != ticket.entry.worktree_root
+            || entry.state == bdev.contract.LifecycleState.Removed { continue }
+        cursor += 1u64
+        if observed is bdev.identity.RouteCheckout.Moved { root, root_id, common_id } {
+            ops.push(bdev.identity.JournalOp.RelocateWorktree {
+                preview_id: entry.preview_id.clone(), worktree_root: root.clone(), git_dir: entry.git_dir.clone(),
+                common_dir: entry.common_dir.clone(), root_id, git_dir_id: entry.git_dir_id,
+                common_dir_id: common_id, revision: entry.last_revision.clone(), event_cursor: cursor,
+            })
+            continue
+        }
+        ops.push(bdev.identity.JournalOp.TombstoneWorktree {
+            preview_id: entry.preview_id.clone(), observed_at: at.clone(),
+            reason: "The registered checkout was removed or replaced.", event_cursor: cursor,
+        })
+        let .Some(rec) = rt.store.find_launch_record(entry.service_id) else { continue }
+        if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned || rt.retiring.contains(entry.service_id) {
+            continue
+        }
+        let launches = rt.supervisor.launches_snapshot()
+        for j in 0u64..launches.len() {
+            let handle = launches[j]
+            if handle.orphaned || !matches_launch_record(rec, handle) { continue }
+            cursor += 1u64
+            ops.push(bdev.identity.JournalOp.UpdateLaunchPhase {
+                service_id: entry.service_id.clone(), incarnation: rec.incarnation,
+                phase: bdev.identity.PersistedLaunchPhase.Stopping,
+                generation: rt.store.generation_for(entry.service_id) + 1u64,
+                quarantined_port: .Some(rec.port), known_descendants: to_persisted_descendants(handle.known_descendants),
+                event_cursor: cursor,
+            })
+            jobs.push(CheckoutCleanup {
+                service: entry.service_id.clone(), handle: handle.clone(), config: rt.sup_cfg.clone(),
+            })
+            break
+        }
+    }
+    let write: Result<(), Error> = try { rt.store.commit_ops_with_store(ops, false)?; Result.Ok(()) } catch {
+        err => Result.Err(err),
+    }
+    if write is Result.Err(_) {
+        rt.store_sync_degraded = true
+        schedule_store_recovery_backoff(mut rt)
+        return []
+    }
+    for i in 0u64..jobs.len() { rt.retiring.push(jobs[i].service.clone()) }
+    jobs
+}
+
+/// Stopping and the tombstone are durable before any signal. Other writers
+/// must leave these exact launches to the claiming worker until it finalizes.
+priv fn finish_checkout_cleanup(
+    shared: std.sync.Shared<std.sync.Mutex<RuntimeState>>, job: CheckoutCleanup,
+) needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, bdev.runtime.OsProcSys } {
+    let h = job.handle.clone()
+    let cfg = job.config
+    let outcome = bdev.runtime.terminate_execution_tree(mut h, cfg.graceful_shutdown_ms,
+        cfg.kill_reap_timeout_ms, cfg.poll_interval_ms)
+    std.sync.Shared.with_mutex<RuntimeState, ()>(shared, |mut rt: RuntimeState| {
+        remove_group(mut rt.retiring, job.service)
+        let .Some(rec) = rt.store.find_launch_record(job.service) else { return }
+        if !matches_launch_record(rec, h) || !(rec.phase is bdev.identity.PersistedLaunchPhase.Stopping)
+            || !is_service_removed_in_store(rt.store, job.service) { return }
+        update_supervisor_launch_quiet(mut rt.supervisor, h)
+        if outcome is bdev.runtime.ShutdownOutcome.Orphaned { .. } {
+            rt.supervisor.retain_unresolved_cleanup(bdev.runtime.CleanupRecord {
+                handle: h.clone(), quarantined_port: .Some(rec.port), last_outcome: outcome.clone(),
+                reason: "Removed checkout has an unconfirmed launch exit.",
+            })
+            retain_orphan_quarantine(mut rt.supervisor, mut rt.ports, h.service_id, h.incarnation, rec.attempt, rec.port)
+        }
+        provide { bdev.identity.Store.AlreadyLocked } {
+            let finalized: Result<(), Error> = try {
+                finalize_shutdown_for_runtime_with_store(mut rt, job.service, h, outcome, rec.generation,
+                    bdev.contract.LifecycleState.Removed)?
+                Result.Ok(())
+            } catch { err => Result.Err(err) }
+            if finalized is Result.Err(_) {
+                rt.store_sync_degraded = true
+                schedule_store_recovery_backoff(mut rt)
+            }
+        }
+    })
+}
