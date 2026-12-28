@@ -81,9 +81,13 @@ A reference does not create a dependency. This lets `api` name `web` as an allow
 
 ## Passwords
 
-`bdev.json` is committed, so a password in it is an error. This covers `user:password@` in a URL and settings such as `password=`, `passwd=`, `passphrase=`, `pwd=` and `pass=`. A variable whose name ends in `PASSWORD`, `PASSWD` or `PASSPHRASE` can only be empty or exactly one `${env.NAME}`. Write `${env.DB_PASSWORD}` and set `DB_PASSWORD` in your environment.
+`bdev.json` is committed, so a password in it is an error. Write `${env.DB_PASSWORD}` and set `DB_PASSWORD` in your environment. Every text in the file is checked with these rules:
 
-The check looks for patterns. It cannot recognise every secret, such as an API key under another name.
+- **Setting.** The key is exactly `password`, `passwd` or `passphrase`, in any case, followed directly by `=`. It starts the text, or follows white space, `&`, `;`, `?`, `,`, a quote or `--`. After a letter, `_`, a single `-` or anything else, it is part of another key, such as `require_password`. The value runs to the next white space, `&` or `;`, and includes any quotes and commas. It must be empty or exactly one `${env.NAME}`, and one matching pair of quotes around it is allowed.
+- **URL.** A URL starts after `://` and ends at white space or a quote. Only the part before the first `/`, `?` or `#` can hold credentials. If it has an `@`, the password is the text between the first `:` and the `@`. It must be empty or exactly one `${env.NAME}`. More than one `@` is an error. If it has no `@`, each port must be a number, empty, `*` or a variable such as `$PORT`, because other text there can be a password with an unencoded `/`. One of `,` `;` `<` `>` `(` `)` `.` `|` `&` or a backtick ends a port.
+- **Variable name.** A variable whose name ends in `PASSWORD`, `PASSWD` or `PASSPHRASE` must be empty or exactly one `${env.NAME}`. This also covers the `env` and `namespace_env` of a resource, so neither can have such a name.
+
+These rules catch mistakes. They are not a security boundary, and they cannot recognise every secret. For example, they miss an API key under another name, `DB_PASSWORD=...` inside a command, `password = ...` with spaces, and a URL password that starts with digits and an unencoded `/`.
 
 ## Isolation
 
@@ -115,8 +119,10 @@ To give each group its own resource:
 
 A relative `file:` path always starts from the worktree root, even when the service has another `cwd_rel`. The service receives the absolute path, so both mean the same file. A path cannot contain `..`. As with `cwd_rel`, the daemon must resolve symlinks in a relative path and call `cwd_is_inside`.
 
-`env` names the variable that receives the locator in each `used_by` service, and `namespace_env` the one that receives the namespace. Neither can be `PORT`. If the value of an `${env.NAME}` would change the host or database, it is refused.
+`env` names the variable that receives the locator in each `used_by` service, and `namespace_env` the one that receives the namespace. Neither can be `PORT`.
+
+A locator can use `${env.NAME}` in the user name, the password and the query values of a URL. Each one fills a single value, so its text must be percent-encoded. White space and control characters are refused everywhere, `@`, `:`, `/`, `?` and `#` in the user name and password, and `&`, `;`, `=`, `#`, `?` and `@` in a query value. A `file:` locator cannot use `${env.NAME}`.
 
 In `standard` mode, shared resources are allowed, and `find_overlaps` reports them. In `strict` mode, a resource that every group would share is an error, and each of the four kinds must be declared or listed in `not_used`.
 
-Resources are compared by what they point to, not by their text. `postgres://localhost/app` and `postgresql://me@127.0.0.1:5432/app` are the same database. An address with more than one reading, such as `127.1`, is refused. A match proves sharing. No match means only that there is **no known sharing**, because two host names or a symlink can lead to the same place. A live check is planned.
+Resources are compared by what they point to, not by their text. `postgres://localhost/app` and `postgresql://me@127.0.0.1:5432/app` are the same database. An address with more than one reading, such as `127.1`, is refused. Query settings that name another server or database, such as `host`, `dbname` or `socketPath`, are refused. Settings that choose a part of the database, such as `currentSchema`, are allowed but not compared: two groups with different schemas in one database still count as sharing it. A match means that both use the same database, Redis keys, queue or file. No match means only that there is **no known sharing**, because two host names or a symlink can lead to the same place. A live check is planned.
