@@ -5,7 +5,7 @@ description: Formal verification skill for the Blood Localhost pure lifecycle ke
 
 # Verify Blood Localhost formal properties
 
-This skill runs exhaustive native Blood `pkg/verify` checks against the pure lifecycle reducer in `src/kernel/`. The live daemon does not call `bdev.kernel.step` or the shared decision functions yet, so these proofs and pinned mutants do not verify daemon behavior. Every reference `Model<S, A>` and signal-authorization check in `src/kernel/formal_tests.blood` is written without calling production helpers and checked against `bdev.kernel.step` using `try_explore`, `try_liveness`, `try_refine_out` (`max_stutter: 0`, verifying full exact ordered `Vec<Effect>` outputs across all nine models with zero partial wildcards on semantic fields), `try_linearizable`, `ReachTracker`, and `verify.breaks`.
+This skill runs exhaustive native Blood `pkg/verify` checks against the pure lifecycle reducer in `src/kernel/`. The live daemon does not call `bdev.kernel.step` or the shared decision functions yet, so these proofs and pinned mutants do not verify daemon behavior. Every reference `Model<S, A>` and signal-authorization check in `src/kernel/formal_tests.blood` is written without calling production helpers and checked against `bdev.kernel.step` using `try_explore`, `try_liveness`, `try_refine_out` (`max_stutter: 0`, verifying full exact ordered `Vec<Effect>` outputs across all ten models with zero partial wildcards on semantic fields), `try_linearizable`, `ReachTracker`, and `verify.breaks`.
 
 ## Tool choice
 
@@ -16,19 +16,19 @@ This suite uses Blood's first-party `pkg/verify` package (`test_deps` only, `Blo
 - Covered production files:
   - `src/kernel/types.blood` (`ServiceId`, `Revision`, `Incarnation`, `RequestId`, `LeaseId`, `EffectId`, `PendingOpKind`, `PendingOp`, `InternalState`, `InternalState.public_state`, `ServiceRecord.public_projection`, `ServiceRecord.quarantined_ports`, `ServiceRecord.published_endpoint`, active process `launch_nonce`, `WritePhase`, `ActiveLease`, `WakeWaiter`, `SupersededSpawn`, `ServiceMetrics`, `State`)
   - `src/kernel/effects.blood` (`ProcessEvidence`, `InspectionOutcome`, `ObservationSource`, `LoopbackFamily`, `EndpointAddress`, `LoopbackEndpoint`, `ListenerRelationship`, `ListenerOwnership`, `SignalKind`, `SignalOutcome`, `SpawnFailureReason`, `PortReservation`, `RejectCode`, `OrphanReason`, `StaleReason`, `Effect`, `Event`, `StepError`)
-  - `src/kernel/eviction.blood` (`eviction_blockers`, `is_eviction_eligible`, `occupies_physical_memory`, `compute_memory_accounting`, `select_lru_victim_index`, `build_budget_unmet_report`, `checked_add_u64`, `checked_sub_u64`)
-  - `src/kernel/decisions.blood` (`decide_admission`, `keep_running_reasons`, `decide_eviction_blockers`, `decide_drain_expiry`, `decide_unreadable_abort`, `counts_as_activity`)
+  - `src/kernel/eviction.blood` (`eviction_blockers`, `is_eviction_eligible`, `occupies_physical_memory`, `memory_candidates`, `compute_memory_accounting`, `select_lru_victim_index`, `build_budget_unmet_report`, `decide_memory_budget`, `checked_add_u64`, `checked_sub_u64`)
+  - `src/kernel/decisions.blood` (`decide_admission`, `keep_running_reasons`, `decide_eviction_blockers`, `decide_drain_expiry`, `decide_unreadable_abort`, `counts_as_activity`, `marks_as_worker`)
   - `src/kernel/reducer.blood` (`step`)
 - Formal suite and gate files:
   - `src/kernel/formal_tests.blood` (`@tag("formal")`)
   - `scripts/ci/verify-formal-inventory.sh`
   - `scripts/ci/check-formal-mutants.py`
-- Sync commit (`src/kernel/` last verified true to the formal models): `00dae1641ac69195c346fe97636ebe74ca4ff137`
+- Sync commit (`src/kernel/` last verified true to the formal models): `9e9214aa2b56990c1f8e9f525c52aa879fc49228`
 
 Before trusting a change to `src/kernel/`, check whether production kernel code moved past the sync commit:
 
 ```sh
-git diff 00dae1641ac69195c346fe97636ebe74ca4ff137..HEAD -- src/kernel/types.blood src/kernel/effects.blood src/kernel/eviction.blood src/kernel/decisions.blood src/kernel/reducer.blood
+git diff 9e9214aa2b56990c1f8e9f525c52aa879fc49228..HEAD -- src/kernel/types.blood src/kernel/effects.blood src/kernel/eviction.blood src/kernel/decisions.blood src/kernel/reducer.blood
 ```
 
 If that diff is non-empty, inspect every changed transition, update the models or production code until they agree, run the full formal gate, and advance `Sync commit` only after confirming model-to-code fidelity. For broader drift recovery across changes that did not recheck this skill, use `/maintain-formal-verification-skill`.
@@ -47,11 +47,15 @@ Say which of these a claim rests on. A proof about a function says something abo
 | `decide_drain_expiry` | Ready for the daemon, not called yet |
 | `decide_unreadable_abort` | Ready for the daemon, not called yet |
 | `counts_as_activity` | Ready for the daemon, not called yet |
+| `marks_as_worker` | Ready for the daemon, not called yet |
+| `decide_memory_budget` (and `compute_memory_accounting`, `select_lru_victim_index`, `build_budget_unmet_report`) | Ready for the daemon, not called yet |
 | `step` and every other kernel function | Model only |
 
 `step` calls all of the shared decision functions, so the models check them through `step`. Every pinned mutant is model only: none of them changes code the daemon runs.
 
 `decide_admission` answers `503 ServiceNotReady` at once for a page request to a service that is running but cannot take requests, and `503 HmrRefusedWhileInactive` for hot-reload traffic to it. The kernel says so with the states `ListenerLost` and `RootUnreadable`. A caller without those states can pass `route_open: false` for the same answer. The kernel never does, so no model reaches that input, and none sends hot-reload traffic in those two states. A unit test in `src/kernel/kernel_tests.blood` checks the function directly.
+
+The worker mark is permanent only if the host keeps it. The kernel holds it in `ServiceRecord.is_worker`, so the daemon must save it with the service and pass it back as `is_worker` when it registers the service again. No model covers that save.
 
 The public API names two kernel answers differently. The daemon must translate them:
 
@@ -84,11 +88,14 @@ The public API names two kernel answers differently. The daemon must translate t
    - Property: Fresh `InspectionOutcome.Observed { control_capable: false }` or `InspectionOutcome.IdentityMismatch` during post-spawn `Starting`, `Ready`, `Draining`, or `Stopping` revokes `signal_authorized`, unpublishes the route, quarantines the port, and transitions to `Orphaned` (or preserves `Removed` tombstone if already removed) without signaling; subsequent `RemoveWorktree` and stale `DrainTimerExpired` emit zero `SendSignal` commands. A fresh `InspectionOutcome.Unavailable` closes the route and keeps the port and launch, a removal then sends no signal until the process can be identified, and a readable inspection leads back to `Ready` through the listener probe. Removing one worktree isolates sibling services, rejects every waiter and pre-commit lease by exact `request_id` with `410 WorktreeRemoved`, fails every committed lease by exact `request_id` with `FailRequestAmbiguous`, emits `SendSignal` only when authorized (with exact full `ProcessEvidence` and `effect_id`), never duplicates termination signaling during `Stopping`, and emits `PersistTombstone`. Late `PortReserved` completions arriving after `RemoveWorktree` dispose of unheld ports with `ReleasePort` while protecting ports held by active `SupersededSpawn` records, sibling services, or retained `quarantined_ports` (recorded independently of `superseded_spawns` slots and `port_reservation` on every `QuarantinePort` emission, so replaying `PortReserved` after superseded-spawn cleanup or a later incarnation emits `IgnoreStaleEvent` alone). Spawning reserves superseded-spawn capacity up front (`503 SpawnBackpressure` when saturated), `SpawnFailed` closes launches cleanly, verified late children receive exact `SendSignal(Terminate)` and `ReleasePort` on exit, and unverified late children emit `QuarantinePort` and `RecordOrphaned` without any signal.
    - Harm if broken: Deleting a worktree resurrects a dead route, disrupts sibling previews, signals an unrelated PID after authorization loss or orphaning, double-signals a stopping process, leaks a tentative port reservation after removal, releases a port still held by a superseded spawn, sibling preview, or quarantined port record, or leaks an untracked child process under capacity saturation.
 8. **Shared lifecycle decisions (`formal_shared_decisions`).**
-   - Property: A page request wakes only a restartable service that is asleep or stopping in order to sleep. `Stopped` and `Failed` services answer `503` and stay down until an explicit start, and a non-restartable sleeping service answers `503 WakeNotAllowed`. A request during any startup waits for that startup and emits nothing. Hot-reload sockets and background probes never start a service, cancel a drain, or count as activity. A drain that expires while work or an unknown, untrusted, or expired job report exists returns to `Ready`. Finished work restarts the idle clock. Lost job trust survives exit and restart until a job report arrives for the current run. An orphaned service reports no RSS, and later metric reports for it are ignored.
-   - Harm if broken: A service the user stopped comes back by itself, a crashed service restarts in a loop on every page load, an open browser tab keeps a service awake or wakes it forever, or a service goes to sleep while a background job is still running.
+   - Property: A page request wakes only a restartable service that is asleep or stopping in order to sleep. `Stopped` and `Failed` services answer `503` and stay down until an explicit start, and a non-restartable sleeping service answers `503 WakeNotAllowed`. A request during any startup waits for that startup and emits nothing. Hot-reload sockets and background probes never start a service, cancel a drain, or count as activity. A drain that expires while work or an unknown, untrusted, or expired job report exists returns to `Ready`. Finished work restarts the idle clock. Lost job trust survives exit and restart until a job report arrives for the current run. An orphaned service reports no RSS, and later metric reports for it are ignored. The first job report for the current run marks the service as a worker for good, and so does a report marked as untrusted. From then on, every run must report its jobs before the service can sleep.
+   - Harm if broken: A service the user stopped comes back by itself, a crashed service restarts in a loop on every page load, an open browser tab keeps a service awake or wakes it forever, or a service goes to sleep while a background job is still running, for example because a restart made us forget that it runs jobs.
 9. **Apps that are running and not ready (`formal_not_ready`).**
    - Property: Losing the listener closes the route, answers requests that sent nothing yet with `503`, keeps open streams, the process, and the port, and probes until the listener is proven again. An unreadable process is never signaled, orphaned, or timed out, and its launch and port stay. It becomes `Ready` only after one check identifies it and a probe then proves its listener. Open streams are given up only when enough unreadable checks in a row have happened and the timer has expired, and one check that identifies the process resets both. An explicit stop is refused while the process is unreadable. A stop whose signal could not be sent is called off, and a removal in the same position sends its signal after the next check that identifies the process. A confirmed different process, or confirmed loss of control, still orphans the launch. Confirmed loss of control wins over a check that could not read the process: a launch that was spawned out of our control is orphaned with its port quarantined at the first check, deadline, or stop, and a removal gives it up without a signal.
    - Harm if broken: One failed process lookup kills a healthy app or gives it up for good, a page request reaches a stranger that took over the port, every open tab loses its connection during a short hiccup, or a removed app keeps running because its signal was never sent again.
+10. **Memory nobody measured (`formal_memory_budget`).**
+   - Property: A budget check says nothing only when all memory is measured and within the budget. Using exactly the budget is within it. A launch that timed out before its process was reported may still be running, so its service is listed as unmeasured until that launch is known to have failed or exited, even when the service's current run is measured or it has no current run.
+   - Harm if broken: The budget is reported as met while a leftover process uses memory nobody counted, or every check raises a report even though nothing is wrong.
 
 ## How to run
 
@@ -129,34 +136,37 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 | `WakeModel` (`WakeSut`) | `step` arms `IncomingRequest`, `CancelWaitingRequest`, `PortReserved`, `ProcessSpawned`, `ReadinessObserved`, `StartupTimedOut`, `InitiateDrain`, `DrainTimerExpired`, `SignalResultObserved`, `ProcessInspectionObserved`, `ReleaseLease`; `ServiceRecord.public_projection` |
 | `WriteSafetyModel` (`WriteSut`) | `WritePhase.can_auto_retry`, `step` arms `IncomingRequest`, `RequestWriteCommitted`, `RequestResponseStarted`, `UpstreamFailedForRequest`, `ReleaseLease`, `ProcessInspectionObserved` |
 | `ProcessIdentityModel` (`ProcIdSut`) | `ProcessEvidence.matches_identity`, `ListenerOwnership.authorizes_route_publish`, `LoopbackEndpoint.matches_reserved_loopback`, `PortReservation.reserved_port_for`, `port_is_held_by_any_service`, `emit_stale_port_reserved`, `PendingOpKind` and `ObservationSource` validation, active process `launch_nonce` correlation, `startup_deadline_id` tracking, post-spawn collision retry (`PortReservation.CollisionRetry`), `step` arms `PortReserved`, `ProcessSpawned`, `SpawnFailed`, `ReadinessObserved`, `StartupTimedOut`, `ListenerOwnershipObserved`, `ProcessInspectionObserved`, `UpdateMetrics`, `SignalResultObserved` |
-| `EvictionModel` (`EvictSut`) | `eviction_blockers`, `is_eviction_eligible`, `occupies_physical_memory`, `compute_memory_accounting`, `select_lru_victim_index`, `build_budget_unmet_report`, `step` arms `SetEvictionPolicy`, `UpdateMetrics`, `IncomingRequest`, `ReleaseLease`, `MemoryBudgetTick`, `InitiateDrain`, `DrainTimerExpired`, `ProcessInspectionObserved` |
+| `EvictionModel` (`EvictSut`) | `eviction_blockers`, `is_eviction_eligible`, `occupies_physical_memory`, `memory_candidates`, `compute_memory_accounting`, `select_lru_victim_index`, `build_budget_unmet_report`, `decide_memory_budget`, `step` arms `SetEvictionPolicy`, `UpdateMetrics`, `IncomingRequest`, `ReleaseLease`, `MemoryBudgetTick`, `InitiateDrain`, `DrainTimerExpired`, `ProcessInspectionObserved` |
 | `WorkerMetricsModel` (`WorkerMetricsSut`) | `reset_process_metrics`, `eviction_blockers`, `revoke_or_orphan_on_inspection`, `step` arms `IncomingRequest`, `PortReserved`, `ProcessSpawned`, `ReadinessObserved`, `ReleaseLease`, `UpdateMetrics`, `InitiateDrain`, `DrainTimerExpired`, `ProcessInspectionObserved` |
-| `DecisionModel` (`DecSut`) | `decide_admission`, `decide_eviction_blockers`, `keep_running_reasons`, `decide_drain_expiry`, `counts_as_activity`, all through `step` arms `IncomingRequest`, `StartService`, `StopService`, `PortReserved`, `ProcessSpawned`, `ReadinessObserved`, `StartupTimedOut`, `ReleaseLease`, `UpdateMetrics`, `InitiateDrain`, `DrainTimerExpired`, `ProcessInspectionObserved` |
+| `DecisionModel` (`DecSut`) | `decide_admission`, `decide_eviction_blockers`, `keep_running_reasons`, `decide_drain_expiry`, `counts_as_activity`, `marks_as_worker`, all through `step` arms `IncomingRequest`, `StartService`, `StopService`, `PortReserved`, `ProcessSpawned`, `ReadinessObserved`, `StartupTimedOut`, `ReleaseLease`, `UpdateMetrics`, `InitiateDrain`, `DrainTimerExpired`, `ProcessInspectionObserved` |
 | `NotReadyModel` (`NrSut`) | `suspend_route`, `enter_listener_lost`, `enter_root_unreadable`, `orphan_if_control_was_lost`, `note_unreadable_root`, `note_verified_root`, `undo_unsent_signal`, `clear_unreadable`, `decide_unreadable_abort`, `ServiceRecord.has_unreadable_root`, `step` arms `ProcessSpawned`, `IncomingRequest`, `RequestWriteCommitted`, `ReleaseLease`, `ReadinessObserved`, `StartupTimedOut`, `ListenerOwnershipObserved`, `ProcessInspectionObserved`, `UnreadableTimerExpired`, `StopService`, `RemoveWorktree`, `SignalResultObserved`, `InitiateDrain` |
+| `MemoryModel` (`MemSut`) | `memory_candidates`, `compute_memory_accounting`, `build_budget_unmet_report`, `decide_memory_budget`, `occupies_physical_memory`, `step` arms `StartService`, `PortReserved`, `ProcessSpawned`, `SpawnFailed`, `ReadinessObserved`, `StartupTimedOut`, `UpdateMetrics`, `ProcessInspectionObserved`, `MemoryBudgetTick` |
 | `ComposedLifecycleModel` (`ComposedSut`) | Composed `step` interactions across two services for `IncomingRequest`, `PortReserved` (including late post-removal disposal, independent `quarantined_ports` retention via `emit_quarantine_port`, and superseded/sibling held-port protection), `ProcessSpawned`, `SpawnFailed`, `ReadinessObserved`, `StartupTimedOut`, `RequestWriteCommitted`, `ReleaseLease`, `InitiateDrain`, `DrainTimerExpired`, `SignalResultObserved`, `ProcessInspectionObserved` (including live `Unavailable` and recovery from it, and `control_capable: false` authorization revocation), `RemoveWorktree`, `RelocateWorktree`, and 2-slot superseded-spawn backpressure |
 
 ## Measured exact verification coverage
 
-Measured with `BLOOD_NO_VERDICT_CACHE=1 blood test --tag formal --slowest 71` on Apple Silicon macOS (`blood 0.0.23`, native engine, exact unfolded state spaces, `max_stutter: 0`):
+Measured with `BLOOD_NO_VERDICT_CACHE=1 blood test --tag formal --slowest 77` on Apple Silicon macOS (`blood 0.0.23`, native engine, exact unfolded state spaces, `max_stutter: 0`):
 
 | Model | Abstract states | Abstract edges | Depth | Tarjan SCCs | Concrete `refine_out` states | Concrete `refine_out` edges | Concrete depth | Runtime |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `formal_routing` | 120 | 668 | 8 | 24 | 232 | 1272 | 7 | 36 ms |
-| `formal_wake` | 504 | 1034 | 22 | 108 | 568 | 1140 | 21 | 41 ms |
-| `formal_write_safety` | 187 | 611 | 9 | 112 | 1067 | 2994 | 11 | 49 ms |
-| `formal_process_identity` | 831 | 2223 | 18 | 187 | 2601 | 5501 | 22 | 480 ms |
-| `formal_eviction` | 2172 | 5040 | 14 | 448 | 6360 | 14264 | 14 | 769 ms |
-| `formal_worker_incarnation_metrics` | 290 | 405 | 22 | N/A | 290 | 405 | 21 | 21 ms |
-| `formal_composed_lifecycle` | 4230 | 16736 | 20 | 1078 | 23399 | 88546 | 21 | 3373 ms |
-| `formal_shared_decisions` | 333 | 2994 | 11 | N/A | 495 | 4121 | 10 | 186 ms |
-| `formal_shared_decisions_not_restartable` | 251 | 2225 | 10 | N/A | 343 | 2798 | 9 | 181 ms |
+| `formal_routing` | 120 | 668 | 8 | 24 | 232 | 1272 | 7 | 31 ms |
+| `formal_wake` | 504 | 1034 | 22 | 108 | 568 | 1140 | 21 | 42 ms |
+| `formal_write_safety` | 187 | 611 | 9 | 112 | 1067 | 2994 | 11 | 70 ms |
+| `formal_process_identity` | 831 | 2223 | 18 | 187 | 2601 | 5501 | 22 | 223 ms |
+| `formal_eviction` | 2172 | 5040 | 14 | 448 | 6360 | 14264 | 14 | 1136 ms |
+| `formal_worker_incarnation_metrics` | 290 | 405 | 22 | N/A | 290 | 405 | 21 | 22 ms |
+| `formal_composed_lifecycle` | 4230 | 16736 | 20 | 1078 | 23399 | 88546 | 21 | 4165 ms |
+| `formal_shared_decisions` | 333 | 2994 | 11 | N/A | 495 | 4121 | 10 | 26 ms |
+| `formal_shared_decisions_not_restartable` | 251 | 2225 | 10 | N/A | 343 | 2798 | 9 | 18 ms |
+| `formal_shared_decisions_first_job_report` | 429 | 3851 | 10 | N/A | 645 | 5359 | 10 | 37 ms |
 | `formal_not_ready` | 44 | 349 | 8 | N/A | 203 | 1344 | 12 | 13 ms |
+| `formal_memory_budget` | 21 | 82 | 7 | N/A | 50 | 177 | 8 | 3 ms |
 
 Additional formal checks in the same `@tag("formal")` run:
 - `formal_linearizability`: Wing-Gong linearizability with Lowe memoization driven by real `bdev.kernel.step` executions. Covers five positive linearizability scenarios (concurrent wake, leader cancel, indeterminate `:info` arrival, cross-service budget LRU with indeterminate touches, and 2-key coupled per-client program order) organized into three independently checked positive `try_linearizable` histories (`formal_lin_wake`, `formal_lin_budget`, and `formal_lin_coupled`), plus two production-driven negative controls (`prod_mutant_non_linearizable_wrong_lru_victim`, `prod_mutant_non_linearizable_leader_cancel_drops_follower`) and one synthetic verifier self-test (`verifier_selftest_non_linearizable_stale_read`).
 - `formal_liveness_negative_control`: Temporal liveness negative control proving a deliberately stranded waiter fails liveness with a concrete `Witness.Lasso` counterexample.
-- `formal_reachability`: `verify.ReachTracker` asserting 73 exercised guards (71 reachable sites and 2 invariants) across all nine models plus 1 intentionally unreached negative control.
-- `formal_mutants_all_57`: `verify.assert_all_break` asserting `Result.Ok(57)` across all 57 pinned mutants.
+- `formal_reachability`: `verify.ReachTracker` asserting 76 exercised guards (74 reachable sites and 2 invariants) across all ten models plus 1 intentionally unreached negative control.
+- `formal_mutants_all_61`: `verify.assert_all_break` asserting `Result.Ok(61)` across all 61 pinned mutants.
 
 ## Pinned fail-first mutant catalog
 
@@ -221,6 +231,10 @@ Every mutant is pinned by exact `op` and typed `FailureKind` via `verify.breaks`
 | 55 | `mutant_removal_signals_unreadable_process` | `formal_not_ready` | `remove_worktree` | `conform.drift` | `spawn_controlled -> probe_unreadable -> remove_worktree` |
 | 56 | `mutant_unsent_removal_signal_not_retried` | `formal_not_ready` | `signal_unverifiable` | `conform.drift` | `spawn_controlled -> remove_worktree -> signal_unverifiable` |
 | 57 | `mutant_unsent_signal_orphans` | `formal_not_ready` | `signal_unverifiable` | `conform.drift` | `spawn_controlled -> startup_deadline -> signal_unverifiable` |
+| 58 | `mutant_job_report_does_not_mark_worker` | `formal_shared_decisions_first_job_report` | `report_jobs` | `conform.drift` | `explicit_start -> launch_ok -> report_jobs` |
+| 59 | `mutant_worker_mark_lost_on_exit` | `formal_shared_decisions_first_job_report` | `process_exit` | `conform.drift` | `explicit_start -> launch_ok -> report_jobs -> process_exit` |
+| 60 | `mutant_leftover_launch_not_reported` | `formal_memory_budget` | `check_roomy_budget` | `conform.output` | `start -> launch_timeout -> check_roomy_budget` |
+| 61 | `mutant_budget_report_with_nothing_to_say` | `formal_memory_budget` | `check_roomy_budget` | `conform.output` | `check_roomy_budget` |
 
 ### Shared decision breaks
 
@@ -237,6 +251,8 @@ Each shared function was broken once in a scratch copy of `src/kernel/decisions.
 | `decide_drain_expiry`: ignore work that arrived during the drain | `formal_shared_decisions` |
 | `counts_as_activity`: ignore finished work | `formal_shared_decisions`, `formal_shared_decisions_not_restartable` |
 | `counts_as_activity`: count hot-reload traffic | `formal_shared_decisions`, `formal_shared_decisions_not_restartable`, `formal_eviction` |
+| `marks_as_worker`: ignore the job count, or ignore an untrusted report | `formal_shared_decisions_first_job_report` |
+| `marks_as_worker`: mark on every report | `formal_shared_decisions_first_job_report`, `formal_memory_budget` |
 
 No model reaches these cases, so unit tests in `src/kernel/kernel_tests.blood` cover them. Each break made exactly one unit test fail:
 
@@ -260,6 +276,23 @@ Each rule was broken once in a scratch copy of `src/kernel/`, and each break mad
 - keep a request that waits for the next launch when the stop for sleep is called off
 - treat a limit of 0 unreadable checks as no limit
 
+### Breaks of the memory budget rules
+
+Each rule was broken once in a scratch copy of `src/kernel/`:
+
+| Break | Model tests that fail |
+| --- | --- |
+| Do not count a superseded launch as unmeasured memory | `formal_memory_budget` |
+| Report on every check, even with nothing to say | `formal_memory_budget` |
+| Say nothing while memory is unmeasured | `formal_eviction`, `formal_memory_budget`, `formal_reachability` |
+| Say nothing while memory is still being freed | `formal_eviction` |
+| Evict when use is exactly the budget | `formal_memory_budget` |
+| Evict more while enough memory is already being freed | `formal_eviction` |
+| Choose the newest service | `formal_eviction`, `formal_linearizability` |
+| Break a tie with the larger id | `formal_eviction` |
+| Choose a service that has blockers | `formal_eviction`, `formal_memory_budget` |
+| Let a later report clear the worker mark | `formal_eviction`, `formal_shared_decisions` and its two variants |
+
 ## Bounds, fairness assumptions, and what is not covered
 
 - **Finite bounds:**
@@ -272,13 +305,14 @@ Each rule was broken once in a scratch copy of `src/kernel/`, and each break mad
   - `formal_composed_lifecycle`: 2 services, 2 callers, 2 incarnations on service 0, `max_superseded_spawns: 2`, covering live `Unavailable` with recovery, and `control_capable: false` authorization revocation, across `Starting`, `Ready`, and `Draining` followed by `RemoveWorktree` and stale `DrainTimerExpired`, `Orphaned` and `Stopping` removal, late `PortReserved` disposal after `RemoveWorktree`, held-port protection for active `SupersededSpawn` records and sibling service ports, persistent `quarantined_ports` protection after superseded-spawn quarantine removes the superseded record and across later incarnations, exact full `SendSignal` `ProcessEvidence` and `effect_id` checks, capacity saturation (`503 SpawnBackpressure`), `SpawnFailed`, verified late-spawn termination and port release, and unverified late-spawn orphaning with `QuarantinePort`.
   - `formal_shared_decisions` and `formal_shared_decisions_not_restartable`: 1 worker service, 1 page caller, 2 incarnations, and 2 clock readings further apart than `max_job_sample_age`. A launch is one action that covers port, spawn, and readiness. Effect and lease counters reset while nothing issued from them is outstanding. `revision` and `last_metrics_seq` reset after every action. Stale ids therefore stay with the other models. Inspections after orphaning also stay with `formal_process_identity`.
   - `formal_not_ready`: 1 service, 1 launch from its spawn result on, spawned under our control or out of it, at most 1 request that sent nothing yet and 1 open stream, and a limit of 2 unreadable checks instead of the product's 8. The host owns the 10 second timer, so the model only sees it expire. Effect, lease, revision, and watch numbers restart after every action, so stale ids stay with the other models. No other model sends `UnreadableTimerExpired`: this one covers an old timer id while the process is unreadable, and a unit test covers a timer of another launch and of a removed service.
+  - `formal_shared_decisions_first_job_report`: the same bounds, with a service that was not registered as a worker.
+  - `formal_memory_budget`: 1 pinned service, 2 launches, at most 1 superseded launch, 60 bytes per measured run, and budgets of 60 and 59 bytes. The service is pinned, so checks only report and never evict. Choosing victims belongs to `formal_eviction`.
 - **Fairness assumptions (temporal liveness):**
   - Enabled startup steps eventually produce a terminal outcome (`ReadinessOk` or `StartupTimeout`; both success and failure remain permitted).
   - Enabled drain expirations, signal completions, and confirmed process exits eventually fire.
   - Memory budget ticks and reclamation steps eventually fire when enabled.
   - Optional user commands (`S0RemoveWorktree`) are separated from environmental progress laws so liveness never depends on a user deleting a worktree.
 - **Not covered by this formal suite:**
-  - Marking a service as a worker for good after its first job report, or after a report marked as untrusted. The kernel does not have this rule yet: only registration sets `is_worker`.
   - A root process that exits while a descendant survives. The kernel has no input for it. A verified app that its wrapper leaves behind is not orphaned, and a descendant we cannot verify or control means orphaned. Until the input exists, the host must not report such an exit as confirmed. The port then stays held, and no signal goes to a process we cannot verify.
   - A new process that cannot be identified right after it is spawned. `ProcessSpawned` needs a full identity, and `SpawnFailed` releases the port, so neither fits. The rule is the same as for any other unreadable process: keep the launch and the port, and send no signal.
   - Retrying an explicit stop. The kernel refuses a stop while the process is unreadable and calls it off when its signal could not be sent. It does not remember the stop, so the host has to send it again.
@@ -294,8 +328,8 @@ When `BLOOD_NO_VERDICT_CACHE=1 ./scripts/ci/verify-formal-inventory.sh` fails, r
 
 - **`conform.drift` or `conform.output` on a production `refine_out` test:**
   1. Replay the shortest witness action sequence step by step against `src/kernel/reducer.blood`, `src/kernel/decisions.blood`, and `src/kernel/eviction.blood`.
-  2. Check `docs/contract.md` and the nine properties above. If the production reducer broke a contract promise (for example publishing `Ready` without `VerifiedOwned`, retrying after `Committed`, miscounting `pending_reclaim_bytes`, accepting pre-spawn or stale worker metrics, signaling after `Unavailable`, leaving signal authorization active after `control_capable: false`, emitting stale effect tokens, or falling back on `Removed`), fix `src/kernel/`. Never weaken the model or `check_out` to make a real bug pass.
-  3. If an intentional contract or effect-ordering change was made (for example adding a new `Effect` variant or changing an intentional error code), update the reference model, `check_out`, and `docs/contract.md` together, confirm all 57 mutants still trip their pinned `(op, FailureKind)`, and only then advance `Sync commit`.
+  2. Check `docs/contract.md` and the ten properties above. If the production reducer broke a contract promise (for example publishing `Ready` without `VerifiedOwned`, retrying after `Committed`, miscounting `pending_reclaim_bytes`, accepting pre-spawn or stale worker metrics, signaling after `Unavailable`, leaving signal authorization active after `control_capable: false`, emitting stale effect tokens, or falling back on `Removed`), fix `src/kernel/`. Never weaken the model or `check_out` to make a real bug pass.
+  3. If an intentional contract or effect-ordering change was made (for example adding a new `Effect` variant or changing an intentional error code), update the reference model, `check_out`, and `docs/contract.md` together, confirm all 61 mutants still trip their pinned `(op, FailureKind)`, and only then advance `Sync commit`.
 - **`conform.accepted` or `conform.refused`:**
   - `conform.accepted` means the production reducer accepted an action the model marks illegal (`Model.step == .None`). Check missing `RevisionMismatch`, `ServiceRemoved`, `OperationKindMismatch`, or state-precondition guards in `src/kernel/reducer.blood`.
   - `conform.refused` means the production reducer rejected a legal transition. Check whether an over-strict precondition or test SUT mapping drifted.
