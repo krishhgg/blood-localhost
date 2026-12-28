@@ -487,7 +487,99 @@ pub fn register(
     snap
 }
 
+/// Strictly read-only registry projection (`bdev list` and `GET /v1/state`).
+///
+/// Computes live Git revision, relocation, unreadable-metadata, and removal status purely in
+/// memory without writing to `state.json`, appending to `journal.jsonl`, or mutating the
+/// state directory on disk.
 pub fn list(state_dir: str) -> bdev.contract.ServiceList needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Store } fails { Error } {
+    project_list(load_state(state_dir)?.state)?
+}
+
+/// Project checkout metadata from one caller-supplied, committed registry snapshot.
+pub fn project_list(state: PersistedState) -> bdev.contract.ServiceList needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random,
+} fails { Error } {
+    let daemon_id = if state.daemon_id.is_empty() {
+        generate_opaque_id("dmn")?
+    } else {
+        state.daemon_id.clone()
+    }
+
+    let now_rfc3339 = std.time.format_rfc3339(std.sys.Clock.wall())
+    let snapshots: Vec<bdev.contract.ServiceSnapshot> = []
+
+    for i in 0u64..state.entries.len() {
+        let projected = state.entries[i].clone()
+        let rev = projected.last_revision.clone()
+        let transient_fail: Option<bdev.contract.FailureDetail> = .None
+
+        if projected.state != bdev.contract.LifecycleState.Removed {
+            match probe_registered_checkout(registered_target_of(projected)) {
+                ProbeOutcome.Live { checkout } => {
+                    rev = checkout.revision
+                },
+                ProbeOutcome.Relocated { checkout } => {
+                    projected.worktree_root = checkout.worktree_root
+                    projected.git_dir = checkout.git_dir
+                    projected.common_dir = checkout.common_dir
+                    projected.root_id = checkout.root_id
+                    projected.git_dir_id = checkout.git_dir_id
+                    projected.last_revision = checkout.revision.clone()
+                    rev = checkout.revision
+                },
+                ProbeOutcome.Unreadable { reason } => {
+                    transient_fail = .Some(bdev.contract.FailureDetail {
+                        code: "WORKTREE_METADATA_UNAVAILABLE",
+                        stage: "probe",
+                        message: reason,
+                        redacted_command: .None,
+                        exit_code: .None,
+                        signal: .None,
+                        log_cursor: "0",
+                        log_tail: [],
+                    })
+                },
+                ProbeOutcome.Removed { reason } => {
+                    projected.state = bdev.contract.LifecycleState.Removed
+                    let cleared_rev = bdev.contract.RevisionSnapshot {
+                        branch: .None,
+                        head_sha: .None,
+                        detached: false,
+                        unborn: false,
+                        dirty: false,
+                        observed_at: now_rfc3339.clone(),
+                    }
+                    projected.last_revision = cleared_rev.clone()
+                    rev = cleared_rev
+                    projected.failure = .Some(bdev.contract.FailureDetail {
+                        code: "WORKTREE_REMOVED",
+                        stage: "resolve",
+                        message: reason,
+                        redacted_command: .None,
+                        exit_code: .None,
+                        signal: .None,
+                        log_cursor: "0",
+                        log_tail: [],
+                    })
+                },
+            }
+        }
+
+        let snap = snapshot_from_record(daemon_id, state.event_cursor, projected, rev, transient_fail)
+        validate_contract_snapshot(snap)?
+        snapshots.push(snap)
+    }
+
+    bdev.contract.ServiceList {
+        schema: bdev.contract.SCHEMA_VERSION,
+        daemon_id: daemon_id,
+        event_cursor: "${state.event_cursor}",
+        services: snapshots,
+    }
+}
+
+priv fn list_and_reconcile(state_dir: str) -> bdev.contract.ServiceList needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Store } fails { Error } {
     Store.ensure_dir(state_dir)?
     let lock = Store.lock_exclusive(state_dir)?
     defer Store.unlock(lock)
@@ -594,7 +686,7 @@ pub fn resolve(state_dir: str, target: str) -> bdev.contract.ServiceSnapshot nee
     if trimmed.is_empty() {
         fail Error.TargetNotFound { target: target.clone() }
     }
-    let service_list = list(state_dir)?
+    let service_list = list_and_reconcile(state_dir)?
 
     // 1. Exact preview_id lookup
     for snap in service_list.services {
@@ -658,6 +750,58 @@ pub fn resolve(state_dir: str, target: str) -> bdev.contract.ServiceSnapshot nee
         }
     }
 
+    fail Error.TargetNotFound { target: trimmed }
+}
+
+/// Permanently tombstones a registered worktree/service selected by preview_id, host,
+/// worktree_id, or unambiguous branch name. Idempotent if already removed; returns the
+/// tombstoned `ServiceSnapshot` (`state: "removed"`, `ready: false`).
+pub fn remove(
+    state_dir: str,
+    target: str,
+    reason: str,
+) -> bdev.contract.ServiceSnapshot needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Store } fails { Error } {
+    let trimmed = target.trim()
+    if trimmed.is_empty() {
+        fail Error.TargetNotFound { target: target.clone() }
+    }
+    let resolved = resolve(state_dir, trimmed)?
+
+    Store.ensure_dir(state_dir)?
+    let lock = Store.lock_exclusive(state_dir)?
+    defer Store.unlock(lock)
+
+    let loaded = load_state(state_dir)?
+    let state = loaded.state
+    let now_rfc3339 = std.time.format_rfc3339(std.sys.Clock.wall())
+    let next_cursor = state.event_cursor + 1u64
+    let final_reason = if reason.trim().is_empty() {
+        "Removed via blood-localhost control API."
+    } else {
+        reason.clone()
+    }
+    let op = JournalOp.TombstoneWorktree {
+        preview_id: resolved.preview_id.clone(),
+        observed_at: now_rfc3339,
+        reason: final_reason,
+        event_cursor: next_cursor,
+    }
+    commit_ops(
+        state_dir,
+        mut state,
+        [op],
+        loaded.valid_journal_prefix,
+        loaded.last_journal_seq,
+        loaded.needs_journal_repair,
+    )?
+    for i in 0u64..state.entries.len() {
+        if state.entries[i].preview_id == resolved.preview_id {
+            let rec = state.entries[i].clone()
+            let snap = snapshot_from_record(state.daemon_id, state.event_cursor, rec, rec.last_revision, .None)
+            validate_contract_snapshot(snap)?
+            return snap
+        }
+    }
     fail Error.TargetNotFound { target: trimmed }
 }
 

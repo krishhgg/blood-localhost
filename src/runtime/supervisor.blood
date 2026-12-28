@@ -352,6 +352,7 @@ pub struct SupervisedLaunch {
     pub confirmed_exited: bool,
     pub orphaned: bool = false,
     pub ready_published: bool,
+    pub readiness_checked_at: Option<str> = .None,
     priv verified_readiness: Option<VerifiedReadinessEvidence> = .None,
     pub last_rss_bytes: Option<u64>,
     pub last_cpu_ns: Option<u64>,
@@ -360,6 +361,7 @@ pub struct SupervisedLaunch {
 priv fn clear_handle_readiness(mut handle: SupervisedLaunch) {
     handle.ready_published = false
     handle.published_endpoint = .None
+    handle.readiness_checked_at = .None
     handle.verified_readiness = .None
 }
 
@@ -1333,6 +1335,11 @@ pub fn terminate_execution_tree(
     let signaled_pids: Vec<u32> = []
 
     let initial = inspect_execution_tree(mut handle)
+    // Observation can confirm natural exit but cannot restore revoked authority.
+    // This also covers repeated stops and retained cleanup handles.
+    if handle.orphaned && !(initial is TreeExitStatus.ConfirmedExited { .. }) {
+        return ShutdownOutcome.Orphaned { reason: "signal authority revoked for this launch" }
+    }
     match initial {
         TreeExitStatus.ConfirmedExited { .. } => {
             ensure_direct_root_reaped(mut handle, 500u64)
@@ -1996,6 +2003,7 @@ pub fn verify_adopted_launch_ready(
                 })
                 handle.ready_published = true
                 handle.published_endpoint = .Some(verified_ep)
+                handle.readiness_checked_at = .Some(std.time.format_rfc3339(std.sys.Clock.wall()))
                 ReadinessProbeOutcome.Passed { status }
             } else {
                 ReadinessProbeOutcome.NotReady {
@@ -2331,8 +2339,7 @@ priv fn probe_http_readiness_impl(
         }
     }
 
-    let text = bytes_to_lossy_utf8(rx.view_of())
-    let .Some(status) = parse_http_status_code(text) else {
+    let .Some(status) = parse_http_status_code(rx.view_of()) else {
         return ReadinessProbeOutcome.NotReady {
             status: .None,
             detail: "invalid, truncated, or empty HTTP response status line",
@@ -2472,6 +2479,25 @@ pub fn launch_and_wait_ready_cancellable(
     out
 }
 
+/// During exit the OS can stop exposing process identity before waitpid reports
+/// a status. Only a direct child's wait status and a complete new tree scan can
+/// resolve an ambiguous startup inspection. This path never authorizes readiness.
+priv fn confirm_direct_startup_exit(
+    mut handle: SupervisedLaunch,
+    move initial: TreeExitStatus,
+) -> TreeExitStatus needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, OsProcSys,
+} {
+    if handle.root_is_direct_child && (initial is TreeExitStatus.Unavailable | TreeExitStatus.IdentityMismatch { .. }) {
+        ensure_direct_root_reaped(mut handle, 20u64)
+        if handle.root_reaped {
+            let checked = inspect_execution_tree(mut handle)
+            if checked is TreeExitStatus.ConfirmedExited { .. } { return checked }
+        }
+    }
+    initial
+}
+
 priv fn launch_and_wait_ready_impl(
     service_id: bdev.kernel.ServiceId,
     incarnation: bdev.kernel.Incarnation,
@@ -2597,7 +2623,8 @@ priv fn launch_and_wait_ready_impl(
             }
         }
 
-        let tree_status = inspect_execution_tree(mut handle)
+        let initial = inspect_execution_tree(mut handle)
+        let tree_status = confirm_direct_startup_exit(mut handle, move initial)
         match tree_status {
             TreeExitStatus.ConfirmedExited { .. } => {
                 ensure_direct_root_reaped(mut handle, 500u64)
@@ -2718,6 +2745,7 @@ priv fn launch_and_wait_ready_impl(
                                                 })
                                                 handle.ready_published = true
                                                 handle.published_endpoint = .Some(verified_ep)
+                                                handle.readiness_checked_at = .Some(std.time.format_rfc3339(std.sys.Clock.wall()))
                                                 let att = handle.launch_attempt
                                                 return LaunchReadyOutcome.Ready {
                                                     handle,
@@ -2972,6 +3000,27 @@ priv fn validate_and_normalize_handle_readiness(
     }
 }
 
+/// Mirror a durable orphan transition onto every copy of this launch. A
+/// superseded attempt can share the incarnation and still own a different tree.
+pub fn ServiceSupervisor.revoke_launch_signals(
+    mut sup: ServiceSupervisor, sid: bdev.kernel.ServiceId, inc: bdev.kernel.Incarnation, attempt: u32,
+) {
+    for i in 0u64..sup.launches.len() {
+        if sup.launches[i].service_id == sid && sup.launches[i].incarnation == inc
+            && sup.launches[i].launch_attempt == attempt {
+            sup.launches[i].orphaned = true
+            clear_handle_readiness(mut sup.launches[i])
+        }
+    }
+    for i in 0u64..sup.pending_cleanups.len() {
+        let h = sup.pending_cleanups[i].handle
+        if h.service_id == sid && h.incarnation == inc && h.launch_attempt == attempt {
+            sup.pending_cleanups[i].handle.orphaned = true
+            clear_handle_readiness(mut sup.pending_cleanups[i].handle)
+        }
+    }
+}
+
 /// Records an unresolved `CleanupRecord` (for example from `LaunchReadyOutcome.Failed`) inside
 /// the supervisor so its execution tree and quarantined port remain tracked until verified exit.
 pub fn ServiceSupervisor.retain_unresolved_cleanup(
@@ -3173,6 +3222,17 @@ pub fn ServiceSupervisor.reconcile_pending_cleanups(
     for i in 0u64..current.len() {
         let rec = current[i].clone()
         let handle = rec.handle.clone()
+        // A provisional spawn has no verified root identity. Wait for its
+        // direct child status before considering any independently verified
+        // descendants. This never changes an orphan's signal authority.
+        if handle.root_is_direct_child && !handle.root_reaped && handle.root_process.start_unix == 0i64 {
+            ensure_direct_root_reaped(mut handle, 0u64)
+            if !handle.root_reaped {
+                results.push((handle.service_id, handle.incarnation, rec.last_outcome.clone()))
+                remaining.push(rec)
+                continue
+            }
+        }
         let out = terminate_execution_tree(
             mut handle,
             sup.config.graceful_shutdown_ms,
@@ -3226,8 +3286,14 @@ priv fn retain_cleanup_record_internal(
 ) {
     let rec = move record
     clear_handle_readiness(mut rec.handle)
+    for i in 0u64..sup.launches.len() {
+        if sup.launches[i].orphaned && same_authoritative_launch(sup.launches[i], rec.handle) {
+            rec.handle.orphaned = true
+        }
+    }
     for i in 0u64..sup.pending_cleanups.len() {
         if same_authoritative_launch(sup.pending_cleanups[i].handle, rec.handle) {
+            if sup.pending_cleanups[i].handle.orphaned { rec.handle.orphaned = true }
             sup.pending_cleanups[i] = move rec
             rebuild_quarantined_ports(mut sup)
             return
@@ -3307,6 +3373,87 @@ pub fn ServiceSupervisor.update_active_launch(
     let handle = move handle_in
     validate_and_normalize_handle_readiness(mut handle)?
     sup.launches[idx] = move handle
+}
+
+/// Completes a non-blocking HTTP readiness probe for an adopted active launch strictly inside
+/// `bdev.runtime`, re-verifying Option A listener ownership with identity-bound
+/// `TrackedMemberIdentity` descendants, exact `LoopbackEndpoint` equality, and both
+/// `probe_deadline_ns` and `startup_deadline_ns` AFTER ownership verification completes before
+/// stamping `VerifiedReadinessEvidence` and publishing readiness.
+pub fn ServiceSupervisor.complete_adopted_readiness_probe(
+    mut sup: ServiceSupervisor,
+    service_id: bdev.kernel.ServiceId,
+    incarnation: bdev.kernel.Incarnation,
+    probed_endpoint: bdev.kernel.LoopbackEndpoint,
+    http_status: u16,
+    contract: bdev.adapters.HttpReadinessContract,
+    probe_deadline_ns: u64,
+    startup_deadline_ns: u64,
+) -> Option<bdev.kernel.LoopbackEndpoint> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+    OsProcSys,
+} fails { SupervisorError } {
+    let idx = find_active_launch_index(sup, service_id, incarnation)?
+    let cur = sup.launches[idx]
+    if cur.confirmed_exited
+        || cur.orphaned
+        || cur.root_reaped
+        || has_pending_cleanup_for_launch(sup, cur)
+        || !has_verified_live_root_evidence(cur.root_process)
+    {
+        return .None
+    }
+    if http_status < contract.min_status || http_status > contract.max_status {
+        return .None
+    }
+    let now_pre = std.sys.Clock.now()
+    if now_pre >= probe_deadline_ns || now_pre >= startup_deadline_ns {
+        return .None
+    }
+    let tracked: Vec<TrackedMemberIdentity> = []
+    for i in 0u64..cur.known_descendants.len() {
+        let d = cur.known_descendants[i]
+        tracked.push(TrackedMemberIdentity {
+            pid: d.pid,
+            start_unix: d.start_unix,
+            start_usec: d.start_usec,
+        })
+    }
+    let recheck = inspect_listener_ownership_with_tracked(
+        cur.root_process,
+        cur.incarnation,
+        cur.port,
+        tracked,
+    )
+    let .Some(verified_ep) = readiness_publish_endpoint_matches(
+        probed_endpoint,
+        recheck,
+        cur.root_process,
+        cur.incarnation,
+        cur.port,
+    ) else {
+        return .None
+    }
+    // Re-check both probe and startup monotonic deadlines AFTER synchronous ownership
+    // verification completes and BEFORE stamping VerifiedReadinessEvidence or publishing!
+    let now_post = std.sys.Clock.now()
+    if now_post >= probe_deadline_ns || now_post >= startup_deadline_ns {
+        return .None
+    }
+    let checked_at = std.time.format_rfc3339(std.sys.Clock.wall())
+    sup.launches[idx].verified_readiness = .Some(VerifiedReadinessEvidence {
+        service_id: cur.service_id,
+        incarnation: cur.incarnation,
+        launch_attempt: cur.launch_attempt,
+        root_process: cur.root_process,
+        endpoint: verified_ep,
+    })
+    sup.launches[idx].readiness_checked_at = .Some(checked_at)
+    sup.publish_readiness(service_id, incarnation, verified_ep)?
+    .Some(verified_ep)
 }
 
 /// Returns a cloned snapshot of the active launch handle for `(service_id, incarnation)`.
@@ -4335,25 +4482,28 @@ priv fn parse_adapter_kind_wire(wire: str) -> bdev.adapters.AdapterKind {
     }
 }
 
-/// Parses an HTTP/1.x status code ONLY from a complete status line terminated by `\r\n` or `\n`
-/// containing an exact 3-digit status code in `100..=599` (rejecting truncated partial lines
-/// such as `"HTTP/1.1 20"` or `"HTTP/1.1 200"` without a line terminator).
-priv fn parse_http_status_code(resp: str) -> Option<u16> {
-    let nl_opt: Option<u64> = try { .Some(resp.find("\n")?) } catch { std.NotFound {} => .None }
-    let .Some(nl) = nl_opt else { return .None }
-    let end = if nl > 0u64 && resp.byte(nl - 1u64) == '\r' { nl - 1u64 } else { nl }
-    let status_line = resp[0u64..end]
-    let parts = split_ascii_ws(status_line)
-    if parts.len() < 2u64 || !parts[0u64].starts_with("HTTP/") {
-        return .None
+/// Both readiness paths require a complete HTTP/1.0 or HTTP/1.1 status line.
+/// Ignore headers and body, including any non-text bytes after the first LF.
+pub fn parse_http_status_code(raw: [u8]) -> Option<u16> {
+    let end = 0u64
+    while end < raw.len && end < 4_096u64 && raw[end] != 10u8 { end += 1u64 }
+    if end == raw.len || end >= 4_096u64 { return .None }
+    if end > 0u64 && raw[end - 1u64] == 13u8 { end -= 1u64 }
+    if end < 12u64 || (end > 12u64 && raw[12u64] != 32u8) { return .None }
+    let prefix = try {
+        std.text.from_utf8_slice(raw[0u64..9u64])?
+    } catch {
+        std.Malformed { .. } => return .None,
     }
-    if parts[1u64].len() != 3u64 {
-        return .None
+    if prefix != "HTTP/1.1 " && prefix != "HTTP/1.0 " { return .None }
+    let code = 0u16
+    for i in 9u64..12u64 {
+        if raw[i] < 48u8 || raw[i] > 57u8 { return .None }
+        code = code * 10u16 + (raw[i] - 48u8).to_u16()
     }
-    let code_u64 = parse_ascii_u64_strict(parts[1u64])?
-    if code_u64 < 100u64 || code_u64 > 599u64 {
-        .None
-    } else {
-        .Some(code_u64.to_u16())
+    if code < 100u16 || code > 599u16 { return .None }
+    for i in 12u64..end {
+        if (raw[i] < 32u8 && raw[i] != 9u8) || raw[i] == 127u8 { return .None }
     }
+    .Some(code)
 }

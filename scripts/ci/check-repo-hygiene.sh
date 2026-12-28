@@ -41,7 +41,7 @@ check_path() {
     reason="database artifact"
   elif [[ "$path" =~ (^|/)\.bdev/ || "$path" =~ (^|/)\.bdev-state/ || "$path" =~ (^|/)\.bdev-runtime/ ]]; then
     reason="runtime state directory"
-  elif [[ "$path" =~ (^|/)(state\.json|journal\.jsonl|registry\.lock|discovery\.json|runtime\.json)$ ]]; then
+  elif [[ "$path" =~ (^|/)(state\.json|journal\.jsonl|registry\.lock|daemon\.lock|discovery\.json|runtime\.json)$ ]]; then
     reason="runtime state or discovery artifact"
   elif [[ "$path" =~ (^|/)\.blood/ ]]; then
     reason="Blood compiler cache directory (.blood/)"

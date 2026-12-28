@@ -1,0 +1,658 @@
+/// Single-writer daemon election (`daemon.lock`), fixed state-home resolution (ignoring XDG
+/// variants), owner/symlink/permission-verified layout checks, and `FD_CLOEXEC` enforcement.
+namespace bdev.daemon
+
+priv const MODE_DIR_0700: u32 = 448u32
+priv const MODE_FILE_0600: u32 = 384u32
+priv const STAT_TYPE_MASK: u16 = 61440u16
+priv const STAT_DIR_TYPE: u16 = 16384u16
+priv const STAT_REG_TYPE: u16 = 32768u16
+priv const STAT_LNK_TYPE: u16 = 40960u16
+priv const STAT_PERM_MASK: u16 = 511u16
+priv const STAT_GROUP_WORLD_WRITE: u16 = 18u16
+priv const STAT_GROUP_WORLD_ANY: u16 = 63u16
+priv const FCNTL_F_GETFD: i32 = 1i32
+priv const TRANSIENT_LOCK_RETRY_ATTEMPTS: u64 = 15u64
+priv const TRANSIENT_LOCK_RETRY_MS: i64 = 20i64
+
+/// Verified state home metadata after enforcing real-directory, owner, and mode invariants.
+@derive(std.Eq)
+pub struct VerifiedStateDir {
+    pub path: str,
+    pub canonical_path: str,
+    pub euid: u32,
+}
+
+/// Resolves the fixed Blood Localhost state home:
+/// - Explicit `--state-dir` override when provided;
+/// - Else `BLOOD_LOCALHOST_HOME` when non-empty;
+/// - Else `$HOME/.local/state/blood-localhost`.
+/// Never consults `XDG_STATE_HOME` or any other XDG variable so GUI apps and shells agree.
+pub fn resolve_state_home(override_dir: Option<str>) -> str needs { std.sys.Env } fails { Error } {
+    match override_dir {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                fail Error.InvalidStateDir {
+                    path: raw.clone(),
+                    reason: "--state-dir must not be empty",
+                }
+            }
+            trimmed
+        },
+        .None => {
+            if std.sys.Env.var(bdev.contract.HOME_ENV_VAR) is .Some(env_home) {
+                let trimmed = env_home.trim()
+                if !trimmed.is_empty() {
+                    return trimmed
+                }
+            }
+            match std.sys.home_dir() {
+                .Some(home) => {
+                    std.path.join(
+                        std.path.join(std.path.join(home, ".local"), "state"),
+                        bdev.contract.STATE_NAMESPACE,
+                    )
+                },
+                .None => fail Error.InvalidStateDir {
+                    path: "~",
+                    reason: "cannot determine user home directory; set BLOOD_LOCALHOST_HOME or --state-dir",
+                },
+            }
+        },
+    }
+}
+
+/// Ensures `dir` exists as a real `0700` directory owned by `geteuid()`.
+///
+/// Fails closed on:
+/// - symlinks (`lstat` + `O_NOFOLLOW`)
+/// - non-directory paths (`O_DIRECTORY`)
+/// - directories owned by any UID other than `geteuid()`
+/// - pre-existing directories with group or world write permissions (`mode & 0o022 != 0`)
+pub fn ensure_verified_state_dir(
+    dir: str,
+) -> VerifiedStateDir needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    ensure_verified_dir_impl(dir, false)?
+}
+
+/// Strictly verifies a fallback socket directory (e.g. under `/tmp/bdev-<uid>-<12hex>`),
+/// failing closed on symlinks, wrong owner, OR ANY pre-existing group/world permission bits
+/// (`mode & 0o077 != 0`).
+pub fn ensure_verified_fallback_dir(
+    dir: str,
+) -> VerifiedStateDir needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    ensure_verified_dir_impl(dir, true)?
+}
+
+priv fn ensure_verified_dir_impl(
+    dir: str,
+    reject_any_group_world_bits: bool,
+) -> VerifiedStateDir needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let trimmed = dir.trim()
+    if trimmed.is_empty() {
+        fail Error.InvalidStateDir {
+            path: dir.clone(),
+            reason: "directory path must not be empty",
+        }
+    }
+    let .Some(my_euid) = std.os.current_euid() else {
+        fail Error.InsecureLayout {
+            path: trimmed.clone(),
+            reason: "unable to determine effective user ID on this platform",
+        }
+    }
+
+    let lstat_res: Result<std.sys.CStat, i32> = try {
+        Result.Ok(std.os.lstat(trimmed)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    let existed = match lstat_res {
+        Result.Ok(st) => {
+            let ftype = std.sys.stat_mode(st) & STAT_TYPE_MASK
+            if ftype == STAT_LNK_TYPE {
+                fail Error.InsecureLayout {
+                    path: trimmed.clone(),
+                    reason: "refusing symlink as private runtime directory",
+                }
+            }
+            if ftype != STAT_DIR_TYPE {
+                fail Error.InsecureLayout {
+                    path: trimmed.clone(),
+                    reason: "expected a real directory, found non-directory entry",
+                }
+            }
+            true
+        },
+        Result.Err(code) if code == std.os.ENOENT => false,
+        Result.Err(code) => fail Error.StoreIo {
+            path: trimmed.clone(),
+            detail: "lstat failed on state directory (errno ${code})",
+        },
+    }
+
+    if !existed {
+        try {
+            std.sys.Fs.make_dir_all(trimmed)?
+        } catch {
+            std.sys.IoError { path: p, .. } => fail Error.StoreIo {
+                path: p,
+                detail: "failed creating state directory",
+            },
+        }
+    }
+
+    let open_flags = std.os.O_RDONLY | std.os.o_directory() | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd = try {
+        std.os.open(trimmed, open_flags, MODE_DIR_0700)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ELOOP {
+                fail Error.InsecureLayout {
+                    path: trimmed.clone(),
+                    reason: "refusing symlink as private runtime directory",
+                }
+            }
+            if code == std.os.ENOTDIR {
+                fail Error.InsecureLayout {
+                    path: trimmed.clone(),
+                    reason: "expected a real directory",
+                }
+            }
+            fail Error.StoreIo {
+                path: trimmed.clone(),
+                detail: "failed opening directory for verification (errno ${code})",
+            }
+        },
+    }
+    defer std.os.close_quiet(move fd)
+
+    let st = std.sys.zero_stat()
+    try {
+        let _ = std.os.Libc.fstat(fd.borrow().raw_fd(), mut st)?
+    } catch {
+        std.os.Errno { code } => fail Error.StoreIo {
+            path: trimmed.clone(),
+            detail: "fstat failed on directory (errno ${code})",
+        },
+    }
+    let mode = std.sys.stat_mode(st)
+    if (mode & STAT_TYPE_MASK) != STAT_DIR_TYPE {
+        fail Error.InsecureLayout {
+            path: trimmed.clone(),
+            reason: "verified descriptor is not a directory",
+        }
+    }
+    let owner_uid = std.sys.stat_uid(st)
+    if owner_uid != my_euid {
+        fail Error.InsecureLayout {
+            path: trimmed.clone(),
+            reason: "directory owned by UID ${owner_uid}, expected effective UID ${my_euid}",
+        }
+    }
+    let perms = mode & STAT_PERM_MASK
+    if existed {
+        if reject_any_group_world_bits && (perms & STAT_GROUP_WORLD_ANY) != 0u16 {
+            fail Error.InsecureLayout {
+                path: trimmed.clone(),
+                reason: "private socket fallback directory has group/world permissions",
+            }
+        }
+        if (perms & STAT_GROUP_WORLD_WRITE) != 0u16 {
+            fail Error.InsecureLayout {
+                path: trimmed.clone(),
+                reason: "directory has group or world writable permissions",
+            }
+        }
+    }
+    if perms != 448u16 {
+        let st2 = std.sys.zero_stat()
+        try {
+            std.os.fchmod(fd.borrow().raw_fd(), MODE_DIR_0700)?
+            let _ = std.os.Libc.fstat(fd.borrow().raw_fd(), mut st2)?
+        } catch {
+            std.os.Errno { code } => fail Error.StoreIo {
+                path: trimmed.clone(),
+                detail: "failed tightening directory permissions to 0700 (errno ${code})",
+            },
+        }
+        if (std.sys.stat_mode(st2) & STAT_PERM_MASK) != 448u16 {
+            fail Error.InsecureLayout {
+                path: trimmed.clone(),
+                reason: "directory permissions failed to tighten to 0700",
+            }
+        }
+    }
+
+    let canonical = try {
+        std.sys.Fs.resolve(trimmed)?
+    } catch {
+        std.sys.IoError { .. } => trimmed.clone(),
+    }
+
+    VerifiedStateDir {
+        path: trimmed,
+        canonical_path: canonical,
+        euid: my_euid,
+    }
+}
+
+priv fn verify_owned_regular_lock_fd(
+    raw_fd: i32,
+    path: str,
+    expected_uid: u32,
+) needs { std.os.Libc } fails { Error } {
+    let st = std.sys.zero_stat()
+    try {
+        let _ = std.os.Libc.fstat(raw_fd, mut st)?
+    } catch {
+        std.os.Errno { code } => fail Error.StoreIo {
+            path: path.clone(),
+            detail: "fstat failed on lock file (errno ${code})",
+        },
+    }
+    let mode = std.sys.stat_mode(st)
+    if (mode & STAT_TYPE_MASK) != STAT_REG_TYPE {
+        fail Error.InsecureLayout {
+            path: path.clone(),
+            reason: "daemon.lock must be a regular file (refusing symlinks and special files)",
+        }
+    }
+    if std.sys.stat_uid(st) != expected_uid {
+        fail Error.InsecureLayout {
+            path: path.clone(),
+            reason: "daemon.lock is not owned by the current effective user",
+        }
+    }
+    if (mode & STAT_GROUP_WORLD_WRITE) != 0u16 {
+        fail Error.InsecureLayout {
+            path: path.clone(),
+            reason: "daemon.lock has insecure group/world writable permissions",
+        }
+    }
+}
+
+/// Checks whether `FD_CLOEXEC` is actively set on `raw_fd` via `fcntl(F_GETFD)`.
+pub fn is_fd_cloexec(raw_fd: i32) -> bool needs { std.os.Libc } {
+    let flags_res: Result<i32, i32> = try {
+        Result.Ok(std.os.Libc.fcntl(raw_fd, FCNTL_F_GETFD, 0i32)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    match flags_res {
+        Result.Ok(flags) => (flags & std.os.FD_CLOEXEC) != 0i32,
+        Result.Err(_) => false,
+    }
+}
+
+/// Exclusive linear daemon election lock held for the ENTIRE resident daemon lifetime.
+pub linear struct Lock {
+    priv fd: std.os.Fd,
+    priv lock_path: str,
+    priv state_dir: str,
+    priv canonical_state_dir: str,
+    priv euid: u32,
+    priv record: LockRecord,
+}
+
+pub fn Lock.raw_fd(lock: Lock) -> i32 {
+    lock.fd.borrow().raw_fd()
+}
+
+pub fn Lock.lock_path(lock: Lock) -> str {
+    lock.lock_path.clone()
+}
+
+pub fn Lock.state_dir(lock: Lock) -> str {
+    lock.state_dir.clone()
+}
+
+pub fn Lock.canonical_state_dir(lock: Lock) -> str {
+    lock.canonical_state_dir.clone()
+}
+
+pub fn Lock.euid(lock: Lock) -> u32 {
+    lock.euid
+}
+
+pub fn Lock.record(lock: Lock) -> LockRecord {
+    lock.record.clone()
+}
+
+/// Acquires exclusive ownership of `<state_home>/daemon.lock` without blocking on a live
+/// resident daemon.
+pub fn Lock.acquire(
+    state_dir: str,
+    daemon_id: str,
+    control_socket: str,
+) -> Lock needs {
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    bdev.runtime.OsProcSys,
+} fails { Error } {
+    let verified = ensure_verified_state_dir(state_dir)?
+    let lock_path = std.path.join(verified.path, LOCK_FILE_NAME)
+    let open_flags = std.os.O_RDWR | std.os.O_CREAT | std.os.o_nofollow() | std.os.O_CLOEXEC
+
+    let fd = try {
+        std.os.open(lock_path, open_flags, MODE_FILE_0600)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ELOOP {
+                fail Error.InsecureLayout {
+                    path: lock_path,
+                    reason: "refusing symlink at daemon.lock",
+                }
+            }
+            fail Error.StoreIo {
+                path: lock_path,
+                detail: "failed opening daemon.lock (errno ${code})",
+            }
+        },
+    }
+
+    let setup_res: Result<(), Error> = try {
+        verify_owned_regular_lock_fd(fd.borrow().raw_fd(), lock_path, verified.euid)?
+        try {
+            let _ = std.os.Libc.fcntl(fd.borrow().raw_fd(), std.os.F_SETFD, std.os.FD_CLOEXEC)?
+            std.os.fchmod(fd.borrow().raw_fd(), MODE_FILE_0600)?
+        } catch {
+            std.os.Errno { code } => fail Error.StoreIo {
+                path: lock_path.clone(),
+                detail: "failed hardening daemon.lock descriptor (errno ${code})",
+            },
+        }
+        if !is_fd_cloexec(fd.borrow().raw_fd()) {
+            fail Error.InsecureLayout {
+                path: lock_path.clone(),
+                reason: "failed verifying FD_CLOEXEC on daemon.lock",
+            }
+        }
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if setup_res is Result.Err(err) {
+        std.os.close_quiet(move fd)
+        fail err
+    }
+
+    let flock_err: Option<Error> = .None
+    let acquired = for attempt in 0u64..TRANSIENT_LOCK_RETRY_ATTEMPTS {
+        let flock_res: Result<(), i32> = try {
+            std.os.flock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+            Result.Ok(())
+        } catch {
+            std.os.Errno { code } => Result.Err(code),
+        }
+        match flock_res {
+            Result.Ok(()) => break true,
+            Result.Err(code) if code == std.os.EAGAIN || code == 35i32 => {
+                if read_lock_record_from_fd(fd.borrow().raw_fd()) is .Some(rec) {
+                    flock_err = .Some(Error.AlreadyRunning {
+                        daemon_id: .Some(rec.daemon_id),
+                        pid: .Some(rec.pid),
+                        control_socket: .Some(rec.control_socket),
+                        state_dir: verified.path.clone(),
+                    })
+                    break false
+                }
+                if attempt + 1u64 < TRANSIENT_LOCK_RETRY_ATTEMPTS {
+                    std.sys.Clock.sleep(std.time.millis(TRANSIENT_LOCK_RETRY_MS))
+                }
+            },
+            Result.Err(code) => {
+                flock_err = .Some(Error.StoreIo {
+                    path: lock_path.clone(),
+                    detail: "flock(LOCK_EX | LOCK_NB) failed on daemon.lock (errno ${code})",
+                })
+                break false
+            },
+        }
+    } else {
+        false
+    }
+
+    if !acquired {
+        let existing = read_lock_record_from_fd(fd.borrow().raw_fd())
+        std.os.close_quiet(move fd)
+        if flock_err is .Some(err) {
+            fail err
+        }
+        match existing {
+            .Some(rec) => fail Error.AlreadyRunning {
+                daemon_id: .Some(rec.daemon_id),
+                pid: .Some(rec.pid),
+                control_socket: .Some(rec.control_socket),
+                state_dir: verified.path,
+            },
+            .None => fail Error.AlreadyRunning {
+                daemon_id: .None,
+                pid: .None,
+                control_socket: .None,
+                state_dir: verified.path,
+            },
+        }
+    }
+
+    let my_pid = std.sys.Process.pid()
+    let (start_unix, start_usec): (i64, u32) = match bdev.runtime.read_process_start_identity(my_pid) {
+        .Some(id) => (id.start_unix, id.start_usec),
+        .None => {
+            let wall = std.sys.Clock.wall()
+            let sec = if wall.ns >= 0i64 { wall.ns / 1_000_000_000i64 } else { 0i64 }
+            let usec = if wall.ns >= 0i64 { ((wall.ns % 1_000_000_000i64) / 1_000i64).to_u32() } else { 0u32 }
+            (sec, usec)
+        },
+    }
+    let rec = LockRecord {
+        schema: LOCK_SCHEMA_VERSION,
+        daemon_id: daemon_id.clone(),
+        version: bdev.contract.PACKAGE_VERSION,
+        pid: my_pid,
+        start_unix,
+        start_usec,
+        control_socket: control_socket.clone(),
+        state_dir: verified.canonical_path.clone(),
+    }
+
+    let write_res: Result<(), Error> = try {
+        write_lock_record_to_fd(fd.borrow(), lock_path, rec)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if write_res is Result.Err(err) {
+        std.os.close_quiet(move fd)
+        fail err
+    }
+
+    Lock {
+        fd: move fd,
+        lock_path,
+        state_dir: verified.path,
+        canonical_state_dir: verified.canonical_path,
+        euid: verified.euid,
+        record: rec,
+    }
+}
+
+/// Updates the metadata stored inside the already-held exclusive `daemon.lock`.
+pub fn Lock.update_metadata(
+    mut lock: Lock,
+    daemon_id: str,
+    control_socket: str,
+) needs { std.sys.FsSys, std.os.Libc } fails { Error } {
+    let updated = LockRecord {
+        schema: LOCK_SCHEMA_VERSION,
+        daemon_id: daemon_id.clone(),
+        version: lock.record.version.clone(),
+        pid: lock.record.pid,
+        start_unix: lock.record.start_unix,
+        start_usec: lock.record.start_usec,
+        control_socket: control_socket.clone(),
+        state_dir: lock.record.state_dir.clone(),
+    }
+    write_lock_record_to_fd(lock.fd.borrow(), lock.lock_path, updated)?
+    lock.record = updated
+}
+
+/// Clears resident lock metadata while still holding the exclusive lock, then closes the
+/// descriptor to release the OS `flock`.
+pub fn Lock.release(move lock: Lock) needs { std.sys.FsSys, std.os.Libc } {
+    let Lock { fd, lock_path: _, state_dir: _, canonical_state_dir: _, euid: _, record: _ } = move lock
+    let raw = fd.borrow().raw_fd()
+    let _ = try {
+        let _ = std.sys.FsSys.ftruncate(raw, 0i64)?
+        let _ = std.os.Libc.fsync(raw)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    std.os.close_quiet(move fd)
+}
+
+/// Result of non-destructively probing `<state_home>/daemon.lock`.
+@derive(std.Eq)
+pub enum LockProbe {
+    NotHeld,
+    HeldByResident {
+        record: LockRecord,
+    },
+    HeldTransient,
+}
+
+/// Non-blockingly inspects whether a resident daemon currently holds `<state_home>/daemon.lock`.
+pub fn probe_lock(
+    state_dir: str,
+) -> LockProbe needs { std.os.Libc } fails { Error } {
+    let lock_path = std.path.join(state_dir, LOCK_FILE_NAME)
+    let lstat_res: Result<std.sys.CStat, i32> = try {
+        Result.Ok(std.os.lstat(lock_path)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    match lstat_res {
+        Result.Err(code) if code == std.os.ENOENT => return LockProbe.NotHeld,
+        Result.Err(code) => fail Error.StoreIo {
+            path: lock_path,
+            detail: "lstat failed on daemon.lock (errno ${code})",
+        },
+        Result.Ok(st) => {
+            if (std.sys.stat_mode(st) & STAT_TYPE_MASK) != STAT_REG_TYPE {
+                fail Error.InsecureLayout {
+                    path: lock_path,
+                    reason: "daemon.lock is not a regular file",
+                }
+            }
+        },
+    }
+
+    let .Some(my_euid) = std.os.current_euid() else {
+        fail Error.InsecureLayout {
+            path: lock_path,
+            reason: "unable to determine effective user ID",
+        }
+    }
+    let open_flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd = try {
+        std.os.open(lock_path, open_flags, 0u32)?
+    } catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return LockProbe.NotHeld,
+        std.os.Errno { code } => fail Error.StoreIo {
+            path: lock_path,
+            detail: "failed opening daemon.lock for probe (errno ${code})",
+        },
+    }
+    defer std.os.close_quiet(move fd)
+    verify_owned_regular_lock_fd(fd.borrow().raw_fd(), lock_path, my_euid)?
+
+    let try_lock: Result<(), i32> = try {
+        std.os.flock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        Result.Ok(())
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    match try_lock {
+        Result.Ok(()) => {
+            let _ = try { std.os.flock(fd, std.os.FlockMode.Unlock)?; true } catch { std.os.Errno { .. } => false }
+            LockProbe.NotHeld
+        },
+        Result.Err(code) if code == std.os.EAGAIN || code == 35i32 => {
+            match read_lock_record_from_fd(fd.borrow().raw_fd()) {
+                .Some(rec) => LockProbe.HeldByResident { record: rec },
+                .None => LockProbe.HeldTransient,
+            }
+        },
+        Result.Err(code) => fail Error.StoreIo {
+            path: lock_path,
+            detail: "flock probe failed on daemon.lock (errno ${code})",
+        },
+    }
+}
+
+priv fn read_lock_record_from_fd(raw_fd: i32) -> Option<LockRecord> needs { std.os.Libc } {
+    let buf: Vec<u8> = Vec.filled<u8>(4_096u64, 0u8)
+    let n_res: Result<i64, i32> = try {
+        Result.Ok(std.os.Libc.pread(raw_fd, mut buf.items.slice_mut(0u64, 4_096u64), 0i64)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    let n = match n_res {
+        Result.Ok(v) if v > 0i64 => v.to_u64(),
+        _ => return .None,
+    }
+    let slice = buf.view_of()[0u64..n]
+    let text_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(slice)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else { return .None }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        let parsed = std.json.decode<LockRecord>(trimmed)?
+        if parsed.schema == LOCK_SCHEMA_VERSION && parsed.pid > 0u32 && !parsed.daemon_id.is_empty() {
+            .Some(parsed)
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn write_lock_record_to_fd(
+    bfd: std.os.BorrowedFd,
+    path: str,
+    rec: LockRecord,
+) needs { std.sys.FsSys, std.os.Libc } fails { Error } {
+    let raw_fd = bfd.raw_fd()
+    let payload = "${std.json.encode(rec)}\n"
+    let raw = std.bytes.of_str(payload)
+    let slice = raw.view_of()
+    try {
+        let _ = std.sys.FsSys.ftruncate(raw_fd, 0i64)?
+        let written: u64 = 0u64
+        while written < slice.len {
+            let n = bfd.pwrite(slice[written..slice.len], written)?
+            if n == 0u64 {
+                fail std.os.Errno { code: std.os.EIO }
+            }
+            written += n
+        }
+        let _ = std.os.Libc.fsync(raw_fd)?
+    } catch {
+        std.os.Errno { code } => fail Error.StoreIo {
+            path: path.clone(),
+            detail: "failed persisting daemon.lock metadata (errno ${code})",
+        },
+    }
+}
