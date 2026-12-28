@@ -23,12 +23,12 @@ This suite uses Blood's first-party `pkg/verify` package (`test_deps` only, `Blo
   - `src/kernel/formal_tests.blood` (`@tag("formal")`)
   - `scripts/ci/verify-formal-inventory.sh`
   - `scripts/ci/check-formal-mutants.py`
-- Sync commit (`src/kernel/` last verified true to the formal models): `e8fcf05281050b9fad67d05d688e094f78985eb9`
+- Sync commit (`src/kernel/` last verified true to the formal models): `28dd7c3930acf1863e1d804c9915b1d2e7346e9e`
 
 Before trusting a change to `src/kernel/`, check whether production kernel code moved past the sync commit:
 
 ```sh
-git diff e8fcf05281050b9fad67d05d688e094f78985eb9..HEAD -- src/kernel/types.blood src/kernel/effects.blood src/kernel/eviction.blood src/kernel/decisions.blood src/kernel/reducer.blood
+git diff 28dd7c3930acf1863e1d804c9915b1d2e7346e9e..HEAD -- src/kernel/types.blood src/kernel/effects.blood src/kernel/eviction.blood src/kernel/decisions.blood src/kernel/reducer.blood
 ```
 
 If that diff is non-empty, inspect every changed transition, update the models or production code until they agree, run the full formal gate, and advance `Sync commit` only after confirming model-to-code fidelity. For broader drift recovery across changes that did not recheck this skill, use `/maintain-formal-verification-skill`.
@@ -50,7 +50,7 @@ Say which of these a claim rests on. A proof about a function says something abo
 
 `step` calls all of the shared decision functions, so the models check them through `step`. Every pinned mutant is model only: none of them changes code the daemon runs.
 
-`decide_admission` also answers `503 ServiceNotReady` at once for a service that is running but cannot take requests (`route_open: false`). No kernel state produces that input yet, so no model reaches it. A unit test in `src/kernel/kernel_tests.blood` checks the function directly.
+`decide_admission` also answers `503 ServiceNotReady` at once for a page request to a service that is running but cannot take requests (`route_open: false`), and `503 HmrRefusedWhileInactive` for hot-reload traffic to it. No kernel state produces that input yet, so no model reaches it. A unit test in `src/kernel/kernel_tests.blood` checks the function directly.
 
 ## Properties and harms in plain language
 
@@ -136,13 +136,13 @@ Measured with `BLOOD_NO_VERDICT_CACHE=1 blood test --tag formal --slowest 61` on
 | `formal_eviction` | 2172 | 5040 | 14 | 448 | 6360 | 14264 | 14 | 769 ms |
 | `formal_worker_incarnation_metrics` | 290 | 405 | 22 | N/A | 290 | 405 | 21 | 21 ms |
 | `formal_composed_lifecycle` | 2515 | 10014 | 18 | 972 | 7975 | 30131 | 17 | 924 ms |
-| `formal_shared_decisions` | 262 | 2108 | 11 | N/A | 397 | 2943 | 10 | 32 ms |
-| `formal_shared_decisions_not_restartable` | 201 | 1599 | 10 | N/A | 283 | 2060 | 9 | 37 ms |
+| `formal_shared_decisions` | 333 | 2994 | 11 | N/A | 495 | 4121 | 10 | 186 ms |
+| `formal_shared_decisions_not_restartable` | 251 | 2225 | 10 | N/A | 343 | 2798 | 9 | 181 ms |
 
 Additional formal checks in the same `@tag("formal")` run:
 - `formal_linearizability`: Wing-Gong linearizability with Lowe memoization driven by real `bdev.kernel.step` executions. Covers five positive linearizability scenarios (concurrent wake, leader cancel, indeterminate `:info` arrival, cross-service budget LRU with indeterminate touches, and 2-key coupled per-client program order) organized into three independently checked positive `try_linearizable` histories (`formal_lin_wake`, `formal_lin_budget`, and `formal_lin_coupled`), plus two production-driven negative controls (`prod_mutant_non_linearizable_wrong_lru_victim`, `prod_mutant_non_linearizable_leader_cancel_drops_follower`) and one synthetic verifier self-test (`verifier_selftest_non_linearizable_stale_read`).
 - `formal_liveness_negative_control`: Temporal liveness negative control proving a deliberately stranded waiter fails liveness with a concrete `Witness.Lasso` counterexample.
-- `formal_reachability`: `verify.ReachTracker` asserting 61 exercised guards (59 reachable sites and 2 invariants) across the first seven models plus 1 intentionally unreached negative control.
+- `formal_reachability`: `verify.ReachTracker` asserting 66 exercised guards (64 reachable sites and 2 invariants) across all eight models plus 1 intentionally unreached negative control.
 - `formal_mutants_all_48`: `verify.assert_all_break` asserting `Result.Ok(48)` across all 48 pinned mutants.
 
 ## Pinned fail-first mutant catalog
@@ -210,10 +210,18 @@ Each shared function was broken once in a scratch copy of `src/kernel/decisions.
 | `decide_admission`: a request restarts a failed service | `formal_shared_decisions`, `formal_shared_decisions_not_restartable`, `formal_wake`, `formal_composed_lifecycle` |
 | `decide_admission`: treat hot-reload traffic as a page request | `formal_shared_decisions`, `formal_shared_decisions_not_restartable`, `formal_wake` |
 | `keep_running_reasons`: accept an expired job report | `formal_shared_decisions` |
+| `keep_running_reasons`: accept a job report marked as untrusted | `formal_shared_decisions` |
 | `decide_eviction_blockers`: drop `NotReady` | `formal_eviction` |
 | `decide_drain_expiry`: ignore work that arrived during the drain | `formal_shared_decisions` |
 | `counts_as_activity`: ignore finished work | `formal_shared_decisions`, `formal_shared_decisions_not_restartable` |
 | `counts_as_activity`: count hot-reload traffic | `formal_shared_decisions`, `formal_shared_decisions_not_restartable`, `formal_eviction` |
+
+No model reaches these cases, so unit tests in `src/kernel/kernel_tests.blood` cover them. Each break made exactly one unit test fail:
+
+- `decide_admission`: a non-restartable service that is stopping for sleep lets a page request wait
+- `decide_admission`: hot-reload traffic to a running service with a closed route gets the page answer
+- `decide_drain_expiry`: drop the removed service check, or drop the incarnation check
+- `step`: keep the RSS reading of a removed service that becomes an orphan
 
 ## Bounds, fairness assumptions, and what is not covered
 
@@ -225,13 +233,14 @@ Each shared function was broken once in a scratch copy of `src/kernel/decisions.
   - `formal_eviction`: 3 services (two tied at `last_active_at = 10`, one newer worker at `last_active_at = 20`), fixed budget `80` with `60` RSS per known service, optional unknown RSS on the worker, up to 1 drain cancellation and 1 repeated budget tick per run.
   - `formal_worker_incarnation_metrics`: 1 worker across 2 full single-step startup and replacement incarnations, testing pre-reservation and pending-spawn metric rejection, zero-job observation, confirmed exit metric reset, stale-incarnation rejection, stale-sequence rejection, live `Unavailable` orphaning, and `Orphaned` metric rejection.
   - `formal_composed_lifecycle`: 2 services, 2 callers, 2 incarnations on service 0, `max_superseded_spawns: 2`, covering live `Unavailable` and `control_capable: false` authorization revocation across `Starting`, `Ready`, and `Draining` followed by `RemoveWorktree` and stale `DrainTimerExpired`, `Orphaned` and `Stopping` removal, late `PortReserved` disposal after `RemoveWorktree`, held-port protection for active `SupersededSpawn` records and sibling service ports, persistent `quarantined_ports` protection after superseded-spawn quarantine removes the superseded record and across later incarnations, exact full `SendSignal` `ProcessEvidence` and `effect_id` checks, capacity saturation (`503 SpawnBackpressure`), `SpawnFailed`, verified late-spawn termination and port release, and unverified late-spawn orphaning with `QuarantinePort`.
-  - `formal_shared_decisions` and `formal_shared_decisions_not_restartable`: 1 worker service, 1 page caller, 2 incarnations, and 2 clock readings further apart than `max_job_sample_age`. A launch is one action that covers port, spawn, and readiness. Effect, lease, and sample counters reset while nothing issued from them is outstanding, so stale ids stay with the other models. Inspections after orphaning also stay with `formal_process_identity`.
+  - `formal_shared_decisions` and `formal_shared_decisions_not_restartable`: 1 worker service, 1 page caller, 2 incarnations, and 2 clock readings further apart than `max_job_sample_age`. A launch is one action that covers port, spawn, and readiness. Effect and lease counters reset while nothing issued from them is outstanding. `revision` and `last_metrics_seq` reset after every action. Stale ids therefore stay with the other models. Inspections after orphaning also stay with `formal_process_identity`.
 - **Fairness assumptions (temporal liveness):**
   - Enabled startup steps eventually produce a terminal outcome (`ReadinessOk` or `StartupTimeout`; both success and failure remain permitted).
   - Enabled drain expirations, signal completions, and confirmed process exits eventually fire.
   - Memory budget ticks and reclamation steps eventually fire when enabled.
   - Optional user commands (`S0RemoveWorktree`) are separated from environmental progress laws so liveness never depends on a user deleting a worktree.
 - **Not covered by this formal suite:**
+  - Marking a service as a worker for good after its first job report, or after a report marked as untrusted. The kernel does not have this rule yet: only registration sets `is_worker`.
   - The live daemon (`src/daemon/`). It does not call `bdev.kernel.step` or the shared decision functions yet and makes its own lifecycle decisions, which integration tests cover instead.
   - Real OS process spawning, `proc_pidinfo` and `/proc` start-time extraction, `lsof` and socket inode listener inspection, POSIX signal delivery, TCP loopback binding, and disk persistence. Phase 3 host runtime integration tests and `.cursor/skills/verify-blood-localhost/SKILL.md` cover those layers.
   - Unbounded `N`-service scaling beyond the finite domains listed above (Blood runtime checks and unit tests still enforce checked arithmetic overflow and slice bounds).
