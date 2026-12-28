@@ -70,6 +70,10 @@ MUTANTS = [
     ("mutant_removal_signals_unreadable_process", "NrMutant.RemovalSignalsUnreadableProcess", "remove_worktree", "ConformDrift"),
     ("mutant_unsent_removal_signal_not_retried", "NrMutant.UnsentRemovalSignalNotRetried", "signal_unverifiable", "ConformDrift"),
     ("mutant_unsent_signal_orphans", "NrMutant.UnsentSignalOrphans", "signal_unverifiable", "ConformDrift"),
+    ("mutant_job_report_does_not_mark_worker", "DecMutant.JobReportDoesNotMarkWorker", "report_jobs", "ConformDrift"),
+    ("mutant_worker_mark_lost_on_exit", "DecMutant.WorkerMarkLostOnExit", "process_exit", "ConformDrift"),
+    ("mutant_leftover_launch_not_reported", "MemMutant.LeftoverLaunchNotReported", "check_roomy_budget", "ConformOutput"),
+    ("mutant_budget_report_with_nothing_to_say", "MemMutant.ReportWithNothingToSay", "check_roomy_budget", "ConformOutput"),
 ]
 
 AGGREGATE = f"formal_mutants_all_{len(MUTANTS)}: verify.assert_all_break catches all {len(MUTANTS)} pinned mutants"
@@ -87,7 +91,14 @@ REFINE_ARGS = (
 
 
 # These models have one helper that builds the space and refines it, so their tests only call it.
-SHORT_FORMS = {"DecMutant": r'dec_refine\("\w+", {}, true\)', "NrMutant": r'nr_refine\("\w+", {}\)'}
+# A row for one mutant wins over the row for its enum: that mutant needs another starting case.
+SHORT_FORMS = {
+    "DecMutant": r'dec_refine\("\w+", {}, true\)',
+    "DecMutant.JobReportDoesNotMarkWorker": r'dec_refine_not_registered\("\w+", {}\)',
+    "DecMutant.WorkerMarkLostOnExit": r'dec_refine_not_registered\("\w+", {}\)',
+    "NrMutant": r'nr_refine\("\w+", {}\)',
+    "MemMutant": r'mem_refine\("\w+", {}\)',
+}
 
 
 def refine_helper(params: str, returns: str, model: str, state: str, tag: str, sut: str) -> str:
@@ -134,7 +145,7 @@ def pin(op: str, kind: str) -> str:
 
 
 def short_call(mutant: str) -> "str | None":
-    form = SHORT_FORMS.get(mutant.split(".")[0])
+    form = SHORT_FORMS.get(mutant) or SHORT_FORMS.get(mutant.split(".")[0])
     return form and form.replace("{}", re.escape(mutant))
 
 
