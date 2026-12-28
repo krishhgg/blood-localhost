@@ -62,6 +62,8 @@ pub struct RuntimeState {
     priv revoked_runs: Vec<str> = [],
     pub next_inspection_ns: u64 = 0u64,
     pub inspection_index: u64 = 0u64,
+    /// An inspection of a published launch is running. There is never more than one.
+    priv inspecting: bool = false,
     pub recovery_report: RecoveryReport,
 }
 
@@ -2486,6 +2488,7 @@ priv fn run_server_with_barrier(
     let (https_proxy, https_waker) = with_shared_waker(move https_proxy)
     let http_start_ch = std.sync.Channel.new<ProxyWorkerBundle>(1u64)
     let https_start_ch = std.sync.Channel.new<ProxyWorkerBundle>(1u64)
+    let inspection_ch = std.sync.Channel.new<ReadyInspection>(1u64)
     send_proxy_worker_bundle(
         http_start_ch,
         ProxyWorkerBundle {
@@ -2572,6 +2575,16 @@ priv fn run_server_with_barrier(
                 bridge_closed.share(),
                 http_shutdown_triggered.share(),
                 unix_reply_sink.share(),
+                share_opt_waker(main_waker_opt),
+                share_opt_barrier(test_barrier),
+            )
+        }
+
+        let inspection_worker = fork {
+            run_inspection_worker(
+                shared_rt.share(),
+                inspection_ch,
+                bridge_closed.share(),
                 share_opt_waker(main_waker_opt),
                 share_opt_barrier(test_barrier),
             )
@@ -2740,7 +2753,9 @@ priv fn run_server_with_barrier(
                     if rt.needs_store_recovery() && std.sys.Clock.now() >= rt.next_store_recovery_ns {
                         let _ = try_recover_store_sync(mut rt)
                     }
-                    let _ = rt.maintain_ready_launch()
+                    if next_ready_inspection(mut rt) is .Some(seen) {
+                        rt.inspecting = inspection_ch.try_send(seen) is .Ok(_)
+                    }
                     queue_lost_readiness(rt, mut adopted_tasks)
                     if !rt.needs_store_recovery() && rt.supervisor.pending_cleanup_count() > 0u64 {
                         let _ = rt.supervisor.reconcile_pending_cleanups()
@@ -2823,7 +2838,10 @@ priv fn run_server_with_barrier(
         let _ = std.tasks.Task.join(move worker_1)
         let _ = std.tasks.Task.join(move worker_2)
         let _ = std.tasks.Task.join(move worker_3)
+        inspection_ch.close()
+        let _ = std.tasks.Task.join(move inspection_worker)
     }
+    std.sync.Channel.close_drain<ReadyInspection>(move inspection_ch) { move _unread => () }
 
     // Graceful shutdown cleanup sequence (ordered!):
     // 1. Close all client/SSE and active adopted-revalidation probe descriptors.
@@ -3354,15 +3372,27 @@ priv fn quarantine_launch_with_store(
         format_reval_event_json(service_id, incarnation, generation, "orphaned", .Some(handle.root_process.pid)))
 }
 
-/// Inspect at most one launch per tick in round-robin order, independently of client
-/// traffic. Never signal a process or release a port on incomplete tree evidence.
-pub fn RuntimeState.maintain_ready_launch(
-    mut rt: RuntimeState,
-) -> Option<Event> needs {
-    std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.ProcSys, bdev.runtime.OsProcSys,
-} {
+/// One published launch as it was when its periodic inspection began.
+priv struct ReadyInspection {
+    rec: bdev.identity.PersistedLaunchRecord,
+    handle: bdev.runtime.SupervisedLaunch,
+}
+
+/// What an inspection saw. `handle` carries the descendants found on the way.
+priv struct ReadyFinding {
+    seen: ReadyInspection,
+    handle: bdev.runtime.SupervisedLaunch,
+    tree: bdev.runtime.TreeExitStatus,
+    standing: bdev.runtime.LaunchStanding,
+    /// Set while the root is ours. `.None` inside means the published listener still holds.
+    listener: Option<Option<bdev.runtime.ReadinessLoss>>,
+}
+
+/// Choose at most one published launch per tick in round-robin order, independently of client
+/// traffic. The inspection itself reads every process, so it runs without the runtime mutex.
+priv fn next_ready_inspection(mut rt: RuntimeState) -> Option<ReadyInspection> needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
-    if rt.needs_store_recovery() || rt.shutdown_requested || now < rt.next_inspection_ns {
+    if rt.inspecting || rt.needs_store_recovery() || rt.shutdown_requested || now < rt.next_inspection_ns {
         return .None
     }
     rt.next_inspection_ns = now + POLL_TICK_NS
@@ -3376,29 +3406,73 @@ pub fn RuntimeState.maintain_ready_launch(
     if !(rec.phase is bdev.identity.PersistedLaunchPhase.Starting | bdev.identity.PersistedLaunchPhase.Running) {
         return .None
     }
+    let .Some(handle) = active_launch(rt, rec) else { return .None }
+    if !handle.ready_published || handle.orphaned || handle.confirmed_exited || !matches_launch_record(rec, handle) {
+        return .None
+    }
+    .Some(ReadyInspection { rec, handle })
+}
+
+priv fn active_launch(
+    rt: RuntimeState, rec: bdev.identity.PersistedLaunchRecord,
+) -> Option<bdev.runtime.SupervisedLaunch> {
     let found: Result<bdev.runtime.SupervisedLaunch, bdev.runtime.SupervisorError> = try {
         Result.Ok(rt.supervisor.get_launch(bdev.kernel.ServiceId { value: rec.numeric_service_id },
             bdev.kernel.Incarnation { value: rec.incarnation })?)
     } catch { err => Result.Err(err) }
-    let Result.Ok(handle) = found else { return .None }
-    if !handle.ready_published || handle.orphaned || handle.confirmed_exited || !matches_launch_record(rec, handle) {
-        return .None
-    }
-    // An incomplete scan clears readiness on this copy, so keep what was published.
-    let published = handle.published_endpoint
+    match found { Result.Ok(handle) => .Some(handle), Result.Err(_) => .None }
+}
+
+/// Only reads. The exit status of a direct child stays with the kernel, which also keeps its
+/// PID from being reused, so a finding that is dropped later leaves nothing behind.
+priv fn inspect_ready_launch(seen: ReadyInspection) -> ReadyFinding needs {
+    std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.ProcSys, bdev.runtime.OsProcSys,
+} {
+    let handle = seen.handle.clone()
+    handle.root_is_direct_child = false
     let tree = bdev.runtime.inspect_execution_tree(mut handle)
     let standing = bdev.runtime.launch_standing(handle, tree)
+    let listener: Option<Option<bdev.runtime.ReadinessLoss>> = .None
     if standing is bdev.runtime.LaunchStanding.Controlled {
         let ownership = bdev.runtime.inspect_listener_ownership_with_tracked(
             handle.root_process, handle.incarnation, handle.port, collect_tracked_member_identities(handle.known_descendants),
         )
-        if published is .Some(ep)
+        if seen.handle.published_endpoint is .Some(ep)
             && bdev.runtime.readiness_publish_endpoint_matches(
                 ep, ownership, handle.root_process, handle.incarnation, handle.port,
             ).is_some()
         {
+            listener = .Some(.None)
+        } else {
+            // Exit may have raced the listener check. Only a second complete tree
+            // inspection can distinguish exit from a lost listener or surviving child.
+            tree = bdev.runtime.inspect_execution_tree(mut handle)
+            standing = bdev.runtime.launch_standing(handle, tree)
+            listener = .Some(.Some(bdev.runtime.readiness_loss_for_ownership(ownership)))
+        }
+    }
+    handle.root_is_direct_child = seen.handle.root_is_direct_child
+    ReadyFinding { seen: seen.clone(), handle, tree, standing, listener }
+}
+
+/// Apply a finding only while the record and the launch are exactly the ones that were
+/// inspected. A stop, removal, restart or any other change since then wins, and the finding
+/// changes nothing. Never signal a process or release a port on incomplete tree evidence.
+priv fn apply_ready_finding(
+    mut rt: RuntimeState, finding: ReadyFinding,
+) -> Option<Event> needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.ProcSys } {
+    let rec = finding.seen.rec.clone()
+    if rt.needs_store_recovery() || rt.shutdown_requested
+        || rt.store.find_launch_record(rec.service_id) != .Some(rec.clone())
+        || active_launch(rt, rec) != .Some(finding.seen.handle.clone()) { return .None }
+    let handle = finding.handle.clone()
+    match finding.standing {
+        bdev.runtime.LaunchStanding.Controlled => {
+            if finding.listener is .Some(.Some(loss)) {
+                return withdraw_launch_readiness(mut rt, rec.service_id, mut handle, loss)
+            }
             // Root and listener are ours. A partial view of the descendants changes nothing.
-            if !(tree is bdev.runtime.TreeExitStatus.Running { .. }) { return .None }
+            if !(finding.tree is bdev.runtime.TreeExitStatus.Running { .. }) { return .None }
             update_supervisor_launch_quiet(mut rt.supervisor, handle)
             let tracked = map_descendants_for_store(handle.known_descendants)
             if tracked != rec.known_descendants {
@@ -3412,29 +3486,55 @@ pub fn RuntimeState.maintain_ready_launch(
                     schedule_store_recovery_backoff(mut rt)
                 }
             }
-            return .None
-        }
-        // Exit may have raced the listener check. Only a second complete tree
-        // inspection can distinguish exit from a lost listener or surviving child.
-        tree = bdev.runtime.inspect_execution_tree(mut handle)
-        standing = bdev.runtime.launch_standing(handle, tree)
-        if standing is bdev.runtime.LaunchStanding.Controlled {
-            return withdraw_launch_readiness(mut rt, rec.service_id, mut handle,
-                bdev.runtime.readiness_loss_for_ownership(ownership))
-        }
-    }
-    match standing {
-        bdev.runtime.LaunchStanding.Exited => record_unexpected_exit(mut rt, rec.service_id, handle,
-            launch_failure("SERVICE_EXITED", "runtime", "Service execution tree exited after readiness.")),
-        bdev.runtime.LaunchStanding.Unreadable | bdev.runtime.LaunchStanding.Controlled => {
+            .None
+        },
+        bdev.runtime.LaunchStanding.Exited => {
+            bdev.runtime.reap_exited_root(mut handle)
+            record_unexpected_exit(mut rt, rec.service_id, handle,
+                launch_failure("SERVICE_EXITED", "runtime", "Service execution tree exited after readiness."))
+        },
+        bdev.runtime.LaunchStanding.Unreadable => {
             withdraw_launch_readiness(mut rt, rec.service_id, mut handle, bdev.runtime.ReadinessLoss.IdentityUnreadable)
         },
         bdev.runtime.LaunchStanding.Lost | bdev.runtime.LaunchStanding.RootExited => {
+            bdev.runtime.reap_exited_root(mut handle)
             provide { bdev.identity.Store.AlreadyLocked } {
                 quarantine_launch_with_store(mut rt, rec.service_id, mut handle, ownership_lost_failure())
             }
         },
     }
+}
+
+/// The path a test barrier uses to hold an inspection between its copy and its first read.
+priv const INSPECTION_BARRIER_PATH: str = "/inspection"
+
+/// Runs one inspection at a time. Neither the main loop, which accepts control clients, nor a
+/// holder of the runtime mutex ever waits for it.
+priv fn run_inspection_worker(
+    move shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    inspection_ch: std.sync.Channel<ReadyInspection>,
+    move bridge_closed: std.sync.Shared<std.sync.Atomic<bool>>,
+    move main_waker_opt: Option<std.sync.Shared<std.sys.Waker>>,
+    move test_barrier: Option<ControlTestBarrier>,
+) needs {
+    std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.ProcSys, bdev.runtime.OsProcSys,
+} {
+    loop {
+        let next: Option<ReadyInspection> = try { .Some(inspection_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+        let .Some(seen) = next else { break }
+        maybe_wait_on_control_test_barrier(test_barrier,
+            ControlRequest { method: "", path: INSPECTION_BARRIER_PATH, query: "hold=http", headers: [], body: "" }, bridge_closed)
+        let finding = inspect_ready_launch(seen)
+        let changed = std.sync.Shared.with_mutex<RuntimeState, bool>(shared_rt, |mut rt: RuntimeState| -> bool {
+            rt.inspecting = false
+            apply_ready_finding(mut rt, finding).is_some()
+        })
+        if changed { wake_opt_waker(main_waker_opt) }
+    }
+    release_opt_barrier(move test_barrier)
+    release_opt_waker(move main_waker_opt)
+    std.sync.Shared.release_atomic<bool>(move bridge_closed)
+    std.sync.Shared.release_mutex<RuntimeState>(move shared_rt)
 }
 
 priv fn ownership_lost_failure() -> bdev.contract.FailureDetail {

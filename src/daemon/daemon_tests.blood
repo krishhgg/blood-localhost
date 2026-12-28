@@ -6292,6 +6292,13 @@ test "quarantine of a confirmed identity mismatch survives missing, torn and com
     }
 }
 
+priv fn inspect_next_launch(mut rt: RuntimeState) -> Option<Event> needs {
+    std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.ProcSys, bdev.runtime.OsProcSys,
+} {
+    let .Some(seen) = next_ready_inspection(mut rt) else { return .None }
+    apply_ready_finding(mut rt, inspect_ready_launch(seen))
+}
+
 test "ready maintenance releases a fully exited tree but quarantines a surviving descendant without signaling it" {
     provide {
         std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
@@ -6331,7 +6338,7 @@ test "ready maintenance releases a fully exited tree but quarantines a surviving
             let handle = rt.supervisor.get_launch(spawned.service_id, spawned.incarnation)?
             let probe = bdev.runtime.verify_adopted_launch_ready(mut handle, readiness)
             rt.supervisor.update_active_launch(move handle)?
-            let first = rt.maintain_ready_launch()
+            let first = inspect_next_launch(mut rt)
             let tracked = rt.supervisor.get_launch(spawned.service_id, spawned.incarnation)?
             let tracked_on_disk = rt.store.find_launch_record(reg.service_id) is .Some(rec)
                 && rec.known_descendants.len() == child
@@ -6344,7 +6351,7 @@ test "ready maintenance releases a fully exited tree but quarantines a surviving
             }
             let ev: Option<Event> = .None
             while ev.is_none() && std.sys.Clock.now() < until {
-                ev = rt.maintain_ready_launch()
+                ev = inspect_next_launch(mut rt)
                 wait_ms_helper(10i64)
             }
             let child_alive = if tracked.known_descendants.len() == 1u64 {
@@ -6372,6 +6379,155 @@ test "ready maintenance releases a fully exited tree but quarantines a surviving
                     && rec.quarantined_port == .Some(port) && rec.known_descendants.len() == 1u64
             }
         }
+    }
+}
+
+/// Runs `change` against a preview whose periodic inspection is held open between its copy and
+/// its first read, then lets that inspection finish and reports what the daemon believes.
+priv fn change_during_inspection(change: str) -> str needs {
+    std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+    std.tasks.Tasks, PeerAuth, bdev.identity.Store,
+} fails { Error, std.sys.IoError, std.sys.Nonzero } {
+    let tmp = std.r#test.TempDir.with_prefix("bdev-inspect-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    let state_dir = std.path.join(root, "state")
+    let repo = std.path.join(root, "repo-app")
+    init_test_git_repo(repo, "main")?
+    let writer_exe = prepare_segmenting_test_log_writer(root)?
+    let host_env = bdev.runtime.snapshot_host_environ()
+    let quit = std.path.join(root, "quit")
+    let py = "import http.server,os,socketserver,sys\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(str(os.getpid()).encode())\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1',int(os.environ['PORT'])),H) as s:\n    s.timeout = 0.03\n    while not os.path.exists(sys.argv[1]): s.handle_request()\n"
+    let entered = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let release = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    defer {
+        release_shared_waitflag(move entered)
+        release_shared_waitflag(move release)
+    }
+    let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+    defer close_server_ctrl_ch(move ctrl_ch)
+    let seen: Result<str, TestFail> = Result.Err(TestFail { msg: "daemon did not start" })
+    scope {
+        let srv_task = fork {
+            let (srv, ctrl) = Server.bind(ServerConfig {
+                state_dir: state_dir.clone(), enable_tls: false, install_signals: false,
+                inherited_env: host_env.clone(), log_writer: writer_exe.clone(),
+            })?
+            let barrier = ControlTestBarrier {
+                target_path: INSPECTION_BARRIER_PATH,
+                http_entered: entered.share(), http_release: release.share(),
+                https_entered: entered.share(), https_release: release.share(),
+                timeout_ns: 15_000_000_000u64,
+            }
+            send_server_ctrl(ctrl_ch, move ctrl)
+            run_server_with_barrier(move srv, .None, .Some(move barrier))
+        }
+        let ctrl_opt = recv_server_ctrl(ctrl_ch)
+        match move ctrl_opt {
+            .None => (),
+            .Some(ctrl) => {
+                defer stop_and_release_server_ctrl(move ctrl)
+                seen = try { Result.Ok(change_held_preview(state_dir, repo, py, quit, change, entered, release)?) } catch {
+                    tf => Result.Err(tf),
+                }
+            },
+        }
+        let _ = srv_task.join()?
+    }
+    match seen { Result.Ok(text) => text, Result.Err(tf) => tf.msg }
+}
+
+priv fn change_held_preview(
+    state_dir: str, repo: str, py: str, quit: str, change: str,
+    entered: std.sync.Shared<std.sync.WaitFlag>, release: std.sync.Shared<std.sync.WaitFlag>,
+) -> str needs {
+    std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, bdev.runtime.OsProcSys, PeerAuth,
+    bdev.identity.Store,
+} fails { TestFail } {
+    try {
+        let client = Client.discover_live(state_dir)?
+        let snap = client.run_service(RunServiceRequest {
+            cwd: repo.clone(), adapter: .Some("custom"),
+            command: ["python3", "-u", "-c", py.clone(), quit.clone()],
+            ready_path: .Some("/"), ready_timeout_ms: .Some(8_000u64),
+        })?
+        let .Some(before) = snap.process else { return "no process" }
+        let held = std.sync.Shared.with<std.sync.WaitFlag, bool>(
+            entered, |wf: std.sync.WaitFlag| -> bool { wf.wait_timeout(5_000_000_000u64) },
+        )
+        if !held { return "no inspection started" }
+        let began = std.sys.Clock.now()
+        if change == "exit" {
+            let .Some(proc) = recorded_root(state_dir) else { return "no recorded process" }
+            std.sys.write_text(quit, "exit")?
+            let until = began + 3_000_000_000u64
+            while bdev.runtime.is_process_identity_alive(proc.pid, proc.start_unix, proc.start_usec) == .Some(true)
+                && std.sys.Clock.now() < until { wait_ms_helper(10i64) }
+        } else if change == "remove" {
+            let _ = client.remove_worktree(RemoveWorktreeRequest { target: snap.preview_id.clone() })?
+        } else {
+            let _ = client.stop_service(StopServiceRequest { target: snap.preview_id.clone() })?
+            if change == "restart" {
+                let _ = client.start_service(StartServiceRequest { target: snap.preview_id.clone() })?
+            }
+        }
+        let waited = std.sys.Clock.now() - began >= 12_000_000_000u64
+        std.sync.Shared.with<std.sync.WaitFlag, ()>(release, |wf: std.sync.WaitFlag| { wf.notify_all() })
+        // Longer than an inspection and several rounds of the ones that follow it.
+        wait_ms_helper(800i64)
+        let list = client.state()?
+        let evs = client.events_once(0u64)?
+        let text = "waited=${waited}"
+        for i in 0u64..list.services.len() {
+            let s = list.services[i]
+            let fresh = s.process is .Some(p) && p.pid != before.pid
+            let code = if s.failure is .Some(f) { f.code } else { "" }
+            text = "${text} ${s.state.wire_name()} ready=${s.ready} new_process=${fresh} code=${code}"
+        }
+        "${text} failed=${evs.contains("event: service.failed")} orphaned=${evs.contains("event: service.orphaned")} not_ready=${evs.contains("event: service.not_ready")}"
+    } catch {
+        std.sys.IoError { .. } => fail TestFail { msg: "io error" },
+        e => fail TestFail { msg: e.message() },
+    }
+}
+
+test "a stop during a held inspection finishes first and the old finding is dropped" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+        std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        assert change_during_inspection("stop")?
+            == "waited=false stopped ready=false new_process=false code= failed=false orphaned=false not_ready=false"
+    }
+}
+
+test "a restart during a held inspection finishes first and the old finding is dropped" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+        std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        assert change_during_inspection("restart")?
+            == "waited=false ready ready=true new_process=true code= failed=false orphaned=false not_ready=false"
+    }
+}
+
+test "a removal during a held inspection finishes first and the old finding is dropped" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+        std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        assert change_during_inspection("remove")?
+            == "waited=false removed ready=false new_process=false code=WORKTREE_REMOVED failed=false orphaned=false not_ready=false"
+    }
+}
+
+test "an exit during a held inspection is what that inspection reports" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+        std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        assert change_during_inspection("exit")?
+            == "waited=false failed ready=false new_process=false code=SERVICE_EXITED failed=true orphaned=false not_ready=false"
     }
 }
 
