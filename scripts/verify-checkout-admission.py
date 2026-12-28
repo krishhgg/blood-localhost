@@ -1,5 +1,6 @@
 """Exercise checkout identity with real Git metadata and an absolute-path server."""
 
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 import json
 import os
@@ -49,7 +50,56 @@ class App(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
     do_POST = do_GET
 
-http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_forever()
+if (root / "shared-port").exists():
+    # Each child opens its own socket. The replacement listens before the old one exits.
+    import signal, socket, time
+    def worker():
+        pid = os.fork()
+        if pid:
+            return pid
+        server = http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), App, bind_and_activate=False)
+        server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        server.server_bind()
+        server.server_activate()
+        (root / f"listening-{os.getpid()}").touch()
+        server.serve_forever()
+    pid = worker()
+    while not (root / "swap").exists():
+        time.sleep(.01)
+    replacement = worker()
+    while not (root / f"listening-{replacement}").exists():
+        time.sleep(.01)
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    (root / "swapped").write_text(str(replacement))
+    os.waitpid(replacement, 0)
+    sys.exit()
+
+server = http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), App)
+if (root / "workers").exists():
+    # The parent only owns the socket. Short-lived children answer requests.
+    import time
+    while True:
+        while len(alive := {p for p in globals().get("alive", set()) if os.waitpid(p, os.WNOHANG) == (0, 0)}) < 4:
+            pid = os.fork()
+            if not pid:
+                for _ in range(4):
+                    server.handle_request()
+                os._exit(0)
+            alive.add(pid)
+        time.sleep(.005)
+elif not (root / "handover").exists():
+    server.serve_forever()
+else:
+    import time
+    server.timeout = .005
+    while not (root / "pause").exists():
+        server.handle_request()
+    server.server_close()
+    (root / "paused").touch()
+    deadline = time.monotonic() + 15
+    while not (root / "finish").exists() and time.monotonic() < deadline:
+        time.sleep(.01)
 """)
     (repo / "app").mkdir()
     (repo / "app/marker").write_text("main")
@@ -205,6 +255,96 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_foreve
     wait_until(lambda: exited(original_pid))
     cli("stop", adopted["preview_id"])
     print("PASS move during adoption blocks stale events and traffic until a matching restart")
+
+    # Transfer the port while both the original PID and checkout stay live.
+    # Record raw traffic, including an incomplete HTTP request, at the new socket.
+    handover = repo.with_name("handover")
+    add(handover, "handover")
+    (handover / "handover").touch()
+    owner = launch(handover)
+    original_pid = owner["process"]["pid"]
+    assert get(owner, 200, method="POST") == [original_pid, "handover"]
+    port = cli("inspect", owner["preview_id"])["endpoint"]["port"]
+    try:
+        with socket.socket() as other:
+            other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            (handover / "pause").touch()
+            wait_until((handover / "paused").exists)
+            get(owner, 503)
+            other.bind(("127.0.0.1", port))
+            other.listen()
+            assert not exited(original_pid)
+            get(owner, 503, method="POST")
+            get(owner, 503, tls=True)
+            assert get(main, 200) == [main["process"]["pid"], "main"]
+            assert not exited(original_pid)
+            other.setblocking(False)
+            while True:
+                try:
+                    conn, _ = other.accept()
+                except BlockingIOError:
+                    break
+                with conn:
+                    conn.settimeout(1)
+                    assert conn.recv(1) == b"", "replacement received request bytes"
+    finally:
+        (handover / "finish").touch()
+    # A quarantined child may stay a zombie until its daemon stops.
+    wait_until(lambda: subprocess.run(["ps", "-o", "stat=", "-p", str(original_pid)],
+                                      text=True, capture_output=True).stdout.strip()[:1] in ("", "Z"))
+    print("PASS listener handover refuses stale writes while the original checkout and PID stay live")
+
+    # Real dev servers sit behind a wrapper and recycle workers. Neither may
+    # look like a lost listener or a new launch to requests already in flight.
+    pool = repo.with_name("pool")
+    add(pool, "pool")
+    (pool / "workers").touch()
+    workers = cli("run", "--cwd", pool, "--adapter", "custom",
+                  command=("--", "python3", "-c",
+                           "import subprocess, sys; sys.exit(subprocess.call([sys.executable, '-u', 'app.py', sys.argv[1]]))",
+                           hits))
+    with ThreadPoolExecutor(12) as threads:
+        served = list(threads.map(lambda _: get(workers, 200), range(240)))
+    pids = {pid for pid, _ in served}
+    assert len(pids) > 8 and workers["process"]["pid"] not in pids
+    cli("stop", workers["preview_id"])
+    print(f"PASS 240 concurrent requests reach {len(pids)} recycled worker processes behind a wrapper")
+
+    # Every listener change must send the request back through the full check.
+    for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        name = f"shared-port-{family.name[3:].lower()}"
+        shared = repo.with_name(name)
+        add(shared, name)
+        (shared / "shared-port").touch()
+        owner = launch(shared)
+        port = cli("inspect", owner["preview_id"])["endpoint"]["port"]
+        first = get(owner, 200)
+        assert get(owner, 200) == first and first[0] != owner["process"]["pid"]
+        (shared / "swap").touch()
+        wait_until((shared / "swapped").exists)
+        replacement_pid = int((shared / "swapped").read_text())
+        assert replacement_pid != first[0]
+        for _ in range(2):
+            assert get(owner, 200, method="POST") == [replacement_pid, name]
+        with socket.socket(family) as other:
+            other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            if family == socket.AF_INET6:
+                other.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            other.bind((address, port))
+            other.listen()
+            get(owner, 503, method="POST")
+            get(owner, 503, tls=True)
+            assert get(main, 200) == [main["process"]["pid"], "main"]
+            other.settimeout(.2)
+            try:
+                conn, _ = other.accept()
+            except (TimeoutError, socket.timeout):
+                pass
+            else:
+                with conn:
+                    conn.settimeout(1)
+                    assert conn.recv(1) == b"", "joined listener received request bytes"
+    print("PASS a replaced worker socket is accepted and a listener joining the port is refused")
 
     linked = repo.with_name("live-linked")
     add(linked, "original")

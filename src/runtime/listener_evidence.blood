@@ -1,0 +1,201 @@
+/// Bounded revalidation of a listener that a full ownership inspection already accepted.
+///
+/// The full inspection reads every process and the kernel's whole connection table, which is
+/// too slow to repeat for each proxied request. Linux can answer the same question directly:
+/// `sock_diag` lists only listening sockets, so its cost does not grow with connection count.
+///
+/// Evidence is a reason to skip the full inspection, never a reason to accept a listener that
+/// inspection would refuse. Any difference, failed read or unsupported system returns `false`
+/// and the caller must run the full inspection.
+///
+/// One case is not noticed here: a process outside the launch tree holding a copy of the same
+/// socket. Such a copy can only be handed out by the launched app itself.
+namespace bdev.runtime
+
+priv const NETLINK_FAMILY: i32 = 16i32
+priv const NETLINK_SOCK_DIAG: i32 = 4i32
+/// `SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC`. Dump replies are queued by the kernel before
+/// `send` returns, so a non-blocking read never has to wait for one.
+priv const NETLINK_SOCKET_TYPE: i32 = 0x80803i32
+priv const DIAG_REQUEST_BYTES: u64 = 72u64
+priv const DIAG_REPLY_BYTES: u64 = 72u64
+priv const DIAG_BUFFER_BYTES: u64 = 65536u64
+priv const DIAG_MAX_READS: u64 = 64u64
+priv const NLMSG_HEADER_BYTES: u64 = 16u64
+priv const NLMSG_ERROR: u16 = 2u16
+priv const NLMSG_DONE: u16 = 3u16
+priv const NLM_F_DUMP_INTR: u16 = 0x10u16
+priv const SOCK_DIAG_BY_FAMILY: u16 = 20u16
+priv const TCP_LISTEN: u8 = 10u8
+priv const DIAG_AF_INET: u8 = 2u8
+priv const DIAG_AF_INET6: u8 = 10u8
+
+/// Every listening socket on the published port when it was accepted, and the process that
+/// held all of them.
+@derive(std.Eq)
+pub struct ListenerEvidence {
+    priv holder: BasicProcInfo,
+    priv port: u16,
+    priv sockets: Vec<LinuxNetListenEntry>,
+}
+
+@derive(Copy)
+priv enum DiagChunk {
+    More,
+    Done,
+    Failed,
+}
+
+/// Records evidence right after a full inspection returned `VerifiedOwned`. Returns `.None`
+/// unless that listener process holds every listening socket on the port, across both address
+/// families and including wildcard addresses.
+pub fn capture_listener_evidence(
+    ownership: bdev.kernel.ListenerOwnership,
+) -> Option<ListenerEvidence> needs { std.sys.Fs, std.os.Libc, OsProcSys } {
+    if !(std.os.target() is .Linux) { return .None }
+    let bdev.kernel.ListenerOwnership.VerifiedOwned {
+        listener_pid, listener_start_unix, listener_start_usec, endpoint, ..
+    } = ownership else { return .None }
+    let BasicProcRead.Live { info } = linux_read_basic_proc(listener_pid) else { return .None }
+    if info.start_unix != listener_start_unix || info.start_usec != listener_start_usec { return .None }
+    let evidence = ListenerEvidence {
+        holder: info,
+        port: endpoint.port,
+        sockets: linux_diag_listeners(endpoint.port)?,
+    }
+    if linux_evidence_holds(evidence) { .Some(evidence) } else { .None }
+}
+
+/// Reports whether the exact sockets recorded in `evidence` are still the only listeners on
+/// the port and are still held by the same live process of the same verified launch.
+pub fn listener_evidence_holds(
+    evidence: ListenerEvidence,
+    expected_root: bdev.kernel.ProcessEvidence,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys } {
+    if !(std.os.target() is .Linux) { return false }
+    let bdev.kernel.InspectionOutcome.Observed { process } = inspect_process(expected_root) else { return false }
+    bdev.kernel.ProcessEvidence.authorizes_signal(expected_root, process) && linux_evidence_holds(evidence)
+}
+
+priv fn linux_evidence_holds(evidence: ListenerEvidence) -> bool needs { std.sys.Fs, std.os.Libc, OsProcSys } {
+    let BasicProcRead.Live { info } = linux_read_basic_proc(evidence.holder.pid) else { return false }
+    if info.is_zombie || info.start_unix != evidence.holder.start_unix
+        || info.start_usec != evidence.holder.start_usec { return false }
+    let held: Vec<u64> = []
+    if !(linux_read_pid_socket_inodes(info.pid, mut held) is FdScanStatus.Ok) { return false }
+    // Read the listeners last. If the app closed its socket after the descriptor read, the
+    // socket is already missing here.
+    let .Some(current) = linux_diag_listeners(evidence.port) else { return false }
+    listeners_unchanged(evidence.sockets, current, held)
+}
+
+priv fn listeners_unchanged(
+    recorded: Vec<LinuxNetListenEntry>, current: Vec<LinuxNetListenEntry>, held: Vec<u64>,
+) -> bool {
+    if recorded.is_empty() || recorded.len() != current.len() { return false }
+    for i in 0u64..recorded.len() {
+        if !current.contains(recorded[i]) || !u64_list_contains(held, recorded[i].inode) { return false }
+    }
+    true
+}
+
+/// Lists every listening TCP socket on `port`. `.None` means the answer is incomplete.
+priv fn linux_diag_listeners(port: u16) -> Option<Vec<LinuxNetListenEntry>> needs { std.os.Libc } {
+    let rows: Vec<LinuxNetListenEntry> = []
+    try {
+        let fd = std.os.from_raw(std.os.Libc.socket(NETLINK_FAMILY, NETLINK_SOCKET_TYPE, NETLINK_SOCK_DIAG)?)
+        defer std.os.close_quiet(move fd)
+        let buf: Vec<u8> = Vec.filled<u8>(DIAG_BUFFER_BYTES, 0u8)
+        for family in [DIAG_AF_INET, DIAG_AF_INET6] {
+            let request = diag_request(family, port)
+            if std.os.send(fd, request.view_of())? != DIAG_REQUEST_BYTES { return .None }
+            let finished = false
+            for _ in 0u64..DIAG_MAX_READS {
+                let got = std.os.recv(fd, mut buf.items.slice_mut(0u64, DIAG_BUFFER_BYTES))?
+                match decode_diag_chunk(buf.view_of()[0u64..got], port, mut rows) {
+                    DiagChunk.More => continue,
+                    DiagChunk.Failed => return .None,
+                    DiagChunk.Done => { finished = true; break },
+                }
+            }
+            if !finished { return .None }
+        }
+        .Some(rows)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+/// One `inet_diag_req_v2` dump limited to listening TCP sockets of one family on one port.
+priv fn diag_request(family: u8, port: u16) -> Vec<u8> {
+    let req: Vec<u8> = Vec.filled<u8>(DIAG_REQUEST_BYTES, 0u8)
+    req[0u64] = DIAG_REQUEST_BYTES.to_u8()
+    req[4u64] = SOCK_DIAG_BY_FAMILY.to_u8()
+    // `NLM_F_REQUEST | NLM_F_DUMP`, little-endian.
+    req[6u64] = 0x01u8
+    req[7u64] = 0x03u8
+    req[16u64] = family
+    req[17u64] = 6u8
+    // The state mask `1 << TCP_LISTEN`, little-endian.
+    req[21u64] = 0x04u8
+    req[24u64] = (port >> 8u16).to_u8()
+    req[25u64] = (port & 0xffu16).to_u8()
+    req
+}
+
+priv fn decode_diag_chunk(buf: [u8], port: u16, mut rows: Vec<LinuxNetListenEntry>) -> DiagChunk {
+    let off = 0u64
+    if buf.len == 0u64 { return DiagChunk.Failed }
+    while off < buf.len {
+        if buf.len - off < NLMSG_HEADER_BYTES { return DiagChunk.Failed }
+        let size = read_u32_le(buf, off).to_u64()
+        let kind = read_u16_le(buf, off + 4u64)
+        // The kernel sets this flag when sockets changed while it was listing them.
+        if size < NLMSG_HEADER_BYTES || size > buf.len - off
+            || (read_u16_le(buf, off + 6u64) & NLM_F_DUMP_INTR) != 0u16 { return DiagChunk.Failed }
+        let body = off + NLMSG_HEADER_BYTES
+        if kind == NLMSG_DONE {
+            let clean = size < NLMSG_HEADER_BYTES + 4u64 || read_u32_le(buf, body) == 0u32
+            return if clean { DiagChunk.Done } else { DiagChunk.Failed }
+        }
+        if kind == NLMSG_ERROR || kind != SOCK_DIAG_BY_FAMILY || size < NLMSG_HEADER_BYTES + DIAG_REPLY_BYTES {
+            return DiagChunk.Failed
+        }
+        let row_port = (buf[body + 4u64].to_u16() << 8u16) | buf[body + 5u64].to_u16()
+        if buf[body + 1u64] != TCP_LISTEN || row_port != port { return DiagChunk.Failed }
+        let .Some(address) = diag_address(buf[body], buf[body + 8u64..body + 24u64]) else { return DiagChunk.Failed }
+        let family = if buf[body] == DIAG_AF_INET {
+            bdev.kernel.LoopbackFamily.Ipv4
+        } else {
+            bdev.kernel.LoopbackFamily.Ipv6
+        }
+        rows.push(LinuxNetListenEntry {
+            endpoint: bdev.kernel.LoopbackEndpoint { family, address, port },
+            uid: read_u32_le(buf, body + 64u64),
+            inode: read_u32_le(buf, body + 68u64).to_u64(),
+        })
+        off += (size + 3u64) & ~3u64
+    }
+    DiagChunk.More
+}
+
+priv fn diag_address(family: u8, raw: [u8]) -> Option<bdev.kernel.EndpointAddress> {
+    let width = if family == DIAG_AF_INET { 4u64 } else if family == DIAG_AF_INET6 { 16u64 } else { return .None }
+    let used = 0u64
+    for i in 0u64..width { if raw[i] != 0u8 { used += 1u64 } }
+    let v4 = family == DIAG_AF_INET
+    if used == 0u64 {
+        return .Some(if v4 { bdev.kernel.EndpointAddress.WildcardV4 } else { bdev.kernel.EndpointAddress.WildcardV6 })
+    }
+    if v4 && raw[0u64] == 127u8 && raw[3u64] == 1u8 && used == 2u64 {
+        return .Some(bdev.kernel.LoopbackEndpoint.ipv4_loopback(1u16).address)
+    }
+    if !v4 && raw[15u64] == 1u8 && used == 1u64 {
+        return .Some(bdev.kernel.LoopbackEndpoint.ipv6_loopback(1u16).address)
+    }
+    .Some(bdev.kernel.EndpointAddress.Other)
+}
+
+priv fn read_u16_le(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1u64].to_u16() << 8u16)
+}

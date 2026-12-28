@@ -11,7 +11,11 @@ priv struct Admission {
     group: str,
     entry: bdev.identity.WorktreeRecord,
     launch: bdev.identity.PersistedLaunchRecord,
-    endpoint: VerifiedEndpointInfo,
+    root: bdev.kernel.ProcessEvidence,
+    incarnation: bdev.kernel.Incarnation,
+    tracked: Vec<bdev.runtime.TrackedMemberIdentity>,
+    endpoint: bdev.kernel.LoopbackEndpoint,
+    listener_verified: bool = false,
     deadline: u64,
     connected: bool,
     dialing: bool,
@@ -48,8 +52,100 @@ priv fn same_publication(rt: RuntimeState, ticket: Admission) -> bool {
     if rt.shutdown_requested || rt.needs_store_recovery() { return false }
     let entry = ticket.entry
     let .Some(rec) = rt.store.find_launch_record(entry.service_id) else { return false }
-    rec == ticket.launch && rt.store.state.entries.contains(entry)
-        && verified_endpoint_for_service(rt, entry.service_id) == .Some(ticket.endpoint.clone())
+    if !same_launch_record(rec, ticket.launch) || !registration_unchanged(rt, entry)
+        || !launch_at_registered_cwd(rt.store.state, rec) { return false }
+    let .Some(h) = published_handle(rt, rec) else { return false }
+    h.root_process == ticket.root && h.incarnation == ticket.incarnation
+        && h.published_endpoint == .Some(ticket.endpoint)
+}
+
+/// Maintenance refreshes the descendant list whenever a server recycles its
+/// workers. That is not a new launch, so requests in flight must survive it.
+priv fn same_launch_record(
+    cur: bdev.identity.PersistedLaunchRecord, seen: bdev.identity.PersistedLaunchRecord,
+) -> bool {
+    let normal = cur.clone()
+    normal.known_descendants = seen.known_descendants.clone()
+    normal == seen
+}
+
+/// A commit in the checkout updates the displayed revision, not its identity.
+priv fn registration_unchanged(rt: RuntimeState, entry: bdev.identity.WorktreeRecord) -> bool {
+    for i in 0u64..rt.store.state.entries.len() {
+        if rt.store.state.entries[i].service_id != entry.service_id { continue }
+        let normal = rt.store.state.entries[i].clone()
+        normal.last_revision = entry.last_revision.clone()
+        return normal == entry
+    }
+    false
+}
+
+priv fn published_handle(
+    rt: RuntimeState, rec: bdev.identity.PersistedLaunchRecord,
+) -> Option<bdev.runtime.SupervisedLaunch> {
+    let handles = rt.supervisor.launches_snapshot()
+    for i in 0u64..handles.len() {
+        if launch_is_published(rec, handles[i]) { return .Some(handles[i].clone()) }
+    }
+    .None
+}
+
+/// A listener that a full inspection accepted for one exact launch.
+priv struct AcceptedListener {
+    root: bdev.kernel.ProcessEvidence,
+    incarnation: bdev.kernel.Incarnation,
+    endpoint: bdev.kernel.LoopbackEndpoint,
+    evidence: bdev.runtime.ListenerEvidence,
+}
+
+priv fn accepted_listener(rt: RuntimeState, ticket: Admission) -> Option<bdev.runtime.ListenerEvidence> {
+    for i in 0u64..rt.accepted_listeners.len() {
+        let known = rt.accepted_listeners[i]
+        if known.root == ticket.root && known.incarnation == ticket.incarnation
+            && known.endpoint == ticket.endpoint { return .Some(known.evidence.clone()) }
+    }
+    .None
+}
+
+/// Replaces this launch's evidence and drops evidence of launches that are gone.
+priv fn accept_listener(mut rt: RuntimeState, ticket: Admission, evidence: bdev.runtime.ListenerEvidence) {
+    let launches = rt.supervisor.launches_snapshot()
+    let kept: Vec<AcceptedListener> = []
+    for i in 0u64..rt.accepted_listeners.len() {
+        let known = rt.accepted_listeners[i]
+        if known.root == ticket.root { continue }
+        for j in 0u64..launches.len() {
+            if launches[j].root_process == known.root { kept.push(known.clone()); break }
+        }
+    }
+    kept.push(AcceptedListener {
+        root: ticket.root, incarnation: ticket.incarnation, endpoint: ticket.endpoint, evidence: evidence.clone(),
+    })
+    rt.accepted_listeners = kept
+}
+
+/// Only the admission worker inspects the OS. A still-running root can
+/// relinquish its listener without changing its PID or launch record.
+/// Unchanged sockets skip the full inspection. Anything else lets it decide.
+priv fn current_listener_matches(
+    shared: std.sync.Shared<std.sync.Mutex<RuntimeState>>, ticket: Admission,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.os.Libc, bdev.runtime.OsProcSys } {
+    let known = std.sync.Shared.with_mutex<RuntimeState, Option<bdev.runtime.ListenerEvidence>>(
+        shared, |mut rt: RuntimeState| -> Option<bdev.runtime.ListenerEvidence> { accepted_listener(rt, ticket) },
+    )
+    if known is .Some(evidence) && bdev.runtime.listener_evidence_holds(evidence, ticket.root) { return true }
+    let ownership = bdev.runtime.inspect_listener_ownership_with_tracked(
+        ticket.root, ticket.incarnation, ticket.endpoint.port, ticket.tracked,
+    )
+    if bdev.runtime.readiness_publish_endpoint_matches(
+        ticket.endpoint, ownership, ticket.root, ticket.incarnation, ticket.endpoint.port,
+    ).is_none() { return false }
+    if bdev.runtime.capture_listener_evidence(ownership) is .Some(evidence) {
+        std.sync.Shared.with_mutex<RuntimeState, ()>(
+            shared, |mut rt: RuntimeState| { accept_listener(mut rt, ticket, evidence) },
+        )
+    }
+    true
 }
 
 priv fn admit_route(
@@ -74,6 +170,14 @@ priv fn admit_route(
                 return bdev.transport.RouteDecision.WaitForAdmission { timeout_ms: ADMISSION_MS }
             }
             if !(outcome is bdev.identity.RouteCheckout.Live) { return admission_unavailable() }
+            if !ticket.listener_verified {
+                forget_admission(mut rt, req.request_id)
+                return respond_daemon_error(Error.HttpRejected {
+                    status: 503u16, code: "SERVICE_NOT_READY",
+                    message: "The published listener could not be verified.",
+                    hint: .Some("Check the service status before retrying."),
+                })
+            }
             if req.connected {
                 forget_admission(mut rt, req.request_id)
             } else {
@@ -84,11 +188,13 @@ priv fn admit_route(
         if !ticket.dialing || ticket.connected { return admission_unavailable() }
         rt.admissions[idx].dialing = false
         rt.admissions[idx].connected = true
+        rt.admissions[idx].listener_verified = false
         rt.admissions[idx].outcome = .None
         group = ticket.group.clone()
     } else {
         let .Some(rec) = rt.store.find_launch_record(sid) else { return admission_unavailable() }
-        let .Some(endpoint) = verified_endpoint_for_service(rt, sid) else { return admission_unavailable() }
+        let .Some(h) = published_handle(rt, rec) else { return admission_unavailable() }
+        let .Some(endpoint) = h.published_endpoint else { return admission_unavailable() }
         let entry = for i in 0u64..rt.store.state.entries.len() {
             if rt.store.state.entries[i].service_id == sid { break rt.store.state.entries[i].clone() }
         } else { return admission_unavailable() }
@@ -101,6 +207,8 @@ priv fn admit_route(
         rt.admissions.push(Admission {
             id: req.request_id.clone(), idx: req.conn_idx, gen: req.conn_gen,
             group: group.clone(), entry, launch: rec, endpoint,
+            root: h.root_process, incarnation: h.incarnation,
+            tracked: collect_tracked_member_identities(h.known_descendants),
             deadline: req.now_ns + ADMISSION_MS * 1000000u64,
             connected: false, dialing: false, outcome: .None, path: req.target.clone(),
         })
@@ -143,13 +251,21 @@ priv fn remove_group(mut groups: Vec<str>, group: str) {
     }
 }
 
-priv fn next_admission(mut rt: RuntimeState, group: str) -> Option<Admission> {
+/// Requests already waiting on the same launch share one fresh observation. It
+/// starts after every member queued or connected, so it is never a cached result.
+priv fn next_admissions(mut rt: RuntimeState, group: str) -> Vec<Admission> {
+    let batch: Vec<Admission> = []
     for i in 0u64..rt.admissions.len() {
         let ticket = rt.admissions[i]
-        if ticket.group == group && !ticket.dialing && ticket.outcome.is_none() { return .Some(ticket.clone()) }
+        if ticket.group != group || ticket.dialing || ticket.outcome.is_some() { continue }
+        if batch.is_empty() || (ticket.entry == batch[0u64].entry && ticket.launch == batch[0u64].launch
+            && ticket.root == batch[0u64].root && ticket.incarnation == batch[0u64].incarnation
+            && ticket.endpoint == batch[0u64].endpoint && ticket.tracked == batch[0u64].tracked) {
+            batch.push(ticket.clone())
+        }
     }
-    remove_group(mut rt.admission_groups, group)
-    .None
+    if batch.is_empty() { remove_group(mut rt.admission_groups, group) }
+    batch
 }
 
 priv fn run_admissions(
@@ -158,17 +274,22 @@ priv fn run_admissions(
 ) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, bdev.runtime.OsProcSys } {
     let group = item.admission_group.clone()
     loop {
-        let ticket_opt = std.sync.Shared.with_mutex<RuntimeState, Option<Admission>>(
-            shared, |mut rt: RuntimeState| -> Option<Admission> { next_admission(mut rt, group) },
+        let batch = std.sync.Shared.with_mutex<RuntimeState, Vec<Admission>>(
+            shared, |mut rt: RuntimeState| -> Vec<Admission> { next_admissions(mut rt, group) },
         )
-        let .Some(ticket) = ticket_opt else { break }
-        let observed = bdev.identity.RouteCheckout.Unavailable
-        if std.sys.Clock.now() < ticket.deadline {
-            if ticket.connected && barrier.is_some() {
-                let (path, query) = split_target_path_query(ticket.path)
+        if batch.is_empty() { break }
+        let ticket = batch[0u64]
+        let latest = ticket.deadline
+        for i in 0u64..batch.len() {
+            if batch[i].deadline > latest { latest = batch[i].deadline }
+            if batch[i].connected && barrier.is_some() && std.sys.Clock.now() < batch[i].deadline {
+                let (path, query) = split_target_path_query(batch[i].path)
                 maybe_wait_on_control_test_barrier(barrier,
                     ControlRequest { method: "", path, query, headers: [], body: "" }, closed)
             }
+        }
+        let observed = bdev.identity.RouteCheckout.Unavailable
+        if std.sys.Clock.now() < latest {
             observed = bdev.identity.probe_route_checkout(ticket.entry)
             if observed is bdev.identity.RouteCheckout.Removed | bdev.identity.RouteCheckout.Moved { .. } {
                 if bdev.identity.probe_route_checkout(ticket.entry) != observed {
@@ -176,11 +297,18 @@ priv fn run_admissions(
                 }
             }
         }
+        let listener_verified = observed is bdev.identity.RouteCheckout.Live
+            && std.sys.Clock.now() < latest && current_listener_matches(shared, ticket)
         let cleanups = std.sync.Shared.with_mutex<RuntimeState, Vec<CheckoutCleanup>>(
             shared, |mut rt: RuntimeState| -> Vec<CheckoutCleanup> {
+                let all: Vec<CheckoutCleanup> = []
                 provide { bdev.identity.Store.AlreadyLocked } {
-                    complete_admission(mut rt, ticket, observed)
+                    for i in 0u64..batch.len() {
+                        let jobs = complete_admission(mut rt, batch[i], observed, listener_verified)
+                        for j in 0u64..jobs.len() { all.push(jobs[j].clone()) }
+                    }
                 }
+                all
             },
         )
         if item.proxy_waker is .Some(w) {
@@ -197,7 +325,7 @@ priv struct CheckoutCleanup {
 }
 
 priv fn complete_admission(
-    mut rt: RuntimeState, ticket: Admission, observed: bdev.identity.RouteCheckout,
+    mut rt: RuntimeState, ticket: Admission, observed: bdev.identity.RouteCheckout, listener_verified: bool,
 ) -> Vec<CheckoutCleanup> needs { std.sys.Clock, bdev.identity.Store } {
     let idx = for i in 0u64..rt.admissions.len() {
         let cur = rt.admissions[i]
@@ -209,6 +337,7 @@ priv fn complete_admission(
     rt.admissions[idx].outcome = .Some(bdev.identity.RouteCheckout.Unavailable)
     if std.sys.Clock.now() >= ticket.deadline || !same_publication(rt, ticket) { return [] }
     if observed is bdev.identity.RouteCheckout.Live | bdev.identity.RouteCheckout.Unavailable {
+        rt.admissions[idx].listener_verified = listener_verified
         rt.admissions[idx].outcome = .Some(observed.clone())
         return []
     }
