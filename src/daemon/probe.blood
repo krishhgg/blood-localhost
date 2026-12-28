@@ -48,9 +48,8 @@ priv fn run_daemon_e2e_probe(
     std.sys.ProcSys,
     std.sys.Net,
     std.sys.Poll,
-    std.sys.Signals,
     std.sys.Stdio,
-    std.tasks.Tasks,
+    std.sys.Signals,
     bdev.runtime.OsProcSys,
     bdev.daemon.PeerAuth,
 } {
@@ -88,6 +87,14 @@ priv fn run_daemon_e2e_probe(
     }
     let lock_cloexec_ok = bdev.daemon.is_fd_cloexec(lock.raw_fd()) && !lock.lock_path().is_empty()
 
+    let registration: Result<bdev.contract.ServiceSnapshot, bdev.identity.Error> = provide { bdev.identity.Store.AlreadyLocked } {
+        try { Result.Ok(bdev.identity.register(state_dir, repo_dir, "default")?) } catch { err => Result.Err(err) }
+    }
+    let Result.Ok(reg) = registration else {
+        lock.release()
+        std.sys.Stdio.eprintln("daemon-probe: registration failed")
+        return false
+    }
     let store_res: Result<(bdev.daemon.StateStore, bdev.daemon.StoreLoadSummary), bdev.daemon.Error> = try {
         Result.Ok(bdev.daemon.StateStore.open(state_dir)?)
     } catch {
@@ -103,8 +110,8 @@ priv fn run_daemon_e2e_probe(
     }
 
     let policy_ok = try {
-        store.set_service_policy("svc_probe_launch", bdev.daemon.ServicePolicy { pinned: true, restartable: true })?
-        store.find_service_spec("svc_probe_launch").is_some()
+        store.set_service_policy(reg.service_id, bdev.daemon.ServicePolicy { pinned: true, restartable: true })?
+        store.find_service_spec(reg.service_id).is_some()
     } catch {
         bdev.daemon.Error.StoreCorrupt { .. }
         | bdev.daemon.Error.StoreIo { .. }
@@ -143,10 +150,11 @@ priv fn run_daemon_e2e_probe(
     }
 
     let ready_marker = std.path.join(scratch, "daemon-probe-http.ready")
-    let py = "import http.server, os, socketserver, sys\nport = int(sys.argv[1])\nmarker = sys.argv[2]\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(b'DAEMON_PROBE_OK')\n    def log_message(self, *a):\n        pass\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1', port), H) as srv:\n    tmp = marker + '.tmp'\n    with open(tmp, 'w') as f: f.write(str(os.getpid()))\n    os.replace(tmp, marker)\n    srv.serve_forever()\n"
+    let gate = std.path.join(scratch, "allow-ready")
+    let py = "import http.server, os, socketserver, sys\nport = int(sys.argv[1])\nmarker = sys.argv[2]\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200 if os.path.exists(sys.argv[3]) else 503)\n        self.end_headers()\n        self.wfile.write(b'DAEMON_PROBE_OK')\n    def log_message(self, *a):\n        pass\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1', port), H) as srv:\n    tmp = marker + '.tmp'\n    with open(tmp, 'w') as f: f.write(str(os.getpid()))\n    os.replace(tmp, marker)\n    srv.serve_forever()\n"
     let spec_res: Result<bdev.adapters.LaunchSpec, bdev.adapters.AdapterError> = try {
         Result.Ok(bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
-            command: ["python3", "-u", "-c", py, "${port}", ready_marker.clone()],
+            command: ["python3", "-u", "-c", py, "${port}", ready_marker.clone(), gate.clone()],
             cwd: scratch.clone(),
             expected_port: port,
             readiness: bdev.adapters.HttpReadinessContract {
@@ -170,14 +178,14 @@ priv fn run_daemon_e2e_probe(
     let sup_cfg = bdev.runtime.SupervisorConfig {
         log_writer: bdev.runtime.LogWriterExecutable.for_bdev(bdev_bin),
     }
-    let next_inc = store.next_incarnation_for("svc_probe_launch")
-    let log_dir = store.incarnation_log_dir("svc_probe_launch", next_inc)
+    let next_inc = store.next_incarnation_for(reg.service_id)
+    let log_dir = store.incarnation_log_dir(reg.service_id, next_inc)
     let prep_res: Result<bdev.daemon.PreparedLaunchBundle, bdev.daemon.Error> = try {
         Result.Ok(bdev.daemon.prepare_and_persist_launch_intent(
             mut store,
             mut alloc,
-            "svc_probe_launch",
-            1u64,
+            reg.service_id,
+            reg.generation + 1u64,
             spec,
             log_dir,
             2u64,
@@ -218,112 +226,162 @@ priv fn run_daemon_e2e_probe(
     // Release lock so the fresh resident Server boots and adopts the live process!
     lock.release()
 
-    // 3. Boot a fresh resident Server that recovers & adopts the live process unpublished,
-    //    serves full Control API + SSE, and exercises all client methods!
-    let ctrl_ch = std.sync.Channel.new<bdev.daemon.ServerControl>(1u64)
-    defer {
-        std.sync.Channel.close_drain<bdev.daemon.ServerControl>(move ctrl_ch) { move c => c.release() }
+    // Observe the same identity on both sides of a real resident daemon crash.
+    let lifecycle_ok = http_up
+    for cycle in 0u64..2u64 {
+        if !lifecycle_ok { break }
+        let started: Result<bdev.daemon.HealthResponse, bdev.daemon.Error> = try {
+            Result.Ok(bdev.daemon.start_background(bdev_bin, state_dir, 5_000u64)?)
+        } catch { err => Result.Err(err) }
+        let Result.Ok(health) = started else {
+            lifecycle_ok = false
+            break
+        }
+        let checked: Result<bool, bdev.daemon.Error> = try {
+            Result.Ok(check_resident(state_dir, repo_dir, gate, reg, spawned, health, cycle == 1u64)?)
+        } catch { err => Result.Err(err) }
+        let reaped = finish_resident(health, cycle == 0u64)
+        lifecycle_ok = checked is Result.Ok(true) && reaped
+        if cycle == 0u64 {
+            let closed = try { std.sys.Fs.remove(gate)?; true } catch { std.sys.IoError { .. } => false }
+            lifecycle_ok = lifecycle_ok && closed
+        }
     }
-    let api_ok = false
-    let adopted_ok = false
-
-    scope {
-        let srv_task = fork {
-            let bind_res: Result<(bdev.daemon.Server, bdev.daemon.ServerControl), bdev.daemon.Error> = try {
-                Result.Ok(bdev.daemon.Server.bind(bdev.daemon.ServerConfig {
-                    state_dir: state_dir.clone(),
-                    install_signals: false,
-                    log_writer: bdev.runtime.LogWriterExecutable.for_bdev(bdev_bin),
-                })?)
-            } catch {
-                e => Result.Err(e),
-            }
-            match move bind_res {
-                Result.Ok((srv, ctrl)) => {
-                    let rep = srv.recovery_report()
-                    let did_adopt = !rep.adopted_service_ids.is_empty()
-                    match ctrl_ch.try_send(move ctrl) {
-                        .Ok(_) => (),
-                        .Err(.Full { item }) | .Err(.Closed { item }) => item.release(),
-                    }
-                    srv.run(.None)
-                    did_adopt
-                },
-                Result.Err(_) => false,
-            }
-        }
-
-        let ctrl_opt: Option<bdev.daemon.ServerControl> = try {
-            .Some(ctrl_ch.recv()?)
-        } catch {
-            std.sync.ChannelClosed {} => .None,
-        }
-        match move ctrl_opt {
-            .None => (),
-            .Some(ctrl) => {
-                let run_ok = try {
-                    let cid = ctrl.daemon_id()
-                    let csock = ctrl.control_socket()
-                    let client = bdev.daemon.Client.discover_live(state_dir)?
-                    let health = client.health()?
-                    let desc = client.contract(.None)?
-                    let snap = client.register_worktree(repo_dir, "default")?
-                    let _ = client.stop_service(bdev.daemon.StopServiceRequest {
-                        target: snap.preview_id.clone(),
-                        expected_generation: .Some(snap.generation),
-                    })?
-                    let removed = client.remove_worktree(bdev.daemon.RemoveWorktreeRequest {
-                        target: snap.preview_id.clone(),
-                        expected_generation: .Some(snap.generation),
-                    })?
-                    let sse = client.events_once(0u64)?
-                    health.ready
-                        && health.daemon_id == cid
-                        && health.control_socket == csock
-                        && desc == bdev.contract.descriptor()
-                        && removed.state == bdev.contract.LifecycleState.Removed
-                        && sse.contains("worktree.registered")
-                        && sse.contains("worktree.removed")
-                } catch {
-                    bdev.daemon.Error.AlreadyRunning { .. }
-                    | bdev.daemon.Error.NotRunning { .. }
-                    | bdev.daemon.Error.Busy { .. }
-                    | bdev.daemon.Error.InvalidStateDir { .. }
-                    | bdev.daemon.Error.InsecureLayout { .. }
-                    | bdev.daemon.Error.PeerAuthRejected { .. }
-                    | bdev.daemon.Error.StoreCorrupt { .. }
-                    | bdev.daemon.Error.StoreIo { .. }
-                    | bdev.daemon.Error.IpcError { .. }
-                    | bdev.daemon.Error.IdentityFailed { .. }
-                    | bdev.daemon.Error.Conflict { .. }
-                    | bdev.daemon.Error.SupervisorFailed { .. }
-                    | bdev.daemon.Error.ContractViolation { .. }
-                    | bdev.daemon.Error.BadRequest { .. } => false,
-                }
-                api_ok = run_ok
-                ctrl.stop()
-                ctrl.release()
-            },
-        }
-        adopted_ok = srv_task.join_ok()
-    }
-
-    // Always clean up spawned HTTP server + detached log writer before returning!
     let _ = bdev.runtime.terminate_execution_tree(mut spawned, 400u64, 1_500u64, 15u64)
-
-    let all_ok = lock_cloexec_ok && policy_ok && http_up && adopted_ok && api_ok
-    if !all_ok {
-        std.sys.Stdio.eprintln(
-            "daemon-probe failed: cloexec=${lock_cloexec_ok} policy=${policy_ok} http_up=${http_up} adopted=${adopted_ok} api=${api_ok}",
-        )
+    // A clean startup after removal must find only the tombstone, with no launch to adopt.
+    let restart: Result<(bdev.daemon.Server, bdev.daemon.ServerControl), bdev.daemon.Error> = try {
+        Result.Ok(bdev.daemon.Server.bind(bdev.daemon.ServerConfig {
+            state_dir: state_dir.clone(), install_signals: false,
+            log_writer: bdev.runtime.LogWriterExecutable.for_bdev(bdev_bin),
+        })?)
+    } catch { err => Result.Err(err) }
+    let tombstone_ok = match move restart {
+        Result.Ok((server, ctrl)) => {
+            let report = server.recovery_report()
+            let persisted: Result<bdev.identity.LoadedState, bdev.identity.Error> = provide { bdev.identity.Store.AlreadyLocked } {
+                try { Result.Ok(bdev.identity.load_state(state_dir)?) } catch { err => Result.Err(err) }
+            }
+            let clean = report.actions.is_empty() && report.adopted_service_ids.is_empty()
+                && ctrl.daemon_id() == reg.daemon_id && ctrl.control_socket() == server.control_socket()
+                && persisted is Result.Ok(data) && data.state.entries.len() == 1u64
+                && data.state.entries[0u64].service_id == reg.service_id
+                && data.state.entries[0u64].state == bdev.contract.LifecycleState.Removed
+                && data.state.launch_records.is_empty() && data.state.launch_intents.is_empty()
+            ctrl.stop()
+            ctrl.release()
+            server.run(.None)
+            clean
+        },
+        Result.Err(_) => false,
     }
+    let all_ok = lock_cloexec_ok && policy_ok && http_up && lifecycle_ok && tombstone_ok
+    if !all_ok { std.sys.Stdio.eprintln("daemon-probe: registered service lifecycle failed") }
     all_ok
+}
+
+priv fn check_resident(
+    dir: str, repo: str, gate: str, reg: bdev.contract.ServiceSnapshot,
+    launch: bdev.runtime.SupervisedLaunch, health: bdev.daemon.HealthResponse, after_crash: bool,
+) -> bool needs {
+    std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Poll, std.os.Libc, std.sys.Stdio,
+    bdev.runtime.OsProcSys, bdev.daemon.PeerAuth,
+} fails { bdev.daemon.Error } {
+    let client = bdev.daemon.Client.discover_live(dir)?
+    if !health.ready || health.pid != client.pid || health.daemon_id != client.daemon_id
+        || health.control_socket != client.control_socket || client.contract(.None)? != bdev.contract.descriptor()
+    { return false }
+    let initial = client.register_worktree(repo, "default")?
+    let identity = launch.public_identity()
+    if initial.service_id != reg.service_id || initial.preview_id != reg.preview_id
+        || initial.state != bdev.contract.LifecycleState.Starting || initial.ready
+        || initial.process != .Some(identity) || initial.readiness.is_some()
+    { return false }
+    let opened = try { std.sys.write_text(gate, "1")?; true } catch { std.sys.IoError { .. } => false }
+    if !opened { return false }
+    let until = std.sys.Clock.now() + 5_000_000_000u64
+    let ready_opt: Option<bdev.contract.ServiceSnapshot> = .None
+    while std.sys.Clock.now() < until {
+        let listed = client.state()?
+        if listed.services.len() != 1u64 { return false }
+        let current = listed.services[0u64]
+        if current.service_id != reg.service_id || current.process != .Some(identity) { return false }
+        if current.ready && current.state == bdev.contract.LifecycleState.Ready && current.readiness.is_some() {
+            ready_opt = .Some(current.clone())
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    let .Some(ready) = ready_opt else { return false }
+    if !after_crash {
+        std.sys.Stdio.write_out("ready before daemon crash\n") ?? ()
+        return true
+    }
+    let resolved = client.resolve_worktree(reg.preview_id)?
+    if resolved.service_id != reg.service_id || !resolved.ready || resolved.process != .Some(identity) { return false }
+    let stopped = client.stop_service(bdev.daemon.StopServiceRequest {
+        target: reg.preview_id.clone(), expected_generation: .Some(ready.generation),
+        expected_process_identity: .Some(identity), expected_process_id: .Some(launch.root_process.pid),
+    })?
+    if stopped.service_id != reg.service_id || stopped.ready || stopped.process.is_some()
+        || stopped.state != bdev.contract.LifecycleState.Stopped || stopped.generation <= ready.generation
+        || bdev.runtime.is_process_identity_alive(launch.root_process.pid, launch.root_process.start_unix,
+            launch.root_process.start_usec) != .Some(false)
+    { return false }
+    let removed = client.remove_worktree(bdev.daemon.RemoveWorktreeRequest {
+        target: reg.preview_id.clone(), expected_generation: .Some(stopped.generation),
+    })?
+    let sse = client.events_once(0u64)?
+    let final_list = client.state()?
+    let ok = removed.service_id == reg.service_id && removed.state == bdev.contract.LifecycleState.Removed
+        && removed.generation > stopped.generation && final_list.services.len() == 1u64
+        && final_list.services[0u64].service_id == reg.service_id
+        && final_list.services[0u64].state == bdev.contract.LifecycleState.Removed
+        && sse.contains("event: worktree.registered") && sse.contains("event: service.ready")
+        && sse.contains("event: service.stopped") && sse.contains("event: worktree.removed")
+        && !sse.contains("launch_nonce") && !sse.contains("writer_nonce")
+    if ok { std.sys.Stdio.write_out("same service after restart: starting ready stopped removed\n") ?? () }
+    ok
+}
+
+priv fn finish_resident(
+    health: bdev.daemon.HealthResponse, crash: bool,
+) -> bool needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Poll, std.os.Libc,
+    bdev.runtime.OsProcSys, bdev.daemon.PeerAuth,
+} {
+    let requested = if crash { true } else {
+        let response: Result<bdev.daemon.ShutdownResponse, bdev.daemon.Error> = try {
+            let client = bdev.daemon.Client.discover_live(health.state_dir)?
+            Result.Ok(client.shutdown(bdev.daemon.ShutdownRequest {
+                expected_daemon_id: .Some(health.daemon_id.clone()), expected_process_id: .Some(health.pid),
+            })?)
+        } catch { err => Result.Err(err) }
+        response is Result.Ok(s) && s.shutting_down
+    }
+    for pass in 0u64..2u64 {
+        if crash || !requested || pass > 0u64 {
+            if bdev.runtime.is_process_identity_alive(health.pid, health.start_unix, health.start_usec) == .Some(true) {
+                let _ = std.sys.ProcSys.kill(health.pid.to_i32(), 9i32)
+            }
+        }
+        let deadline = std.sys.Clock.now() + 3_000_000_000u64
+        while std.sys.Clock.now() < deadline {
+            let status = std.sys.SpawnStatus { value: 0i32 }
+            let pid = try { std.sys.ProcSys.wait(health.pid.to_i32(), mut status, std.sys.WNOHANG)? } catch {
+                std.os.Errno { .. } => -1i32,
+            }
+            if pid == health.pid.to_i32() {
+                return requested && pass == 0u64 && (if crash { (status.value & 0x7fi32) == 9i32 } else { status.value == 0i32 })
+            }
+            std.sys.Clock.sleep(std.time.millis(15i64))
+        }
+    }
+    false
 }
 
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
-        std.tasks.PoolTasks,
         std.os.Libc,
         std.sys.FsSys,
         std.sys.ProcSys,

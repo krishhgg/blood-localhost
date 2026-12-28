@@ -30,6 +30,9 @@ cleanup_scratch() {
   if [[ -n "${BDEV_BIN:-}" && -x "${BDEV_BIN}" && -d "${DAEMON_STATE_DIR}" ]]; then
     "${BDEV_BIN}" daemon stop --state-dir "${DAEMON_STATE_DIR}" >/dev/null 2>&1 || true
   fi
+  if [[ -x "${BDEV_BIN}" && -d "${SCRATCH_DIR}/daemon-probe/daemon-probe-state" ]]; then
+    "${BDEV_BIN}" daemon stop --state-dir "${SCRATCH_DIR}/daemon-probe/daemon-probe-state" >/dev/null 2>&1 || true
+  fi
   if [[ -n "${DAEMON_FALLBACK_SOCKET_DIR}" && -d "${DAEMON_FALLBACK_SOCKET_DIR}" ]]; then
     rm -rf -- "${DAEMON_FALLBACK_SOCKET_DIR}" 2>/dev/null || true
   fi
@@ -791,7 +794,11 @@ DAEMON_PROBE_SCRATCH="${SCRATCH_DIR}/daemon-probe"
 mkdir -p "${DAEMON_PROBE_SCRATCH}"
 (cd "${REPO_ROOT}" && blood build bdev.daemon.probe.main -o "${DAEMON_PROBE_BIN}")
 "${DAEMON_PROBE_BIN}" --bdev "${BDEV_BIN}" --scratch "${DAEMON_PROBE_SCRATCH}" >"${EVIDENCE_DIR}/36-daemon-probe.stdout.txt" 2>"${EVIDENCE_DIR}/36-daemon-probe.stderr.txt"
-record_scenario "drive-11-daemon-probe" "bdev-daemon-probe --bdev bdev --scratch <dir>" 0 "passed" \
+grep -Fxq 'ready before daemon crash' "${EVIDENCE_DIR}/36-daemon-probe.stdout.txt"
+grep -Fxq 'same service after restart: starting ready stopped removed' "${EVIDENCE_DIR}/36-daemon-probe.stdout.txt"
+[[ ! -s "${EVIDENCE_DIR}/36-daemon-probe.stderr.txt" ]]
+[[ ! -e "${DAEMON_PROBE_SCRATCH}/daemon-probe-state/discovery.json" ]]
+record_scenario "drive-11-daemon-probe" "bdev-daemon-probe --bdev bdev --scratch <dir> (one service through SIGKILL, adoption, guarded stop and removal)" 0 "passed" \
   "36-daemon-probe.stdout.txt" "36-daemon-probe.stderr.txt"
 
 python3 - "${EVIDENCE_DIR}" "${RUN_ID}" "${SCENARIOS_LOG}" <<'PY'
