@@ -8,7 +8,7 @@
 - `pointer-only-discovery` atomically writes `0600` `discovery.json` (`std.os.save_atomic(Synced)` + parent dir `fsync`) containing only `DiscoveryDocument` pointer fields validated against `contracts/localhost-v1.schema.json`, removes `discovery.json` and `ctl.sock` on graceful shutdown, and ignores stale `discovery.json` files left after a hard daemon crash (`SIGKILL`).
 - `peer-uid-control-ipc` binds `<state_home>/ctl.sock` (`0600`) only after acquiring `daemon.lock`, falls back to a verified `0700` `/tmp/bdev-<uid>-<12hex>/ctl.sock` directory when `sun_path > 96` bytes (recreating the socket if temp cleanup unlinks it), verifies peer UID == `geteuid()` via `getpeereid` (macOS) / `SO_PEERCRED` (Linux) before reading any request byte, and serves `GET /v1/health`, `GET /v1/contract`, `GET /v1/state` (zero private nonce exposure), `GET /v1/events` (live streaming SSE and `Last-Event-ID` cursor resumption), `POST /v1/worktrees/register|resolve|remove`, `POST /v1/services/stop`, and `POST /v1/daemon/shutdown` with `expected_generation` / `--process-id` conflict guards (`409`).
 - `single-writer-cli-routing` routes `bdev register`, `bdev list`, `bdev resolve`, and `bdev status` through the live resident daemon's `ctl.sock` whenever `daemon.lock` is held, retrying discovery when a concurrent daemon wins the nonblocking lock race. Persistent contention returns a retryable busy error.
-- `live-service-lifecycle` keeps an adopted service unpublished until listener and HTTP checks pass. Maintenance checks one launch per tick, revokes readiness on lost ownership, releases a port only after confirmed tree exit and quarantines surviving descendants. Orphaning advances the latest generation, including any worktree moves.
+- `live-service-lifecycle` keeps an adopted service unpublished until listener and HTTP checks pass. Maintenance checks one launch per tick, revokes readiness on lost ownership, releases a port only after confirmed tree exit and quarantines surviving descendants. Orphaning advances the latest generation, including any worktree moves. It revokes signal authority for the launch even if the process becomes verifiable again. A stop returns `409 SERVICE_ORPHANED`. Removal records a tombstone and preserves the quarantined launch across shutdown and restart.
 - `event-resumption` uses the same committed projection for state and initial SSE snapshots. While disk reconciliation is pending, the server withholds fresh snapshots. Every new event ID exceeds the durable cursor returned by prior reads.
 - `durable-store-and-6-boundary-recovery` replays framed journal records (`seq > snapshot.last_seq`), truncates only a torn EOF frame while failing closed (preserving `journal.jsonl` untouched on disk) on any interior checksum, length, or sequence discontinuity, never persists `"ready": true`, persists BOTH `app_nonce` and `writer_nonce` in `LaunchIntent` before spawn, and recovers all 6 crash boundaries (pre-intent, post-intent/pre-spawn, post-spawn/pre-record with nonce scan and ambiguity quarantine, post-record/pre-readiness unpublished adoption, draining/stopping cleanup preservation and fail-closed orphan quarantine, and torn EOF vs interior corruption).
 
@@ -19,6 +19,15 @@
 - Run `bdev daemon stop [--state-dir DIR] [--expected-generation N] [--process-id PID] [--daemon-id ID] [--json]`.
 - Run `bdev register`, `bdev list`, and `bdev resolve` against the same `BLOOD_LOCALHOST_HOME` while the daemon is live.
 - Build and run `bdev.daemon.probe.main --bdev <bdev> --scratch <dir>` or `./scripts/verify-e2e.sh`.
+
+## Targeted process and fault tests
+
+Run these alongside the compiled lifecycle proof with `BLOOD_NO_VERDICT_CACHE=1`.
+
+- `blood test -k 'timeout quarantine survives'` exercises a live child after timeout. Check both explicit removal and checkout deletion, stale cleanup, guarded stop, daemon shutdown and restart. The child must survive until fixture cleanup. The tombstone and port quarantine must persist.
+- `blood test -k 'adoption rejects truncated'` uses an owned listener. A truncated or malformed HTTP status line must never publish readiness. A valid HTTP/1.1 line split between CR and LF must succeed only after the LF arrives.
+- `blood test -k 'ambiguous ClearLaunchRecord'` verifies that replay frees an ordinary reservation while leaving quarantined and reassigned slots untouched. Unrelated registration and state reads must resume.
+- `blood test -k 'failed registration fsync' -k 'ambiguous Stopping sync'` checks that startup synchronizes the journal, snapshot and parent directory before exposing any cursor or acting on a recovered stop. Include a torn tail after a complete frame.
 
 ## Driving it with scripts/verify-e2e.sh
 

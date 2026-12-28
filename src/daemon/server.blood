@@ -12,13 +12,13 @@ priv const SPAWN_FLAG_SETSID: i16 = if std.os.linux() { 128i16 } else { 1024i16 
 priv const FCNTL_F_DUPFD: i32 = 0i32
 priv const MAX_CLIENTS: u64 = 128u64
 
-/// Verified-exited launch whose port release is retained in memory until BOTH durable
-/// `ClearLaunchRecord` finalization (or replay confirming removal) AND allocator release succeed.
+/// Verified exit awaiting durable finalization and settlement of its own active reservation.
 @derive(std.Eq)
 pub struct PendingPortRelease {
     pub service_id: str,
     pub numeric_service_id: u64,
     pub incarnation: u64,
+    pub attempt: u32,
     pub generation: u64,
     pub port: u16,
     pub final_state: bdev.contract.LifecycleState,
@@ -355,13 +355,16 @@ pub fn dispatch_control_request_with_store(
                 parsed.expected_process_identity,
                 parsed.expected_process_id,
             )?
-            // Stop the live service into `Stopped` first so `identity.remove` commits the
-            // single authoritative `Removed` tombstone without failing with `WorktreeRemoved`.
-            stop_live_service_if_running_with_store(mut rt, current, bdev.contract.LifecycleState.Stopped)?
-            if rt.store.find_launch_record(current.service_id) is .Some(rem_rec) {
+            // Removal tombstones the checkout even when the launch must remain
+            // quarantined. Only a non-orphaned launch can enter Stopping.
+            if !rt.store.has_orphaned_launch(current.service_id) {
+                stop_live_service_if_running_with_store(mut rt, current, bdev.contract.LifecycleState.Stopped)?
+            }
+            if rt.store.find_launch_record(current.service_id) is .Some(rem_rec)
+                && !(rem_rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned) {
                 fail Error.Conflict {
-                    code: "SERVICE_ORPHANED",
-                    message: "Service '${current.preview_id}' could not confirm process exit before removal; port ${rem_rec.port} remains quarantined.",
+                    code: "SERVICE_STOP_PENDING",
+                    message: "Service '${current.preview_id}' still has an active launch.",
                     hint: .None,
                 }
             }
@@ -420,6 +423,9 @@ pub fn dispatch_control_request_with_store(
                 parsed.expected_process_id,
             )?
             stop_live_service_if_running_with_store(mut rt, current, bdev.contract.LifecycleState.Stopped)?
+            if rt.store.has_orphaned_launch(current.service_id) {
+                fail orphaned_service_error(current.service_id)
+            }
             let updated = resolve_live_target_with_store(mut rt, current.preview_id)?
             Result.Ok(updated)
         } catch {
@@ -725,6 +731,7 @@ pub fn finalize_shutdown_for_runtime_with_store(
             service_id: service_id.clone(),
             numeric_service_id: handle.service_id.value,
             incarnation: handle.incarnation.value,
+            attempt: handle.launch_attempt,
             generation,
             port: handle.port,
             final_state: safe_final,
@@ -762,11 +769,13 @@ priv fn reconcile_pending_port_releases_with_store(
         let p = pending[i].clone()
         let sid = bdev.kernel.ServiceId { value: p.numeric_service_id }
         let inc = bdev.kernel.Incarnation { value: p.incarnation }
-        let rec_still_present = match rt.store.find_launch_record(p.service_id) {
-            .Some(rec) => rec.incarnation == p.incarnation,
-            .None => false,
-        }
-        if rec_still_present {
+        if rt.store.find_launch_record(p.service_id) is .Some(rec) && rec.incarnation == p.incarnation {
+            if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned
+                || rec.attempt != p.attempt || rec.port != p.port || rec.numeric_service_id != p.numeric_service_id {
+                // A newer attempt or a terminal quarantine supersedes this old cleanup.
+                clear_pending_port_release(mut rt, p.service_id, p.incarnation, p.port)
+                continue
+            }
             let clr_res: Result<(), Error> = try {
                 rt.store.clear_launch_record_with_store(
                     p.service_id,
@@ -785,10 +794,7 @@ priv fn reconcile_pending_port_releases_with_store(
                 fail err
             }
         }
-        // Durable state now confirms the launch record is cleared; release the port cleanly!
-        if !rt.ports.release(sid, inc, p.port) && rt.ports.is_reserved_or_quarantined(p.port) {
-            fail Error.ContractViolation { field: "port", message: "cannot release a quarantined or reassigned port" }
-        }
+        release_exited_port(mut rt.ports, sid, inc, p.port)?
         clear_pending_port_release(mut rt, p.service_id, p.incarnation, p.port)
     }
 }
@@ -851,10 +857,8 @@ pub fn reconcile_live_launches_against_store_with_store(
             bdev.contract.LifecycleState.Stopped
         }
 
-        if is_orphaned && !is_removed {
-            if rec.port > 0u16 {
-                rt.ports.quarantine(sid, inc, rec.port)
-            }
+        if is_orphaned {
+            retain_orphan_quarantine(mut rt.supervisor, mut rt.ports, sid, inc, rec.attempt, rec.port)
             continue
         }
 
@@ -873,6 +877,14 @@ pub fn reconcile_live_launches_against_store_with_store(
         }
 
         if handle_opt is .Some(handle) {
+            if handle.orphaned || !matches_launch_record(rec, handle) {
+                retain_orphan_quarantine(mut rt.supervisor, mut rt.ports, sid, inc, rec.attempt, rec.port)
+                rt.store.persist_launch_phase_with_store(
+                    rec.service_id, rec.incarnation, bdev.identity.PersistedLaunchPhase.Orphaned,
+                    latest, .Some(rec.port), rec.known_descendants, .None,
+                )?
+                continue
+            }
             if is_removed && !is_stopping {
                 persist_shutdown_phase_with_store(
                     mut rt.store,
@@ -911,13 +923,6 @@ pub fn reconcile_live_launches_against_store_with_store(
                 next_gen,
                 target_final,
             )?
-            continue
-        }
-
-        if rec.root_pid == 0u32 && is_orphaned {
-            if rec.port > 0u16 {
-                rt.ports.quarantine(sid, inc, rec.port)
-            }
             continue
         }
 
@@ -965,6 +970,7 @@ pub fn reconcile_live_launches_against_store_with_store(
                     service_id: rec.service_id.clone(),
                     numeric_service_id: rec.numeric_service_id,
                     incarnation: rec.incarnation,
+                    attempt: rec.attempt,
                     generation: next_gen,
                     port: rec.port,
                     final_state: target_final,
@@ -976,7 +982,7 @@ pub fn reconcile_live_launches_against_store_with_store(
                     next_gen,
                     .None,
                 )?
-                let _ = rt.ports.release(sid, inc, rec.port)
+                release_exited_port(mut rt.ports, sid, inc, rec.port)?
                 clear_pending_port_release(mut rt, rec.service_id, rec.incarnation, rec.port)
             },
             bdev.runtime.AdoptOutcome.Orphaned { .. } => {
@@ -997,13 +1003,13 @@ pub fn reconcile_live_launches_against_store_with_store(
         }
     }
 
-    // Reconcile any active supervisor handles whose persisted service is now Removed
-    // or whose durable launch record has already been cleared.
+    // Matching records were handled above, including removed orphan tombstones.
+    // Only untracked handles with signal authority can require additional cleanup.
     let live_snap = rt.supervisor.launches_snapshot()
     let latest_state = rt.store.snapshot()
     for li in 0u64..live_snap.len() {
         let h = live_snap[li]
-        if h.confirmed_exited {
+        if h.confirmed_exited || h.orphaned {
             continue
         }
         let has_matching_record = for ri in 0u64..latest_state.launch_records.len() {
@@ -1014,17 +1020,7 @@ pub fn reconcile_live_launches_against_store_with_store(
         } else {
             false
         }
-        let is_removed_handle = for si in 0u64..latest_state.service_incarnations.len() {
-            let ctr = latest_state.service_incarnations[si]
-            if ctr.numeric_service_id == h.service_id.value
-                && is_service_removed_in_store(rt.store, ctr.service_id)
-            {
-                break true
-            }
-        } else {
-            false
-        }
-        if is_removed_handle || !has_matching_record {
+        if !has_matching_record {
             let shut_res: Result<bdev.runtime.ShutdownOutcome, bdev.runtime.SupervisorError> = try {
                 Result.Ok(rt.supervisor.stop_incarnation(h.service_id, h.incarnation)?)
             } catch {
@@ -1035,7 +1031,7 @@ pub fn reconcile_live_launches_against_store_with_store(
                 | bdev.runtime.ShutdownOutcome.GracefulExit { .. }
                 | bdev.runtime.ShutdownOutcome.KilledAfterGrace { .. }
             ) {
-                let _ = rt.ports.release(h.service_id, h.incarnation, h.port)
+                release_exited_port(mut rt.ports, h.service_id, h.incarnation, h.port)?
             } else if shut_res is Result.Ok(bdev.runtime.ShutdownOutcome.Orphaned { .. }) {
                 if h.port > 0u16 {
                     rt.ports.quarantine(h.service_id, h.incarnation, h.port)
@@ -1140,6 +1136,9 @@ priv fn stop_live_service_if_running_with_store(
 } fails { Error } {
     let rec_opt = rt.store.find_launch_record(snap.service_id)
     let .Some(rec) = rec_opt else { return }
+    if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned {
+        fail orphaned_service_error(snap.service_id)
+    }
 
     let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
     let inc = bdev.kernel.Incarnation { value: rec.incarnation }
@@ -1156,15 +1155,9 @@ priv fn stop_live_service_if_running_with_store(
         | bdev.runtime.SupervisorError.ReadinessUnauthorized { .. }
         | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
     }
-    let .Some(handle) = handle_opt else {
-        if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned {
-            fail Error.Conflict {
-                code: "SERVICE_ORPHANED",
-                message: "Service '${snap.preview_id}' has an unresolved orphaned execution tree; port ${rec.port} remains quarantined.",
-                hint: .None,
-            }
-        }
-        return
+    let .Some(handle) = handle_opt else { return }
+    if handle.orphaned || !matches_launch_record(rec, handle) {
+        fail orphaned_service_error(snap.service_id)
     }
 
     let next_gen = snap.generation + 1u64
@@ -1624,6 +1617,26 @@ pub fn Server.bind(
     std.sys.Signals,
     bdev.runtime.OsProcSys,
 } fails { Error } {
+    provide { bdev.identity.Store.AlreadyLocked } {
+        Server.bind_with_store(config)?
+    }
+}
+
+pub fn Server.bind_with_store(
+    config: ServerConfig,
+) -> (Server, ServerControl) needs {
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Poll,
+    std.sys.Signals,
+    bdev.runtime.OsProcSys,
+    bdev.identity.Store,
+} fails { Error } {
     let verified = ensure_verified_state_dir(config.state_dir)?
     let sock_spec = resolve_control_socket_spec(verified)
 
@@ -1631,7 +1644,7 @@ pub fn Server.bind(
     let lock = Lock.acquire(verified.path, "dmn_pending", sock_spec.socket_path)?
 
     let store_res: Result<(StateStore, StoreLoadSummary), Error> = try {
-        Result.Ok(StateStore.open(verified.path)?)
+        Result.Ok(StateStore.open_with_store(verified.path)?)
     } catch {
         err => Result.Err(err),
     }
@@ -2022,7 +2035,7 @@ pub fn Server.run(
             if runtime.maintain_ready_launch() is .Some(ev) {
                 fanout_sse_event(mut poller, mut conns, ev)
             }
-            if runtime.supervisor.pending_cleanup_count() > 0u64 {
+            if !runtime.needs_store_recovery() && runtime.supervisor.pending_cleanup_count() > 0u64 {
                 let _ = runtime.supervisor.reconcile_pending_cleanups()
             }
             if !control_socket_exists(sock_spec.socket_path) {
@@ -2498,7 +2511,7 @@ priv fn record_unexpected_exit(
     update_supervisor_launch_quiet(mut rt.supervisor, handle)
     record_pending_port_release(mut rt, PendingPortRelease {
         service_id: service_id.clone(), numeric_service_id: handle.service_id.value,
-        incarnation, generation, port: handle.port, final_state: bdev.contract.LifecycleState.Failed,
+        incarnation, attempt: handle.launch_attempt, generation, port: handle.port, final_state: bdev.contract.LifecycleState.Failed,
         failure: .Some(detail.clone()),
     })
     let result: Result<(), Error> = provide { bdev.identity.Store.AlreadyLocked } {
@@ -2525,7 +2538,8 @@ priv fn quarantine_launch_with_store(
     handle.ready_published = false
     handle.published_endpoint = .None
     update_supervisor_launch_quiet(mut rt.supervisor, handle)
-    rt.ports.quarantine(handle.service_id, handle.incarnation, handle.port)
+    retain_orphan_quarantine(mut rt.supervisor, mut rt.ports,
+        handle.service_id, handle.incarnation, handle.launch_attempt, handle.port)
     let current = rt.store.generation_for(service_id)
     let result: Result<(), Error> = try {
         rt.store.persist_launch_phase_with_store(
@@ -3128,8 +3142,8 @@ priv fn drive_adopted_probe_event(
                 }
             }
 
-            let have_line = bytes_contain_lf(acc.view_of()) || eof || ev.error || ev.hangup || acc.len() >= 4_096u64
-            if !have_line {
+            let read_finished = bytes_contain_lf(acc.view_of()) || eof || ev.error || ev.hangup || acc.len() >= 4_096u64
+            if !read_finished {
                 let now_mid = std.sys.Clock.now()
                 if now_mid >= tasks[idx].deadline_ns {
                     finalize_adopted_timeout(mut runtime, mut poller, mut conns, mut tasks, idx, mut handle)
@@ -3149,7 +3163,7 @@ priv fn drive_adopted_probe_event(
                 return
             }
 
-            let status_opt = parse_adopted_http_status_code(acc.view_of())
+            let status_opt = bdev.runtime.parse_http_status_code(acc.view_of())
             close_adopted_probe_fd(mut poller, mut tasks, idx)
 
             // Re-check BOTH startup_deadline and probe_deadline BEFORE accepting the response
@@ -3235,35 +3249,6 @@ priv fn bytes_contain_lf(raw: [u8]) -> bool {
         }
     }
     false
-}
-
-priv fn parse_adopted_http_status_code(raw: [u8]) -> Option<u16> {
-    let end: u64 = 0u64
-    while end < raw.len && raw[end] != 10u8 && raw[end] != 13u8 {
-        end += 1u64
-    }
-    let line_opt: Option<str> = try {
-        .Some(std.text.from_utf8_slice(raw[0u64..end])?)
-    } catch {
-        std.Malformed { .. } => .None,
-    }
-    let .Some(line) = line_opt else { return .None }
-    if !line.starts_with("HTTP/1.") {
-        return .None
-    }
-    let parts = line.split(" ")
-    if parts.len() < 2u64 {
-        return .None
-    }
-    let parsed: Option<u64> = try {
-        .Some(std.num.parse_u64(parts[1u64])?)
-    } catch {
-        std.Malformed { .. } | std.Overflow {} => .None,
-    }
-    match parsed {
-        .Some(v) if v >= 100u64 && v <= 599u64 => .Some(v.to_u16()),
-        _ => .None,
-    }
 }
 
 priv fn accept_pending_clients(

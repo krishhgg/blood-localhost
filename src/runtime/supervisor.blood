@@ -1335,6 +1335,11 @@ pub fn terminate_execution_tree(
     let signaled_pids: Vec<u32> = []
 
     let initial = inspect_execution_tree(mut handle)
+    // Observation can confirm natural exit but cannot restore revoked authority.
+    // This also covers repeated stops and retained cleanup handles.
+    if handle.orphaned && !(initial is TreeExitStatus.ConfirmedExited { .. }) {
+        return ShutdownOutcome.Orphaned { reason: "signal authority revoked for this launch" }
+    }
     match initial {
         TreeExitStatus.ConfirmedExited { .. } => {
             ensure_direct_root_reaped(mut handle, 500u64)
@@ -2334,8 +2339,7 @@ priv fn probe_http_readiness_impl(
         }
     }
 
-    let text = bytes_to_lossy_utf8(rx.view_of())
-    let .Some(status) = parse_http_status_code(text) else {
+    let .Some(status) = parse_http_status_code(rx.view_of()) else {
         return ReadinessProbeOutcome.NotReady {
             status: .None,
             detail: "invalid, truncated, or empty HTTP response status line",
@@ -2996,6 +3000,27 @@ priv fn validate_and_normalize_handle_readiness(
     }
 }
 
+/// Mirror a durable orphan transition onto every copy of this launch. A
+/// superseded attempt can share the incarnation and still own a different tree.
+pub fn ServiceSupervisor.revoke_launch_signals(
+    mut sup: ServiceSupervisor, sid: bdev.kernel.ServiceId, inc: bdev.kernel.Incarnation, attempt: u32,
+) {
+    for i in 0u64..sup.launches.len() {
+        if sup.launches[i].service_id == sid && sup.launches[i].incarnation == inc
+            && sup.launches[i].launch_attempt == attempt {
+            sup.launches[i].orphaned = true
+            clear_handle_readiness(mut sup.launches[i])
+        }
+    }
+    for i in 0u64..sup.pending_cleanups.len() {
+        let h = sup.pending_cleanups[i].handle
+        if h.service_id == sid && h.incarnation == inc && h.launch_attempt == attempt {
+            sup.pending_cleanups[i].handle.orphaned = true
+            clear_handle_readiness(mut sup.pending_cleanups[i].handle)
+        }
+    }
+}
+
 /// Records an unresolved `CleanupRecord` (for example from `LaunchReadyOutcome.Failed`) inside
 /// the supervisor so its execution tree and quarantined port remain tracked until verified exit.
 pub fn ServiceSupervisor.retain_unresolved_cleanup(
@@ -3197,6 +3222,17 @@ pub fn ServiceSupervisor.reconcile_pending_cleanups(
     for i in 0u64..current.len() {
         let rec = current[i].clone()
         let handle = rec.handle.clone()
+        // A provisional spawn has no verified root identity. Wait for its
+        // direct child status before considering any independently verified
+        // descendants. This never changes an orphan's signal authority.
+        if handle.root_is_direct_child && !handle.root_reaped && handle.root_process.start_unix == 0i64 {
+            ensure_direct_root_reaped(mut handle, 0u64)
+            if !handle.root_reaped {
+                results.push((handle.service_id, handle.incarnation, rec.last_outcome.clone()))
+                remaining.push(rec)
+                continue
+            }
+        }
         let out = terminate_execution_tree(
             mut handle,
             sup.config.graceful_shutdown_ms,
@@ -3250,8 +3286,14 @@ priv fn retain_cleanup_record_internal(
 ) {
     let rec = move record
     clear_handle_readiness(mut rec.handle)
+    for i in 0u64..sup.launches.len() {
+        if sup.launches[i].orphaned && same_authoritative_launch(sup.launches[i], rec.handle) {
+            rec.handle.orphaned = true
+        }
+    }
     for i in 0u64..sup.pending_cleanups.len() {
         if same_authoritative_launch(sup.pending_cleanups[i].handle, rec.handle) {
+            if sup.pending_cleanups[i].handle.orphaned { rec.handle.orphaned = true }
             sup.pending_cleanups[i] = move rec
             rebuild_quarantined_ports(mut sup)
             return
@@ -4440,25 +4482,28 @@ priv fn parse_adapter_kind_wire(wire: str) -> bdev.adapters.AdapterKind {
     }
 }
 
-/// Parses an HTTP/1.x status code ONLY from a complete status line terminated by `\r\n` or `\n`
-/// containing an exact 3-digit status code in `100..=599` (rejecting truncated partial lines
-/// such as `"HTTP/1.1 20"` or `"HTTP/1.1 200"` without a line terminator).
-priv fn parse_http_status_code(resp: str) -> Option<u16> {
-    let nl_opt: Option<u64> = try { .Some(resp.find("\n")?) } catch { std.NotFound {} => .None }
-    let .Some(nl) = nl_opt else { return .None }
-    let end = if nl > 0u64 && resp.byte(nl - 1u64) == '\r' { nl - 1u64 } else { nl }
-    let status_line = resp[0u64..end]
-    let parts = split_ascii_ws(status_line)
-    if parts.len() < 2u64 || !parts[0u64].starts_with("HTTP/") {
-        return .None
+/// Both readiness paths require a complete HTTP/1.0 or HTTP/1.1 status line.
+/// Ignore headers and body, including any non-text bytes after the first LF.
+pub fn parse_http_status_code(raw: [u8]) -> Option<u16> {
+    let end = 0u64
+    while end < raw.len && end < 4_096u64 && raw[end] != 10u8 { end += 1u64 }
+    if end == raw.len || end >= 4_096u64 { return .None }
+    if end > 0u64 && raw[end - 1u64] == 13u8 { end -= 1u64 }
+    if end < 12u64 || (end > 12u64 && raw[12u64] != 32u8) { return .None }
+    let prefix = try {
+        std.text.from_utf8_slice(raw[0u64..9u64])?
+    } catch {
+        std.Malformed { .. } => return .None,
     }
-    if parts[1u64].len() != 3u64 {
-        return .None
+    if prefix != "HTTP/1.1 " && prefix != "HTTP/1.0 " { return .None }
+    let code = 0u16
+    for i in 9u64..12u64 {
+        if raw[i] < 48u8 || raw[i] > 57u8 { return .None }
+        code = code * 10u16 + (raw[i] - 48u8).to_u16()
     }
-    let code_u64 = parse_ascii_u64_strict(parts[1u64])?
-    if code_u64 < 100u64 || code_u64 > 599u64 {
-        .None
-    } else {
-        .Some(code_u64.to_u16())
+    if code < 100u16 || code > 599u16 { return .None }
+    for i in 12u64..end {
+        if (raw[i] < 32u8 && raw[i] != 9u8) || raw[i] == 127u8 { return .None }
     }
+    .Some(code)
 }

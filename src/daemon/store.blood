@@ -42,13 +42,21 @@ pub fn StateStore.open(
     std.os.Libc,
     std.sys.Random,
 } fails { Error } {
+    provide { bdev.identity.Store.AlreadyLocked } {
+        StateStore.open_with_store(state_dir)?
+    }
+}
+
+pub fn StateStore.open_with_store(
+    state_dir: str,
+) -> (StateStore, StoreLoadSummary) needs {
+    std.sys.Fs, std.os.Libc, std.sys.Random, bdev.identity.Store,
+} fails { Error } {
     let verified = ensure_verified_state_dir(state_dir)?
-    let loaded = provide { bdev.identity.Store.AlreadyLocked } {
-        try {
-            bdev.identity.load_state(verified.path)?
-        } catch {
-            err => fail map_identity_error(err),
-        }
+    let loaded = try {
+        bdev.identity.load_state(verified.path)?
+    } catch {
+        err => fail map_identity_error(err),
     }
 
     let snap_seq = read_snapshot_last_seq(verified.path)
@@ -59,6 +67,7 @@ pub fn StateStore.open(
         needs_journal_repair: loaded.needs_journal_repair,
     }
 
+    sync_replayed_state(verified.path, mut loaded)?
     let store = StateStore {
         state_dir: verified.path,
         state: loaded.state,
@@ -80,7 +89,7 @@ pub fn StateStore.open(
         } catch {
             err => fail map_identity_error(err),
         }
-        store.commit_op(bdev.identity.JournalOp.InitDaemon { daemon_id: minted }, true)?
+        store.commit_ops_with_store([bdev.identity.JournalOp.InitDaemon { daemon_id: minted }], true)?
     }
 
     (store, summary)
@@ -162,10 +171,28 @@ pub fn StateStore.reload_from_disk_with_store(
     store.needs_journal_repair = false
 }
 
-/// Reconciles `StateStore` against authoritative on-disk `state.json` + `journal.jsonl` after an
-/// ambiguous write/sync failure: replays verified committed frames, atomically drops any incomplete
-/// torn trailing EOF fragment without `\n`, or durably fsyncs existing journal/state files +
-/// parent directory via `bdev.identity.Store.sync_durable` before clearing `needs_reconcile`.
+/// Opening a store loses the old writer's in-memory fence. Repairing a torn
+/// suffix also cannot vouch for the durability of a preceding complete frame.
+/// Synchronize both files and the directory before installing any replay result.
+priv fn sync_replayed_state(
+    dir: str, mut loaded: bdev.identity.LoadedState,
+) needs { bdev.identity.Store } fails { Error } {
+    try {
+        if loaded.needs_journal_repair {
+            if loaded.last_journal_seq != loaded.state.last_seq || loaded.last_journal_seq == 0u64 {
+                loaded.valid_journal_prefix = ""
+                loaded.last_journal_seq = 0u64
+            }
+            bdev.identity.Store.replace_journal_atomic(dir, loaded.valid_journal_prefix)?
+            loaded.needs_journal_repair = false
+            loaded.dropped_tail = false
+        }
+        bdev.identity.Store.sync_durable(dir)?
+    } catch {
+        err => fail map_identity_error(err),
+    }
+}
+
 pub fn StateStore.reconcile_from_disk(
     mut store: StateStore,
 ) needs { std.sys.Fs, std.os.Libc } fails { Error } {
@@ -185,43 +212,14 @@ pub fn StateStore.reconcile_from_disk_with_store(
             fail map_identity_error(err)
         },
     }
-    if loaded.needs_journal_repair {
-        let repaired_journal = if loaded.last_journal_seq == loaded.state.last_seq && loaded.last_journal_seq > 0u64 {
-            loaded.valid_journal_prefix.clone()
-        } else {
-            ""
-        }
-        try {
-            bdev.identity.Store.replace_journal_atomic(store.state_dir, repaired_journal)?
-        } catch {
-            err => {
-                store.needs_reconcile = true
-                fail map_identity_error(err)
-            },
-        }
-        store.state = loaded.state
-        store.valid_journal_prefix = ""
-        store.last_journal_seq = if repaired_journal.is_empty() { 0u64 } else { loaded.last_journal_seq }
-        store.dropped_tail = false
-        store.needs_journal_repair = false
-        store.needs_reconcile = false
-    } else {
-        // Ensure any complete frame that reached disk before a prior sync failure is durably synced.
-        try {
-            bdev.identity.Store.sync_durable(store.state_dir)?
-        } catch {
-            err => {
-                store.needs_reconcile = true
-                fail map_identity_error(err)
-            },
-        }
-        store.state = loaded.state
-        store.valid_journal_prefix = loaded.valid_journal_prefix
-        store.last_journal_seq = loaded.last_journal_seq
-        store.dropped_tail = loaded.dropped_tail
-        store.needs_journal_repair = false
-        store.needs_reconcile = false
-    }
+    store.needs_reconcile = true
+    sync_replayed_state(store.state_dir, mut loaded)?
+    store.state = loaded.state
+    store.valid_journal_prefix = loaded.valid_journal_prefix
+    store.last_journal_seq = loaded.last_journal_seq
+    store.dropped_tail = loaded.dropped_tail
+    store.needs_journal_repair = false
+    store.needs_reconcile = false
     if store.pending_orphan.clone() is .Some(pending) {
         let old = pending.launch
         if store.find_launch_record(old.service_id) is .Some(current)
@@ -435,12 +433,28 @@ pub fn StateStore.set_service_policy(
     )?
 }
 
+pub fn StateStore.has_orphaned_launch(store: StateStore, service_id: str) -> bool {
+    store.find_launch_record(service_id) is .Some(rec)
+        && rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned
+}
+
+pub fn orphaned_service_error(service_id: str) -> Error {
+    Error.Conflict {
+        code: "SERVICE_ORPHANED",
+        message: "Service '${service_id}' has an orphaned execution tree. Its port remains quarantined.",
+        hint: .None,
+    }
+}
+
 /// Durably appends and fsyncs a pre-spawn `PersistedLaunchIntent` BEFORE spawning any child.
 pub fn StateStore.persist_launch_intent(
     mut store: StateStore,
     intent: bdev.identity.PersistedLaunchIntent,
 ) needs { std.sys.Fs, std.os.Libc } fails { Error } {
     store.ensure_reconciled()?
+    if store.has_orphaned_launch(intent.service_id) {
+        fail orphaned_service_error(intent.service_id)
+    }
     let next_cursor = store.state.event_cursor + 1u64
     store.commit_op(
         bdev.identity.JournalOp.RecordLaunchIntent {
@@ -477,6 +491,9 @@ pub fn StateStore.persist_launch_started(
     record: bdev.identity.PersistedLaunchRecord,
 ) needs { std.sys.Fs, std.os.Libc } fails { Error } {
     store.ensure_reconciled()?
+    if store.has_orphaned_launch(record.service_id) {
+        fail orphaned_service_error(record.service_id)
+    }
     let next_cursor = store.state.event_cursor + 1u64
     let started = record.clone()
     if started.phase is bdev.identity.PersistedLaunchPhase.Orphaned {
@@ -547,6 +564,9 @@ pub fn StateStore.persist_launch_phase_with_store(
     failure: Option<bdev.contract.FailureDetail>,
 ) needs { bdev.identity.Store } fails { Error } {
     store.ensure_reconciled_with_store()?
+    if store.has_orphaned_launch(service_id) {
+        fail orphaned_service_error(service_id)
+    }
     let next_cursor = store.state.event_cursor + 1u64
     let latest = store.generation_for(service_id)
     let next_generation = if generation > latest { generation } else { latest }
@@ -637,6 +657,9 @@ pub fn StateStore.clear_launch_record_with_store(
         }
     }
     store.ensure_reconciled_with_store()?
+    if store.has_orphaned_launch(service_id) {
+        fail orphaned_service_error(service_id)
+    }
     let next_cursor = store.state.event_cursor + 1u64
     store.commit_ops_with_store(
         [bdev.identity.JournalOp.ClearLaunchRecord {

@@ -108,6 +108,10 @@ pub fn prepare_and_persist_launch_intent(
         }
     }
 
+    if store.needs_reconcile() { store.reconcile_from_disk()? }
+    if store.has_orphaned_launch(service_id) {
+        fail orphaned_service_error(service_id)
+    }
     let numeric_id = store.allocate_numeric_service_id(service_id)
     let incarnation_val = store.next_incarnation_for(service_id)
     let sid = bdev.kernel.ServiceId { value: numeric_id }
@@ -258,6 +262,16 @@ pub fn spawn_and_record_launch(
         }
     }
 
+    if store.needs_reconcile() { store.reconcile_from_disk()? }
+    if store.has_orphaned_launch(prep.intent.service_id) {
+        fail orphaned_service_error(prep.intent.service_id)
+    }
+    let snapshot = store.snapshot()
+    if is_service_tombstoned(snapshot, prep.intent.service_id) || !snapshot.launch_intents.contains(prep.intent) {
+        fail Error.Conflict {
+            code: "STALE_LAUNCH_INTENT", message: "Launch intent is no longer current.", hint: .None,
+        }
+    }
     let eff_spec = bdev.adapters.LaunchSpec {
         port: prep.intent.port,
         ..spec.clone()
@@ -346,6 +360,17 @@ pub fn persist_shutdown_phase_with_store(
     )?
 }
 
+/// A confirmed exit retires only its own active lease. An already freed,
+/// permanently quarantined or reassigned slot has no outstanding release.
+pub fn release_exited_port(
+    mut alloc: bdev.runtime.PortAllocator,
+    sid: bdev.kernel.ServiceId, inc: bdev.kernel.Incarnation, port: u16,
+) fails { Error } {
+    if alloc.active_reservation_for(sid, inc, port).is_some() && !alloc.release(sid, inc, port) {
+        fail Error.ContractViolation { field: "port", message: "could not release active launch reservation" }
+    }
+}
+
 /// Completes a shutdown cleanly in durable state: clears `PersistedLaunchRecord` and releases
 /// the port ONLY on confirmed full execution-tree exit; otherwise persists `Orphaned` and
 /// quarantines the port.
@@ -374,7 +399,7 @@ pub fn finalize_shutdown_in_store_with_store(
                 generation,
                 .None,
             )?
-            let _ = alloc.release(handle.service_id, handle.incarnation, handle.port)
+            release_exited_port(mut alloc, handle.service_id, handle.incarnation, handle.port)?
         },
         bdev.runtime.ShutdownOutcome.Orphaned { .. } => {
             if handle.port > 0u16 {
@@ -402,6 +427,36 @@ priv fn is_service_tombstoned(snap: bdev.identity.PersistedState, service_id: st
     false
 }
 
+/// Revoke both active and retained copies before any cleanup or adoption.
+pub fn retain_orphan_quarantine(
+    mut sup: bdev.runtime.ServiceSupervisor, mut alloc: bdev.runtime.PortAllocator,
+    sid: bdev.kernel.ServiceId, inc: bdev.kernel.Incarnation, attempt: u32, port: u16,
+) {
+    sup.revoke_launch_signals(sid, inc, attempt)
+    alloc.quarantine(sid, inc, port)
+}
+
+priv fn register_recovered_launch(
+    mut store: StateStore, mut sup: bdev.runtime.ServiceSupervisor, mut alloc: bdev.runtime.PortAllocator,
+    rec: bdev.identity.PersistedLaunchRecord, move handle: bdev.runtime.SupervisedLaunch,
+) -> bool needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let sid = handle.service_id
+    let inc = handle.incarnation
+    if alloc.adopt_port(sid, inc, rec.port) {
+        let registered: Result<(), bdev.runtime.SupervisorError> = try {
+            sup.register_launch(move handle)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        if registered is Result.Ok(()) { return true }
+    }
+    retain_orphan_quarantine(mut sup, mut alloc, sid, inc, rec.attempt, rec.port)
+    store.persist_launch_phase(rec.service_id, rec.incarnation, bdev.identity.PersistedLaunchPhase.Orphaned,
+        rec.generation, .Some(rec.port), rec.known_descendants)?
+    false
+}
+
 /// Reconciles every durable `PersistedLaunchRecord` and leftover `PersistedLaunchIntent`
 /// against the live OS during daemon startup (covering all 6 crash boundaries).
 pub fn recover_state(
@@ -417,11 +472,22 @@ pub fn recover_state(
     std.sys.ProcSys,
     bdev.runtime.OsProcSys,
 } fails { Error } {
+    if store.needs_reconcile() { store.reconcile_from_disk()? }
     let actions: Vec<RecoveryAction> = []
     let adopted_service_ids: Vec<str> = []
     let quarantined_ports: Vec<u16> = []
 
     let snap = store.snapshot()
+
+    // Reinstate every revoked launch before considering any competing claims.
+    for i in 0u64..snap.launch_records.len() {
+        let rec = snap.launch_records[i]
+        if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned {
+            retain_orphan_quarantine(mut sup, mut alloc,
+                bdev.kernel.ServiceId { value: rec.numeric_service_id },
+                bdev.kernel.Incarnation { value: rec.incarnation }, rec.attempt, rec.port)
+        }
+    }
 
     // Phase 1: Reconcile all persisted post-spawn LaunchRecords (Boundaries 4 & 5).
     for i in 0u64..snap.launch_records.len() {
@@ -435,16 +501,13 @@ pub fn recover_state(
             bdev.contract.LifecycleState.Stopped
         }
 
-        if rec.root_pid == 0u32 && (rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned) {
-            if rec.port > 0u16 {
-                alloc.quarantine(sid, inc, rec.port)
-                push_unique_u16(mut quarantined_ports, rec.port)
-            }
+        if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned {
+            if rec.port > 0u16 { push_unique_u16(mut quarantined_ports, rec.port) }
             actions.push(RecoveryAction.RecordOrphanedQuarantined {
                 service_id: rec.service_id.clone(),
                 incarnation: rec.incarnation,
                 port: rec.port,
-                reason: "retained previously quarantined ambiguous launch without signaling unverified PIDs",
+                reason: "retained orphan quarantine without restoring signal authority",
             })
             continue
         }
@@ -456,7 +519,7 @@ pub fn recover_state(
 
         match adopt_out {
             bdev.runtime.AdoptOutcome.Adopted { handle, .. } => {
-                if is_removed || is_shutting_down || (rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned) {
+                if is_removed || is_shutting_down {
                     // Hold an ordinary non-quarantined slot during verified termination so
                     // confirmed exit cleanly releases the port; quarantine ONLY on Orphaned!
                     let port_claimed = if rec.port > 0u16 {
@@ -490,13 +553,7 @@ pub fn recover_state(
                             // cleanup slot even if ClearLaunchRecord fails ambiguously so startup
                             // recovery never leaks a temporary reservation on retry.
                             if port_claimed {
-                                let released = alloc.release(sid, inc, rec.port)
-                                if !released {
-                                    fail Error.ContractViolation {
-                                        field: "port",
-                                        message: "failed to release verified port ${rec.port} after confirmed exit",
-                                    }
-                                }
+                                release_exited_port(mut alloc, sid, inc, rec.port)?
                             }
                             if clear_res is Result.Err(err) {
                                 fail err
@@ -537,23 +594,15 @@ pub fn recover_state(
                     }
                 } else {
                     let root_pid = handle.root_process.pid
-                    let _ = alloc.adopt_port(sid, inc, rec.port)
-                    let reg_res: Result<(), bdev.runtime.SupervisorError> = try {
-                        sup.register_launch(handle)?
-                        Result.Ok(())
-                    } catch {
-                        err => Result.Err(err),
-                    }
-                    if reg_res is Result.Err(_) {
+                    if !register_recovered_launch(mut store, mut sup, mut alloc, rec, move handle)? {
                         if rec.port > 0u16 {
-                            alloc.quarantine(sid, inc, rec.port)
                             push_unique_u16(mut quarantined_ports, rec.port)
                         }
                         actions.push(RecoveryAction.RecordOrphanedQuarantined {
                             service_id: rec.service_id.clone(),
                             incarnation: rec.incarnation,
                             port: rec.port,
-                            reason: "incarnation conflict while registering adopted launch",
+                            reason: "port or incarnation conflict while registering adopted launch",
                         })
                     } else {
                         adopted_service_ids.push(rec.service_id.clone())
@@ -619,6 +668,11 @@ pub fn recover_state(
         let sid = bdev.kernel.ServiceId { value: intent.numeric_service_id }
         let inc = bdev.kernel.Incarnation { value: intent.incarnation }
 
+        if store.has_orphaned_launch(intent.service_id) {
+            alloc.quarantine(sid, inc, intent.port)
+            push_unique_u16(mut quarantined_ports, intent.port)
+            continue
+        }
         let .Some(app_nonce) = bdev.runtime.parse_launch_nonce_value(intent.app_nonce_hex) else {
             quarantine_ambiguous_intent(
                 mut store,
@@ -782,13 +836,7 @@ pub fn recover_state(
                                             err => Result.Err(err),
                                         }
                                         if port_claimed {
-                                            let released = alloc.release(sid, inc, intent.port)
-                                            if !released {
-                                                fail Error.ContractViolation {
-                                                    field: "port",
-                                                    message: "failed to release verified port ${intent.port} after confirmed tombstoned intent exit",
-                                                }
-                                            }
+                                            release_exited_port(mut alloc, sid, inc, intent.port)?
                                         }
                                         if clear_res is Result.Err(err) {
                                             fail err
@@ -841,23 +889,15 @@ pub fn recover_state(
                                     .None,
                                 )
                                 store.persist_launch_started(final_rec)?
-                                let _ = alloc.adopt_port(sid, inc, intent.port)
-                                let reg_res: Result<(), bdev.runtime.SupervisorError> = try {
-                                    sup.register_launch(recovered_handle)?
-                                    Result.Ok(())
-                                } catch {
-                                    err => Result.Err(err),
-                                }
-                                if reg_res is Result.Err(_) {
+                                if !register_recovered_launch(mut store, mut sup, mut alloc, final_rec, move recovered_handle)? {
                                     if intent.port > 0u16 {
-                                        alloc.quarantine(sid, inc, intent.port)
                                         push_unique_u16(mut quarantined_ports, intent.port)
                                     }
                                     actions.push(RecoveryAction.IntentQuarantinedAmbiguous {
                                         service_id: intent.service_id.clone(),
                                         incarnation: intent.incarnation,
                                         port: intent.port,
-                                        reason: "incarnation conflict while registering intent-recovered launch",
+                                        reason: "port or incarnation conflict while registering intent-recovered launch",
                                     })
                                 } else {
                                     adopted_service_ids.push(intent.service_id.clone())

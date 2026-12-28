@@ -4648,6 +4648,30 @@ test "failed registration fsync forces durable reconciliation before idempotent 
         assert rt.store_sync_degraded
         assert rt.events.last_cursor() == initial_cur
 
+        // Simulate losing all in-memory fences, first with a complete frame, then
+        // with a torn suffix. Neither restart may return the new identity or cursor.
+        let journal_path = std.path.join(state_dir, bdev.identity.JOURNAL_FILE_NAME)
+        let complete = std.sys.Fs.read_text(journal_path)?
+        for variant in 0u64..2u64 {
+            if variant == 1u64 {
+                std.sys.write_text(journal_path, "${complete}{")?
+            }
+            let rejected = provide { PersistentSyncFailStore } {
+                try {
+                    let _ = StateStore.open_with_store(state_dir)?
+                    false
+                } catch {
+                    Error.StoreIo { .. } => true,
+                    err => fail err,
+                }
+            }
+            assert rejected
+            assert std.sys.Fs.read_text(journal_path)? == complete
+        }
+        let (synced, _) = StateStore.open(state_dir)?
+        assert synced.event_cursor() == disk.event_cursor && synced.last_seq() == disk.last_seq
+        assert synced.snapshot().entries[0u64].preview_id == disk.entries[0u64].preview_id
+
         // 4. Once fsync recovers, idempotent retry durably reconciles the written frame, clears
         //    fencing, and publishes the exact durably synced cursor!
         let recovered = provide { bdev.identity.Store.AlreadyLocked } {
@@ -4696,7 +4720,7 @@ test "failed registration fsync forces durable reconciliation before idempotent 
 
 priv fn deliver_test_probe(
     mut rt: RuntimeState, mut poller: std.sys.Poller, mut conns: Vec<ClientConn>,
-    mut tasks: Vec<AdoptedRevalidation>, port: u16,
+    mut tasks: Vec<AdoptedRevalidation>, port: u16, nonblocking: bool,
 ) -> bool needs {
     std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys,
     std.sys.Net, std.sys.Poll, bdev.runtime.OsProcSys,
@@ -4707,6 +4731,11 @@ priv fn deliver_test_probe(
         port,
     }
     let probe_sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    if nonblocking {
+        try { std.sys.Net.set_nonblocking(probe_sock, true)? } catch {
+            err => { std.os.close_quiet(move probe_sock); fail err },
+        }
+    }
     let probe_raw = std.os.into_raw(move probe_sock)
     let probe_req = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"
     let _ = send_raw_socket(probe_raw, std.bytes.of_str(probe_req).view_of())?
@@ -4792,7 +4821,7 @@ test "ambiguous Stopping sync failure fences in-flight readiness probes and main
         let control_tasks = build_initial_adopted_revalidations(control.store, control_report, std.sys.Clock.now())
         let control_poller = std.sys.Poll.open()?
         let control_clients: Vec<ClientConn> = []
-        let delivered_control = deliver_test_probe(mut control, mut control_poller, mut control_clients, mut control_tasks, port)?
+        let delivered_control = deliver_test_probe(mut control, mut control_poller, mut control_clients, mut control_tasks, port, false)?
         let control_ready = control.supervisor.get_launch(spawned.service_id, spawned.incarnation)?.ready_published
         while !control_tasks.is_empty() {
             remove_adopted_task(mut control_poller, mut control_tasks, control_tasks.len() - 1u64)
@@ -4825,9 +4854,28 @@ test "ambiguous Stopping sync failure fences in-flight readiness probes and main
         let conns: Vec<ClientConn> = []
         let next_token: u64 = 100u64
         // Even with a live Reading socket ready to deliver HTTP 200, drive_adopted_probe_event MUST close it without publishing!
-        let delivered = deliver_test_probe(mut rt, mut poller, mut conns, mut tasks, port)?
+        let delivered = deliver_test_probe(mut rt, mut poller, mut conns, mut tasks, port, false)?
         let h_while_fenced = rt.supervisor.get_launch(spawned.service_id, spawned.incarnation)?
         let fenced_not_published = !h_while_fenced.ready_published && rt.events.events_since(0u64).is_empty()
+
+        // Restart while the Stopping frame is still ambiguous. Binding must
+        // fail before recovery can signal the process or publish discovery.
+        let startup_refused = provide { PersistentSyncFailStore } {
+            try {
+                let (srv, ctrl) = Server.bind_with_store(ServerConfig {
+                    state_dir: state_dir.clone(), install_signals: false,
+                })?
+                stop_and_release_server_ctrl(move ctrl)
+                srv.run(.None)
+                false
+            } catch {
+                Error.StoreIo { .. } => true,
+                err => fail err,
+            }
+        }
+        let no_discovery = !(std.sys.Fs.exists(std.path.join(state_dir, "discovery.json"))?)
+        let live_at_barrier = bdev.runtime.is_process_identity_alive(spawned.root_process.pid,
+            spawned.root_process.start_unix, spawned.root_process.start_usec) == .Some(true)
 
         // 3. Once fsync recovers, maintenance recovery (`try_recover_store_sync_with_store`)
         //    reconciles the complete Stopping frame AND automatically resumes verified shutdown
@@ -4857,6 +4905,7 @@ test "ambiguous Stopping sync failure fences in-flight readiness probes and main
         assert up
         assert single_task && delivered_control && control_ready
         assert delivered && stop_failed && fenced
+        assert startup_refused && no_discovery && live_at_barrier
         assert fenced_not_published
         assert recovered
         assert !rt.is_store_fenced()
@@ -4878,114 +4927,147 @@ test "ambiguous ClearLaunchRecord sync failure during tombstone finalization pro
         PeerAuth.Live,
         bdev.identity.Store.Live,
     } {
-        let tmp = std.r#test.TempDir.with_prefix("bdev-clear-port-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path()
-        let state_dir = std.path.join(root, "state")
-        let repo = std.path.join(root, "clear-app")
-        init_test_git_repo(repo, "feat/clear-port")?
-        let writer_exe = prepare_daemon_test_log_writer(root)?
-        let sup_cfg = bdev.runtime.SupervisorConfig {
-            log_writer: writer_exe.clone(),
-            graceful_shutdown_ms: 400u64,
-            kill_reap_timeout_ms: 1_500u64,
-        }
-
-        let reg = bdev.identity.register(state_dir, repo, "default")?
-        let (prep_store, _) = StateStore.open(state_dir)?
-        let prep_alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
-        let ready_file = std.path.join(root, "clear.ready")
-        let port = pick_free_test_port()?
-        let spec = make_http_fixture_spec(root, port, ready_file)?
-        let prep = prepare_and_persist_launch_intent(
-            mut prep_store,
-            mut prep_alloc,
-            reg.service_id,
-            reg.generation + 1u64,
-            spec,
-            prep_store.incarnation_log_dir(reg.service_id, prep_store.next_incarnation_for(reg.service_id)),
-            1u64,
-            LaunchCrashFault.None,
-        )?
-        let spawned = spawn_and_record_launch(mut prep_store, mut prep_alloc, prep, spec, sup_cfg, LaunchCrashFault.None)?
-        prep_store.compact()?
-        let up = wait_file_present(ready_file, 4_000u64)
-
-        // Adopt running process into RuntimeState (port is actively held in rt.ports!).
-        let (store, _) = StateStore.open(state_dir)?
-        let sup = bdev.runtime.ServiceSupervisor.new(sup_cfg)
-        let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
-        let _ = recover_state(mut store, mut sup, mut alloc, sup_cfg)?
-        let rt = make_test_runtime_state(move store, move sup, move alloc, sup_cfg.clone())
-        assert rt.ports.is_reserved_or_quarantined(port)
-
-        // Commit TombstoneWorktree for repo and reload it into rt.store while LaunchRecord + live process remain.
-        rt.store.commit_op(
-            bdev.identity.JournalOp.TombstoneWorktree {
-                preview_id: reg.preview_id.clone(),
-                observed_at: std.time.format_rfc3339(std.sys.Clock.wall()),
-                reason: "Checkout deleted before finalization.",
-                event_cursor: rt.store.event_cursor() + 1u64,
-            },
-            true,
-        )?
-
-        // 1. Reconcile under ClearRecordSyncFailStore:
-        //    Process terminates cleanly, complete ClearLaunchRecord frame reaches journal.jsonl,
-        //    then fsync fails! Reconciliation MUST propagate the error and retain PendingPortRelease!
-        let rec_err: Result<(), Error> = provide { ClearRecordSyncFailStore } {
-            try {
-                reconcile_live_launches_against_store_with_store(mut rt)?
-                Result.Ok(())
-            } catch {
-                e => Result.Err(e),
+        for disposition in 0u64..3u64 {
+            let tmp = std.r#test.TempDir.with_prefix("bdev-clear-port-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.path()
+            let state_dir = std.path.join(root, "state")
+            let repo = std.path.join(root, "clear-app")
+            init_test_git_repo(repo, "feat/clear-port")?
+            let writer_exe = prepare_daemon_test_log_writer(root)?
+            let sup_cfg = bdev.runtime.SupervisorConfig {
+                log_writer: writer_exe.clone(),
+                graceful_shutdown_ms: 400u64,
+                kill_reap_timeout_ms: 1_500u64,
             }
+
+            let reg = bdev.identity.register(state_dir, repo, "default")?
+            let (prep_store, _) = StateStore.open(state_dir)?
+            let prep_alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+            let ready_file = std.path.join(root, "clear.ready")
+            let port = pick_free_test_port()?
+            let spec = make_http_fixture_spec(root, port, ready_file)?
+            let prep = prepare_and_persist_launch_intent(
+                mut prep_store,
+                mut prep_alloc,
+                reg.service_id,
+                reg.generation + 1u64,
+                spec,
+                prep_store.incarnation_log_dir(reg.service_id, prep_store.next_incarnation_for(reg.service_id)),
+                1u64,
+                LaunchCrashFault.None,
+            )?
+            let spawned = spawn_and_record_launch(mut prep_store, mut prep_alloc, prep, spec, sup_cfg, LaunchCrashFault.None)?
+            prep_store.compact()?
+            let up = wait_file_present(ready_file, 4_000u64)
+
+            // Adopt running process into RuntimeState (port is actively held in rt.ports!).
+            let (store, _) = StateStore.open(state_dir)?
+            let sup = bdev.runtime.ServiceSupervisor.new(sup_cfg)
+            let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+            let _ = recover_state(mut store, mut sup, mut alloc, sup_cfg)?
+            let rt = make_test_runtime_state(move store, move sup, move alloc, sup_cfg.clone())
+            let originally_reserved = rt.ports.is_reserved_or_quarantined(port)
+            if disposition == 1u64 {
+                rt.ports.quarantine(spawned.service_id, spawned.incarnation, port)
+            }
+
+            // Commit TombstoneWorktree for repo and reload it into rt.store while LaunchRecord + live process remain.
+            rt.store.commit_op(
+                bdev.identity.JournalOp.TombstoneWorktree {
+                    preview_id: reg.preview_id.clone(),
+                    observed_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+                    reason: "Checkout deleted before finalization.",
+                    event_cursor: rt.store.event_cursor() + 1u64,
+                },
+                true,
+            )?
+
+            // 1. Reconcile under ClearRecordSyncFailStore:
+            //    Process terminates cleanly, complete ClearLaunchRecord frame reaches journal.jsonl,
+            //    then fsync fails! Reconciliation MUST propagate the error and retain PendingPortRelease!
+            let rec_err: Result<(), Error> = provide { ClearRecordSyncFailStore } {
+                try {
+                    reconcile_live_launches_against_store_with_store(mut rt)?
+                    Result.Ok(())
+                } catch {
+                    e => Result.Err(e),
+                }
+            }
+            let propagated_err = rec_err is Result.Err(Error.StoreIo { .. })
+            let pending_retained = rt.pending_port_releases.len() == 1u64
+                && rt.pending_port_releases[0u64].port == port
+                && rt.ports.is_reserved_or_quarantined(port)
+                && rt.store.needs_reconcile()
+                && rt.store_sync_degraded
+
+            let other = bdev.kernel.ServiceId { value: 77u64 }
+            let other_inc = bdev.kernel.Incarnation { value: 2u64 }
+            let reassigned = disposition == 2u64
+                && rt.ports.release(spawned.service_id, spawned.incarnation, port)
+                && rt.ports.adopt_port(other, other_inc, port)
+
+            // 2. Once fsync recovers, try_recover_store_sync_with_store replays the complete
+            //    ClearLaunchRecord frame (removing the launch record from durable state!) AND drains
+            //    PendingPortRelease to release the port cleanly!
+            let recovered = provide { bdev.identity.Store.AlreadyLocked } {
+                try_recover_store_sync_with_store(mut rt)
+            }
+
+            let wst = std.sys.SpawnStatus { value: 0i32 }
+            let _ = try { std.sys.ProcSys.wait(spawned.root_process.pid.to_i32(), mut wst, std.sys.WNOHANG)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+            let _ = try { std.sys.ProcSys.wait(spawned.log_writer_process.pid.to_i32(), mut wst, std.sys.WNOHANG)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+            let proc_exited = bdev.runtime.is_process_identity_alive(
+                spawned.root_process.pid,
+                spawned.root_process.start_unix,
+                spawned.root_process.start_usec,
+            ) == .Some(false)
+            if !proc_exited {
+                kill_verified_handle_quiet(mut spawned)
+            }
+
+            assert up && originally_reserved
+            assert propagated_err
+            assert pending_retained
+            assert recovered
+            assert proc_exited
+            assert !rt.is_store_fenced()
+            assert rt.store.snapshot().launch_records.is_empty()
+            assert rt.pending_port_releases.is_empty()
+            let unrelated = std.path.join(root, "unrelated")
+            init_test_git_repo(unrelated, "unrelated")?
+            let (written, _) = dispatch_control_request(mut rt, ControlRequest {
+                method: "POST", path: "/v1/worktrees/register", query: "", headers: [],
+                body: "{\"path\":\"${unrelated}\",\"service\":\"default\"}",
+            })
+            let (read_back, _) = dispatch_control_request(mut rt, ControlRequest {
+                method: "GET", path: "/v1/state", query: "", headers: [], body: "",
+            })
+            assert written is ControlResponse.Json { status: 200u16, .. }
+            assert read_back is ControlResponse.Json { status: 200u16, body, .. } && body.contains("unrelated")
+            if disposition == 1u64 {
+                assert rt.ports.quarantined_count() == 1u64
+                assert !rt.ports.adopt_port(spawned.service_id, spawned.incarnation, port)
+                assert !rt.ports.adopt_port(other, other_inc, port)
+                continue
+            }
+            if disposition == 2u64 {
+                rt.ports.quarantine(spawned.service_id, spawned.incarnation, port)
+                assert reassigned && rt.ports.active_reservation_for(other, other_inc, port).is_some()
+                assert rt.ports.release(other, other_inc, port)
+            }
+            assert !rt.ports.is_reserved_or_quarantined(port)
+            assert rt.ports.quarantined_count() == 0u64
+
+            // Confirm port is cleanly re-allocatable!
+            let reused = rt.ports.adopt_port(
+                bdev.kernel.ServiceId { value: 77u64 },
+                bdev.kernel.Incarnation { value: 1u64 },
+                port,
+            )
+            assert reused
+            assert rt.ports.release(bdev.kernel.ServiceId { value: 77u64 }, bdev.kernel.Incarnation { value: 1u64 }, port)
         }
-        let propagated_err = rec_err is Result.Err(Error.StoreIo { .. })
-        let pending_retained = rt.pending_port_releases.len() == 1u64
-            && rt.pending_port_releases[0u64].port == port
-            && rt.ports.is_reserved_or_quarantined(port)
-            && rt.store.needs_reconcile()
-            && rt.store_sync_degraded
-
-        // 2. Once fsync recovers, try_recover_store_sync_with_store replays the complete
-        //    ClearLaunchRecord frame (removing the launch record from durable state!) AND drains
-        //    PendingPortRelease to release the port cleanly!
-        let recovered = provide { bdev.identity.Store.AlreadyLocked } {
-            try_recover_store_sync_with_store(mut rt)
-        }
-
-        let wst = std.sys.SpawnStatus { value: 0i32 }
-        let _ = try { std.sys.ProcSys.wait(spawned.root_process.pid.to_i32(), mut wst, std.sys.WNOHANG)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
-        let _ = try { std.sys.ProcSys.wait(spawned.log_writer_process.pid.to_i32(), mut wst, std.sys.WNOHANG)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
-        let proc_exited = bdev.runtime.is_process_identity_alive(
-            spawned.root_process.pid,
-            spawned.root_process.start_unix,
-            spawned.root_process.start_usec,
-        ) == .Some(false)
-        if !proc_exited {
-            kill_verified_handle_quiet(mut spawned)
-        }
-
-        assert up
-        assert propagated_err
-        assert pending_retained
-        assert recovered
-        assert proc_exited
-        assert !rt.is_store_fenced()
-        assert rt.store.snapshot().launch_records.is_empty()
-        assert rt.pending_port_releases.is_empty()
-        assert !rt.ports.is_reserved_or_quarantined(port)
-        assert rt.ports.quarantined_count() == 0u64
-
-        // Confirm port is cleanly re-allocatable!
-        let reused = rt.ports.adopt_port(
-            bdev.kernel.ServiceId { value: 77u64 },
-            bdev.kernel.Incarnation { value: 1u64 },
-            port,
-        )
-        assert reused
-        assert rt.ports.release(bdev.kernel.ServiceId { value: 77u64 }, bdev.kernel.Incarnation { value: 1u64 }, port)
     }
 }
 
@@ -5311,6 +5393,7 @@ test "timeout quarantine survives missing, torn and complete unsynced phase writ
             let prep = prepare_and_persist_launch_intent(mut store, mut alloc, reg.service_id,
                 reg.generation + 1u64, spec, std.path.join(root, "logs"), 1u64, LaunchCrashFault.None)?
             let spawned = spawn_and_record_launch(mut store, mut alloc, prep, spec, cfg, LaunchCrashFault.None)?
+            errdefer kill_verified_handle_quiet(mut spawned)
             let up = wait_file_present(marker, 4_000u64)
             let (loaded, _) = StateStore.open(dir)?
             let sup = bdev.runtime.ServiceSupervisor.new(cfg)
@@ -5318,7 +5401,7 @@ test "timeout quarantine survives missing, torn and complete unsynced phase writ
             let report = recover_state(mut loaded, mut sup, mut ports, cfg)?
             let rt = make_test_runtime_state(move loaded, move sup, move ports, cfg.clone())
             let tasks = build_initial_adopted_revalidations(rt.store, report, std.sys.Clock.now())
-            let _ = test_run_cmd(["git", "-C", repo.clone(), "worktree", "move", before.clone(), after])?
+            let _ = test_run_cmd(["git", "-C", repo.clone(), "worktree", "move", before.clone(), after.clone()])?
             let moved = resolve_live_target_with_store(mut rt, reg.preview_id)?
             let journal = std.path.join(dir, bdev.identity.JOURNAL_FILE_NAME)
             let size_before = std.sys.Fs.stat(journal)?.len
@@ -5361,18 +5444,87 @@ test "timeout quarantine survives missing, torn and complete unsynced phase writ
             } catch { err => Result.Err(err) }
             let still_live = bdev.runtime.is_process_identity_alive(spawned.root_process.pid,
                 spawned.root_process.start_unix, spawned.root_process.start_usec) == .Some(true)
-            kill_verified_handle_quiet(mut spawned)
-
-            let (restart, _) = StateStore.open(dir)?
-            let after_restart = restart.snapshot()
-            let recovered_sup = bdev.runtime.ServiceSupervisor.new(cfg)
-            let recovered_ports = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
-            let _ = recover_state(mut restart, mut recovered_sup, mut recovered_ports, cfg)?
-            let restarted = make_test_runtime_state(move restart, move recovered_sup, move recovered_ports, move cfg)
-            let (conflict, _) = dispatch_control_request(mut restarted, ControlRequest {
+            let (before_remove, _) = StateStore.open(dir)?
+            let after_restart = before_remove.snapshot()
+            let before_sup = bdev.runtime.ServiceSupervisor.new(cfg)
+            let before_ports = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+            let before_report = recover_state(mut before_remove, mut before_sup, mut before_ports, cfg)?
+            let before_rt = make_test_runtime_state(move before_remove, move before_sup, move before_ports, cfg.clone())
+            let (conflict, _) = dispatch_control_request(mut before_rt, ControlRequest {
                 method: "POST", path: "/v1/services/stop", query: "", headers: [],
                 body: std.json.encode(StopServiceRequest { target: reg.preview_id.clone(), expected_generation: .Some(moved.generation) }),
             })
+            // The same live process remains fully verifiable, but orphaning revoked
+            // signal authority. Exercise explicit stop, removal and automatic removal.
+            let (stop, _) = dispatch_control_request(mut rt, ControlRequest {
+                method: "POST", path: "/v1/services/stop", query: "", headers: [],
+                body: std.json.encode(StopServiceRequest { target: reg.preview_id.clone(), expected_generation: .Some(latest.generation) }),
+            })
+            let stop_refused = stop is ControlResponse.Json { status: 409u16, body, .. } && body.contains("SERVICE_ORPHANED")
+            let auto_remove = fault == 2u64
+            if auto_remove {
+                let _ = test_run_cmd(["git", "-C", repo.clone(), "worktree", "remove", "--force", after.clone()])?
+            }
+            let request = if auto_remove {
+                ControlRequest {
+                    method: "POST", path: "/v1/worktrees/resolve", query: "", headers: [],
+                    body: std.json.encode(ResolveWorktreeRequest { target: reg.preview_id.clone() }),
+                }
+            } else {
+                ControlRequest {
+                    method: "POST", path: "/v1/worktrees/remove", query: "", headers: [],
+                    body: std.json.encode(RemoveWorktreeRequest { target: reg.preview_id.clone(), expected_generation: .Some(latest.generation) }),
+                }
+            }
+            let (removed, _) = dispatch_control_request(mut rt, request)
+            let removed_ok = if auto_remove {
+                removed is ControlResponse.Json { body, .. } && body.contains("WORKTREE_REMOVED")
+            } else {
+                removed is ControlResponse.Json { status: 200u16, body, .. } && body.contains("removed")
+            }
+            let retained = rt.supervisor.get_launch(spawned.service_id, spawned.incarnation)?
+            // A stale copy from before the timeout must inherit the revocation.
+            let stale = spawned.clone()
+            stale.root_is_direct_child = false
+            stale.log_writer_is_direct_child = false
+            rt.supervisor.retain_unresolved_cleanup(bdev.runtime.CleanupRecord {
+                handle: stale, quarantined_port: .Some(port), reason: "unresolved service",
+                last_outcome: bdev.runtime.ShutdownOutcome.Orphaned { reason: "verification timed out" },
+            })
+            let _ = rt.supervisor.reconcile_pending_cleanups()
+            let retained_stop = rt.supervisor.stop_incarnation(spawned.service_id, spawned.incarnation)?
+            let rejected_relaunch = try {
+                let _ = prepare_and_persist_launch_intent(mut rt.store, mut rt.ports, reg.service_id,
+                    latest.generation + 1u64, spec, std.path.join(root, "retry"), 2u64, LaunchCrashFault.None)?
+                false
+            } catch {
+                Error.Conflict { code, .. } => code == "SERVICE_ORPHANED",
+                err => fail err,
+            }
+            let _ = dispatch_control_request(mut rt, ControlRequest {
+                method: "POST", path: "/v1/daemon/shutdown", query: "", headers: [], body: "{}",
+            })
+            rt.store.compact()?
+            let (restart, _) = StateStore.open(dir)?
+            let removed_snapshot = restart.snapshot()
+            let recovered_sup = bdev.runtime.ServiceSupervisor.new(cfg)
+            let recovered_ports = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+            let _ = recover_state(mut restart, mut recovered_sup, mut recovered_ports, cfg)?
+            let restarted = make_test_runtime_state(move restart, move recovered_sup, move recovered_ports, cfg.clone())
+            let survived = bdev.runtime.is_process_identity_alive(spawned.root_process.pid,
+                spawned.root_process.start_unix, spawned.root_process.start_usec) == .Some(true)
+            kill_verified_handle_quiet(mut spawned)
+            assert before_report.adopted_service_ids.is_empty() && before_rt.ports.quarantined_count() == 1u64
+            assert stop_refused && removed_ok && survived && rejected_relaunch
+            assert retained.orphaned && retained_stop is bdev.runtime.ShutdownOutcome.Orphaned { .. }
+            assert rt.supervisor.pending_cleanup_count() == 1u64
+            assert rt.shutdown_requested && !rt.is_store_fenced()
+            assert removed_snapshot.entries[0u64].state == bdev.contract.LifecycleState.Removed
+            assert removed_snapshot.entries[0u64].generation == latest.generation + 1u64
+            assert removed_snapshot.launch_records.len() == 1u64
+            assert removed_snapshot.launch_records[0u64].phase is bdev.identity.PersistedLaunchPhase.Orphaned
+            assert restarted.ports.quarantined_count() == 1u64
+            assert restarted.live_service_list()?.services[0u64].state == bdev.contract.LifecycleState.Removed
             assert up && still_live && fault_seen && fenced
             assert recovered && !rt.is_store_fenced() && rt.ports.quarantined_count() == 1u64
             assert moved.generation == prep.intent.generation + 1u64
@@ -5466,5 +5618,66 @@ test "ready maintenance releases a fully exited tree but quarantines a surviving
                     && rec.quarantined_port == .Some(port) && rec.known_descendants.len() == 1u64
             }
         }
+    }
+}
+
+test "adoption rejects truncated and malformed status lines and resumes a split HTTP response" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-http-status-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "app")
+        init_test_git_repo(repo, "main")?
+        let reg = bdev.identity.register(dir, repo, "default")?
+        let cfg = bdev.runtime.SupervisorConfig { log_writer: prepare_daemon_test_log_writer(root)? }
+        let (store, _) = StateStore.open(dir)?
+        let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let port = pick_free_test_port()?
+        let marker = std.path.join(root, "up")
+        let gate = std.path.join(root, "finish")
+        let py = "import os,socket,sys,time\ns=socket.socket()\ns.bind(('127.0.0.1',int(sys.argv[1])))\ns.listen(8)\nopen(sys.argv[2],'w').close()\nfor payload in [b'HTTP/1.1 20',b'HTTP/1.1 200',b'HTTP/1.1 200\\r',b'HTTP/2 200 OK\\r\\n',b'HTTP/1.x 200 OK\\r\\n',b'HTTP/1.1 0200 OK\\r\\n',b'HTTP/1.1 200\\rBAD\\n']:\n    c,_=s.accept()\n    c.recv(1024)\n    c.sendall(payload)\n    c.close()\nc,_=s.accept()\nc.recv(1024)\nc.sendall(b'HTTP/1.1 200 OK\\r')\nwhile not os.path.exists(sys.argv[3]): time.sleep(.005)\nc.sendall(b'\\n\\r\\n')\nc.close()\ntime.sleep(20)\n"
+        let spec = bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+            command: ["python3", "-u", "-c", py, "${port}", marker.clone(), gate.clone()],
+            cwd: root.clone(), expected_port: port,
+            readiness: bdev.adapters.HttpReadinessContract { path: "/", startup_timeout_ms: 10_000u64 },
+        })?
+        let prep = prepare_and_persist_launch_intent(mut store, mut alloc, reg.service_id,
+            reg.generation + 1u64, spec, std.path.join(root, "logs"), 1u64, LaunchCrashFault.None)?
+        let spawned = spawn_and_record_launch(mut store, mut alloc, prep, spec, cfg, LaunchCrashFault.None)?
+        errdefer kill_verified_handle_quiet(mut spawned)
+        let up = wait_file_present(marker, 4_000u64)
+        let (loaded, _) = StateStore.open(dir)?
+        let sup = bdev.runtime.ServiceSupervisor.new(cfg)
+        let ports = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let report = recover_state(mut loaded, mut sup, mut ports, cfg)?
+        let rt = make_test_runtime_state(move loaded, move sup, move ports, cfg.clone())
+        let tasks = build_initial_adopted_revalidations(rt.store, report, std.sys.Clock.now())
+        let poller = std.sys.Poll.open()?
+        let conns: Vec<ClientConn> = []
+        let rejected = 0u64
+        for _ in 0u64..7u64 {
+            if tasks.is_empty() || !deliver_test_probe(mut rt, mut poller, mut conns, mut tasks, port, false)? { break }
+            if tasks.is_empty() || !(tasks[0u64].phase is AdoptedProbePhase.WaitingRetry)
+                || rt.supervisor.get_launch(spawned.service_id, spawned.incarnation)?.ready_published
+                || !rt.events.events_since(0u64).is_empty() { break }
+            rejected += 1u64
+        }
+        let partial = rejected == 7u64 && deliver_test_probe(mut rt, mut poller, mut conns, mut tasks, port, true)?
+            && !tasks.is_empty() && tasks[0u64].phase is AdoptedProbePhase.Reading { .. }
+            && !rt.supervisor.get_launch(spawned.service_id, spawned.incarnation)?.ready_published
+        std.sys.write_text(gate, "go")?
+        if partial {
+            let events: Vec<std.sys.PollEvent> = []
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000u64))?
+            if !events.is_empty() { drive_adopted_probe_event(mut rt, mut poller, mut conns, mut tasks, 0u64, events[0u64]) }
+        }
+        let ready = tasks.is_empty() && rt.supervisor.get_launch(spawned.service_id, spawned.incarnation)?.ready_published
+        while !tasks.is_empty() { remove_adopted_task(mut poller, mut tasks, tasks.len() - 1u64) }
+        std.sys.Poll.close(mut poller) ?? ()
+        kill_verified_handle_quiet(mut spawned)
+        assert up
+        assert rejected == 7u64
+        assert partial && ready
     }
 }
