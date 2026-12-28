@@ -1,6 +1,7 @@
 // Runs the shared fixture contract against a real dev server and a real Chromium.
 //   node verify.mjs vite-app
 //   node verify.mjs next-app/16.5 --base-path /app --asset-prefix /cdn --evidence out.json
+//   REDIS_URL=redis://127.0.0.1:6379 node verify.mjs messaging-app --postgres-url postgres://...
 import assert from 'node:assert/strict'
 import { access, readFile, writeFile } from 'node:fs/promises'
 import { connect } from 'node:net'
@@ -9,6 +10,7 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import { chromium } from 'playwright'
+import { messagingChecks, messagingEnvironments } from './messaging.mjs'
 import { freePort, startProcess, waitFor } from './processes.mjs'
 import { createWorkspace, git, replaceInFile } from './workspace.mjs'
 
@@ -16,6 +18,7 @@ const FIXTURES = {
   'vite-app': { hotEdit: 'src/hot-edit.jsx', hotReload: () => '/' },
   'next-app/16.0': { hotEdit: 'app/hot-edit.jsx', hotReload: (prefix) => `${prefix}/_next/webpack-hmr` },
   'next-app/16.5': { hotEdit: 'app/hot-edit.jsx', hotReload: (prefix) => `${prefix}/_next/hmr` },
+  'messaging-app': { hotEdit: 'packages/web/src/hot-edit.jsx', hotReload: () => '/' },
 }
 
 const { values: options, positionals } = parseArgs({
@@ -25,6 +28,7 @@ const { values: options, positionals } = parseArgs({
     'asset-prefix': { type: 'string', default: '' },
     channel: { type: 'string' },
     evidence: { type: 'string' },
+    'postgres-url': { type: 'string' },
   },
 })
 const [fixture] = positionals
@@ -32,6 +36,7 @@ if (!FIXTURES[fixture]) throw new Error(`usage: verify.mjs <${Object.keys(FIXTUR
 const { hotEdit, hotReload } = FIXTURES[fixture]
 const basePath = options['base-path']
 const assetPrefix = options['asset-prefix']
+const messaging = fixture === 'messaging-app'
 
 const results = []
 async function check(name, body) {
@@ -56,12 +61,13 @@ const accepts = (host, port) =>
 const env = { ...process.env, NEXT_TELEMETRY_DISABLED: '1', BASE_PATH: basePath, ASSET_PREFIX: assetPrefix }
 delete env.PORT
 
-async function start(worktree, portFrom, script = 'dev') {
+async function start(worktree, portFrom, { env: extraEnv = {}, script = 'dev' } = {}) {
+  const serverEnv = { ...env, ...worktree.env, ...extraEnv }
   const port = await freePort()
   const server =
     portFrom === 'PORT'
-      ? startProcess('npm', ['run', script], { cwd: worktree.dir, env: { ...env, PORT: String(port) } })
-      : startProcess('npm', ['run', script, '--', '--port', String(port)], { cwd: worktree.dir, env })
+      ? startProcess('npm', ['run', script], { cwd: worktree.dir, env: { ...serverEnv, PORT: String(port) } })
+      : startProcess('npm', ['run', script, '--', '--port', String(port)], { cwd: worktree.dir, env: serverEnv })
   running.push(server)
   const origin = `http://127.0.0.1:${port}`
   try {
@@ -69,8 +75,14 @@ async function start(worktree, portFrom, script = 'dev') {
   } catch (error) {
     throw new Error(`${worktree.branch} did not start:\n${server.output()}`, { cause: error })
   }
+  // Another checker running at the same time can be given the same free port.
+  const { pid } = await getJson(`${origin}/__bdev_marker`)
+  assert.ok((await server.owned()).some((entry) => entry.pid === pid), `port ${port} answers from another process`)
   return { ...worktree, server, port, origin, app: origin + basePath }
 }
+
+// The messaging app also lists its other processes, which have their own PIDs and checks.
+const identity = ({ services, ...marker }) => marker
 
 async function assertStopped({ server, port }, options) {
   const { exit, survivors, processes, ms } = await server.terminate(options)
@@ -101,9 +113,11 @@ async function openPage(browser, app) {
 const running = []
 let workspace
 let browser
+let environments
 try {
   const fixtureDir = join(import.meta.dirname, '..', fixture)
   workspace = await createWorkspace(fixtureDir, { branches: ['competing'], hotEditFile: hotEdit })
+  if (messaging) environments = await messagingEnvironments(workspace.worktrees, options['postgres-url'])
   browser = await chromium.launch({ channel: options.channel })
   const apps = await Promise.all([start(workspace.worktrees[0], 'PORT'), start(workspace.worktrees[1], 'flag')])
 
@@ -126,14 +140,16 @@ try {
     for (const app of apps) {
       const marker = await getJson(`${app.origin}/__bdev_marker`)
       markers.push(marker)
-      assert.deepEqual(Object.keys(marker), [
+      assert.deepEqual(Object.keys(identity(marker)), [
         'branch', 'revision', 'marker', 'pid', 'database', 'redisNamespace', 'queue',
       ])
       assert.equal(marker.branch, app.branch)
       assert.equal(marker.revision, app.revision)
       assert.match(marker.marker, /^wt-[0-9a-f]{12}$/)
-      // These fixtures use none of the three, so anything here is wrong and could be a credential.
-      for (const key of ['database', 'redisNamespace', 'queue']) assert.equal(marker[key], null, `${key} is set`)
+      // The other fixtures use none of the three, so anything here is wrong and could be a credential.
+      for (const key of messaging ? [] : ['database', 'redisNamespace', 'queue']) {
+        assert.equal(marker[key], null, `${key} is set`)
+      }
       for (const path of [workspace.root, homedir()]) assert.ok(!JSON.stringify(marker).includes(path), 'holds a path')
       assert.ok((await app.server.owned()).some(({ pid }) => pid === marker.pid), 'PID is outside the process tree')
     }
@@ -145,7 +161,7 @@ try {
     await git(apps[1].dir, 'branch', '--move', 'renamed')
     const renamed = await getJson(`${apps[1].origin}/__bdev_marker`)
     await git(apps[1].dir, 'branch', '--move', 'competing')
-    assert.deepEqual(renamed, { ...markers[1], branch: 'renamed' })
+    assert.deepEqual(identity(renamed), { ...identity(markers[1]), branch: 'renamed' })
   })
 
   await check('marker follows a new commit without a restart', async () => {
@@ -153,7 +169,7 @@ try {
     apps[1].revision = await git(apps[1].dir, 'rev-parse', 'HEAD')
     assert.notEqual(apps[1].revision, markers[1].revision)
     const committed = await getJson(`${apps[1].origin}/__bdev_marker`)
-    assert.deepEqual(committed, { ...markers[1], revision: apps[1].revision })
+    assert.deepEqual(identity(committed), { ...identity(markers[1]), revision: apps[1].revision })
   })
 
   await check('POST /api/writes counts each write once, per worktree', async () => {
@@ -220,19 +236,21 @@ try {
     assert.equal((await getJson(`${again.app}/api/writes`)).count, 3)
     const marker = await getJson(`${again.origin}/__bdev_marker`)
     assert.notEqual(marker.pid, markers[0].pid)
-    assert.deepEqual(marker, { ...markers[0], pid: marker.pid })
+    assert.deepEqual(identity(marker), { ...identity(markers[0]), pid: marker.pid })
     return assertStopped(again)
   })
 
   await check('dev:no-exec stops completely when its process group gets SIGTERM', async () => {
-    const grouped = await start(workspace.worktrees[0], 'PORT', 'dev:no-exec')
+    const grouped = await start(workspace.worktrees[0], 'PORT', { script: 'dev:no-exec' })
     await assertStopped(grouped, { group: true })
     // Reported and not asserted, because it depends on the system shell.
-    const rootOnly = await start(workspace.worktrees[0], 'PORT', 'dev:no-exec')
+    const rootOnly = await start(workspace.worktrees[0], 'PORT', { script: 'dev:no-exec' })
     const { survivors } = await rootOnly.server.terminate({ timeoutMs: 3000 })
     await rootOnly.server.kill()
     return { leftRunningWhenOnlyNpmIsSignalled: survivors.length }
   })
+
+  if (messaging) await messagingChecks({ check, start, browser, worktrees: workspace.worktrees, markers })
 
   await check('running the fixture leaves the checkout clean', async () => {
     for (const { dir } of workspace.worktrees) assert.equal(await git(dir, 'status', '--porcelain'), '')
@@ -257,7 +275,11 @@ try {
     }
     process.exitCode = 1
   }
-  await workspace?.remove()
+  try {
+    await environments?.remove()
+  } finally {
+    await workspace?.remove()
+  }
 }
 
 if (workspace) {
@@ -268,8 +290,7 @@ if (options.evidence) {
   const framework = fixture.startsWith('next') ? 'next' : 'vite'
   const evidence = {
     fixture,
-    basePath,
-    assetPrefix,
+    ...(messaging ? { database: options['postgres-url'] ? 'postgres' : 'sqlite' } : { basePath, assetPrefix }),
     versions: {
       node: process.version,
       [framework]: lock.packages[`node_modules/${framework}`].version,

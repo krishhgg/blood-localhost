@@ -1,11 +1,13 @@
 // A PID can be reused after a server exits. These checks put a stand-in `ps` first on PATH that
 // reports such a process, and record every signal instead of sending it.
 import assert from 'node:assert/strict'
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdirSync, rmSync } from 'node:fs'
+import { access, chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { after, before, beforeEach, mock, test } from 'node:test'
-import { startProcess } from './processes.mjs'
+import { startProcess, waitFor } from './processes.mjs'
+import { replaceInFile } from './workspace.mjs'
 
 const STRANGER = 4_000_000
 const OLD = 'Mon Jan  1 00:00:00 2024'
@@ -17,7 +19,11 @@ let signals
 
 before(async () => {
   bin = await mkdtemp(join(tmpdir(), 'bdev-fixture-ps-'))
-  await writeFile(join(bin, 'ps'), '#!/bin/sh\ncat "$(dirname "$0")/table"\n')
+  // While `hold` exists, `ps` reports that it has read the table and waits.
+  await writeFile(
+    join(bin, 'ps'),
+    '#!/bin/sh\ncd "$(dirname "$0")"\nout=$(cat table)\nif [ -e hold ]; then : > held; while [ -e hold ]; do sleep 0.02; done; fi\nprintf "%s\\n" "$out"\n',
+  )
   await chmod(join(bin, 'ps'), 0o755)
   process.env.PATH = `${bin}${delimiter}${PATH}`
   mock.method(process, 'kill', (pid, name) => signals.push([pid, name]))
@@ -27,12 +33,26 @@ after(() => rm(bin, { recursive: true, force: true }))
 
 const table = (...rows) => writeFile(join(bin, 'table'), `${rows.join('\n')}\n`)
 const start = (command, ...args) => startProcess(command, args, { cwd: bin, env: { PATH } })
+const pids = (entries) => entries.map(({ pid }) => pid)
 
 async function startAndExit() {
-  const server = start('sh', '-c', 'read line; exit 0')
+  const server = start('true')
   await server.exited
   return server
 }
+
+// Runs until `finish` is called, so no test depends on how long something takes.
+function startAndWait() {
+  const flag = `finish-${flags++}`
+  const server = start('sh', '-c', `until [ -e ${flag} ]; do sleep 0.02; done`)
+  return Object.assign(server, {
+    async finish() {
+      await writeFile(join(bin, flag), '')
+      await server.exited
+    },
+  })
+}
+let flags = 0
 
 test('a reused PID, its group and its children are not ours', async () => {
   const server = await startAndExit()
@@ -42,15 +62,62 @@ test('a reused PID, its group and its children are not ours', async () => {
   assert.deepEqual(signals, [])
 })
 
-test('a reused PID is not ours when the first holder was seen alive', async () => {
-  const server = start('sleep', '0.3')
-  await table(row(server.pid, 1, server.pid, OLD))
-  assert.equal((await server.owned()).length, 1)
-  await server.exited
-  await table(row(server.pid, 1, server.pid, NEW), row(STRANGER, server.pid, server.pid, NEW))
-  assert.deepEqual(await server.owned(), [])
-  await server.kill()
-  assert.deepEqual(signals, [])
+for (const [when, started] of [['a later', NEW], ['the same', OLD]]) {
+  test(`a PID reused with ${when} start time is not ours, even if its first holder was seen`, async () => {
+    const server = startAndWait()
+    await table(row(server.pid, 1, server.pid, OLD))
+    assert.deepEqual(pids(await server.owned()), [server.pid])
+    await server.finish()
+    await table(row(server.pid, 1, server.pid, started), row(STRANGER, server.pid, server.pid, started))
+    assert.deepEqual(await server.owned(), [])
+    await server.kill()
+    assert.deepEqual(signals, [])
+  })
+}
+
+test('a child is still found when the root exits during the first ps', async () => {
+  const server = startAndWait()
+  await table(row(server.pid, 1, server.pid, OLD), row(STRANGER, server.pid, server.pid, OLD))
+  await writeFile(join(bin, 'hold'), '')
+  const reading = server.owned()
+  await waitFor('ps to read the table', () => access(join(bin, 'held')).then(() => true))
+  await server.finish()
+  await table(row(STRANGER, 1, server.pid, OLD))
+  await rm(join(bin, 'hold'))
+  assert.deepEqual(pids(await reading), [STRANGER])
+  assert.deepEqual(pids(await server.owned()), [STRANGER])
+})
+
+test('an empty process list is an error', async () => {
+  const server = await startAndExit()
+  await writeFile(join(bin, 'table'), '')
+  await assert.rejects(server.owned(), /ps listed no processes/)
+})
+
+test('a proven child is killed after the root has exited', async () => {
+  const server = startAndWait()
+  await table(row(server.pid, 1, server.pid, OLD), row(STRANGER, server.pid, server.pid, OLD))
+  await server.owned()
+  await server.finish()
+  await table(row(STRANGER, 1, server.pid, OLD))
+  // The recorded signal does not end the stand-in, so `kill` also has to say that it is still there.
+  await assert.rejects(server.kill(), /could not kill/)
+  assert.deepEqual(signals, [[STRANGER, 'SIGKILL']])
+})
+
+test('a failed rename leaves no temporary file behind', async () => {
+  const file = join(bin, 'edited')
+  await writeFile(file, 'before')
+  // The write goes to the temporary name, then the target turns into a folder and the rename fails.
+  const failing = replaceInFile(file, 'before', {
+    toString() {
+      rmSync(file)
+      mkdirSync(join(file, 'child'), { recursive: true })
+      return 'after'
+    },
+  })
+  await assert.rejects(failing)
+  await assert.rejects(access(`${file}.tmp`), { code: 'ENOENT' })
 })
 
 test('a server that is gone stays gone', async () => {
@@ -62,18 +129,18 @@ test('a server that is gone stays gone', async () => {
 })
 
 test('a known child proves the group after the root has exited', async () => {
-  const server = start('sleep', '0.3')
+  const server = startAndWait()
   await table(row(server.pid, 1, server.pid, OLD), row(STRANGER, server.pid, server.pid, OLD))
   await server.owned()
-  await server.exited
+  await server.finish()
   await table(row(STRANGER, 1, server.pid, OLD), row(STRANGER + 1, 1, server.pid, NEW))
-  assert.deepEqual((await server.owned()).map(({ pid }) => pid), [STRANGER, STRANGER + 1])
+  assert.deepEqual(pids(await server.owned()), [STRANGER, STRANGER + 1])
 })
 
 test('a group member that cannot be proven is reported and never signalled', async () => {
   const server = await startAndExit()
   await table(row(STRANGER, 1, server.pid, NEW))
-  assert.deepEqual((await server.owned()).map(({ pid }) => pid), [STRANGER])
+  assert.deepEqual(pids(await server.owned()), [STRANGER])
   await assert.rejects(server.kill(), /could not kill/)
   assert.deepEqual(signals, [])
 })

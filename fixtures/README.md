@@ -7,6 +7,7 @@ Small real apps for testing Blood Localhost. They run the actual framework dev s
 | [`vite-app`](vite-app) | React on Vite 8.4.6 |
 | [`next-app/16.0`](next-app) | Next.js 16.0.11, hot reload at `/_next/webpack-hmr` |
 | [`next-app/16.5`](next-app) | Next.js 16.5.3, hot reload at `/_next/hmr` |
+| [`messaging-app`](messaging-app) | Web, API and worker as separate processes, on SQLite or PostgreSQL, with Redis |
 
 Run one from its own folder:
 
@@ -17,7 +18,7 @@ PORT=4100 npm run dev
 npm run dev -- --port 4100
 ```
 
-Node.js 22.12 or later and Git are required. Each fixture has to live inside a Git checkout, because it reports the branch it is serving.
+Node.js 22.13 or later and Git are required. Each fixture has to live inside a Git checkout, because it reports the branch it is serving.
 
 ## What every fixture does
 
@@ -38,7 +39,7 @@ Node.js 22.12 or later and Git are required. Each fixture has to live inside a G
   ```
 
   `marker` is a hash of the worktree's location. It stays the same across restarts and differs between worktrees and between copies of a repository. The last three fields name the resources in use and are `null` for a fixture without them. Credentials are never included.
-- `POST /api/writes` appends one line to `.fixture-data/writes.jsonl` and returns the new count. `GET /api/writes` returns the count. The file survives restarts, so a request that was delivered twice or lost is visible afterwards.
+- `POST /api/writes` records one write and returns the new count. `GET /api/writes` returns the count. The record is a line in `.fixture-data/writes.jsonl`, or a database row in `messaging-app`. It survives restarts, so a request that was delivered twice or lost is visible afterwards.
 - One file is the hot-edit target. It renders `edit-0` in an element with `data-testid="hot-edit"`. Change the text and the open page updates without a reload.
 - The page sets `data-ready="true"` on `data-testid="page"` once it is interactive.
 - `SIGTERM` ends the server and every child process.
@@ -61,8 +62,13 @@ npm ci
 npx playwright install chromium --only-shell
 node verify.mjs vite-app
 node verify.mjs next-app/16.5 --base-path /app --asset-prefix /cdn
+REDIS_URL=redis://127.0.0.1:6379 node verify.mjs messaging-app
+REDIS_URL=redis://127.0.0.1:6379 node verify.mjs messaging-app \
+  --postgres-url postgres://user:password@127.0.0.1:5432/postgres
 node check-copies.mjs
 ```
+
+With `--postgres-url`, the check creates one database per worktree on that server and drops them at the end. Point it at a disposable server.
 
 Add `--evidence out.json` to save the results, or `--channel chrome` to use an installed Chrome. The fixtures are self-contained, so a few files exist more than once. `check-copies.mjs` fails when the copies drift apart.
 
