@@ -2863,3 +2863,123 @@ test "kernel limit of zero unreadable checks works like a limit of one" {
         for i: u64 in 0u64..removed.effects.len() { assert !(removed.effects[i] is Effect.SendSignal { .. }) }
     }
 }
+
+priv fn job_report(state: State, nonce: u64, seq: u64, running_jobs: Option<u64>, trusted: bool) -> Event {
+    Event.UpdateMetrics {
+        service_id: ServiceId { value: 1u64 }, incarnation: state.services[0u64].current_incarnation, launch_nonce: nonce, sample_seq: seq,
+        rss_bytes: .Some(10u64), running_jobs, job_observation_trusted: trusted, now_tick: 100u64,
+    }
+}
+
+test "kernel the first job report marks a worker for good" {
+    let sid = ServiceId { value: 1u64 }
+    let (idle, proc) = idle_ready(Config {})
+    // Memory alone says nothing about jobs, and a report from another launch is ignored.
+    assert !step_ok(idle, job_report(idle, proc.launch_nonce, 1u64, .None, true)).state.services[0u64].is_worker
+    assert !step_ok(idle, job_report(idle, proc.launch_nonce + 1u64, 1u64, .Some(0u64), true)).state.services[0u64].is_worker
+    assert step_ok(idle, job_report(idle, proc.launch_nonce, 1u64, .None, false)).state.services[0u64].is_worker
+
+    let marked = step_ok(idle, job_report(idle, proc.launch_nonce, 1u64, .Some(0u64), true)).state
+    assert marked.services[0u64].is_worker
+    assert eviction_blockers(marked.services[0u64], marked.config, 100u64).is_empty()
+    // A later report without a job count does not take the mark away.
+    let silent = step_ok(marked, job_report(marked, proc.launch_nonce, 2u64, .None, true)).state
+    assert eviction_blockers(silent.services[0u64], silent.config, 100u64) == [EvictionBlocker.JobVisibilityUnavailable]
+
+    // The next run must report before it can be put to sleep.
+    let (again, lease_id, _) = bring_service_ready(exit_of(marked).state, sid, "nr.bdev.localhost", RequestId { value: 2u64 }, 4802u16, 9802u32, 200u64)
+    let next = step_ok(again, Event.ReleaseLease {
+        service_id: sid, incarnation: Incarnation { value: 2u64 }, lease_id, completed_cleanly: true, now_tick: 200u64,
+    }).state
+    assert next.services[0u64].is_worker
+    assert eviction_blockers(next.services[0u64], next.config, 200u64) == [EvictionBlocker.JobVisibilityUnavailable]
+}
+
+/// A ready, idle service that may be put to sleep.
+priv fn memory_candidate(id: u64, rss_bytes: Option<u64>, last_active_at: u64) -> MemoryCandidate {
+    MemoryCandidate {
+        service_id: ServiceId { value: id },
+        eviction: EvictionInput {
+            state: InternalState.Ready,
+            restartable: true,
+            pinned: false,
+            is_worker: false,
+            active_http: 0u64,
+            active_sse: 0u64,
+            stateful_ws: 0u64,
+            jobs: JobSample { running_jobs: .None, observed_at: .None, trusted: true },
+            now_tick: 100u64,
+            max_job_sample_age: 10u64,
+        },
+        last_active_at,
+        may_hold_memory: true,
+        rss_bytes,
+        unmeasured_launch: false,
+    }
+}
+
+priv fn budget_decision(candidates: Vec<MemoryCandidate>, budget_bytes: u64) -> MemoryBudgetDecision needs { std.test.Asserts } {
+    try { decide_memory_budget(candidates, budget_bytes)? } catch {
+        _ => {
+            std.test.fail_msg("the memory budget must be decidable")
+            MemoryBudgetDecision.NothingToReport
+        },
+    }
+}
+
+test "kernel a memory budget check is silent only when all memory is measured and within budget" {
+    let first = memory_candidate(1u64, .Some(60u64), 5u64)
+    let second = memory_candidate(2u64, .Some(40u64), 5u64)
+    let asleep = MemoryCandidate { may_hold_memory: false, rss_bytes: .None, ..memory_candidate(3u64, .None, 1u64) }
+    assert budget_decision([], 0u64) == MemoryBudgetDecision.NothingToReport
+    assert budget_decision([first.clone(), second.clone(), asleep], 100u64) == MemoryBudgetDecision.NothingToReport
+    // One byte too many: the oldest goes, and the smaller id breaks the tie.
+    assert budget_decision([second.clone(), first.clone()], 99u64) == MemoryBudgetDecision.Evict { index: 1u64 }
+
+    // Within budget, but one service has an earlier launch that nobody measures.
+    let with_leftover = MemoryCandidate { unmeasured_launch: true, ..second.clone() }
+    match budget_decision([first.clone(), with_leftover.clone()], 100u64) {
+        MemoryBudgetDecision.Report { report } => {
+            assert report.physical_rss_bytes == 100u64 && report.remaining_deficit_bytes == 0u64
+            assert report.unknown_rss_services == [ServiceId { value: 2u64 }]
+            assert report.blocked_services.is_empty()
+        },
+        _ => std.test.fail_msg("unmeasured memory must be reported"),
+    }
+    // Both the run and the earlier launch are unmeasured: the service is listed once.
+    match budget_decision([MemoryCandidate { rss_bytes: .None, ..with_leftover }], 100u64) {
+        MemoryBudgetDecision.Report { report } => assert report.unknown_rss_services == [ServiceId { value: 2u64 }],
+        _ => std.test.fail_msg("unmeasured memory must be reported"),
+    }
+    // Memory that is being freed is not evicted twice, and is reported until it is gone.
+    let leaving = MemoryCandidate { eviction: EvictionInput { state: InternalState.Stopping, ..first.eviction.clone() }, ..first }
+    match budget_decision([leaving, second], 50u64) {
+        MemoryBudgetDecision.Report { report } => {
+            assert report.pending_reclaim_bytes == 60u64 && report.projected_rss_bytes == 40u64
+            assert report.pending_reclaim_services == [ServiceId { value: 1u64 }]
+        },
+        _ => std.test.fail_msg("memory that is still being freed must be reported"),
+    }
+}
+
+test "kernel a removed service with a launch that may still start is reported as unmeasured" {
+    let sid = ServiceId { value: 1u64 }
+    let started = step_ok(registered("p-left.bdev.localhost", true, false), Event.StartService { service_id: sid, now_tick: 1u64 })
+    let reserve = match started.effects[0u64] { Effect.ReservePort { effect_id, .. } => effect_id, _ => EffectId { value: 0u64 } }
+    let spawning = step_ok(started.state, Event.PortReserved {
+        service_id: sid, incarnation: Incarnation { value: 1u64 }, effect_id: reserve, port: 4803u16, launch_nonce: 0x5001u64,
+    })
+    let spawn = match spawning.effects[0u64] { Effect.SpawnProcess { effect_id, .. } => effect_id, _ => EffectId { value: 0u64 } }
+    let removed = step_ok(spawning.state, Event.RemoveWorktree { service_id: sid, expected_revision: spawning.state.services[0u64].revision }).state
+    let check = Event.MemoryBudgetTick { budget_bytes: 100u64, now_tick: 2u64 }
+    let checked = step_ok(removed, check)
+    assert checked.effects.len() == 1u64
+    match checked.effects[0u64] {
+        Effect.BudgetUnmet { report } => assert report.unknown_rss_services == [sid],
+        _ => std.test.fail_msg("a launch that may still start must be reported"),
+    }
+    let settled = step_ok(removed, Event.SpawnFailed {
+        service_id: sid, incarnation: Incarnation { value: 1u64 }, effect_id: spawn, reason: SpawnFailureReason.ExecFailed,
+    }).state
+    assert step_ok(settled, check).effects.is_empty()
+}
