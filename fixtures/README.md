@@ -43,7 +43,13 @@ Node.js 22.12 or later and Git are required. Each fixture has to live inside a G
 - The page sets `data-ready="true"` on `data-testid="page"` once it is interactive.
 - `SIGTERM` ends the server and every child process.
 
-The dev scripts start with `exec`. Without it, npm on Debian and Ubuntu signals the shell around the dev server, the shell exits, and the server keeps running.
+These apps bind `127.0.0.1` and insist on the requested port by themselves. A passing run therefore does not prove that Blood Localhost passes a host or strict-port flag. That needs its own test.
+
+### Why there are two dev scripts
+
+The `dev` scripts start with `exec`, so the dev server replaces the shell that npm starts and receives `SIGTERM` itself. Without it, npm on Debian and Ubuntu signals only the shell, the shell exits, and the server keeps running.
+
+Most projects do not write `exec`. Each fixture therefore also has `dev:no-exec`, the script an ordinary project would have. Use `dev` when a test needs a fixture that always cleans up after itself. Use `dev:no-exec` to prove that a supervisor stops the whole process group and not just the process it launched.
 
 ## Checking them
 

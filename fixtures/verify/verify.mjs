@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import { access, readFile, writeFile } from 'node:fs/promises'
 import { connect } from 'node:net'
-import { networkInterfaces } from 'node:os'
+import { homedir, networkInterfaces } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
@@ -12,10 +12,10 @@ import { chromium } from 'playwright'
 import { freePort, startProcess, waitFor } from './processes.mjs'
 import { createWorkspace, git, replaceInFile } from './workspace.mjs'
 
-const HOT_EDIT = {
-  'vite-app': 'src/hot-edit.jsx',
-  'next-app/16.0': 'app/hot-edit.jsx',
-  'next-app/16.5': 'app/hot-edit.jsx',
+const FIXTURES = {
+  'vite-app': { hotEdit: 'src/hot-edit.jsx', hotReload: () => '/' },
+  'next-app/16.0': { hotEdit: 'app/hot-edit.jsx', hotReload: (prefix) => `${prefix}/_next/webpack-hmr` },
+  'next-app/16.5': { hotEdit: 'app/hot-edit.jsx', hotReload: (prefix) => `${prefix}/_next/hmr` },
 }
 
 const { values: options, positionals } = parseArgs({
@@ -28,7 +28,8 @@ const { values: options, positionals } = parseArgs({
   },
 })
 const [fixture] = positionals
-if (!HOT_EDIT[fixture]) throw new Error(`usage: verify.mjs <${Object.keys(HOT_EDIT).join('|')}>`)
+if (!FIXTURES[fixture]) throw new Error(`usage: verify.mjs <${Object.keys(FIXTURES).join('|')}>`)
+const { hotEdit, hotReload } = FIXTURES[fixture]
 const basePath = options['base-path']
 const assetPrefix = options['asset-prefix']
 
@@ -55,12 +56,12 @@ const accepts = (host, port) =>
 const env = { ...process.env, NEXT_TELEMETRY_DISABLED: '1', BASE_PATH: basePath, ASSET_PREFIX: assetPrefix }
 delete env.PORT
 
-async function start(worktree, portFrom) {
+async function start(worktree, portFrom, script = 'dev') {
   const port = await freePort()
   const server =
     portFrom === 'PORT'
-      ? startProcess('npm', ['run', 'dev'], { cwd: worktree.dir, env: { ...env, PORT: String(port) } })
-      : startProcess('npm', ['run', 'dev', '--', '--port', String(port)], { cwd: worktree.dir, env })
+      ? startProcess('npm', ['run', script], { cwd: worktree.dir, env: { ...env, PORT: String(port) } })
+      : startProcess('npm', ['run', script, '--', '--port', String(port)], { cwd: worktree.dir, env })
   running.push(server)
   const origin = `http://127.0.0.1:${port}`
   try {
@@ -71,11 +72,22 @@ async function start(worktree, portFrom) {
   return { ...worktree, server, port, origin, app: origin + basePath }
 }
 
+async function assertStopped({ server, port }, options) {
+  const { exit, survivors, processes, ms } = await server.terminate(options)
+  assert.deepEqual(survivors, [], 'processes survived')
+  assert.ok(exit, 'did not exit')
+  assert.ok(exit.signal === 'SIGTERM' || [0, 143].includes(exit.code), `exit ${JSON.stringify(exit)}`)
+  assert.equal(await accepts('127.0.0.1', port), false, `port ${port} is still open`)
+  return { ...exit, processes, ms }
+}
+
 async function openPage(browser, app) {
   const page = await browser.newPage()
   const sockets = []
+  const requests = []
   const failures = []
   page.on('websocket', (socket) => sockets.push(new URL(socket.url()).pathname))
+  page.on('request', (request) => requests.push(new URL(request.url()).pathname))
   page.on('pageerror', (error) => failures.push(String(error)))
   page.on('requestfailed', (request) => failures.push(`${request.url()} ${request.failure()?.errorText}`))
   page.on('response', (response) => {
@@ -83,7 +95,7 @@ async function openPage(browser, app) {
   })
   await page.goto(app.app || '/')
   await page.locator('[data-testid=page][data-ready=true]').waitFor()
-  return { page, sockets, failures }
+  return { page, sockets, requests, failures }
 }
 
 const running = []
@@ -91,17 +103,17 @@ let workspace
 let browser
 try {
   const fixtureDir = join(import.meta.dirname, '..', fixture)
-  workspace = await createWorkspace(fixtureDir, { branches: ['competing'], hotEditFile: HOT_EDIT[fixture] })
+  workspace = await createWorkspace(fixtureDir, { branches: ['competing'], hotEditFile: hotEdit })
   browser = await chromium.launch({ channel: options.channel })
   const apps = await Promise.all([start(workspace.worktrees[0], 'PORT'), start(workspace.worktrees[1], 'flag')])
 
   await check('GET /healthz returns 200 with PORT and with the port flag', () => apps.map(({ port }) => port))
 
   await check('listens on 127.0.0.1 and no other address', async () => {
-    const others = Object.values(networkInterfaces())
-      .flat()
-      .filter(({ address, scopeid }) => address !== '127.0.0.1' && !scopeid)
-      .map(({ address }) => address)
+    const interfaces = Object.values(networkInterfaces()).flat()
+    const usable = interfaces.filter(({ address, scopeid }) => address !== '127.0.0.1' && !scopeid)
+    assert.ok(usable.some(({ internal }) => !internal), 'this check needs a non-loopback address')
+    const others = usable.map(({ address }) => address)
     for (const { port } of apps) {
       assert.equal(await accepts('127.0.0.1', port), true)
       for (const address of others) assert.equal(await accepts(address, port), false, 'reachable off loopback')
@@ -119,7 +131,9 @@ try {
       ])
       assert.equal(marker.branch, app.branch)
       assert.equal(marker.revision, app.revision)
-      assert.ok((await app.server.tree()).some(({ pid }) => pid === marker.pid), 'PID is outside the process tree')
+      assert.match(marker.marker, /^wt-[0-9a-f]{12}$/)
+      for (const path of [workspace.root, homedir()]) assert.ok(!JSON.stringify(marker).includes(path), 'holds a path')
+      assert.ok((await app.server.owned()).some(({ pid }) => pid === marker.pid), 'PID is outside the process tree')
     }
     assert.notEqual(markers[0].marker, markers[1].marker)
     return markers
@@ -127,8 +141,17 @@ try {
 
   await check('marker follows a branch rename without a restart', async () => {
     await git(apps[1].dir, 'branch', '--move', 'renamed')
-    assert.equal((await getJson(`${apps[1].origin}/__bdev_marker`)).branch, 'renamed')
+    const renamed = await getJson(`${apps[1].origin}/__bdev_marker`)
     await git(apps[1].dir, 'branch', '--move', 'competing')
+    assert.deepEqual(renamed, { ...markers[1], branch: 'renamed' })
+  })
+
+  await check('marker follows a new commit without a restart', async () => {
+    await git(apps[1].dir, 'commit', '--quiet', '--allow-empty', '--message', 'second')
+    apps[1].revision = await git(apps[1].dir, 'rev-parse', 'HEAD')
+    assert.notEqual(apps[1].revision, markers[1].revision)
+    const committed = await getJson(`${apps[1].origin}/__bdev_marker`)
+    assert.deepEqual(committed, { ...markers[1], revision: apps[1].revision })
   })
 
   await check('POST /api/writes counts each write once, per worktree', async () => {
@@ -146,6 +169,18 @@ try {
       assert.equal(await page.getByTestId('marker').textContent(), markers[i].marker)
       assert.equal(await page.getByTestId('hot-edit').textContent(), apps[i].text)
     }
+  })
+
+  await check('hot reload and assets use the expected paths', () => {
+    const prefix = assetPrefix || basePath
+    for (const { sockets, requests } of pages) {
+      assert.deepEqual([...new Set(sockets)], [hotReload(prefix)])
+      if (!fixture.startsWith('next')) continue
+      const assets = requests.filter((path) => path.includes('/_next/'))
+      assert.ok(assets.length, 'no Next.js assets were requested')
+      for (const path of assets) assert.ok(path.startsWith(`${prefix}/_next/`), `asset at ${path}`)
+    }
+    return hotReload(prefix)
   })
 
   await check('write button increments the same count', async () => {
@@ -167,7 +202,7 @@ try {
     await sleep(250)
     await replaceInFile(apps[0].hotEditPath, edited, apps[0].text)
     await pages[0].page.getByText(apps[0].text, { exact: true }).waitFor()
-    return { ms, hotReloadPath: [...new Set(pages[0].sockets)] }
+    return { ms }
   })
 
   await check('no failed requests or page errors', () => {
@@ -175,21 +210,26 @@ try {
   })
 
   await check('SIGTERM with a page open ends every process and frees the port', async () => {
-    const stops = await Promise.all(apps.map(({ server }) => server.terminate()))
-    for (const [i, { exit, survivors }] of stops.entries()) {
-      assert.deepEqual(survivors, [])
-      assert.ok(exit, 'did not exit')
-      assert.ok(exit.signal === 'SIGTERM' || [0, 143].includes(exit.code), `exit ${JSON.stringify(exit)}`)
-      assert.equal(await accepts('127.0.0.1', apps[i].port), false)
-    }
-    return stops.map(({ exit, processes, ms }) => ({ ...exit, processes, ms }))
+    return Promise.all(apps.map((app) => assertStopped(app)))
   })
 
-  await check('write count survives a restart', async () => {
+  await check('write count and marker survive a restart, and the second stop is clean too', async () => {
     const again = await start(workspace.worktrees[0], 'PORT')
     assert.equal((await getJson(`${again.app}/api/writes`)).count, 3)
-    assert.notEqual((await getJson(`${again.origin}/__bdev_marker`)).pid, markers[0].pid)
-    assert.deepEqual((await again.server.terminate()).survivors, [])
+    const marker = await getJson(`${again.origin}/__bdev_marker`)
+    assert.notEqual(marker.pid, markers[0].pid)
+    assert.deepEqual(marker, { ...markers[0], pid: marker.pid })
+    return assertStopped(again)
+  })
+
+  await check('dev:no-exec stops completely when its process group gets SIGTERM', async () => {
+    const grouped = await start(workspace.worktrees[0], 'PORT', 'dev:no-exec')
+    await assertStopped(grouped, { group: true })
+    // Reported and not asserted, because it depends on the system shell.
+    const rootOnly = await start(workspace.worktrees[0], 'PORT', 'dev:no-exec')
+    const { survivors } = await rootOnly.server.terminate({ timeoutMs: 3000 })
+    await rootOnly.server.kill()
+    return { leftRunningWhenOnlyNpmIsSignalled: survivors.length }
   })
 
   await check('running the fixture leaves the checkout clean', async () => {
@@ -202,7 +242,19 @@ try {
   for (const server of running) console.error(server.output())
 } finally {
   await browser?.close()
-  for (const server of running) server.kill()
+  for (const server of running) {
+    try {
+      const left = await server.owned()
+      if (!left.length) continue
+      // Reported before the kill, so cleanup never hides a leak.
+      console.error('still running at the end', left)
+      await server.kill()
+    } catch (error) {
+      console.error('cleanup failed', error)
+      server.killGroup()
+    }
+    process.exitCode = 1
+  }
   await workspace?.remove()
 }
 

@@ -1,6 +1,6 @@
 // Builds a throwaway Git repository from one fixture, with a second worktree on its own branch.
 import { execFile } from 'node:child_process'
-import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
@@ -12,8 +12,18 @@ export async function git(dir, ...args) {
   return stdout.trimEnd()
 }
 
-export async function createWorkspace(fixtureDir, { branches, hotEditFile }) {
+export async function createWorkspace(fixtureDir, options) {
   const root = await realpath(await mkdtemp(join(process.env.FIXTURE_TMPDIR ?? tmpdir(), 'bdev-fixture-')))
+  const remove = () => rm(root, { recursive: true, force: true })
+  try {
+    return { root, remove, worktrees: await createWorktrees(root, fixtureDir, options) }
+  } catch (error) {
+    await remove()
+    throw error
+  }
+}
+
+async function createWorktrees(root, fixtureDir, { branches, hotEditFile }) {
   const main = join(root, 'main')
   await mkdir(main)
   // Only what Git would track, so a stray node_modules or database never leaks into a run.
@@ -43,14 +53,17 @@ export async function createWorkspace(fixtureDir, { branches, hotEditFile }) {
     await git(worktree.dir, 'commit', '--quiet', '--all', '--message', `label ${worktree.branch}`)
     worktree.revision = await git(worktree.dir, 'rev-parse', 'HEAD')
   }
-  await Promise.all(
-    worktrees.map(({ dir }) => run('npm', ['ci', '--no-audit', '--no-fund', '--prefer-offline'], { cwd: dir })),
-  )
-  return { root, worktrees, remove: () => rm(root, { recursive: true, force: true }) }
+  const install = ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline']
+  const installs = await Promise.allSettled(worktrees.map(({ dir }) => run('npm', install, { cwd: dir })))
+  for (const { reason } of installs) if (reason) throw reason
+  return worktrees
 }
 
+// Saves through a rename, as many editors do. Writing in place empties the file first, and a dev
+// server that reads it at that moment keeps serving the empty version.
 export async function replaceInFile(path, from, to) {
   const before = await readFile(path, 'utf8')
   if (before.split(from).length !== 2) throw new Error(`expected exactly one "${from}" in ${path}`)
-  await writeFile(path, before.replace(from, () => to))
+  await writeFile(`${path}.tmp`, before.replace(from, () => to))
+  await rename(`${path}.tmp`, path)
 }
