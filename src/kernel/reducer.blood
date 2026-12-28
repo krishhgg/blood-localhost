@@ -38,6 +38,7 @@ priv fn bump_lease_counter(metrics: ServiceMetrics, kind: LeaseKind) -> ServiceM
         LeaseKind.HmrWs => {
             out.hmr_ws = checked_add_u64(out.hmr_ws, 1u64)?
         },
+        LeaseKind.HmrProbe => (),
         LeaseKind.StatefulWs => {
             out.stateful_ws = checked_add_u64(out.stateful_ws, 1u64)?
         },
@@ -57,11 +58,55 @@ priv fn drop_lease_counter(metrics: ServiceMetrics, kind: LeaseKind) -> ServiceM
         LeaseKind.HmrWs => {
             out.hmr_ws = checked_sub_u64(out.hmr_ws, 1u64)?
         },
+        LeaseKind.HmrProbe => (),
         LeaseKind.StatefulWs => {
             out.stateful_ws = checked_sub_u64(out.stateful_ws, 1u64)?
         },
     }
     out
+}
+
+/// Restarts the idle clock if `event` counts as activity. The clock never moves backwards.
+priv fn note_activity(mut state: State, idx: u64, event: ActivityEvent, now_tick: u64) {
+    if counts_as_activity(event) && now_tick > state.services[idx].last_active_at {
+        state.services[idx].last_active_at = now_tick
+    }
+}
+
+priv fn queue_waiter(
+    mut state: State,
+    idx: u64,
+    request_id: RequestId,
+    kind: RequestKind,
+    target_incarnation: Incarnation,
+    retried: bool,
+    now_tick: u64,
+) {
+    let is_leader = !(state.services[idx].state is InternalState.Starting)
+        && !has_waiters_for_incarnation(state.services[idx], target_incarnation)
+    state.services[idx].waiters.push(WakeWaiter { request_id, kind, target_incarnation, is_leader, retried })
+    note_activity(mut state, idx, ActivityEvent.RequestQueued { kind: kind.lease_kind() }, now_tick)
+}
+
+priv fn admission_for(svc: ServiceRecord, kind: RequestKind) -> AdmissionDecision {
+    decide_admission(AdmissionInput {
+        state: svc.state,
+        stop_target: svc.stop_target,
+        route_open: svc.published_endpoint is .Some(_),
+        restartable: svc.restartable,
+        kind,
+    })
+}
+
+priv fn cancel_drain_timer_if_armed(mut state: State, idx: u64, mut effects: Vec<Effect>) {
+    if state.services[idx].drain_effect_id is .Some(deff) {
+        state.services[idx].drain_effect_id = .None
+        effects.push(Effect.CancelDrainTimer {
+            service_id: state.services[idx].service_id,
+            incarnation: state.services[idx].current_incarnation,
+            effect_id: deff,
+        })
+    }
 }
 
 priv fn admit_lease_on_ready(
@@ -88,9 +133,7 @@ priv fn admit_lease_on_ready(
     let lease_id = alloc_lease_id(mut state)?
     let lk = kind.lease_kind()
     state.services[idx].metrics = bump_lease_counter(state.services[idx].metrics, lk)?
-    if !(kind is RequestKind.HmrWebSocket) {
-        state.services[idx].last_active_at = now_tick
-    }
+    note_activity(mut state, idx, ActivityEvent.RequestAdmitted { kind: lk }, now_tick)
     state.services[idx].active_leases.push(ActiveLease {
         lease_id,
         request_id,
@@ -112,6 +155,7 @@ priv fn admit_lease_on_ready(
 priv fn reset_process_metrics(mut state: State, idx: u64) {
     state.services[idx].metrics.rss_bytes = .None
     state.services[idx].metrics.running_jobs = .None
+    state.services[idx].jobs_observed_at = .None
     state.services[idx].metrics_incarnation = .None
     state.services[idx].last_metrics_seq = 0u64
 }
@@ -469,10 +513,7 @@ priv fn continue_post_spawn_collision_retry(
     state.services[idx].published_endpoint = .None
     state.services[idx].last_process_watch_seq = 0u64
     state.services[idx].last_listener_watch_seq = 0u64
-    state.services[idx].metrics_incarnation = .None
-    state.services[idx].last_metrics_seq = 0u64
-    state.services[idx].metrics.rss_bytes = .None
-    state.services[idx].metrics.running_jobs = .None
+    reset_process_metrics(mut state, idx)
     if needs_release {
         effects.push(Effect.ReleasePort {
             service_id: svc.service_id,
@@ -521,9 +562,24 @@ priv fn transition_to_orphaned(
     state.services[idx].pending_op = .None
     state.services[idx].published_endpoint = .None
     state.services[idx].signal_authorized = false
+    // Nothing measures an orphan any more, so its last RSS sample is no longer evidence.
+    state.services[idx].metrics.rss_bytes = .None
     emit_quarantine_port_if_held(mut state, idx, reason, mut effects)
     fail_active_leases_on_loss(mut state, idx, 503u16, RejectCode.ServiceOrphaned, mut effects)?
     reject_all_waiters(mut state, idx, 503u16, RejectCode.ServiceOrphaned, mut effects)
+    effects.push(Effect.RecordOrphaned {
+        service_id: state.services[idx].service_id,
+        incarnation: state.services[idx].current_incarnation,
+        reason,
+    })
+}
+
+/// Gives up control of a removed service whose process can no longer be verified.
+priv fn orphan_removed_process(mut state: State, idx: u64, reason: OrphanReason, mut effects: Vec<Effect>) {
+    state.services[idx].pending_op = .None
+    state.services[idx].signal_authorized = false
+    state.services[idx].metrics.rss_bytes = .None
+    emit_quarantine_port_if_held(mut state, idx, reason, mut effects)
     effects.push(Effect.RecordOrphaned {
         service_id: state.services[idx].service_id,
         incarnation: state.services[idx].current_incarnation,
@@ -541,14 +597,7 @@ priv fn revoke_or_orphan_on_inspection(
     let service_id = state.services[idx].service_id
     let incarnation = state.services[idx].current_incarnation
     if state.services[idx].state is InternalState.Removed {
-        state.services[idx].pending_op = .None
-        state.services[idx].signal_authorized = false
-        emit_quarantine_port_if_held(mut state, idx, reason, mut effects)
-        effects.push(Effect.RecordOrphaned {
-            service_id,
-            incarnation,
-            reason,
-        })
+        orphan_removed_process(mut state, idx, reason, mut effects)
     } else if state.services[idx].state is InternalState.Orphaned {
         state.services[idx].signal_authorized = false
         emit_stale(mut effects, service_id, incarnation, eff_id, StaleReason.UnexpectedState)
@@ -598,11 +647,31 @@ priv fn enter_stopping_from_live(
             state.services[idx].signal_authorized = false
             state.services[idx].termination_signaled = false
             state.services[idx].revision = next_revision_checked(state.services[idx].revision)?
-            state.services[idx].state = match target {
-                StopTarget.Sleep => InternalState.Sleeping,
-                StopTarget.Fail => InternalState.Failed,
-            }
+            state.services[idx].state = target.resting_state()
         },
+    }
+}
+
+/// Stops the current launch for good, whether or not its process was spawned or signaled yet.
+priv fn stop_current_launch(
+    mut state: State,
+    idx: u64,
+    target: StopTarget,
+    mut effects: Vec<Effect>,
+) fails { StepError } {
+    if state.services[idx].termination_signaled && (state.services[idx].process is .Some(_)) {
+        // Collided child termination signal is already in flight or delivered; move to
+        // Stopping without emitting a duplicate SendSignal.
+        emit_cancel_startup_timer_if_armed(mut state, idx, mut effects)
+        state.services[idx].state = InternalState.Stopping
+        state.services[idx].revision = next_revision_checked(state.services[idx].revision)?
+        state.services[idx].stop_target = target
+        if !(state.services[idx].pending_op is .Some(PendingOp { kind: PendingOpKind.SendSignal, .. })) {
+            state.services[idx].pending_op = .None
+        }
+    } else {
+        record_superseded_inflight_spawn(mut state, idx, mut effects)
+        enter_stopping_from_live(mut state, idx, target, OrphanReason.ProcessControlUnavailable, mut effects)?
     }
 }
 
@@ -646,10 +715,7 @@ priv fn finalize_confirmed_exit(
                 false
             }
             if !started {
-                state.services[idx].state = match state.services[idx].stop_target {
-                    StopTarget.Sleep => InternalState.Sleeping,
-                    StopTarget.Fail => InternalState.Failed,
-                }
+                state.services[idx].state = state.services[idx].stop_target.resting_state()
             }
         },
         InternalState.Starting => {
@@ -858,6 +924,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                 pinned,
                 is_worker,
                 job_observation_trusted,
+                jobs_observed_at: .None,
                 last_active_at: 0u64,
                 metrics: ServiceMetrics.empty(),
                 waiters: [],
@@ -943,18 +1010,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                                 expected_process: proc,
                             })
                         } else {
-                            next.services[idx].signal_authorized = false
-                            emit_quarantine_port_if_held(
-                                mut next,
-                                idx,
-                                OrphanReason.ProcessControlUnavailable,
-                                mut effects,
-                            )
-                            effects.push(Effect.RecordOrphaned {
-                                service_id,
-                                incarnation: next.services[idx].current_incarnation,
-                                reason: OrphanReason.ProcessControlUnavailable,
-                            })
+                            orphan_removed_process(mut next, idx, OrphanReason.ProcessControlUnavailable, mut effects)
                         }
                     },
                     .None => {
@@ -988,6 +1044,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
             rss_bytes,
             running_jobs,
             job_observation_trusted,
+            now_tick,
         } => {
             let .Some(idx) = next.find_service_index(service_id) else {
                 fail StepError.UnknownService
@@ -1021,7 +1078,11 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                 } else {
                     next.services[idx].metrics.rss_bytes = rss_bytes
                     next.services[idx].metrics.running_jobs = running_jobs
+                    let has_job_report = running_jobs is .Some(_)
+                    next.services[idx].jobs_observed_at = if has_job_report { .Some(now_tick) } else { .None }
+                    // A sample without a job count cannot restore lost trust.
                     next.services[idx].job_observation_trusted = job_observation_trusted
+                        && (svc.job_observation_trusted || has_job_report)
                     next.services[idx].metrics_incarnation = .Some(incarnation)
                     next.services[idx].last_metrics_seq = sample_seq
                 }
@@ -1038,107 +1099,73 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                 return StepOutput { state: next, effects }
             }
             let svc = next.services[idx].clone()
-            match svc.state {
-                InternalState.Removed => {
-                    effects.push(Effect.RejectRequest {
-                        request_id,
-                        status: 410u16,
-                        code: RejectCode.WorktreeRemoved,
-                    })
-                },
-                InternalState.Orphaned => {
-                    effects.push(Effect.RejectRequest {
-                        request_id,
-                        status: 503u16,
-                        code: RejectCode.ServiceOrphaned,
-                    })
-                },
-                InternalState.Ready => {
+            match admission_for(svc, kind) {
+                AdmissionDecision.Forward => {
                     admit_lease_on_ready(mut next, idx, request_id, kind, false, now_tick, mut effects)?
                 },
-                InternalState.Draining => {
-                    if kind is RequestKind.HmrWebSocket {
-                        effects.push(Effect.RejectRequest {
-                            request_id,
-                            status: 503u16,
-                            code: RejectCode.HmrRefusedWhileInactive,
-                        })
-                    } else {
-                        // Cancel reversible drain back to Ready while preserving valid leases
-                        // of the same incarnation.
-                        if next.services[idx].drain_effect_id is .Some(deff) {
-                            next.services[idx].drain_effect_id = .None
-                            effects.push(Effect.CancelDrainTimer {
-                                service_id: svc.service_id,
-                                incarnation: svc.current_incarnation,
-                                effect_id: deff,
-                            })
-                        }
-                        next.services[idx].state = InternalState.Ready
-                        admit_lease_on_ready(mut next, idx, request_id, kind, false, now_tick, mut effects)?
+                AdmissionDecision.CancelDrainAndForward => {
+                    // The process is the same one, so its other leases stay valid.
+                    cancel_drain_timer_if_armed(mut next, idx, mut effects)
+                    next.services[idx].state = InternalState.Ready
+                    admit_lease_on_ready(mut next, idx, request_id, kind, false, now_tick, mut effects)?
+                },
+                AdmissionDecision.WaitForCurrentStart => {
+                    queue_waiter(mut next, idx, request_id, kind, svc.current_incarnation, false, now_tick)
+                },
+                AdmissionDecision.WaitForNextStart => {
+                    queue_waiter(mut next, idx, request_id, kind, svc.next_waiter_incarnation, false, now_tick)
+                },
+                AdmissionDecision.StartAndWait => {
+                    queue_waiter(mut next, idx, request_id, kind, svc.next_waiter_incarnation, false, now_tick)
+                    if !start_single_flight_incarnation(mut next, idx, svc.next_waiter_incarnation, mut effects)? {
+                        next.services[idx].last_active_at = svc.last_active_at
                     }
                 },
-                InternalState.Stopping => {
-                    if kind is RequestKind.HmrWebSocket {
-                        effects.push(Effect.RejectRequest {
-                            request_id,
-                            status: 503u16,
-                            code: RejectCode.HmrRefusedWhileInactive,
-                        })
-                    } else {
-                        // Irreversible stop cannot be cancelled; coalesce waiters onto the
-                        // next incarnation once confirmed exit completes.
-                        let target_inc = next.services[idx].next_waiter_incarnation
-                        let is_first = !has_waiters_for_incarnation(next.services[idx], target_inc)
-                        next.services[idx].waiters.push(WakeWaiter {
-                            request_id,
-                            kind,
-                            target_incarnation: target_inc,
-                            is_leader: is_first,
-                            retried: false,
-                        })
-                        next.services[idx].last_active_at = now_tick
-                    }
+                AdmissionDecision.Reject { status, code } => {
+                    effects.push(Effect.RejectRequest { request_id, status, code })
                 },
+            }
+        },
+
+        Event.StartService { service_id, now_tick } => {
+            let .Some(idx) = next.find_service_index(service_id) else {
+                fail StepError.UnknownService
+            }
+            match next.services[idx].state {
                 InternalState.Stopped | InternalState.Sleeping | InternalState.Failed => {
-                    if kind is RequestKind.HmrWebSocket {
-                        effects.push(Effect.RejectRequest {
-                            request_id,
-                            status: 503u16,
-                            code: RejectCode.HmrRefusedWhileInactive,
-                        })
-                    } else {
-                        let target_inc = next.services[idx].next_waiter_incarnation
-                        next.services[idx].waiters.push(WakeWaiter {
-                            request_id,
-                            kind,
-                            target_incarnation: target_inc,
-                            is_leader: true,
-                            retried: false,
-                        })
-                        if start_single_flight_incarnation(mut next, idx, target_inc, mut effects)? {
-                            next.services[idx].last_active_at = now_tick
-                        }
+                    let target_inc = next.services[idx].next_waiter_incarnation
+                    if !start_single_flight_incarnation(mut next, idx, target_inc, mut effects)? {
+                        fail StepError.SpawnBackpressure
                     }
                 },
-                InternalState.Starting => {
-                    if kind is RequestKind.HmrWebSocket {
-                        effects.push(Effect.RejectRequest {
-                            request_id,
-                            status: 503u16,
-                            code: RejectCode.HmrRefusedWhileInactive,
-                        })
-                    } else {
-                        next.services[idx].waiters.push(WakeWaiter {
-                            request_id,
-                            kind,
-                            target_incarnation: svc.current_incarnation,
-                            is_leader: false,
-                            retried: false,
-                        })
-                        next.services[idx].last_active_at = now_tick
-                    }
+                InternalState.Draining => {
+                    cancel_drain_timer_if_armed(mut next, idx, mut effects)
+                    next.services[idx].state = InternalState.Ready
+                    note_activity(mut next, idx, ActivityEvent.LaunchReady, now_tick)
                 },
+                InternalState.Starting | InternalState.Ready => (),
+                InternalState.Stopping | InternalState.Orphaned => fail StepError.InvalidStateForOperation,
+                InternalState.Removed => fail StepError.ServiceRemoved,
+            }
+        },
+
+        Event.StopService { service_id } => {
+            let .Some(idx) = next.find_service_index(service_id) else {
+                fail StepError.UnknownService
+            }
+            match next.services[idx].state {
+                InternalState.Stopped => (),
+                InternalState.Sleeping | InternalState.Failed => {
+                    next.services[idx].state = InternalState.Stopped
+                    next.services[idx].revision = next_revision_checked(next.services[idx].revision)?
+                },
+                InternalState.Starting | InternalState.Ready | InternalState.Draining => {
+                    cancel_drain_timer_if_armed(mut next, idx, mut effects)
+                    reject_all_waiters(mut next, idx, 503u16, RejectCode.ServiceStopped, mut effects)
+                    stop_current_launch(mut next, idx, StopTarget.Stop, mut effects)?
+                },
+                InternalState.Stopping | InternalState.Orphaned => fail StepError.InvalidStateForOperation,
+                InternalState.Removed => fail StepError.ServiceRemoved,
             }
         },
 
@@ -1557,6 +1584,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                                 incarnation,
                             }
                             next.services[idx].published_endpoint = .Some(verified_endpoint)
+                            note_activity(mut next, idx, ActivityEvent.LaunchReady, now_tick)
                             let waiters = next.services[idx].waiters.clone()
                             let remaining: Vec<WakeWaiter> = []
                             for i: u64 in 0u64..waiters.len() {
@@ -1624,25 +1652,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                     RejectCode.StartupTimedOut,
                     mut effects,
                 )
-                if next.services[idx].termination_signaled && (next.services[idx].process is .Some(_)) {
-                    // Collided child termination signal is already in flight or delivered; move
-                    // to Stopping(Fail) without emitting a duplicate SendSignal.
-                    next.services[idx].state = InternalState.Stopping
-                    next.services[idx].revision = next_revision_checked(next.services[idx].revision)?
-                    next.services[idx].stop_target = StopTarget.Fail
-                    if !(next.services[idx].pending_op is .Some(PendingOp { kind: PendingOpKind.SendSignal, .. })) {
-                        next.services[idx].pending_op = .None
-                    }
-                } else {
-                    record_superseded_inflight_spawn(mut next, idx, mut effects)
-                    enter_stopping_from_live(
-                        mut next,
-                        idx,
-                        StopTarget.Fail,
-                        OrphanReason.ProcessControlUnavailable,
-                        mut effects,
-                    )?
-                }
+                stop_current_launch(mut next, idx, StopTarget.Fail, mut effects)?
             }
         },
 
@@ -1724,82 +1734,50 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
             next.services[idx].active_leases = kept
             next.services[idx].metrics = drop_lease_counter(next.services[idx].metrics, lease.kind)?
 
+            note_activity(mut next, idx, ActivityEvent.RequestFinished { kind: lease.kind }, now_tick)
+
             if lease.phase.can_auto_retry() {
                 let req_kind = match lease.kind {
                     LeaseKind.Http => RequestKind.NormalHttp,
                     LeaseKind.Sse => RequestKind.Sse,
                     LeaseKind.HmrWs => RequestKind.HmrWebSocket,
+                    LeaseKind.HmrProbe => RequestKind.HmrProbe,
                     LeaseKind.StatefulWs => RequestKind.StatefulWebSocket,
                 }
-                let svc_state = next.services[idx].state
-                if svc_state is InternalState.Removed {
+                let svc = next.services[idx].clone()
+                if svc.state is InternalState.Removed {
                     effects.push(Effect.RejectRequest {
                         request_id,
                         status: 410u16,
                         code: RejectCode.WorktreeRemoved,
                     })
-                } else if svc_state is InternalState.Orphaned
-                    || lease.retried
-                    || req_kind is RequestKind.HmrWebSocket
-                {
-                    effects.push(Effect.RejectRequest {
-                        request_id,
-                        status: 502u16,
-                        code: RejectCode.UpstreamFailedPreCommit,
-                    })
-                } else {
-                    // Single safe retry permitted strictly while in `WritePhase.PreCommit`.
-                    match svc_state {
-                        InternalState.Ready => {
-                            admit_lease_on_ready(
-                                mut next,
-                                idx,
-                                request_id,
-                                req_kind,
-                                true,
-                                now_tick,
-                                mut effects,
-                            )?
-                        },
-                        InternalState.Starting => {
-                            next.services[idx].waiters.push(WakeWaiter {
-                                request_id,
-                                kind: req_kind,
-                                target_incarnation: next.services[idx].current_incarnation,
-                                is_leader: false,
-                                retried: true,
-                            })
-                        },
-                        InternalState.Stopping => {
-                            let target_inc = next.services[idx].next_waiter_incarnation
-                            let is_first = !has_waiters_for_incarnation(next.services[idx], target_inc)
-                            next.services[idx].waiters.push(WakeWaiter {
-                                request_id,
-                                kind: req_kind,
-                                target_incarnation: target_inc,
-                                is_leader: is_first,
-                                retried: true,
-                            })
-                        },
-                        InternalState.Stopped | InternalState.Sleeping | InternalState.Failed => {
-                            let target_inc = next.services[idx].next_waiter_incarnation
-                            next.services[idx].waiters.push(WakeWaiter {
-                                request_id,
-                                kind: req_kind,
-                                target_incarnation: target_inc,
-                                is_leader: true,
-                                retried: true,
-                            })
-                            let _ = start_single_flight_incarnation(mut next, idx, target_inc, mut effects)?
-                        },
-                        InternalState.Draining | InternalState.Orphaned | InternalState.Removed => {
-                            effects.push(Effect.RejectRequest {
-                                request_id,
-                                status: 502u16,
-                                code: RejectCode.UpstreamFailedPreCommit,
-                            })
-                        },
-                    }
+                    return StepOutput { state: next, effects }
+                }
+                // At most one retry, only while no upstream byte was written, and only where a
+                // new request would be served without cancelling a drain.
+                let may_retry = next.config.precommit_retry && !lease.retried && !req_kind.is_hmr()
+                let rejected = unavailable(RejectCode.UpstreamFailedPreCommit)
+                match if may_retry { admission_for(svc, req_kind) } else { rejected } {
+                    AdmissionDecision.Forward => {
+                        admit_lease_on_ready(mut next, idx, request_id, req_kind, true, now_tick, mut effects)?
+                    },
+                    AdmissionDecision.WaitForCurrentStart => {
+                        queue_waiter(mut next, idx, request_id, req_kind, svc.current_incarnation, true, now_tick)
+                    },
+                    AdmissionDecision.WaitForNextStart => {
+                        queue_waiter(mut next, idx, request_id, req_kind, svc.next_waiter_incarnation, true, now_tick)
+                    },
+                    AdmissionDecision.StartAndWait => {
+                        queue_waiter(mut next, idx, request_id, req_kind, svc.next_waiter_incarnation, true, now_tick)
+                        let _ = start_single_flight_incarnation(mut next, idx, svc.next_waiter_incarnation, mut effects)?
+                    },
+                    AdmissionDecision.CancelDrainAndForward | AdmissionDecision.Reject { .. } => {
+                        effects.push(Effect.RejectRequest {
+                            request_id,
+                            status: 502u16,
+                            code: RejectCode.UpstreamFailedPreCommit,
+                        })
+                    },
                 }
             } else {
                 // Once `Committed` or `ResponseStarted`, automatic retry is strictly forbidden.
@@ -1811,7 +1789,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
             }
         },
 
-        Event.ReleaseLease { service_id, incarnation, lease_id, completed_cleanly } => {
+        Event.ReleaseLease { service_id, incarnation, lease_id, completed_cleanly, now_tick } => {
             let .Some(idx) = next.find_service_index(service_id) else {
                 emit_stale(
                     mut effects,
@@ -1847,6 +1825,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                 .Some(lease) => {
                     next.services[idx].active_leases = kept
                     next.services[idx].metrics = drop_lease_counter(next.services[idx].metrics, lease.kind)?
+                    note_activity(mut next, idx, ActivityEvent.RequestFinished { kind: lease.kind }, now_tick)
                     let final_phase = if completed_cleanly {
                         WritePhase.Complete
                     } else if lease.phase.can_auto_retry() {
@@ -1864,7 +1843,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
             }
         },
 
-        Event.InitiateDrain { service_id, expected_revision } => {
+        Event.InitiateDrain { service_id, expected_revision, now_tick } => {
             let .Some(idx) = next.find_service_index(service_id) else {
                 fail StepError.UnknownService
             }
@@ -1881,50 +1860,43 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
             if !(svc.state is InternalState.Ready) {
                 fail StepError.InvalidStateForOperation
             }
-            if !is_eviction_eligible(svc) {
+            if !is_eviction_eligible(svc, next.config, now_tick) {
                 fail StepError.NotEvictionEligible
             }
             initiate_drain_on_index(mut next, idx, mut effects)?
         },
 
-        Event.DrainTimerExpired { service_id, incarnation, effect_id } => {
+        Event.DrainTimerExpired { service_id, incarnation, effect_id, now_tick } => {
             let .Some(idx) = next.find_service_index(service_id) else {
                 emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.UnknownService)
                 return StepOutput { state: next, effects }
             }
             let svc = next.services[idx].clone()
-            if svc.state is InternalState.Removed {
-                emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.ServiceRemoved)
-            } else if !(svc.state is InternalState.Draining) {
-                emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.DrainCancelled)
-            } else if svc.current_incarnation != incarnation {
-                emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.IncarnationMismatch)
-            } else if svc.drain_effect_id != .Some(effect_id) {
-                emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.EffectIdMismatch)
-            } else if svc.pinned
-                || !svc.restartable
-                || svc.metrics.active_http > 0u64
-                || svc.metrics.active_sse > 0u64
-                || svc.metrics.stateful_ws > 0u64
-                || !svc.job_observation_trusted
-                || (svc.metrics.running_jobs is .Some(n) && n > 0u64)
-                || (svc.is_worker && svc.metrics.running_jobs is .None)
-            {
-                // Non-HMR activity, pin, or untrustworthy job visibility appeared during drain;
-                // cancel reversible drain back to Ready.
-                next.services[idx].state = InternalState.Ready
-                next.services[idx].drain_effect_id = .None
-            } else {
-                // Irreversible `Draining -> Stopping` transition: increments `revision`,
-                // preserves process identity until confirmed exit, and never marks `Sleeping`
-                // prematurely.
-                enter_stopping_from_live(
-                    mut next,
-                    idx,
-                    StopTarget.Sleep,
-                    OrphanReason.ProcessControlUnavailable,
-                    mut effects,
-                )?
+            let decision = decide_drain_expiry(DrainExpiryInput {
+                state: svc.state,
+                same_incarnation: svc.current_incarnation == incarnation,
+                same_timer: svc.drain_effect_id == .Some(effect_id),
+                must_keep_running: keep_running_reasons(svc.eviction_input(next.config, now_tick)).len() > 0u64,
+            })
+            match decision {
+                DrainExpiryDecision.Ignore { reason } => {
+                    emit_stale(mut effects, service_id, incarnation, effect_id, reason)
+                },
+                DrainExpiryDecision.CancelDrain => {
+                    next.services[idx].state = InternalState.Ready
+                    next.services[idx].drain_effect_id = .None
+                },
+                DrainExpiryDecision.StopForSleep => {
+                    // Increments `revision`, preserves process identity until confirmed exit,
+                    // and never marks `Sleeping` prematurely.
+                    enter_stopping_from_live(
+                        mut next,
+                        idx,
+                        StopTarget.Sleep,
+                        OrphanReason.ProcessControlUnavailable,
+                        mut effects,
+                    )?
+                },
             }
         },
 
@@ -2011,19 +1983,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                     },
                     SignalOutcome.IdentityMismatchRefused => {
                         if svc.state is InternalState.Removed {
-                            next.services[idx].pending_op = .None
-                            next.services[idx].signal_authorized = false
-                            emit_quarantine_port_if_held(
-                                mut next,
-                                idx,
-                                OrphanReason.SignalIdentityMismatchRefused,
-                                mut effects,
-                            )
-                            effects.push(Effect.RecordOrphaned {
-                                service_id,
-                                incarnation,
-                                reason: OrphanReason.SignalIdentityMismatchRefused,
-                            })
+                            orphan_removed_process(mut next, idx, OrphanReason.SignalIdentityMismatchRefused, mut effects)
                         } else {
                             transition_to_orphaned(
                                 mut next,
@@ -2035,19 +1995,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                     },
                     SignalOutcome.UnverifiableOrphaned => {
                         if svc.state is InternalState.Removed {
-                            next.services[idx].pending_op = .None
-                            next.services[idx].signal_authorized = false
-                            emit_quarantine_port_if_held(
-                                mut next,
-                                idx,
-                                OrphanReason.SignalUnverifiable,
-                                mut effects,
-                            )
-                            effects.push(Effect.RecordOrphaned {
-                                service_id,
-                                incarnation,
-                                reason: OrphanReason.SignalUnverifiable,
-                            })
+                            orphan_removed_process(mut next, idx, OrphanReason.SignalUnverifiable, mut effects)
                         } else {
                             transition_to_orphaned(
                                 mut next,
@@ -2340,22 +2288,22 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
             }
         },
 
-        Event.MemoryBudgetTick { budget_bytes } => {
+        Event.MemoryBudgetTick { budget_bytes, now_tick } => {
             loop {
                 let acct = compute_memory_accounting(next.services)?
                 if acct.projected_rss_bytes <= budget_bytes {
                     if acct.physical_rss_bytes > budget_bytes || acct.unknown_rss_services.len() > 0u64 {
-                        let report = build_budget_unmet_report(next.services, acct, budget_bytes)?
+                        let report = build_budget_unmet_report(next.services, acct, budget_bytes, next.config, now_tick)?
                         effects.push(Effect.BudgetUnmet { report })
                     }
                     break
                 }
-                match select_lru_victim_index(next.services) {
+                match select_lru_victim_index(next.services, next.config, now_tick) {
                     .Some(victim_idx) => {
                         initiate_drain_on_index(mut next, victim_idx, mut effects)?
                     },
                     .None => {
-                        let report = build_budget_unmet_report(next.services, acct, budget_bytes)?
+                        let report = build_budget_unmet_report(next.services, acct, budget_bytes, next.config, now_tick)?
                         effects.push(Effect.BudgetUnmet { report })
                         break
                     },

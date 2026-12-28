@@ -14,6 +14,9 @@ if [[ ! -f .cursor/skills/verify-blood-localhost-formal/SKILL.md || -L .cursor/s
   exit 1
 fi
 
+# A mutant test that keeps its name but no longer runs its mutant would still pass below.
+python3 scripts/ci/check-formal-mutants.py src/kernel/formal_tests.blood
+
 output_file=""
 stderr_file=""
 pkg_info_file=""
@@ -168,6 +171,8 @@ required_tests = [
     "bdev.kernel.formal_eviction: exact explore, production refine_out, and Temporal liveness",
     "bdev.kernel.formal_worker_incarnation_metrics: exact explore and production refine_out",
     "bdev.kernel.formal_composed_lifecycle: exact explore and production refine_out",
+    "bdev.kernel.formal_shared_decisions: exact explore and production refine_out",
+    "bdev.kernel.formal_shared_decisions_not_restartable: asleep service needs an explicit start",
     "bdev.kernel.formal_linearizability: concurrent wake, cancel, indeterminate, and coupled cross-service budget LRU",
     "bdev.kernel.formal_reachability: predeclared positive and negative guard sites all reached",
     "bdev.kernel.formal_mutant_01: mutant_drop_incarnation_check",
@@ -210,7 +215,15 @@ required_tests = [
     "bdev.kernel.formal_mutant_38: mutant_stale_collided_metrics_accepted",
     "bdev.kernel.formal_mutant_39: mutant_stale_collided_listener_kills_retry",
     "bdev.kernel.formal_mutant_40: mutant_suppress_unknown_rss_budget_uncertainty",
-    "bdev.kernel.formal_mutants_all_40: verify.assert_all_break catches all 40 pinned mutants",
+    "bdev.kernel.formal_mutant_41: mutant_hmr_socket_cancels_drain",
+    "bdev.kernel.formal_mutant_42: mutant_request_during_startup_rejected",
+    "bdev.kernel.formal_mutant_43: mutant_request_restarts_stopped_service",
+    "bdev.kernel.formal_mutant_44: mutant_hmr_probe_wakes_sleeping_service",
+    "bdev.kernel.formal_mutant_45: mutant_stale_job_sample_allows_eviction",
+    "bdev.kernel.formal_mutant_46: mutant_lost_job_trust_restored_on_restart",
+    "bdev.kernel.formal_mutant_47: mutant_finished_work_not_activity",
+    "bdev.kernel.formal_mutant_48: mutant_orphan_keeps_rss",
+    "bdev.kernel.formal_mutants_all_48: verify.assert_all_break catches all 48 pinned mutants",
 ]
 
 for key in ("executed", "passed", "cached", "failed", "skipped", "refused", "omitted"):
