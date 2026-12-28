@@ -37,6 +37,8 @@ Preconditions:
 
 ### Failure checks
 
+- Run `BLOOD_NO_VERDICT_CACHE=1 blood test -k "unsynced running phase" -k "timeout quarantine" -k "rejects upstream 101"`. An unsynced phase write must leave the route unavailable and the event stream unpublished until replay cleans up the same attempt. A stale worker and daemon shutdown must respect orphan quarantine. A malformed upgrade after a committed write must preserve the original failure reason and block retries.
+
 - Run `BLOOD_NO_VERDICT_CACHE=1 blood test -k "isolated TLS trust" -k "authenticated HTTP control" -k "secret-free diagnostics" -k "crash recovery boundary 4"`. These fixtures use disposable directories and real processes. They cover duplicate Origin and token headers, bracketed DNS names, named pipes at allowlisted config paths, and unpublished or mismatched process records.
 - The isolated trust fixture blocks a bundle write and checks that the newly staged CA is removed. It also replaces the managed file with another certificate and verifies that untrust refuses to delete it. Compare the full SHA-256 fingerprint of the certificate, since the filename contains only a prefix.
 - Run `./scripts/transport-proof/run-proofs.sh --ci-fast` and check that a reset after an upstream write produces HTTP 502 with `code=UPSTREAM_AMBIGUOUS_AFTER_COMMIT`, `request_committed=true`, and `retry_blocked=true`. The upstream must see exactly one request.

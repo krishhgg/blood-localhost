@@ -7,12 +7,26 @@ priv const TOKEN_WAKE: u64 = 2u64
 priv const TOKEN_SIGNAL: u64 = 3u64
 priv const TOKEN_CONN_BASE: u64 = 16u64
 priv const POLL_TICK_NS: u64 = 100_000_000u64
+priv const STORE_RECOVERY_RETRY_NS: u64 = 100_000_000u64
 priv const SPAWN_FLAG_SETSID: i16 = if std.os.linux() { 128i16 } else { 1024i16 }
 priv const FCNTL_F_DUPFD: i32 = 0i32
 priv const MAX_CLIENTS: u64 = 128u64
 
+/// Verified exit awaiting durable finalization and settlement of its own active reservation.
+@derive(std.Eq)
+pub struct PendingPortRelease {
+    pub service_id: str,
+    pub numeric_service_id: u64,
+    pub incarnation: u64,
+    pub attempt: u32,
+    pub generation: u64,
+    pub port: u16,
+    pub final_state: bdev.contract.LifecycleState,
+    pub failure: Option<bdev.contract.FailureDetail> = .None,
+}
+
 /// Reusable in-memory daemon runtime state (shared between Unix control socket and
-/// loopback HTTP/HTTPS control plane + preview proxy under single-writer mutex).
+/// loopback HTTP control APIs).
 pub struct RuntimeState {
     pub store: StateStore,
     pub supervisor: bdev.runtime.ServiceSupervisor,
@@ -35,7 +49,25 @@ pub struct RuntimeState {
     pub last_incarnations: Map<str, u64> = Map.new<str, u64>(),
     pub ready: bool,
     pub shutdown_requested: bool,
+    pub store_sync_degraded: bool = false,
+    pub next_store_recovery_ns: u64 = 0u64,
+    pub store_recovery_attempts: u64 = 0u64,
+    pub pending_port_releases: Vec<PendingPortRelease> = [],
+    pub failed_starts: Vec<bdev.identity.PersistedLaunchRecord> = [],
+    pub next_inspection_ns: u64 = 0u64,
+    pub inspection_index: u64 = 0u64,
     pub recovery_report: RecoveryReport,
+}
+
+/// Returns `true` whenever store synchronization or durable journal reconciliation is pending
+/// (suspending readiness publication, event cursor publication, and state mutations).
+pub fn RuntimeState.is_store_fenced(rt: RuntimeState) -> bool {
+    rt.store_sync_degraded || rt.store.needs_reconcile()
+}
+
+/// Returns `true` whenever the daemon needs scheduled store recovery or pending port release.
+pub fn RuntimeState.needs_store_recovery(rt: RuntimeState) -> bool {
+    rt.is_store_fenced() || !rt.pending_port_releases.is_empty() || !rt.failed_starts.is_empty()
 }
 
 pub fn RuntimeState.health(rt: RuntimeState) -> HealthResponse needs { std.sys.Clock } {
@@ -54,14 +86,14 @@ pub fn RuntimeState.health(rt: RuntimeState) -> HealthResponse needs { std.sys.C
         start_unix: rt.start_unix,
         start_usec: rt.start_usec,
         uptime_ms,
-        ready: rt.ready && !rt.shutdown_requested,
+        ready: rt.ready && !rt.shutdown_requested && !rt.is_store_fenced(),
         state_dir: rt.store.state_dir(),
         control_socket: rt.control_socket.clone(),
         ui_url: rt.ui_url.clone(),
         http_port: http_port_opt,
         https_port: rt.https_port,
         tls_enabled: rt.https_port.is_some(),
-        event_cursor: "${rt.events.last_cursor()}",
+        event_cursor: "${rt.store.event_cursor()}",
         capabilities: capabilities_for(proxy_mode_from_ports(rt.http_port, rt.https_port)),
     }
 }
@@ -76,14 +108,17 @@ pub fn RuntimeState.live_service_list(
     std.sys.Clock,
     std.sys.Random,
 } fails { Error } {
-    let base_list = provide { bdev.identity.Store.AlreadyLocked } {
-        try {
-            bdev.identity.list(rt.store.state_dir())?
-        } catch {
-            err => fail map_identity_error(err),
-        }
+    // State and initial SSE snapshots share one read-only projection. Only maintenance
+    // and mutation paths may repair, sync or otherwise change durable state.
+    if rt.needs_store_recovery() {
+        fail store_sync_degraded_error(rt)
     }
     let persisted = rt.store.snapshot()
+    let base_list = try {
+        bdev.identity.project_list(persisted)?
+    } catch {
+        err => fail map_identity_error(err),
+    }
     let live_launches = rt.supervisor.launches_snapshot()
     let services: Vec<bdev.contract.ServiceSnapshot> = []
 
@@ -109,21 +144,16 @@ pub fn RuntimeState.live_service_list(
         services.push(snap)
     }
 
-    let cursor = if rt.events.last_cursor() > persisted.event_cursor {
-        rt.events.last_cursor()
-    } else {
-        persisted.event_cursor
-    }
     bdev.contract.ServiceList {
         schema: bdev.contract.SCHEMA_VERSION,
         daemon_id: rt.store.daemon_id(),
-        event_cursor: "${cursor}",
+        event_cursor: "${persisted.event_cursor}",
         services,
     }
 }
 
-/// Reusable HTTP/1.1 control API dispatcher (used by Unix control socket tests and
-/// internally by `dispatch_control_request_with_transport`).
+/// Reusable HTTP/1.1 control API dispatcher (used by both the Unix control socket server
+/// and loopback HTTP control APIs).
 pub fn dispatch_control_request(
     mut rt: RuntimeState,
     req: ControlRequest,
@@ -136,11 +166,27 @@ pub fn dispatch_control_request(
     std.sys.ProcSys,
     bdev.runtime.OsProcSys,
 } {
-    dispatch_control_request_with_transport(mut rt, req, ControlTransport.UnixSocket)
+    provide { bdev.identity.Store.AlreadyLocked } {
+        dispatch_control_request_with_store(mut rt, req)
+    }
 }
 
-/// Transport-aware HTTP/1.1 control API dispatcher shared by Unix `ctl.sock` and the
-/// authenticated `bdev.localhost` loopback HTTP/HTTPS control plane.
+pub fn dispatch_control_request_with_store(
+    mut rt: RuntimeState,
+    req: ControlRequest,
+) -> (ControlResponse, Option<Event>) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+    bdev.identity.Store,
+} {
+    dispatch_control_request_inner(mut rt, req, ControlTransport.UnixSocket)
+}
+
 pub fn dispatch_control_request_with_transport(
     mut rt: RuntimeState,
     req: ControlRequest,
@@ -154,14 +200,26 @@ pub fn dispatch_control_request_with_transport(
     std.sys.ProcSys,
     bdev.runtime.OsProcSys,
 } {
-    if req.path == "/v1/health" {
-        if req.method != "GET" {
-            return (method_not_allowed_response("GET"), .None)
-        }
-        let body = "${std.json.encode_pretty(rt.health())}\n"
-        return (json_ok_response(body, false), .None)
+    if transport is ControlTransport.UnixSocket { return dispatch_control_request(mut rt, req) }
+    provide { bdev.identity.Store.AlreadyLocked } {
+        dispatch_control_request_inner(mut rt, req, transport)
     }
+}
 
+priv fn dispatch_control_request_inner(
+    mut rt: RuntimeState,
+    req: ControlRequest,
+    transport: ControlTransport,
+) -> (ControlResponse, Option<Event>) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+    bdev.identity.Store,
+} {
     if req.path == "/v1/control/token" {
         if req.method != "GET" {
             return (method_not_allowed_response("GET"), .None)
@@ -319,6 +377,14 @@ pub fn dispatch_control_request_with_transport(
         }
     }
 
+    if req.path == "/v1/health" {
+        if req.method != "GET" {
+            return (method_not_allowed_response("GET"), .None)
+        }
+        let body = "${std.json.encode_pretty(rt.health())}\n"
+        return (json_ok_response(body, false), .None)
+    }
+
     if req.path == "/v1/contract" {
         if req.method != "GET" {
             return (method_not_allowed_response("GET"), .None)
@@ -397,6 +463,9 @@ pub fn dispatch_control_request_with_transport(
         if req.method != "POST" {
             return (method_not_allowed_response("POST"), .None)
         }
+        if !try_recover_store_sync_with_store(mut rt) {
+            return (error_json_response(store_sync_degraded_error(rt)), .None)
+        }
         let parsed = try {
             std.json.decode<RegisterWorktreeRequest>(req.body)?
         } catch {
@@ -407,26 +476,33 @@ pub fn dispatch_control_request_with_transport(
                 }), .None)
             },
         }
+        let reg_path = parsed.path.trim()
+        if reg_path.is_empty() || !reg_path.starts_with("/") {
+            return (error_json_response(Error.BadRequest {
+                code: "INVALID_PATH",
+                message: "Worktree registration path over IPC must be a non-empty absolute path (got '${reg_path}').",
+            }), .None)
+        }
         let svc_name = parsed.service ?? bdev.identity.DEFAULT_SERVICE_NAME
         let reg_res: Result<bdev.contract.ServiceSnapshot, Error> = try {
-            let snap = provide { bdev.identity.Store.AlreadyLocked } {
-                try {
-                    bdev.identity.register(rt.store.state_dir(), parsed.path, svc_name)?
-                } catch {
-                    err => fail map_identity_error(err),
-                }
-            }
-            rt.store.reload_from_disk()?
-            let log_cur = latest_service_log_cursor(rt, snap.service_id)
-            Result.Ok(overlay_live_service_snapshot(snap, rt.store.snapshot(), rt.supervisor.launches_snapshot(), rt.http_port, rt.https_port, log_cur))
+            Result.Ok(bdev.identity.register(rt.store.state_dir(), reg_path, svc_name)?)
         } catch {
-            err => Result.Err(err),
+            err => Result.Err(map_identity_error(err)),
+        }
+        // Any failed identity mutation may have left an unsynced complete frame or torn tail on
+        // disk: force durable reconciliation (never a plain reload!) and enter store_sync_degraded
+        // if durable sync or launch reconciliation fails.
+        let force_reconcile = reg_res is Result.Err(_)
+        let reload_res = sync_store_after_identity_op_with_store(mut rt, force_reconcile)
+        if reload_res is Result.Err(r_err) && reg_res is Result.Ok(_) {
+            return (error_json_response(r_err), .None)
         }
         return match reg_res {
-            Result.Ok(snap) => {
+            Result.Ok(snap_base) => {
+                let snap = overlay_live_service_snapshot(snap_base, rt.store.snapshot(), rt.supervisor.launches_snapshot(), rt.http_port, rt.https_port, latest_service_log_cursor(rt, snap_base.service_id))
                 let encoded = "${std.json.encode_pretty(snap)}\n"
-                let ev = rt.events.push(rt.store.event_cursor(), "worktree.registered", std.json.encode(snap))
-                (json_ok_response(encoded, false), .Some(ev))
+                let ev_opt = try_publish_daemon_event_with_store(mut rt, "worktree.registered", std.json.encode(snap))
+                (json_ok_response(encoded, false), ev_opt)
             },
             Result.Err(err) => (error_json_response(err), .None),
         }
@@ -435,6 +511,9 @@ pub fn dispatch_control_request_with_transport(
     if req.path == "/v1/worktrees/resolve" {
         if req.method != "POST" {
             return (method_not_allowed_response("POST"), .None)
+        }
+        if !try_recover_store_sync_with_store(mut rt) {
+            return (error_json_response(store_sync_degraded_error(rt)), .None)
         }
         let parsed = try {
             std.json.decode<ResolveWorktreeRequest>(req.body)?
@@ -447,21 +526,20 @@ pub fn dispatch_control_request_with_transport(
             },
         }
         let res: Result<bdev.contract.ServiceSnapshot, Error> = try {
-            let snap = provide { bdev.identity.Store.AlreadyLocked } {
-                try {
-                    bdev.identity.resolve(rt.store.state_dir(), parsed.target)?
-                } catch {
-                    err => fail map_identity_error(err),
-                }
-            }
-            rt.store.reload_from_disk()?
-            let log_cur = latest_service_log_cursor(rt, snap.service_id)
-            Result.Ok(overlay_live_service_snapshot(snap, rt.store.snapshot(), rt.supervisor.launches_snapshot(), rt.http_port, rt.https_port, log_cur))
+            Result.Ok(bdev.identity.resolve(rt.store.state_dir(), parsed.target)?)
         } catch {
-            err => Result.Err(err),
+            err => Result.Err(map_identity_error(err)),
+        }
+        let force_reconcile = res is Result.Err(_)
+        let reload_res = sync_store_after_identity_op_with_store(mut rt, force_reconcile)
+        if reload_res is Result.Err(r_err) && res is Result.Ok(_) {
+            return (error_json_response(r_err), .None)
         }
         return match res {
-            Result.Ok(snap) => (json_ok_response("${std.json.encode_pretty(snap)}\n", false), .None),
+            Result.Ok(snap_base) => {
+                let snap = overlay_live_service_snapshot(snap_base, rt.store.snapshot(), rt.supervisor.launches_snapshot(), rt.http_port, rt.https_port, latest_service_log_cursor(rt, snap_base.service_id))
+                (json_ok_response("${std.json.encode_pretty(snap)}\n", false), .None)
+            },
             Result.Err(err) => (error_json_response(err), .None),
         }
     }
@@ -469,6 +547,9 @@ pub fn dispatch_control_request_with_transport(
     if req.path == "/v1/worktrees/remove" {
         if req.method != "POST" {
             return (method_not_allowed_response("POST"), .None)
+        }
+        if !try_recover_store_sync_with_store(mut rt) {
+            return (error_json_response(store_sync_degraded_error(rt)), .None)
         }
         let parsed = try {
             std.json.decode<RemoveWorktreeRequest>(req.body)?
@@ -481,31 +562,50 @@ pub fn dispatch_control_request_with_transport(
             },
         }
         let res: Result<bdev.contract.ServiceSnapshot, Error> = try {
-            let current = resolve_live_target(mut rt, parsed.target)?
+            let current = resolve_live_target_with_store(mut rt, parsed.target)?
             check_service_mutation_guard(
                 current,
                 parsed.expected_generation,
                 parsed.expected_process_identity,
                 parsed.expected_process_id,
             )?
-            stop_live_service_if_running(mut rt, current, bdev.contract.LifecycleState.Stopped)?
-            let reason = parsed.reason ?? "Removed via blood-localhost control API."
-            let tombstoned = provide { bdev.identity.Store.AlreadyLocked } {
-                try {
-                    bdev.identity.remove(rt.store.state_dir(), current.preview_id, reason)?
-                } catch {
-                    err => fail map_identity_error(err),
+            // Removal tombstones the checkout even when the launch must remain
+            // quarantined. Only a non-orphaned launch can enter Stopping.
+            if !rt.store.has_orphaned_launch(current.service_id) {
+                stop_live_service_if_running_with_store(mut rt, current.service_id, current.generation, bdev.contract.LifecycleState.Stopped)?
+            }
+            if rt.store.find_launch_record(current.service_id) is .Some(rem_rec)
+                && !(rem_rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned) {
+                fail Error.Conflict {
+                    code: "SERVICE_STOP_PENDING",
+                    message: "Service '${current.preview_id}' still has an active launch.",
+                    hint: .None,
                 }
             }
-            rt.store.reload_from_disk()?
-            Result.Ok(tombstoned)
+            let reason = parsed.reason ?? "Removed via blood-localhost control API."
+            let rm_res: Result<bdev.contract.ServiceSnapshot, Error> = try {
+                Result.Ok(bdev.identity.remove(rt.store.state_dir(), current.preview_id, reason)?)
+            } catch {
+                err => Result.Err(map_identity_error(err)),
+            }
+            let force_reconcile = rm_res is Result.Err(_)
+            let reload_res = sync_store_after_identity_op_with_store(mut rt, force_reconcile)
+            match rm_res {
+                Result.Ok(tombstoned) => {
+                    if reload_res is Result.Err(r_err) {
+                        fail r_err
+                    }
+                    Result.Ok(tombstoned)
+                },
+                Result.Err(err) => Result.Err(err),
+            }
         } catch {
             err => Result.Err(err),
         }
         return match res {
             Result.Ok(snap) => {
-                let ev = rt.events.push(rt.store.event_cursor(), "worktree.removed", std.json.encode(snap))
-                (json_ok_response("${std.json.encode_pretty(snap)}\n", false), .Some(ev))
+                let ev_opt = try_publish_daemon_event_with_store(mut rt, "worktree.removed", std.json.encode(snap))
+                (json_ok_response("${std.json.encode_pretty(snap)}\n", false), ev_opt)
             },
             Result.Err(err) => (error_json_response(err), .None),
         }
@@ -514,6 +614,9 @@ pub fn dispatch_control_request_with_transport(
     if req.path == "/v1/services/stop" {
         if req.method != "POST" {
             return (method_not_allowed_response("POST"), .None)
+        }
+        if !try_recover_store_sync_with_store(mut rt) {
+            return (error_json_response(store_sync_degraded_error(rt)), .None)
         }
         let parsed = try {
             std.json.decode<StopServiceRequest>(req.body)?
@@ -526,23 +629,26 @@ pub fn dispatch_control_request_with_transport(
             },
         }
         let res: Result<bdev.contract.ServiceSnapshot, Error> = try {
-            let current = resolve_live_target(mut rt, parsed.target)?
+            let current = resolve_live_target_with_store(mut rt, parsed.target)?
             check_service_mutation_guard(
                 current,
                 parsed.expected_generation,
                 parsed.expected_process_identity,
                 parsed.expected_process_id,
             )?
-            stop_live_service_if_running(mut rt, current, bdev.contract.LifecycleState.Stopped)?
-            let updated = resolve_live_target(mut rt, current.preview_id)?
+            stop_live_service_if_running_with_store(mut rt, current.service_id, current.generation, bdev.contract.LifecycleState.Stopped)?
+            if rt.store.has_orphaned_launch(current.service_id) {
+                fail orphaned_service_error(current.service_id)
+            }
+            let updated = resolve_live_target_with_store(mut rt, current.preview_id)?
             Result.Ok(updated)
         } catch {
             err => Result.Err(err),
         }
         return match res {
             Result.Ok(snap) => {
-                let ev = rt.events.push(rt.store.event_cursor(), "service.stopped", std.json.encode(snap))
-                (json_ok_response("${std.json.encode_pretty(snap)}\n", false), .Some(ev))
+                let ev_opt = try_publish_daemon_event_with_store(mut rt, "service.stopped", std.json.encode(snap))
+                (json_ok_response("${std.json.encode_pretty(snap)}\n", false), ev_opt)
             },
             Result.Err(err) => (error_json_response(err), .None),
         }
@@ -606,18 +712,574 @@ pub fn dispatch_control_request_with_transport(
             version: bdev.contract.PACKAGE_VERSION,
             control_socket: rt.control_socket.clone(),
             ui_url: rt.ui_url.clone(),
-            capabilities: capabilities_for(proxy_mode_from_ports(rt.http_port, rt.https_port)),
+            capabilities: capabilities(),
             pid: rt.pid,
             shutting_down: true,
         }
-        let ev = rt.events.push(rt.store.event_cursor(), "daemon.shutdown", std.json.encode(resp))
-        return (json_ok_response("${std.json.encode_pretty(resp)}\n", true), .Some(ev))
+        let ev_opt = try_publish_daemon_event_with_store(mut rt, "daemon.shutdown", std.json.encode(resp))
+        return (json_ok_response("${std.json.encode_pretty(resp)}\n", true), ev_opt)
     }
 
     (error_json_response(Error.BadRequest {
         code: "ROUTE_NOT_FOUND",
         message: "Unknown control API route '${req.path}'.",
     }), .None)
+}
+
+/// Allocate each event strictly after every durable cursor, including registry-only
+/// changes already visible to readers. The replay ring never allocates IDs.
+pub fn publish_daemon_event_with_store(
+    mut rt: RuntimeState,
+    event_type: str,
+    data_json: str,
+) -> Event needs { bdev.identity.Store } fails { Error } {
+    if rt.is_store_fenced() {
+        fail store_sync_degraded_error(rt)
+    }
+    if contains_private_nonce_material(data_json, rt) {
+        fail Error.ContractViolation { field: "event", message: "Blocked private event data." }
+    }
+    if rt.events.last_cursor() > rt.store.event_cursor() || rt.store.event_cursor() == std.u64.MAX {
+        fail Error.StoreIo { path: rt.store.state_dir(), detail: "cannot advance durable event cursor" }
+    }
+    let cursor = rt.store.advance_event_cursor_with_store(rt.store.event_cursor() + 1u64)?
+    rt.events.push(cursor, event_type, data_json)?
+}
+
+priv fn store_sync_degraded_error(rt: RuntimeState) -> Error {
+    Error.StoreIo {
+        path: rt.store.state_dir(),
+        detail: "daemon store reconciliation failed; mutations and readiness publication are suspended until store reconciliation succeeds",
+    }
+}
+
+priv fn schedule_store_recovery_backoff(mut rt: RuntimeState) needs { std.sys.Clock } {
+    rt.next_store_recovery_ns = std.sys.Clock.now() + STORE_RECOVERY_RETRY_NS
+}
+
+/// Reloads or durably reconciles the daemon's in-memory `StateStore` after an identity call and
+/// reconciles all live launches and pending port releases against the resulting durable state.
+/// Enters `store_sync_degraded` with bounded backoff if durable reconciliation or launch cleanup fails.
+priv fn sync_store_after_identity_op_with_store(
+    mut rt: RuntimeState,
+    force_durable_reconcile: bool,
+) -> Result<(), Error> needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+    bdev.identity.Store,
+} {
+    if force_durable_reconcile {
+        rt.store.mark_needs_reconcile()
+    }
+    let sync_res: Result<(), Error> = try {
+        rt.store.reload_from_disk_with_store()?
+        reconcile_live_launches_against_store_with_store(mut rt)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    match sync_res {
+        Result.Ok(()) => {
+            rt.store_sync_degraded = false
+            rt.next_store_recovery_ns = 0u64
+            Result.Ok(())
+        },
+        Result.Err(err) => {
+            rt.store_sync_degraded = true
+            schedule_store_recovery_backoff(mut rt)
+            Result.Err(err)
+        },
+    }
+}
+
+/// Attempts full store recovery: durably reconciles `state.json` + `journal.jsonl`, converges live
+/// launches against durable `Removed`/`Stopping`/`Draining`/`Orphaned` records, and drains any
+/// pending verified-exited port releases. Schedules bounded backoff on failure.
+priv fn try_recover_store_sync(
+    mut rt: RuntimeState,
+) -> bool needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    provide { bdev.identity.Store.AlreadyLocked } {
+        try_recover_store_sync_with_store(mut rt)
+    }
+}
+
+pub fn try_recover_store_sync_with_store(
+    mut rt: RuntimeState,
+) -> bool needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+    bdev.identity.Store,
+} {
+    if !rt.needs_store_recovery() {
+        return true
+    }
+    rt.store_recovery_attempts += 1u64
+    let res: Result<(), Error> = try {
+        if rt.is_store_fenced() {
+            rt.store.reconcile_from_disk_with_store()?
+        }
+        reconcile_live_launches_against_store_with_store(mut rt)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        Result.Ok(()) => {
+            rt.store_sync_degraded = false
+            rt.next_store_recovery_ns = 0u64
+            true
+        },
+        Result.Err(_) => {
+            rt.store_sync_degraded = true
+            schedule_store_recovery_backoff(mut rt)
+            false
+        },
+    }
+}
+
+/// Attempts durable SSE event publication, suppressing ring advancement and broadcast whenever
+/// persisting the cursor fails.
+priv fn try_publish_daemon_event(
+    mut rt: RuntimeState,
+    event_type: str,
+    data_json: str,
+) -> Option<Event> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    provide { bdev.identity.Store.AlreadyLocked } {
+        try_publish_daemon_event_with_store(mut rt, event_type, data_json)
+    }
+}
+
+priv fn try_publish_daemon_event_with_store(
+    mut rt: RuntimeState,
+    event_type: str,
+    data_json: str,
+) -> Option<Event> needs { std.sys.Clock, bdev.identity.Store } {
+    try {
+        .Some(publish_daemon_event_with_store(mut rt, event_type, data_json)?)
+    } catch {
+        Error.StoreCorrupt { .. }
+        | Error.StoreIo { .. }
+        | Error.ContractViolation { .. }
+        | Error.InvalidStateDir { .. }
+        | Error.InsecureLayout { .. }
+        | Error.AlreadyRunning { .. }
+        | Error.NotRunning { .. }
+        | Error.Busy { .. }
+        | Error.PeerAuthRejected { .. }
+        | Error.IpcError { .. }
+        | Error.IdentityFailed { .. }
+        | Error.Conflict { .. }
+        | Error.SupervisorFailed { .. }
+        | Error.HttpRejected { .. }
+        | Error.BadRequest { .. } => {
+            if rt.store.needs_reconcile() && rt.next_store_recovery_ns == 0u64 {
+                schedule_store_recovery_backoff(mut rt)
+            }
+            .None
+        },
+    }
+}
+
+priv fn record_pending_port_release(mut rt: RuntimeState, entry: PendingPortRelease) {
+    if entry.port == 0u16 {
+        return
+    }
+    for i in 0u64..rt.pending_port_releases.len() {
+        let cur = rt.pending_port_releases[i]
+        if cur.service_id == entry.service_id
+            && cur.incarnation == entry.incarnation
+            && cur.port == entry.port
+        {
+            rt.pending_port_releases[i] = entry.clone()
+            return
+        }
+    }
+    rt.pending_port_releases.push(entry.clone())
+}
+
+priv fn clear_pending_port_release(mut rt: RuntimeState, service_id: str, incarnation: u64, port: u16) {
+    let kept: Vec<PendingPortRelease> = []
+    for i in 0u64..rt.pending_port_releases.len() {
+        let cur = rt.pending_port_releases[i]
+        if !(cur.service_id == service_id && cur.incarnation == incarnation && cur.port == port) {
+            kept.push(cur.clone())
+        }
+    }
+    rt.pending_port_releases = kept
+}
+
+/// Finalizes a verified shutdown in `RuntimeState`: retains `PendingPortRelease` before durable
+/// `ClearLaunchRecord` so even an ambiguous sync failure after confirmed exit never leaks the
+/// port once journal replay removes the launch record.
+pub fn finalize_shutdown_for_runtime_with_store(
+    mut rt: RuntimeState,
+    service_id: str,
+    handle: bdev.runtime.SupervisedLaunch,
+    outcome: bdev.runtime.ShutdownOutcome,
+    generation: u64,
+    final_state: bdev.contract.LifecycleState,
+) needs { std.sys.Clock, bdev.identity.Store } fails { Error } {
+    let confirmed_exit = outcome is (
+        bdev.runtime.ShutdownOutcome.AlreadyExited { .. }
+        | bdev.runtime.ShutdownOutcome.GracefulExit { .. }
+        | bdev.runtime.ShutdownOutcome.KilledAfterGrace { .. }
+    )
+    if confirmed_exit {
+        let safe_final = if final_state == bdev.contract.LifecycleState.Ready {
+            bdev.contract.LifecycleState.Stopped
+        } else {
+            final_state
+        }
+        record_pending_port_release(mut rt, PendingPortRelease {
+            service_id: service_id.clone(),
+            numeric_service_id: handle.service_id.value,
+            incarnation: handle.incarnation.value,
+            attempt: handle.launch_attempt,
+            generation,
+            port: handle.port,
+            final_state: safe_final,
+        })
+    }
+    let fin_res: Result<(), Error> = try {
+        finalize_shutdown_in_store_with_store(
+            mut rt.store,
+            mut rt.ports,
+            service_id,
+            handle,
+            outcome,
+            generation,
+            final_state,
+        )?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if fin_res is Result.Err(err) {
+        rt.store_sync_degraded = true
+        schedule_store_recovery_backoff(mut rt)
+        fail err
+    }
+    if confirmed_exit {
+        clear_pending_port_release(mut rt, service_id, handle.incarnation.value, handle.port)
+    }
+}
+
+priv fn reconcile_pending_port_releases_with_store(
+    mut rt: RuntimeState,
+) needs { std.sys.Clock, bdev.identity.Store } fails { Error } {
+    let pending = rt.pending_port_releases.clone()
+    for i in 0u64..pending.len() {
+        let p = pending[i].clone()
+        let sid = bdev.kernel.ServiceId { value: p.numeric_service_id }
+        let inc = bdev.kernel.Incarnation { value: p.incarnation }
+        if rt.store.find_launch_record(p.service_id) is .Some(rec) && rec.incarnation == p.incarnation {
+            if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned
+                || rec.attempt != p.attempt || rec.port != p.port || rec.numeric_service_id != p.numeric_service_id {
+                // A newer attempt or a terminal quarantine supersedes this old cleanup.
+                clear_pending_port_release(mut rt, p.service_id, p.incarnation, p.port)
+                continue
+            }
+            let clr_res: Result<(), Error> = try {
+                rt.store.clear_launch_record_with_store(
+                    p.service_id,
+                    p.incarnation,
+                    p.final_state,
+                    p.generation,
+                    p.failure,
+                )?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            if clr_res is Result.Err(err) {
+                rt.store_sync_degraded = true
+                schedule_store_recovery_backoff(mut rt)
+                fail err
+            }
+        }
+        release_exited_port(mut rt.ports, sid, inc, p.port)?
+        clear_pending_port_release(mut rt, p.service_id, p.incarnation, p.port)
+    }
+}
+
+priv fn is_service_removed_in_store(store: StateStore, service_id: str) -> bool {
+    let persisted = store.snapshot()
+    for i in 0u64..persisted.entries.len() {
+        if persisted.entries[i].service_id == service_id {
+            return persisted.entries[i].state == bdev.contract.LifecycleState.Removed
+        }
+    }
+    false
+}
+
+/// Converges all live supervisor launches and pending verified-exited port releases against
+/// durable store state:
+/// - Terminates and finalizes any live launch whose durable entry is `Removed` OR whose durable
+///   launch record is `Stopping` / `Draining` (resuming interrupted or ambiguous stops!).
+/// - Preserves port quarantine for `Orphaned` records without signaling unverified PIDs.
+/// - Drains pending verified-exited port releases (including when replay already cleared the
+///   launch record after a prior ambiguous `ClearLaunchRecord` sync failure).
+/// Propagates durable write/sync failures cleanly so degraded-mode recovery retries automatically.
+pub fn reconcile_live_launches_against_store_with_store(
+    mut rt: RuntimeState,
+) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+    bdev.identity.Store,
+} fails { Error } {
+    let snap = rt.store.snapshot()
+    let to_reconcile: Vec<bdev.identity.PersistedLaunchRecord> = []
+    for i in 0u64..snap.launch_records.len() {
+        let rec = snap.launch_records[i]
+        let is_removed = is_service_removed_in_store(rt.store, rec.service_id)
+        let is_stopping = rec.phase is bdev.identity.PersistedLaunchPhase.Stopping
+            | bdev.identity.PersistedLaunchPhase.Draining
+        let is_orphaned = rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned
+        if is_removed || is_stopping || is_orphaned {
+            to_reconcile.push(rec.clone())
+        }
+    }
+
+    for i in 0u64..to_reconcile.len() {
+        let rec = to_reconcile[i].clone()
+        let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
+        let inc = bdev.kernel.Incarnation { value: rec.incarnation }
+        let latest = rt.store.generation_for(rec.service_id)
+        let next_gen = if rec.phase is bdev.identity.PersistedLaunchPhase.Stopping { latest } else { latest + 1u64 }
+        let is_removed = is_service_removed_in_store(rt.store, rec.service_id)
+        let is_stopping = rec.phase is bdev.identity.PersistedLaunchPhase.Stopping
+            | bdev.identity.PersistedLaunchPhase.Draining
+        let is_orphaned = rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned
+        let target_final = if is_removed {
+            bdev.contract.LifecycleState.Removed
+        } else {
+            bdev.contract.LifecycleState.Stopped
+        }
+
+        if is_orphaned {
+            retain_orphan_quarantine(mut rt.supervisor, mut rt.ports, sid, inc, rec.attempt, rec.port)
+            continue
+        }
+
+        let handle_opt: Option<bdev.runtime.SupervisedLaunch> = try {
+            .Some(rt.supervisor.get_launch(sid, inc)?)
+        } catch {
+            bdev.runtime.SupervisorError.UnknownService { .. }
+            | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+            | bdev.runtime.SupervisorError.SpawnFailed { .. }
+            | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+            | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+            | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+            | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+            | bdev.runtime.SupervisorError.ReadinessUnauthorized { .. }
+            | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
+        }
+
+        if handle_opt is .Some(handle) {
+            if handle.orphaned || !matches_launch_record(rec, handle) {
+                retain_orphan_quarantine(mut rt.supervisor, mut rt.ports, sid, inc, rec.attempt, rec.port)
+                rt.store.persist_launch_phase_with_store(
+                    rec.service_id, rec.incarnation, bdev.identity.PersistedLaunchPhase.Orphaned,
+                    latest, .Some(rec.port), rec.known_descendants, .None,
+                )?
+                continue
+            }
+            if is_removed && !is_stopping {
+                persist_shutdown_phase_with_store(
+                    mut rt.store,
+                    rec.service_id,
+                    handle,
+                    bdev.identity.PersistedLaunchPhase.Stopping,
+                    next_gen,
+                )?
+            }
+            let shut_out = try {
+                rt.supervisor.stop_incarnation(sid, inc)?
+            } catch {
+                err => fail Error.SupervisorFailed {
+                    code: "RECONCILE_STOP_FAILED",
+                    message: "failed stopping reconciled launch '${rec.service_id}': ${err}",
+                },
+            }
+            let updated_handle: bdev.runtime.SupervisedLaunch = try {
+                rt.supervisor.get_launch(sid, inc)?
+            } catch {
+                bdev.runtime.SupervisorError.UnknownService { .. }
+                | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+                | bdev.runtime.SupervisorError.SpawnFailed { .. }
+                | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+                | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+                | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+                | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+                | bdev.runtime.SupervisorError.ReadinessUnauthorized { .. }
+                | bdev.runtime.SupervisorError.RuntimeFailed { .. } => handle.clone(),
+            }
+            finalize_shutdown_for_runtime_with_store(
+                mut rt,
+                rec.service_id,
+                updated_handle,
+                shut_out,
+                next_gen,
+                target_final,
+            )?
+            continue
+        }
+
+        let persisted_handle = to_runtime_persisted_handle(rec)
+        match bdev.runtime.adopt_persisted_launch(persisted_handle) {
+            bdev.runtime.AdoptOutcome.Adopted { handle, .. } => {
+                if rec.port > 0u16 {
+                    let _ = rt.ports.adopt_port(sid, inc, rec.port)
+                }
+                if is_removed && !is_stopping {
+                    persist_shutdown_phase_with_store(
+                        mut rt.store,
+                        rec.service_id,
+                        handle,
+                        bdev.identity.PersistedLaunchPhase.Stopping,
+                        next_gen,
+                    )?
+                }
+                let shut = bdev.runtime.terminate_execution_tree(
+                    mut handle,
+                    rt.sup_cfg.graceful_shutdown_ms,
+                    rt.sup_cfg.kill_reap_timeout_ms,
+                    rt.sup_cfg.poll_interval_ms,
+                )
+                if shut is bdev.runtime.ShutdownOutcome.Orphaned { reason } {
+                    let qport: Option<u16> = if rec.port > 0u16 { .Some(rec.port) } else { .None }
+                    rt.supervisor.retain_unresolved_cleanup(bdev.runtime.CleanupRecord {
+                        handle: handle.clone(),
+                        quarantined_port: qport,
+                        reason: "reconciled service cleanup did not confirm exit: ${reason}",
+                        last_outcome: shut.clone(),
+                    })
+                }
+                finalize_shutdown_for_runtime_with_store(
+                    mut rt,
+                    rec.service_id,
+                    handle,
+                    shut,
+                    next_gen,
+                    target_final,
+                )?
+            },
+            bdev.runtime.AdoptOutcome.AlreadyExited => {
+                record_pending_port_release(mut rt, PendingPortRelease {
+                    service_id: rec.service_id.clone(),
+                    numeric_service_id: rec.numeric_service_id,
+                    incarnation: rec.incarnation,
+                    attempt: rec.attempt,
+                    generation: next_gen,
+                    port: rec.port,
+                    final_state: target_final,
+                })
+                rt.store.clear_launch_record_with_store(
+                    rec.service_id,
+                    rec.incarnation,
+                    target_final,
+                    next_gen,
+                    .None,
+                )?
+                release_exited_port(mut rt.ports, sid, inc, rec.port)?
+                clear_pending_port_release(mut rt, rec.service_id, rec.incarnation, rec.port)
+            },
+            bdev.runtime.AdoptOutcome.Orphaned { .. } => {
+                if rec.port > 0u16 {
+                    rt.ports.quarantine(sid, inc, rec.port)
+                }
+                let qport: Option<u16> = if rec.port > 0u16 { .Some(rec.port) } else { .None }
+                rt.store.persist_launch_phase_with_store(
+                    rec.service_id,
+                    rec.incarnation,
+                    bdev.identity.PersistedLaunchPhase.Orphaned,
+                    next_gen,
+                    qport,
+                    rec.known_descendants,
+                    .None,
+                )?
+            },
+        }
+    }
+
+    // Matching records were handled above, including removed orphan tombstones.
+    // Only untracked handles with signal authority can require additional cleanup.
+    let live_snap = rt.supervisor.launches_snapshot()
+    let latest_state = rt.store.snapshot()
+    for li in 0u64..live_snap.len() {
+        let h = live_snap[li]
+        if h.confirmed_exited || h.orphaned {
+            continue
+        }
+        let has_matching_record = for ri in 0u64..latest_state.launch_records.len() {
+            let r = latest_state.launch_records[ri]
+            if r.numeric_service_id == h.service_id.value && r.incarnation == h.incarnation.value {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_matching_record {
+            let shut_res: Result<bdev.runtime.ShutdownOutcome, bdev.runtime.SupervisorError> = try {
+                Result.Ok(rt.supervisor.stop_incarnation(h.service_id, h.incarnation)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            if shut_res is Result.Ok(
+                bdev.runtime.ShutdownOutcome.AlreadyExited { .. }
+                | bdev.runtime.ShutdownOutcome.GracefulExit { .. }
+                | bdev.runtime.ShutdownOutcome.KilledAfterGrace { .. }
+            ) {
+                release_exited_port(mut rt.ports, h.service_id, h.incarnation, h.port)?
+            } else if shut_res is Result.Ok(bdev.runtime.ShutdownOutcome.Orphaned { .. }) {
+                if h.port > 0u16 {
+                    rt.ports.quarantine(h.service_id, h.incarnation, h.port)
+                }
+            }
+        }
+    }
+
+    reconcile_pending_port_releases_with_store(mut rt)?
+    // A fresh startup worker exits on a failed phase commit. After durable replay
+    // clean up only the exact attempt it owned. Adopted probes have their own retry.
+    let failed = rt.failed_starts.clone()
+    for i in 0u64..failed.len() {
+        let prior = failed[i]
+        let .Some(rec) = rt.store.find_launch_record(prior.service_id) else { continue }
+        if !(rec.phase is bdev.identity.PersistedLaunchPhase.Starting | bdev.identity.PersistedLaunchPhase.Running) {
+            continue
+        }
+        let active = rt.supervisor.launches_snapshot()
+        for j in 0u64..active.len() {
+            let h = active[j]
+            if matches_launch_record(prior, h) && matches_launch_record(rec, h)
+                && !h.orphaned && !h.confirmed_exited && !h.ready_published {
+                stop_live_service_if_running_with_store(mut rt, rec.service_id,
+                    rt.store.generation_for(rec.service_id), bdev.contract.LifecycleState.Stopped)?
+                break
+            }
+        }
+    }
+    rt.failed_starts.clear()
 }
 
 priv fn resolve_live_target(
@@ -628,17 +1290,45 @@ priv fn resolve_live_target(
     std.os.Libc,
     std.sys.Clock,
     std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
 } fails { Error } {
-    let snap = provide { bdev.identity.Store.AlreadyLocked } {
-        try {
-            bdev.identity.resolve(rt.store.state_dir(), target)?
-        } catch {
-            err => fail map_identity_error(err),
-        }
+    provide { bdev.identity.Store.AlreadyLocked } {
+        if !try_recover_store_sync_with_store(mut rt) { fail store_sync_degraded_error(rt) }
+        resolve_live_target_with_store(mut rt, target)?
     }
-    rt.store.reload_from_disk()?
-    let log_cur = latest_service_log_cursor(rt, snap.service_id)
-    overlay_live_service_snapshot(snap, rt.store.snapshot(), rt.supervisor.launches_snapshot(), rt.http_port, rt.https_port, log_cur)
+}
+
+priv fn resolve_live_target_with_store(
+    mut rt: RuntimeState,
+    target: str,
+) -> bdev.contract.ServiceSnapshot needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+    bdev.identity.Store,
+} fails { Error } {
+    let res: Result<bdev.contract.ServiceSnapshot, Error> = try {
+        Result.Ok(bdev.identity.resolve(rt.store.state_dir(), target)?)
+    } catch {
+        err => Result.Err(map_identity_error(err)),
+    }
+    let force_reconcile = res is Result.Err(_)
+    let reload_res = sync_store_after_identity_op_with_store(mut rt, force_reconcile)
+    match res {
+        Result.Ok(snap) => {
+            if reload_res is Result.Err(r_err) {
+                fail r_err
+            }
+            overlay_live_service_snapshot(snap, rt.store.snapshot(), rt.supervisor.launches_snapshot(), rt.http_port, rt.https_port, latest_service_log_cursor(rt, snap.service_id))
+        },
+        Result.Err(err) => fail err,
+    }
 }
 
 priv fn check_service_mutation_guard(
@@ -688,9 +1378,10 @@ priv fn check_service_mutation_guard(
     }
 }
 
-priv fn stop_live_service_if_running(
+priv fn stop_live_service_if_running_with_store(
     mut rt: RuntimeState,
-    snap: bdev.contract.ServiceSnapshot,
+    service_id: str,
+    generation: u64,
     final_state: bdev.contract.LifecycleState,
 ) needs {
     std.sys.Fs,
@@ -699,9 +1390,13 @@ priv fn stop_live_service_if_running(
     std.sys.Process,
     std.sys.ProcSys,
     bdev.runtime.OsProcSys,
+    bdev.identity.Store,
 } fails { Error } {
-    let rec_opt = rt.store.find_launch_record(snap.service_id)
+    let rec_opt = rt.store.find_launch_record(service_id)
     let .Some(rec) = rec_opt else { return }
+    if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned {
+        fail orphaned_service_error(service_id)
+    }
 
     let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
     let inc = bdev.kernel.Incarnation { value: rec.incarnation }
@@ -715,41 +1410,58 @@ priv fn stop_live_service_if_running(
         | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
         | bdev.runtime.SupervisorError.PersistenceFailed { .. }
         | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+        | bdev.runtime.SupervisorError.ReadinessUnauthorized { .. }
         | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
     }
-    let .Some(handle) = handle_opt else {
-        if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned {
-            fail Error.Conflict {
-                code: "SERVICE_ORPHANED",
-                message: "Service '${snap.preview_id}' has an unresolved orphaned execution tree; port ${rec.port} remains quarantined.",
-                hint: .None,
-            }
-        }
-        return
+    let .Some(handle) = handle_opt else { return }
+    if handle.orphaned || !matches_launch_record(rec, handle) {
+        fail orphaned_service_error(service_id)
     }
 
-    let next_gen = snap.generation + 1u64
-    persist_shutdown_phase(
-        mut rt.store,
-        snap.service_id,
-        handle,
-        bdev.identity.PersistedLaunchPhase.Stopping,
-        next_gen,
-    )?
+    let next_gen = generation + 1u64
+    let persist_res: Result<(), Error> = try {
+        persist_shutdown_phase_with_store(
+            mut rt.store,
+            service_id,
+            handle,
+            bdev.identity.PersistedLaunchPhase.Stopping,
+            next_gen,
+        )?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if persist_res is Result.Err(err) {
+        rt.store_sync_degraded = true
+        schedule_store_recovery_backoff(mut rt)
+        fail err
+    }
 
     let shut_out = try {
         rt.supervisor.stop_incarnation(sid, inc)?
     } catch {
         err => fail Error.SupervisorFailed {
             code: "STOP_FAILED",
-            message: "failed stopping service '${snap.preview_id}': ${err}",
+            message: "failed stopping service '${service_id}': ${err}",
         },
     }
-    finalize_shutdown_in_store(
-        mut rt.store,
-        mut rt.ports,
-        snap.service_id,
-        handle,
+    let updated_handle: bdev.runtime.SupervisedLaunch = try {
+        rt.supervisor.get_launch(sid, inc)?
+    } catch {
+        bdev.runtime.SupervisorError.UnknownService { .. }
+        | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+        | bdev.runtime.SupervisorError.SpawnFailed { .. }
+        | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+        | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+        | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+        | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+        | bdev.runtime.SupervisorError.ReadinessUnauthorized { .. }
+        | bdev.runtime.SupervisorError.RuntimeFailed { .. } => handle.clone(),
+    }
+    finalize_shutdown_for_runtime_with_store(
+        mut rt,
+        service_id,
+        updated_handle,
         shut_out,
         next_gen,
         final_state,
@@ -763,7 +1475,7 @@ priv fn overlay_live_service_snapshot(
     http_port: u16,
     https_port: Option<u16>,
     log_cursor: str,
-) -> bdev.contract.ServiceSnapshot {
+) -> bdev.contract.ServiceSnapshot needs { std.sys.Clock } {
     let snap = base.clone()
     snap.url = format_preview_http_url(snap.host, http_port)
     snap.https_url = format_preview_https_url(snap.host, https_port)
@@ -835,11 +1547,12 @@ priv fn overlay_live_service_snapshot(
                         snap.state = bdev.contract.LifecycleState.Ready
                         snap.ready = true
                         snap.failure = .None
+                        let verified_at = handle.readiness_checked_at ?? std.time.format_rfc3339(std.sys.Clock.wall())
                         snap.readiness = .Some(bdev.contract.ReadinessStatus {
                             process_verified: true,
                             listener_verified: true,
                             probe_passed: true,
-                            checked_at: snap.revision.observed_at.clone(),
+                            checked_at: verified_at,
                             probe: "http ${rec.readiness_path}",
                         })
                     } else {
@@ -869,14 +1582,108 @@ priv fn overlay_live_service_snapshot(
     snap
 }
 
-priv fn contains_private_nonce_material(payload: str, rt: RuntimeState) -> bool {
-    if payload.contains("launch_nonce") || payload.contains("writer_nonce") {
+priv fn json_cursor_has_forbidden_key(cur: std.json.Cursor) -> bool {
+    let kind_opt: Option<std.json.Kind> = try {
+        .Some(cur.kind()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(kind) = kind_opt else { return true }
+    match kind {
+        std.json.Kind.Object => {
+            let obj = cur
+            loop {
+                let field_opt: Option<std.json.Field> = try {
+                    obj.next_field()?
+                } catch {
+                    std.json.Bad { .. } => return true,
+                }
+                let .Some(f) = field_opt else { break }
+                if f.key_eq("launch_nonce") || f.key_eq("writer_nonce") {
+                    return true
+                }
+                if json_cursor_has_forbidden_key(f.value) {
+                    return true
+                }
+            }
+            false
+        },
+        std.json.Kind.Array => {
+            let arr = cur
+            loop {
+                let elem_opt: Option<std.json.Cursor> = try {
+                    arr.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => return true,
+                }
+                let .Some(elem) = elem_opt else { break }
+                if json_cursor_has_forbidden_key(elem) {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn payload_contains_nonce_hex_or_decimal(payload: str, nonce_hex: str) -> bool {
+    if nonce_hex.is_empty() {
+        return false
+    }
+    if payload.contains(nonce_hex) {
         return true
     }
-    let secrets = collect_private_secrets_from_runtime(rt)
-    for i in 0u64..secrets.len() {
-        let s = secrets[i]
-        if s.len() >= 6u64 && payload.contains(s) {
+    if bdev.runtime.parse_launch_nonce_value(nonce_hex) is .Some(val) {
+        if val != 0u64 && payload.contains("${val}") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn payload_contains_u64_nonce(payload: str, val: u64) -> bool {
+    if val == 0u64 {
+        return false
+    }
+    let hex = bdev.runtime.format_launch_nonce_value(val)
+    payload.contains(hex) || payload.contains("${val}")
+}
+
+priv fn contains_private_nonce_material(payload: str, rt: RuntimeState) -> bool {
+    if !rt.control_token.is_empty() && payload.contains(rt.control_token) { return true }
+    if json_cursor_has_forbidden_key(std.json.Cursor.new(payload)) {
+        return true
+    }
+    let persisted = rt.store.snapshot()
+    for i in 0u64..persisted.entries.len() {
+        let ln = persisted.entries[i].launch_nonce
+        if payload_contains_nonce_hex_or_decimal(payload, ln) {
+            return true
+        }
+    }
+    for i in 0u64..persisted.launch_intents.len() {
+        let it = persisted.launch_intents[i]
+        if payload_contains_nonce_hex_or_decimal(payload, it.app_nonce_hex)
+            || payload_contains_nonce_hex_or_decimal(payload, it.writer_nonce_hex)
+        {
+            return true
+        }
+    }
+    for i in 0u64..persisted.launch_records.len() {
+        let rec = persisted.launch_records[i]
+        if payload_contains_nonce_hex_or_decimal(payload, rec.app_nonce_hex)
+            || payload_contains_nonce_hex_or_decimal(payload, rec.writer_nonce_hex)
+        {
+            return true
+        }
+    }
+    let live = rt.supervisor.launches_snapshot()
+    for i in 0u64..live.len() {
+        let h = live[i]
+        if payload_contains_u64_nonce(payload, h.root_process.launch_nonce)
+            || payload_contains_u64_nonce(payload, h.log_writer_process.launch_nonce)
+        {
             return true
         }
     }
@@ -980,8 +1787,6 @@ pub fn ServerControl.release(move ctrl: ServerControl) {
 }
 
 priv const ADOPTED_REVAL_POLL_TICK_NS: u64 = 25_000_000u64
-priv const ADOPTED_REVAL_RETRY_NS: u64 = 75_000_000u64
-priv const ADOPTED_REVAL_ATTEMPT_TIMEOUT_NS: u64 = 1_000_000_000u64
 priv const ADOPTED_REVAL_DEFAULT_TIMEOUT_MS: u64 = 5_000u64
 priv const ADOPTED_REVAL_MAX_TIMEOUT_MS: u64 = 30_000u64
 
@@ -1011,9 +1816,12 @@ priv struct AdoptedRevalidation {
     service_id: str,
     numeric_service_id: u64,
     incarnation: u64,
-    generation: u64,
+    attempt: u32,
+    app_nonce_hex: str,
     port: u16,
-    readiness_path: str,
+    readiness: bdev.adapters.HttpReadinessContract,
+    retry_interval_ns: u64,
+    attempt_timeout_ns: u64,
     deadline_ns: u64,
     next_attempt_ns: u64,
     attempt_deadline_ns: u64,
@@ -1125,6 +1933,27 @@ pub fn Server.bind(
     std.sys.Signals,
     bdev.runtime.OsProcSys,
 } fails { Error } {
+    provide { bdev.identity.Store.AlreadyLocked } {
+        Server.bind_with_store(config)?
+    }
+}
+
+pub fn Server.bind_with_store(
+    config: ServerConfig,
+) -> (Server, ServerControl) needs {
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    bdev.runtime.OsProcSys,
+    bdev.identity.Store,
+} fails { Error } {
     let verified = ensure_verified_state_dir(config.state_dir)?
     let sock_spec = resolve_control_socket_spec(verified)
 
@@ -1132,7 +1961,7 @@ pub fn Server.bind(
     let lock = Lock.acquire(verified.path, "dmn_pending", sock_spec.socket_path)?
 
     let store_res: Result<(StateStore, StoreLoadSummary), Error> = try {
-        Result.Ok(StateStore.open(verified.path)?)
+        Result.Ok(StateStore.open_with_store(verified.path)?)
     } catch {
         err => Result.Err(err),
     }
@@ -1746,28 +2575,27 @@ priv fn run_server_with_barrier(
                 }
             }
 
+            if !shutdown_draining {
+                std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+                    if rt.needs_store_recovery() && std.sys.Clock.now() >= rt.next_store_recovery_ns {
+                        let _ = try_recover_store_sync(mut rt)
+                    }
+                })
+            }
+
             // Drive non-blocking adopted-launch revalidation before polling so newly adopted
             // launches begin bounded ownership + HTTP readiness checks promptly and publish their
             // verified LoopbackEndpoint to the live proxy once verified!
             if !shutdown_draining && !adopted_tasks.is_empty() {
-                advance_adopted_revalidations(
-                    shared_rt,
-                    mut poller,
-                    mut conns,
-                    mut adopted_tasks,
-                    mut next_token,
-                    mut last_fanned_cursor,
-                )
+                std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+                    advance_adopted_revalidations(mut rt, mut poller, mut conns, mut adopted_tasks, mut next_token)
+                })
             }
 
             ready_events.clear()
-            let wait_ns: u64 = if shutdown_draining {
-                10_000_000u64
-            } else if !adopted_tasks.is_empty() {
-                ADOPTED_REVAL_POLL_TICK_NS
-            } else {
-                POLL_TICK_NS
-            }
+            let wait_ns = std.sync.Shared.with_mutex<RuntimeState, u64>(shared_rt, |mut rt: RuntimeState| -> u64 {
+                compute_daemon_poll_wait_ns(shutdown_draining, rt.needs_store_recovery(), rt.next_store_recovery_ns, adopted_tasks, std.sys.Clock.now())
+            })
             let _ = try {
                 std.sys.Poll.wait(mut poller, mut ready_events, .Some(wait_ns))?
             } catch {
@@ -1815,15 +2643,9 @@ priv fn run_server_with_barrier(
                 if !shutdown_draining {
                     let a_idx_opt = find_adopted_index_by_token(adopted_tasks, tok)
                     if a_idx_opt is .Some(a_idx) {
-                        drive_adopted_probe_event(
-                            shared_rt,
-                            mut poller,
-                            mut conns,
-                            mut adopted_tasks,
-                            a_idx,
-                            ready_events[ev_i],
-                            mut last_fanned_cursor,
-                        )
+                        std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+                            drive_adopted_probe_event(mut rt, mut poller, mut conns, mut adopted_tasks, a_idx, ready_events[ev_i])
+                        })
                         continue
                     }
                 }
@@ -1851,17 +2673,16 @@ priv fn run_server_with_barrier(
             // pending cleanups, and ensure fallback socket exists.
             if !shutdown_draining {
                 if !adopted_tasks.is_empty() {
-                    advance_adopted_revalidations(
-                        shared_rt,
-                        mut poller,
-                        mut conns,
-                        mut adopted_tasks,
-                        mut next_token,
-                        mut last_fanned_cursor,
-                    )
+                    std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+                        advance_adopted_revalidations(mut rt, mut poller, mut conns, mut adopted_tasks, mut next_token)
+                    })
                 }
                 std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
-                    if rt.supervisor.pending_cleanup_count() > 0u64 {
+                    if rt.needs_store_recovery() && std.sys.Clock.now() >= rt.next_store_recovery_ns {
+                        let _ = try_recover_store_sync(mut rt)
+                    }
+                    let _ = rt.maintain_ready_launch()
+                    if !rt.needs_store_recovery() && rt.supervisor.pending_cleanup_count() > 0u64 {
                         let _ = rt.supervisor.reconcile_pending_cleanups()
                     }
                 })
@@ -1964,7 +2785,9 @@ priv fn run_server_with_barrier(
     std.sys.Poll.close(mut poller) ?? ()
     // 3. Stop all live supervised child trees cleanly so ZERO orphan processes survive graceful daemon stop!
     std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+        if !try_recover_store_sync(mut rt) { return }
         stop_all_live_services_on_shutdown(mut rt)
+        if rt.needs_store_recovery() { return }
         let _ = try { rt.store.compact()?; true } catch {
             Error.StoreCorrupt { .. }
             | Error.StoreIo { .. }
@@ -2031,6 +2854,9 @@ priv fn build_initial_adopted_revalidations(
         if already_queued {
             continue
         }
+        if is_service_removed_in_store(store, svc_id) {
+            continue
+        }
         let .Some(rec) = store.find_launch_record(svc_id) else { continue }
         if rec.incarnation != inc {
             continue
@@ -2053,13 +2879,47 @@ priv fn build_initial_adopted_revalidations(
         } else {
             "/"
         }
+        let min_st = if rec.readiness_min_status >= 100u16 && rec.readiness_min_status <= 599u16 {
+            rec.readiness_min_status
+        } else {
+            200u16
+        }
+        let max_st = if rec.readiness_max_status >= min_st && rec.readiness_max_status <= 599u16 {
+            rec.readiness_max_status
+        } else if min_st <= 399u16 {
+            399u16
+        } else {
+            min_st
+        }
+        let interval_ms = if rec.readiness_probe_interval_ms == 0u64 {
+            50u64
+        } else {
+            rec.readiness_probe_interval_ms
+        }
+        let probe_timeout_ms = if rec.readiness_probe_timeout_ms == 0u64 {
+            1_000u64
+        } else {
+            rec.readiness_probe_timeout_ms
+        }
+        let contract = bdev.adapters.HttpReadinessContract {
+            path,
+            min_status: min_st,
+            max_status: max_st,
+            startup_timeout_ms: raw_timeout,
+            probe_interval_ms: interval_ms,
+            probe_timeout_ms,
+            host_header: rec.readiness_host_header.clone(),
+        }
         out.push(AdoptedRevalidation {
             service_id: rec.service_id.clone(),
             numeric_service_id: rec.numeric_service_id,
             incarnation: rec.incarnation,
-            generation: rec.generation,
+            attempt: rec.attempt,
+            app_nonce_hex: rec.app_nonce_hex.clone(),
             port: rec.port,
-            readiness_path: path,
+            readiness: contract,
+            retry_interval_ns: interval_ms * 1_000_000u64,
+            attempt_timeout_ns: probe_timeout_ms * 1_000_000u64,
             deadline_ns: now_ns + raw_timeout * 1_000_000u64,
             next_attempt_ns: now_ns,
             attempt_deadline_ns: 0u64,
@@ -2127,8 +2987,8 @@ priv fn remove_adopted_task(
 priv fn update_supervisor_launch_quiet(
     mut sup: bdev.runtime.ServiceSupervisor,
     handle: bdev.runtime.SupervisedLaunch,
-) -> bool {
-    try {
+) {
+    let _ = try {
         sup.update_active_launch(handle.clone())?
         true
     } catch {
@@ -2139,18 +2999,89 @@ priv fn update_supervisor_launch_quiet(
         | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
         | bdev.runtime.SupervisorError.PersistenceFailed { .. }
         | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+        | bdev.runtime.SupervisorError.ReadinessUnauthorized { .. }
         | bdev.runtime.SupervisorError.RuntimeFailed { .. } => false,
     }
+}
+
+/// Computes the bounded poll wait timeout for `Server.run`.
+/// While store recovery is pending, waits strictly for the dedicated monotonic
+/// `next_store_recovery_ns` schedule (never busy-looping at 0ns for suspended overdue probes
+/// or expired startup deadlines).
+priv fn compute_daemon_poll_wait_ns(
+    shutdown_draining: bool,
+    store_recovery_pending: bool,
+    next_store_recovery_ns: u64,
+    tasks: Vec<AdoptedRevalidation>,
+    now_ns: u64,
+) -> u64 {
+    if shutdown_draining {
+        return 10_000_000u64
+    }
+    if store_recovery_pending {
+        if next_store_recovery_ns <= now_ns {
+            return STORE_RECOVERY_RETRY_NS
+        }
+        let rem = next_store_recovery_ns - now_ns
+        if rem < STORE_RECOVERY_RETRY_NS {
+            return rem
+        }
+        return STORE_RECOVERY_RETRY_NS
+    }
+    if !tasks.is_empty() {
+        return compute_adopted_poll_wait_ns(tasks, now_ns, ADOPTED_REVAL_POLL_TICK_NS)
+    }
+    POLL_TICK_NS
+}
+
+priv fn compute_adopted_poll_wait_ns(
+    tasks: Vec<AdoptedRevalidation>,
+    now_ns: u64,
+    max_wait_ns: u64,
+) -> u64 {
+    let wait_ns = max_wait_ns
+    for i in 0u64..tasks.len() {
+        let task = tasks[i]
+        let task_due = if task.phase is AdoptedProbePhase.WaitingRetry {
+            if task.next_attempt_ns < task.deadline_ns {
+                task.next_attempt_ns
+            } else {
+                task.deadline_ns
+            }
+        } else {
+            if task.attempt_deadline_ns < task.deadline_ns {
+                task.attempt_deadline_ns
+            } else {
+                task.deadline_ns
+            }
+        }
+        if task_due <= now_ns {
+            return 0u64
+        }
+        let rem = task_due - now_ns
+        if rem < wait_ns {
+            wait_ns = rem
+        }
+    }
+    wait_ns
 }
 
 priv fn correlate_adopted_handle(
     runtime: RuntimeState,
     task: AdoptedRevalidation,
 ) -> Option<bdev.runtime.SupervisedLaunch> {
+    if runtime.is_store_fenced() {
+        return .None
+    }
+    if is_service_removed_in_store(runtime.store, task.service_id) {
+        return .None
+    }
     let .Some(rec) = runtime.store.find_launch_record(task.service_id) else {
         return .None
     }
-    if rec.incarnation != task.incarnation || rec.numeric_service_id != task.numeric_service_id {
+    if rec.incarnation != task.incarnation || rec.numeric_service_id != task.numeric_service_id
+        || rec.attempt != task.attempt || rec.app_nonce_hex != task.app_nonce_hex || rec.port != task.port
+    {
         return .None
     }
     if rec.phase is bdev.identity.PersistedLaunchPhase.Draining
@@ -2171,32 +3102,42 @@ priv fn correlate_adopted_handle(
         | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
         | bdev.runtime.SupervisorError.PersistenceFailed { .. }
         | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+        | bdev.runtime.SupervisorError.ReadinessUnauthorized { .. }
         | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
     }
     match handle_opt {
-        .Some(h) if !h.confirmed_exited && !h.ready_published && launch_record_matches_handle(rec, h) => .Some(h),
+        .Some(h) if !h.confirmed_exited && !h.orphaned && !h.ready_published && matches_launch_record(rec, h) => .Some(h),
         _ => .None,
     }
 }
 
-priv fn correlate_adopted_handle_shared(
-    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
-    task: AdoptedRevalidation,
-) -> Option<bdev.runtime.SupervisedLaunch> {
-    std.sync.Shared.with_mutex<RuntimeState, Option<bdev.runtime.SupervisedLaunch>>(
-        shared_rt,
-        |mut rt: RuntimeState| -> Option<bdev.runtime.SupervisedLaunch> {
-            correlate_adopted_handle(rt, task)
-        },
-    )
-}
-
-priv fn collect_descendant_pids(descs: Vec<bdev.runtime.TrackedDescendant>) -> Vec<u32> {
-    let out: Vec<u32> = []
+priv fn collect_tracked_member_identities(
+    descs: Vec<bdev.runtime.TrackedDescendant>,
+) -> Vec<bdev.runtime.TrackedMemberIdentity> {
+    let out: Vec<bdev.runtime.TrackedMemberIdentity> = []
     for i in 0u64..descs.len() {
-        out.push(descs[i].pid)
+        let d = descs[i]
+        out.push(bdev.runtime.TrackedMemberIdentity {
+            pid: d.pid,
+            start_unix: d.start_unix,
+            start_usec: d.start_usec,
+        })
     }
     out
+}
+
+priv fn send_raw_socket(raw_fd: i32, data: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let owned = std.os.from_raw(raw_fd)
+    let res: Result<u64, std.os.Errno> = try {
+        Result.Ok(std.os.send(owned, data)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let _ = std.os.into_raw(move owned)
+    match res {
+        Result.Ok(n) => n,
+        Result.Err(err) => fail err,
+    }
 }
 
 priv fn map_descendants_for_store(
@@ -2230,69 +3171,165 @@ priv fn format_reval_event_json(
     }
 }
 
+priv fn matches_launch_record(
+    rec: bdev.identity.PersistedLaunchRecord, handle: bdev.runtime.SupervisedLaunch,
+) -> bool {
+    let root = handle.root_process
+    rec.numeric_service_id == handle.service_id.value && rec.incarnation == handle.incarnation.value
+        && rec.attempt == handle.launch_attempt && rec.port == handle.port
+        && rec.root_pid == root.pid && rec.root_pgid == root.pgid
+        && rec.root_start_unix == root.start_unix && rec.root_start_usec == root.start_usec
+        && rec.app_nonce_hex == bdev.runtime.format_launch_nonce_value(root.launch_nonce)
+}
+
+priv fn launch_failure(code: str, stage: str, message: str) -> bdev.contract.FailureDetail {
+    bdev.contract.FailureDetail {
+        code: code.clone(), stage: stage.clone(), message: message.clone(),
+        redacted_command: .None, exit_code: .None, signal: .None, log_cursor: "0", log_tail: [],
+    }
+}
+
+priv fn record_unexpected_exit(
+    mut rt: RuntimeState, service_id: str, handle: bdev.runtime.SupervisedLaunch,
+    detail: bdev.contract.FailureDetail,
+) -> Option<Event> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let generation = rt.store.generation_for(service_id)
+    let incarnation = handle.incarnation.value
+    update_supervisor_launch_quiet(mut rt.supervisor, handle)
+    record_pending_port_release(mut rt, PendingPortRelease {
+        service_id: service_id.clone(), numeric_service_id: handle.service_id.value,
+        incarnation, attempt: handle.launch_attempt, generation, port: handle.port, final_state: bdev.contract.LifecycleState.Failed,
+        failure: .Some(detail.clone()),
+    })
+    let result: Result<(), Error> = provide { bdev.identity.Store.AlreadyLocked } {
+        try {
+            reconcile_pending_port_releases_with_store(mut rt)?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+    }
+    if result is Result.Err(_) {
+        rt.store_sync_degraded = true
+        schedule_store_recovery_backoff(mut rt)
+        return .None
+    }
+    try_publish_daemon_event(mut rt, "service.failed",
+        format_reval_event_json(service_id, incarnation, generation, "failed", .None))
+}
+
+priv fn quarantine_launch_with_store(
+    mut rt: RuntimeState, service_id: str, mut handle: bdev.runtime.SupervisedLaunch,
+    detail: bdev.contract.FailureDetail,
+) -> Option<Event> needs { bdev.identity.Store, std.sys.Clock } {
+    let incarnation = handle.incarnation.value
+    handle.orphaned = true
+    handle.ready_published = false
+    handle.published_endpoint = .None
+    update_supervisor_launch_quiet(mut rt.supervisor, handle)
+    retain_orphan_quarantine(mut rt.supervisor, mut rt.ports,
+        handle.service_id, handle.incarnation, handle.launch_attempt, handle.port)
+    let current = rt.store.generation_for(service_id)
+    let result: Result<(), Error> = try {
+        rt.store.persist_launch_phase_with_store(
+            service_id, incarnation, bdev.identity.PersistedLaunchPhase.Orphaned, current,
+            .Some(handle.port), map_descendants_for_store(handle.known_descendants), .Some(detail.clone()),
+        )?
+        Result.Ok(())
+    } catch { err => Result.Err(err) }
+    if result is Result.Err(_) {
+        rt.store_sync_degraded = true
+        schedule_store_recovery_backoff(mut rt)
+        return .None
+    }
+    let generation = rt.store.generation_for(service_id)
+    try_publish_daemon_event_with_store(mut rt, "service.orphaned",
+        format_reval_event_json(service_id, incarnation, generation, "orphaned", .Some(handle.root_process.pid)))
+}
+
+/// Inspect at most one launch per tick in round-robin order, independently of client
+/// traffic. Never signal a process or release a port on incomplete tree evidence.
+pub fn RuntimeState.maintain_ready_launch(
+    mut rt: RuntimeState,
+) -> Option<Event> needs {
+    std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.ProcSys, bdev.runtime.OsProcSys,
+} {
+    let now = std.sys.Clock.now()
+    if rt.needs_store_recovery() || rt.shutdown_requested || now < rt.next_inspection_ns {
+        return .None
+    }
+    rt.next_inspection_ns = now + POLL_TICK_NS
+    let rec_opt = rt.store.launch_at(rt.inspection_index)
+    if rec_opt.is_none() {
+        rt.inspection_index = 0u64
+        rec_opt = rt.store.launch_at(0u64)
+    }
+    let .Some(rec) = rec_opt else { return .None }
+    rt.inspection_index += 1u64
+    if !(rec.phase is bdev.identity.PersistedLaunchPhase.Starting | bdev.identity.PersistedLaunchPhase.Running) {
+        return .None
+    }
+    let found: Result<bdev.runtime.SupervisedLaunch, bdev.runtime.SupervisorError> = try {
+        Result.Ok(rt.supervisor.get_launch(bdev.kernel.ServiceId { value: rec.numeric_service_id },
+            bdev.kernel.Incarnation { value: rec.incarnation })?)
+    } catch { err => Result.Err(err) }
+    let Result.Ok(handle) = found else { return .None }
+    if !handle.ready_published || handle.orphaned || handle.confirmed_exited || !matches_launch_record(rec, handle) {
+        return .None
+    }
+    let tree = bdev.runtime.inspect_execution_tree(mut handle)
+    if tree is bdev.runtime.TreeExitStatus.Running { root_alive: true, .. } {
+        let ownership = bdev.runtime.inspect_listener_ownership_with_tracked(
+            handle.root_process, handle.incarnation, handle.port, collect_tracked_member_identities(handle.known_descendants),
+        )
+        if handle.published_endpoint is .Some(ep)
+            && bdev.runtime.readiness_publish_endpoint_matches(
+                ep, ownership, handle.root_process, handle.incarnation, handle.port,
+            ).is_some()
+        {
+            update_supervisor_launch_quiet(mut rt.supervisor, handle)
+            let tracked = map_descendants_for_store(handle.known_descendants)
+            if tracked != rec.known_descendants {
+                let saved: Result<(), Error> = try {
+                    rt.store.persist_launch_phase(rec.service_id, rec.incarnation, rec.phase, rec.generation,
+                        rec.quarantined_port, tracked)?
+                    Result.Ok(())
+                } catch { err => Result.Err(err) }
+                if saved is Result.Err(_) {
+                    rt.store_sync_degraded = true
+                    schedule_store_recovery_backoff(mut rt)
+                }
+            }
+            return .None
+        }
+        // Exit may have raced the listener check. Only a second complete tree
+        // inspection can distinguish exit from a lost listener or surviving child.
+        tree = bdev.runtime.inspect_execution_tree(mut handle)
+    }
+    if tree is bdev.runtime.TreeExitStatus.ConfirmedExited { .. } {
+        return record_unexpected_exit(mut rt, rec.service_id, handle,
+            launch_failure("SERVICE_EXITED", "runtime", "Service execution tree exited after readiness."))
+    }
+    provide { bdev.identity.Store.AlreadyLocked } {
+        quarantine_launch_with_store(mut rt, rec.service_id, mut handle,
+            launch_failure("SERVICE_OWNERSHIP_LOST", "runtime", "Service process or listener ownership could no longer be verified."))
+    }
+}
+
 priv fn finalize_adopted_exited(
-    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    mut runtime: RuntimeState,
     mut poller: std.sys.Poller,
     mut conns: Vec<ClientConn>,
     mut tasks: Vec<AdoptedRevalidation>,
     idx: u64,
     handle: bdev.runtime.SupervisedLaunch,
-    mut last_fanned_cursor: u64,
-) needs { std.sys.Fs, std.os.Libc, std.sys.Poll } {
-    let task = tasks[idx].clone()
-    let sid = bdev.kernel.ServiceId { value: task.numeric_service_id }
-    let inc = bdev.kernel.Incarnation { value: task.incarnation }
-    std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut runtime: RuntimeState| {
-        let _ = runtime.ports.release(sid, inc, task.port)
-        let _ = update_supervisor_launch_quiet(mut runtime.supervisor, handle)
-        let fail_detail = bdev.contract.FailureDetail {
-            code: "ADOPTED_PROCESS_EXITED",
-            stage: "revalidation",
-            message: "Adopted service process exited before passing readiness revalidation.",
-            redacted_command: .None,
-            exit_code: .None,
-            signal: .None,
-            log_cursor: "0",
-            log_tail: [],
-        }
-        let _ = try {
-            runtime.store.clear_launch_record(
-                task.service_id,
-                task.incarnation,
-                bdev.contract.LifecycleState.Failed,
-                task.generation,
-                .Some(fail_detail),
-            )?
-            true
-        } catch {
-            Error.StoreCorrupt { .. }
-            | Error.StoreIo { .. }
-            | Error.ContractViolation { .. }
-            | Error.InvalidStateDir { .. }
-            | Error.InsecureLayout { .. }
-            | Error.AlreadyRunning { .. }
-            | Error.NotRunning { .. }
-            | Error.Busy { .. }
-            | Error.PeerAuthRejected { .. }
-            | Error.IpcError { .. }
-            | Error.IdentityFailed { .. }
-            | Error.Conflict { .. }
-            | Error.SupervisorFailed { .. }
-            | Error.BadRequest { .. }
-            | Error.HttpRejected { .. } => false,
-        }
-        let _ = runtime.events.push(
-            runtime.store.event_cursor(),
-            "service.failed",
-            format_reval_event_json(task.service_id, task.incarnation, task.generation, "failed", .None),
-        )
-    })
-    fanout_new_events_from_shared(shared_rt, mut poller, mut conns, mut last_fanned_cursor)
+) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Poll } {
+    let detail = launch_failure("ADOPTED_PROCESS_EXITED", "revalidation",
+        "Adopted service process exited before passing readiness revalidation.")
+    let _ = record_unexpected_exit(mut runtime, tasks[idx].service_id, handle, detail)
     remove_adopted_task(mut poller, mut tasks, idx)
 }
 
 priv fn finalize_adopted_orphaned(
-    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    mut runtime: RuntimeState,
     mut poller: std.sys.Poller,
     mut conns: Vec<ClientConn>,
     mut tasks: Vec<AdoptedRevalidation>,
@@ -2300,85 +3337,45 @@ priv fn finalize_adopted_orphaned(
     mut handle: bdev.runtime.SupervisedLaunch,
     code: str,
     message: str,
-    mut last_fanned_cursor: u64,
-) needs { std.sys.Fs, std.os.Libc, std.sys.Poll } {
-    let task = tasks[idx].clone()
-    let sid = bdev.kernel.ServiceId { value: task.numeric_service_id }
-    let inc = bdev.kernel.Incarnation { value: task.incarnation }
-    handle.ready_published = false
-    handle.published_endpoint = .None
-    let h_copy = handle.clone()
-    std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut runtime: RuntimeState| {
-        let _ = update_supervisor_launch_quiet(mut runtime.supervisor, h_copy)
-        if task.port > 0u16 {
-            runtime.ports.quarantine(sid, inc, task.port)
-        }
-        let qport: Option<u16> = if task.port > 0u16 { .Some(task.port) } else { .None }
-        let fail_detail = bdev.contract.FailureDetail {
-            code: code.clone(),
-            stage: "revalidation",
-            message: message.clone(),
-            redacted_command: .None,
-            exit_code: .None,
-            signal: .None,
-            log_cursor: "0",
-            log_tail: [],
-        }
-        let _ = try {
-            runtime.store.persist_launch_phase_with_failure(
-                task.service_id,
-                task.incarnation,
-                bdev.identity.PersistedLaunchPhase.Orphaned,
-                task.generation,
-                qport,
-                map_descendants_for_store(h_copy.known_descendants),
-                .Some(fail_detail),
-            )?
-            true
-        } catch {
-            Error.StoreCorrupt { .. }
-            | Error.StoreIo { .. }
-            | Error.ContractViolation { .. }
-            | Error.InvalidStateDir { .. }
-            | Error.InsecureLayout { .. }
-            | Error.AlreadyRunning { .. }
-            | Error.NotRunning { .. }
-            | Error.Busy { .. }
-            | Error.PeerAuthRejected { .. }
-            | Error.IpcError { .. }
-            | Error.IdentityFailed { .. }
-            | Error.Conflict { .. }
-            | Error.SupervisorFailed { .. }
-            | Error.BadRequest { .. }
-            | Error.HttpRejected { .. } => false,
-        }
-        let _ = runtime.events.push(
-            runtime.store.event_cursor(),
-            "service.orphaned",
-            format_reval_event_json(
-                task.service_id,
-                task.incarnation,
-                task.generation,
-                "orphaned",
-                .Some(h_copy.root_process.pid),
-            ),
-        )
-    })
-    fanout_new_events_from_shared(shared_rt, mut poller, mut conns, mut last_fanned_cursor)
+) needs { bdev.identity.Store, std.sys.Clock, std.sys.Poll, std.os.Libc } {
+    let _ = quarantine_launch_with_store(mut runtime, tasks[idx].service_id, mut handle,
+        launch_failure(code, "revalidation", message))
     remove_adopted_task(mut poller, mut tasks, idx)
 }
 
 priv fn finalize_adopted_timeout(
-    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    mut runtime: RuntimeState,
     mut poller: std.sys.Poller,
     mut conns: Vec<ClientConn>,
     mut tasks: Vec<AdoptedRevalidation>,
     idx: u64,
     mut handle: bdev.runtime.SupervisedLaunch,
-    mut last_fanned_cursor: u64,
 ) needs {
     std.sys.Fs,
     std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Poll,
+    bdev.runtime.OsProcSys,
+} {
+    provide { bdev.identity.Store.AlreadyLocked } {
+        finalize_adopted_timeout_with_store(mut runtime, mut poller, mut conns, mut tasks, idx, mut handle)
+    }
+}
+
+priv fn finalize_adopted_timeout_with_store(
+    mut runtime: RuntimeState,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ClientConn>,
+    mut tasks: Vec<AdoptedRevalidation>,
+    idx: u64,
+    mut handle: bdev.runtime.SupervisedLaunch,
+) needs {
+    bdev.identity.Store,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
     std.sys.Process,
     std.sys.ProcSys,
     std.sys.Poll,
@@ -2388,11 +3385,11 @@ priv fn finalize_adopted_timeout(
     let tree = bdev.runtime.inspect_execution_tree(mut handle)
     match tree {
         bdev.runtime.TreeExitStatus.ConfirmedExited { .. } => {
-            finalize_adopted_exited(shared_rt, mut poller, mut conns, mut tasks, idx, handle, mut last_fanned_cursor)
+            finalize_adopted_exited(mut runtime, mut poller, mut conns, mut tasks, idx, handle)
         },
         bdev.runtime.TreeExitStatus.IdentityMismatch { .. } => {
             finalize_adopted_orphaned(
-                shared_rt,
+                mut runtime,
                 mut poller,
                 mut conns,
                 mut tasks,
@@ -2400,7 +3397,6 @@ priv fn finalize_adopted_timeout(
                 mut handle,
                 "ADOPTED_OWNERSHIP_FAILED",
                 "Adopted service failed process ownership verification during revalidation.",
-                mut last_fanned_cursor,
             )
         },
         bdev.runtime.TreeExitStatus.Running { .. } | bdev.runtime.TreeExitStatus.Unavailable => {
@@ -2410,7 +3406,7 @@ priv fn finalize_adopted_timeout(
                 ("ADOPTED_OWNERSHIP_FAILED", "Adopted service did not establish verified loopback listener ownership before deadline.")
             }
             finalize_adopted_orphaned(
-                shared_rt,
+                mut runtime,
                 mut poller,
                 mut conns,
                 mut tasks,
@@ -2418,19 +3414,17 @@ priv fn finalize_adopted_timeout(
                 mut handle,
                 code,
                 msg,
-                mut last_fanned_cursor,
             )
         },
     }
 }
 
 priv fn advance_adopted_revalidations(
-    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    mut runtime: RuntimeState,
     mut poller: std.sys.Poller,
     mut conns: Vec<ClientConn>,
     mut tasks: Vec<AdoptedRevalidation>,
     mut next_token: u64,
-    mut last_fanned_cursor: u64,
 ) needs {
     std.sys.Fs,
     std.os.Libc,
@@ -2444,28 +3438,30 @@ priv fn advance_adopted_revalidations(
     let idx: u64 = 0u64
     while idx < tasks.len() {
         let now = std.sys.Clock.now()
-        let handle_opt = correlate_adopted_handle_shared(shared_rt, tasks[idx])
+        if runtime.is_store_fenced() {
+            // While store sync/reconciliation is fenced, suspend all probe starts, completions,
+            // and deadline transitions (recovery is driven strictly by the bounded schedule).
+            if !(tasks[idx].phase is AdoptedProbePhase.WaitingRetry) && now >= tasks[idx].attempt_deadline_ns {
+                close_adopted_probe_fd(mut poller, mut tasks, idx)
+                tasks[idx].next_attempt_ns = now + tasks[idx].retry_interval_ns
+            }
+            idx += 1u64
+            continue
+        }
+        let handle_opt = correlate_adopted_handle(runtime, tasks[idx])
         let .Some(handle) = handle_opt else {
             remove_adopted_task(mut poller, mut tasks, idx)
             continue
         }
         if now >= tasks[idx].deadline_ns {
-            finalize_adopted_timeout(
-                shared_rt,
-                mut poller,
-                mut conns,
-                mut tasks,
-                idx,
-                mut handle,
-                mut last_fanned_cursor,
-            )
+            finalize_adopted_timeout(mut runtime, mut poller, mut conns, mut tasks, idx, mut handle)
             continue
         }
 
         if !(tasks[idx].phase is AdoptedProbePhase.WaitingRetry) {
             if now >= tasks[idx].attempt_deadline_ns {
                 close_adopted_probe_fd(mut poller, mut tasks, idx)
-                tasks[idx].next_attempt_ns = now + ADOPTED_REVAL_RETRY_NS
+                tasks[idx].next_attempt_ns = now + tasks[idx].retry_interval_ns
             }
             idx += 1u64
             continue
@@ -2476,58 +3472,69 @@ priv fn advance_adopted_revalidations(
             continue
         }
 
-        // Step 1: Verify live process identity outside RuntimeState mutex before probing listener.
+        // Step 1: Verify live process identity before probing loopback listener.
         let tree = bdev.runtime.inspect_execution_tree(mut handle)
         match tree {
             bdev.runtime.TreeExitStatus.ConfirmedExited { .. } => {
-                finalize_adopted_exited(shared_rt, mut poller, mut conns, mut tasks, idx, handle, mut last_fanned_cursor)
+                finalize_adopted_exited(mut runtime, mut poller, mut conns, mut tasks, idx, handle)
                 continue
             },
             bdev.runtime.TreeExitStatus.IdentityMismatch { .. } => {
-                finalize_adopted_orphaned(
-                    shared_rt,
-                    mut poller,
-                    mut conns,
-                    mut tasks,
-                    idx,
-                    mut handle,
-                    "ADOPTED_OWNERSHIP_FAILED",
-                    "Adopted service failed process identity verification during revalidation.",
-                    mut last_fanned_cursor,
-                )
+                provide { bdev.identity.Store.AlreadyLocked } {
+                    finalize_adopted_orphaned(
+                        mut runtime,
+                        mut poller,
+                        mut conns,
+                        mut tasks,
+                        idx,
+                        mut handle,
+                        "ADOPTED_OWNERSHIP_FAILED",
+                        "Adopted service failed process identity verification during revalidation.",
+                    )
+                }
                 continue
             },
-            bdev.runtime.TreeExitStatus.Running { .. } | bdev.runtime.TreeExitStatus.Unavailable => {
-                let h_upd = handle.clone()
-                std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
-                    let _ = update_supervisor_launch_quiet(mut rt.supervisor, h_upd)
-                })
+            bdev.runtime.TreeExitStatus.Running { root_alive: true, .. } => {
+                update_supervisor_launch_quiet(mut runtime.supervisor, handle)
+            },
+            bdev.runtime.TreeExitStatus.Running { root_alive: false, .. } | bdev.runtime.TreeExitStatus.Unavailable => {
+                update_supervisor_launch_quiet(mut runtime.supervisor, handle)
+                tasks[idx].next_attempt_ns = now + tasks[idx].retry_interval_ns
+                idx += 1u64
+                continue
             },
         }
 
-        // Step 2: Verify Option A loopback listener ownership on the recorded port.
-        let ownership = bdev.runtime.inspect_listener_ownership_with_known(
+        // Step 2: Verify Option A loopback listener ownership on the recorded port using
+        // identity-bound `TrackedMemberIdentity` descendants.
+        let ownership = bdev.runtime.inspect_listener_ownership_with_tracked(
             handle.root_process,
             handle.incarnation,
             handle.port,
-            collect_descendant_pids(handle.known_descendants),
+            collect_tracked_member_identities(handle.known_descendants),
         )
         if !ownership.authorizes_route_publish(handle.root_process, handle.incarnation, handle.port) {
-            tasks[idx].next_attempt_ns = now + ADOPTED_REVAL_RETRY_NS
+            tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
             idx += 1u64
             continue
         }
         let .Some(probed_ep) = ownership.verified_endpoint() else {
-            tasks[idx].next_attempt_ns = now + ADOPTED_REVAL_RETRY_NS
+            tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
             idx += 1u64
             continue
         }
         if !probed_ep.is_exact_loopback() || probed_ep.port == 0u16 {
-            tasks[idx].next_attempt_ns = now + ADOPTED_REVAL_RETRY_NS
+            tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
             idx += 1u64
             continue
         }
         tasks[idx].ever_verified_owner = true
+
+        let probe_start_ns = std.sys.Clock.now()
+        if probe_start_ns >= tasks[idx].deadline_ns {
+            finalize_adopted_timeout(mut runtime, mut poller, mut conns, mut tasks, idx, mut handle)
+            continue
+        }
 
         // Step 3: Open non-blocking loopback TCP socket for bounded HTTP readiness probe.
         let addr = match probed_ep.family {
@@ -2543,7 +3550,7 @@ priv fn advance_adopted_revalidations(
             .Ok(std.os.TcpConnectStart.Connected { fd }) => (move fd, false),
             .Ok(std.os.TcpConnectStart.InProgress { fd }) => (move fd, true),
             .Err(_) => {
-                tasks[idx].next_attempt_ns = now + ADOPTED_REVAL_RETRY_NS
+                tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
                 idx += 1u64
                 continue
             },
@@ -2556,7 +3563,7 @@ priv fn advance_adopted_revalidations(
         }
         if !nb_ok {
             std.sys.Net.close_quiet(move sock_fd)
-            tasks[idx].next_attempt_ns = now + ADOPTED_REVAL_RETRY_NS
+            tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
             idx += 1u64
             continue
         }
@@ -2577,13 +3584,13 @@ priv fn advance_adopted_revalidations(
         }
         if !reg_ok {
             std.sys.Net.close_quiet(move sock_fd)
-            tasks[idx].next_attempt_ns = now + ADOPTED_REVAL_RETRY_NS
+            tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
             idx += 1u64
             continue
         }
 
         let owned_raw = std.os.into_raw(move sock_fd)
-        let cap_deadline = now + ADOPTED_REVAL_ATTEMPT_TIMEOUT_NS
+        let cap_deadline = probe_start_ns + tasks[idx].attempt_timeout_ns
         tasks[idx].attempt_deadline_ns = if cap_deadline < tasks[idx].deadline_ns {
             cap_deadline
         } else {
@@ -2601,7 +3608,7 @@ priv fn advance_adopted_revalidations(
                 token: tok,
                 raw_fd: owned_raw,
                 endpoint: probed_ep,
-                tx: build_adopted_probe_request_bytes(probed_ep, tasks[idx].readiness_path),
+                tx: build_adopted_probe_request_bytes(probed_ep, tasks[idx].readiness),
                 tx_off: 0u64,
             }
             let removed = drive_adopted_probe_sending(mut poller, mut tasks, idx)
@@ -2614,29 +3621,18 @@ priv fn advance_adopted_revalidations(
 
 priv fn build_adopted_probe_request_bytes(
     endpoint: bdev.kernel.LoopbackEndpoint,
-    readiness_path: str,
+    readiness: bdev.adapters.HttpReadinessContract,
 ) -> std.bytes.Bytes {
-    let host_val = match endpoint.family {
-        bdev.kernel.LoopbackFamily.Ipv4 => "127.0.0.1:${endpoint.port}",
-        bdev.kernel.LoopbackFamily.Ipv6 => "[::1]:${endpoint.port}",
+    let host_val = match readiness.host_header {
+        .Some(h) => h.clone(),
+        .None => match endpoint.family {
+            bdev.kernel.LoopbackFamily.Ipv4 => "127.0.0.1:${endpoint.port}",
+            bdev.kernel.LoopbackFamily.Ipv6 => "[::1]:${endpoint.port}",
+        },
     }
     let tx = std.bytes.Bytes.new()
-    tx.push_str("GET ${readiness_path} HTTP/1.1\r\nHost: ${host_val}\r\nConnection: close\r\n\r\n")
+    tx.push_str("GET ${readiness.path} HTTP/1.1\r\nHost: ${host_val}\r\nConnection: close\r\n\r\n")
     tx
-}
-
-priv fn send_raw_socket_nosigpipe(raw_fd: i32, data: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
-    let owned = std.os.from_raw(raw_fd)
-    let res: Result<u64, std.os.Errno> = try {
-        Result.Ok(std.os.send(owned, data)?)
-    } catch {
-        err => Result.Err(err),
-    }
-    let _ = std.os.into_raw(move owned)
-    match res {
-        Result.Ok(n) => n,
-        Result.Err(err) => fail err,
-    }
 }
 
 priv fn drive_adopted_probe_sending(
@@ -2652,7 +3648,7 @@ priv fn drive_adopted_probe_sending(
     let slice = tx.view_of()
     while off < slice.len {
         let wr_res: Result<u64, i32> = try {
-            Result.Ok(send_raw_socket_nosigpipe(raw_fd, slice[off..slice.len])?)
+            Result.Ok(send_raw_socket(raw_fd, slice[off..slice.len])?)
         } catch {
             std.os.Errno { code } => Result.Err(code),
         }
@@ -2662,7 +3658,7 @@ priv fn drive_adopted_probe_sending(
             },
             Result.Ok(_) => {
                 close_adopted_probe_fd(mut poller, mut tasks, idx)
-                tasks[idx].next_attempt_ns = std.sys.Clock.now() + ADOPTED_REVAL_RETRY_NS
+                tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
                 return false
             },
             Result.Err(code) if code == std.os.EINTR => continue,
@@ -2678,7 +3674,7 @@ priv fn drive_adopted_probe_sending(
             },
             Result.Err(_) => {
                 close_adopted_probe_fd(mut poller, mut tasks, idx)
-                tasks[idx].next_attempt_ns = std.sys.Clock.now() + ADOPTED_REVAL_RETRY_NS
+                tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
                 return false
             },
         }
@@ -2697,7 +3693,7 @@ priv fn drive_adopted_probe_sending(
     }
     if !mod_ok {
         close_adopted_probe_fd(mut poller, mut tasks, idx)
-        tasks[idx].next_attempt_ns = std.sys.Clock.now() + ADOPTED_REVAL_RETRY_NS
+        tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
         return false
     }
     tasks[idx].phase = AdoptedProbePhase.Reading {
@@ -2710,18 +3706,18 @@ priv fn drive_adopted_probe_sending(
 }
 
 priv fn drive_adopted_probe_event(
-    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    mut runtime: RuntimeState,
     mut poller: std.sys.Poller,
     mut conns: Vec<ClientConn>,
     mut tasks: Vec<AdoptedRevalidation>,
     idx: u64,
     ev: std.sys.PollEvent,
-    mut last_fanned_cursor: u64,
 ) needs {
     std.sys.Fs,
     std.os.Libc,
     std.sys.Clock,
     std.sys.Process,
+    std.sys.ProcSys,
     std.sys.Net,
     std.sys.Poll,
     bdev.runtime.OsProcSys,
@@ -2729,9 +3725,27 @@ priv fn drive_adopted_probe_event(
     if idx >= tasks.len() {
         return
     }
-    let handle_opt = correlate_adopted_handle_shared(shared_rt, tasks[idx])
-    let .Some(_handle) = handle_opt else {
+    if runtime.is_store_fenced() {
+        // Suspend readiness probe completion whenever store_sync_degraded OR needs_reconcile is set!
+        close_adopted_probe_fd(mut poller, mut tasks, idx)
+        tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
+        return
+    }
+    let handle_opt = correlate_adopted_handle(runtime, tasks[idx])
+    let .Some(handle) = handle_opt else {
         remove_adopted_task(mut poller, mut tasks, idx)
+        return
+    }
+
+    // Enforce both startup_deadline and probe_deadline BEFORE processing any socket event!
+    let now_before = std.sys.Clock.now()
+    if now_before >= tasks[idx].deadline_ns {
+        finalize_adopted_timeout(mut runtime, mut poller, mut conns, mut tasks, idx, mut handle)
+        return
+    }
+    if !(tasks[idx].phase is AdoptedProbePhase.WaitingRetry) && now_before >= tasks[idx].attempt_deadline_ns {
+        close_adopted_probe_fd(mut poller, mut tasks, idx)
+        tasks[idx].next_attempt_ns = now_before + tasks[idx].retry_interval_ns
         return
     }
 
@@ -2740,7 +3754,7 @@ priv fn drive_adopted_probe_event(
         AdoptedProbePhase.Connecting { token, raw_fd, endpoint } => {
             if ev.error {
                 close_adopted_probe_fd(mut poller, mut tasks, idx)
-                tasks[idx].next_attempt_ns = std.sys.Clock.now() + ADOPTED_REVAL_RETRY_NS
+                tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
                 return
             }
             let owned = std.os.from_raw(raw_fd)
@@ -2757,7 +3771,7 @@ priv fn drive_adopted_probe_event(
                         token,
                         raw_fd,
                         endpoint,
-                        tx: build_adopted_probe_request_bytes(endpoint, tasks[idx].readiness_path),
+                        tx: build_adopted_probe_request_bytes(endpoint, tasks[idx].readiness),
                         tx_off: 0u64,
                     }
                     let _ = drive_adopted_probe_sending(mut poller, mut tasks, idx)
@@ -2766,14 +3780,14 @@ priv fn drive_adopted_probe_event(
                 .Err(std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. }) if code == std.os.EINTR => (),
                 .Err(_) => {
                     close_adopted_probe_fd(mut poller, mut tasks, idx)
-                    tasks[idx].next_attempt_ns = std.sys.Clock.now() + ADOPTED_REVAL_RETRY_NS
+                    tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
                 },
             }
         },
         AdoptedProbePhase.Sending { .. } => {
             if ev.error || ev.hangup {
                 close_adopted_probe_fd(mut poller, mut tasks, idx)
-                tasks[idx].next_attempt_ns = std.sys.Clock.now() + ADOPTED_REVAL_RETRY_NS
+                tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
                 return
             }
             let _ = drive_adopted_probe_sending(mut poller, mut tasks, idx)
@@ -2812,8 +3826,18 @@ priv fn drive_adopted_probe_event(
                 }
             }
 
-            let have_line = bytes_contain_lf(acc.view_of()) || eof || ev.error || ev.hangup || acc.len() >= 4_096u64
-            if !have_line {
+            let read_finished = bytes_contain_lf(acc.view_of()) || eof || ev.error || ev.hangup || acc.len() >= 4_096u64
+            if !read_finished {
+                let now_mid = std.sys.Clock.now()
+                if now_mid >= tasks[idx].deadline_ns {
+                    finalize_adopted_timeout(mut runtime, mut poller, mut conns, mut tasks, idx, mut handle)
+                    return
+                }
+                if now_mid >= tasks[idx].attempt_deadline_ns {
+                    close_adopted_probe_fd(mut poller, mut tasks, idx)
+                    tasks[idx].next_attempt_ns = now_mid + tasks[idx].retry_interval_ns
+                    return
+                }
                 tasks[idx].phase = AdoptedProbePhase.Reading {
                     token,
                     raw_fd,
@@ -2823,103 +3847,84 @@ priv fn drive_adopted_probe_event(
                 return
             }
 
-            let status_opt = parse_adopted_http_status_code(acc.view_of())
+            let status_opt = bdev.runtime.parse_http_status_code(acc.view_of())
             close_adopted_probe_fd(mut poller, mut tasks, idx)
 
-            let status_passed = match status_opt {
-                .Some(st) => st >= 200u16 && st <= 399u16,
-                .None => false,
+            // Re-check BOTH startup_deadline and probe_deadline BEFORE accepting the response
+            // or calling complete_adopted_readiness_probe!
+            let now_after = std.sys.Clock.now()
+            if now_after >= tasks[idx].deadline_ns {
+                finalize_adopted_timeout(mut runtime, mut poller, mut conns, mut tasks, idx, mut handle)
+                return
             }
-            if !status_passed {
-                tasks[idx].next_attempt_ns = std.sys.Clock.now() + ADOPTED_REVAL_RETRY_NS
+            if now_after >= tasks[idx].attempt_deadline_ns {
+                tasks[idx].next_attempt_ns = now_after + tasks[idx].retry_interval_ns
                 return
             }
 
-            // Re-correlate active launch + post-probe exact LoopbackEndpoint ownership equality
-            // BEFORE atomically publishing `ready_published = true` + `published_endpoint` to
-            // the live proxy under single-writer RuntimeState mutex!
-            let .Some(fresh_handle) = correlate_adopted_handle_shared(shared_rt, tasks[idx]) else {
+            let .Some(st) = status_opt else {
+                tasks[idx].next_attempt_ns = now_after + tasks[idx].retry_interval_ns
+                return
+            }
+
+            // Re-correlate active launch, re-verify identity-bound listener ownership, stamp
+            // `VerifiedReadinessEvidence`, and publish readiness strictly inside `bdev.runtime`.
+            let .Some(fresh_handle) = correlate_adopted_handle(runtime, tasks[idx]) else {
                 remove_adopted_task(mut poller, mut tasks, idx)
                 return
             }
-            let recheck = bdev.runtime.inspect_listener_ownership_with_known(
-                fresh_handle.root_process,
-                fresh_handle.incarnation,
-                fresh_handle.port,
-                collect_descendant_pids(fresh_handle.known_descendants),
-            )
-            let verified_ep_opt = bdev.runtime.readiness_publish_endpoint_matches(
-                endpoint,
-                recheck,
-                fresh_handle.root_process,
-                fresh_handle.incarnation,
-                fresh_handle.port,
-            )
+            let sid = bdev.kernel.ServiceId { value: tasks[idx].numeric_service_id }
+            let inc = bdev.kernel.Incarnation { value: tasks[idx].incarnation }
+            let verified_ep_opt: Option<bdev.kernel.LoopbackEndpoint> = try {
+                runtime.supervisor.complete_adopted_readiness_probe(
+                    sid,
+                    inc,
+                    endpoint,
+                    st,
+                    tasks[idx].readiness.clone(),
+                    tasks[idx].attempt_deadline_ns,
+                    tasks[idx].deadline_ns,
+                )?
+            } catch {
+                bdev.runtime.SupervisorError.UnknownService { .. }
+                | bdev.runtime.SupervisorError.StaleIncarnation { .. }
+                | bdev.runtime.SupervisorError.SpawnFailed { .. }
+                | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
+                | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
+                | bdev.runtime.SupervisorError.PersistenceFailed { .. }
+                | bdev.runtime.SupervisorError.AdapterInvalid { .. }
+                | bdev.runtime.SupervisorError.ReadinessUnauthorized { .. }
+                | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
+            }
             match verified_ep_opt {
-                .Some(verified_ep) => {
-                    let task_snap = tasks[idx].clone()
-                    let published_now = std.sync.Shared.with_mutex<RuntimeState, bool>(
-                        shared_rt,
-                        |mut runtime: RuntimeState| -> bool {
-                            // Final single-writer correlation under mutex right before route publish!
-                            let .Some(cur_handle) = correlate_adopted_handle(runtime, task_snap) else {
-                                return false
-                            }
-                            let published = cur_handle.clone()
-                            published.ready_published = true
-                            published.published_endpoint = .Some(verified_ep)
-                            let committed = try {
-                                runtime.store.persist_launch_phase(
-                                    task_snap.service_id,
-                                    task_snap.incarnation,
-                                    bdev.identity.PersistedLaunchPhase.Running,
-                                    task_snap.generation,
-                                    .None,
-                                    map_descendants_for_store(published.known_descendants),
-                                )?
-                                true
-                            } catch {
-                                Error.StoreCorrupt { .. }
-                                | Error.StoreIo { .. }
-                                | Error.ContractViolation { .. }
-                                | Error.InvalidStateDir { .. }
-                                | Error.InsecureLayout { .. }
-                                | Error.AlreadyRunning { .. }
-                                | Error.NotRunning { .. }
-                                | Error.Busy { .. }
-                                | Error.PeerAuthRejected { .. }
-                                | Error.IpcError { .. }
-                                | Error.IdentityFailed { .. }
-                                | Error.Conflict { .. }
-                                | Error.SupervisorFailed { .. }
-                                | Error.BadRequest { .. }
-                                | Error.HttpRejected { .. } => false,
-                            }
-                            if !committed { return false }
-                            if !update_supervisor_launch_quiet(mut runtime.supervisor, published) {
-                                return false
-                            }
-                            let _ = runtime.events.push(
-                                runtime.store.event_cursor(),
-                                "service.ready",
-                                format_reval_event_json(
-                                    task_snap.service_id,
-                                    task_snap.incarnation,
-                                    task_snap.generation,
-                                    "ready",
-                                    .Some(published.root_process.pid),
-                                ),
-                            )
-                            true
-                        },
-                    )
-                    if published_now {
-                        fanout_new_events_from_shared(shared_rt, mut poller, mut conns, mut last_fanned_cursor)
+                .Some(_) => {
+                    let committed = provide { bdev.identity.Store.AlreadyLocked } {
+                        commit_verified_launch_with_store(mut runtime, tasks[idx].service_id, fresh_handle, true)
                     }
+                    if !committed {
+                        tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
+                        return
+                    }
+                    let _ = try_publish_daemon_event(
+                        mut runtime,
+                        "service.ready",
+                        format_reval_event_json(
+                            tasks[idx].service_id,
+                            tasks[idx].incarnation,
+                            runtime.store.generation_for(tasks[idx].service_id),
+                            "ready",
+                            .Some(fresh_handle.root_process.pid),
+                        ),
+                    )
                     remove_adopted_task(mut poller, mut tasks, idx)
                 },
                 .None => {
-                    tasks[idx].next_attempt_ns = std.sys.Clock.now() + ADOPTED_REVAL_RETRY_NS
+                    let now_fin = std.sys.Clock.now()
+                    if now_fin >= tasks[idx].deadline_ns {
+                        finalize_adopted_timeout(mut runtime, mut poller, mut conns, mut tasks, idx, mut fresh_handle)
+                    } else {
+                        tasks[idx].next_attempt_ns = now_fin + tasks[idx].retry_interval_ns
+                    }
                 },
             }
         },
@@ -2935,33 +3940,30 @@ priv fn bytes_contain_lf(raw: [u8]) -> bool {
     false
 }
 
-priv fn parse_adopted_http_status_code(raw: [u8]) -> Option<u16> {
-    let end: u64 = 0u64
-    while end < raw.len && raw[end] != 10u8 && raw[end] != 13u8 {
-        end += 1u64
+pub fn RuntimeState.initial_sse_response(
+    mut rt: RuntimeState, since_cursor: u64, follow: bool,
+) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let wire = format_http1_sse_head(follow)
+    let backlog = rt.events.events_since(since_cursor)
+    if backlog.is_empty() && since_cursor == 0u64 {
+        let snapshot: Result<bdev.contract.ServiceList, Error> = try {
+            Result.Ok(rt.live_service_list()?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if snapshot is Result.Ok(list) {
+            let data = std.json.encode(list)
+            if !contains_private_nonce_material(data, rt) {
+                let ev = Event { cursor: rt.store.event_cursor(), event_type: "snapshot", data_json: data }
+                wire.push(ev.format_sse())
+            }
+        }
+    } else {
+        for i in 0u64..backlog.len() {
+            wire.push(backlog[i].format_sse())
+        }
     }
-    let line_opt: Option<str> = try {
-        .Some(std.text.from_utf8_slice(raw[0u64..end])?)
-    } catch {
-        std.Malformed { .. } => .None,
-    }
-    let .Some(line) = line_opt else { return .None }
-    if !line.starts_with("HTTP/1.") {
-        return .None
-    }
-    let parts = line.split(" ")
-    if parts.len() < 2u64 {
-        return .None
-    }
-    let parsed: Option<u64> = try {
-        .Some(std.num.parse_u64(parts[1u64])?)
-    } catch {
-        std.Malformed { .. } | std.Overflow {} => .None,
-    }
-    match parsed {
-        .Some(v) if v >= 100u64 && v <= 599u64 => .Some(v.to_u16()),
-        _ => .None,
-    }
+    wire
 }
 
 priv linear struct ProxyWorkerBundle {
@@ -3377,337 +4379,11 @@ pub fn execute_control_request_shared(
         }
     }
 
-    if req.path == "/v1/services/stop" {
-        if req.method != "POST" {
-            return method_not_allowed_response("POST")
-        }
-        let parsed = try {
-            std.json.decode<StopServiceRequest>(req.body)?
-        } catch {
-            std.json.Bad { expected, .. } => {
-                return error_json_response(Error.BadRequest {
-                    code: "INVALID_JSON",
-                    message: "Invalid service stop request JSON (expected ${expected}).",
-                })
-            },
-        }
-        return match execute_stop_service_shared(shared_rt, parsed) {
-            Result.Ok(snap) => json_ok_response("${std.json.encode_pretty(snap)}\n", false),
-            Result.Err(err) => error_json_response(err),
-        }
-    }
-
-    if req.path == "/v1/worktrees/remove" {
-        if req.method != "POST" {
-            return method_not_allowed_response("POST")
-        }
-        let parsed = try {
-            std.json.decode<RemoveWorktreeRequest>(req.body)?
-        } catch {
-            std.json.Bad { expected, .. } => {
-                return error_json_response(Error.BadRequest {
-                    code: "INVALID_JSON",
-                    message: "Invalid remove request JSON (expected ${expected}).",
-                })
-            },
-        }
-        return match execute_remove_worktree_shared(shared_rt, parsed) {
-            Result.Ok(snap) => json_ok_response("${std.json.encode_pretty(snap)}\n", false),
-            Result.Err(err) => error_json_response(err),
-        }
-    }
-
     std.sync.Shared.with_mutex<RuntimeState, ControlResponse>(
         shared_rt,
         |mut rt: RuntimeState| -> ControlResponse {
             let (resp, _ev) = dispatch_control_request_with_transport(mut rt, req, transport)
             resp
-        },
-    )
-}
-
-priv struct PreparedStopWork {
-    current: bdev.contract.ServiceSnapshot,
-    handle: Option<bdev.runtime.SupervisedLaunch>,
-    next_gen: u64,
-    sup_cfg: bdev.runtime.SupervisorConfig,
-}
-
-priv fn prepare_stop_phase1_locked(
-    mut rt: RuntimeState,
-    target: str,
-    expected_generation: Option<u64>,
-    expected_process_identity: Option<bdev.contract.ProcessIdentity>,
-    expected_process_id: Option<u32>,
-) -> PreparedStopWork needs {
-    std.sys.Fs,
-    std.os.Libc,
-    std.sys.Clock,
-    std.sys.Random,
-} fails { Error } {
-    let current = resolve_live_target(mut rt, target)?
-    check_service_mutation_guard(
-        current,
-        expected_generation,
-        expected_process_identity,
-        expected_process_id,
-    )?
-    let rec_opt = rt.store.find_launch_record(current.service_id)
-    let .Some(rec) = rec_opt else {
-        return PreparedStopWork {
-            current,
-            handle: .None,
-            next_gen: 0u64,
-            sup_cfg: rt.sup_cfg.clone(),
-        }
-    }
-    let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
-    let inc = bdev.kernel.Incarnation { value: rec.incarnation }
-    let handle_opt: Option<bdev.runtime.SupervisedLaunch> = try {
-        .Some(rt.supervisor.get_launch(sid, inc)?)
-    } catch {
-        bdev.runtime.SupervisorError.UnknownService { .. }
-        | bdev.runtime.SupervisorError.StaleIncarnation { .. }
-        | bdev.runtime.SupervisorError.SpawnFailed { .. }
-        | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
-        | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
-        | bdev.runtime.SupervisorError.PersistenceFailed { .. }
-        | bdev.runtime.SupervisorError.AdapterInvalid { .. }
-        | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
-    }
-    let .Some(handle) = handle_opt else {
-        if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned {
-            fail Error.Conflict {
-                code: "SERVICE_ORPHANED",
-                message: "Service '${current.preview_id}' has an unresolved orphaned execution tree; port ${rec.port} remains quarantined.",
-                hint: .None,
-            }
-        }
-        return PreparedStopWork {
-            current,
-            handle: .None,
-            next_gen: 0u64,
-            sup_cfg: rt.sup_cfg.clone(),
-        }
-    }
-
-    // Immediately unpublish route before releasing Mutex<RuntimeState> for process teardown!
-    let unpub = handle.clone()
-    unpub.ready_published = false
-    unpub.published_endpoint = .None
-    let _ = update_supervisor_launch_quiet(mut rt.supervisor, unpub)
-
-    let next_gen = current.generation + 1u64
-    persist_shutdown_phase(
-        mut rt.store,
-        current.service_id,
-        unpub,
-        bdev.identity.PersistedLaunchPhase.Stopping,
-        next_gen,
-    )?
-    PreparedStopWork {
-        current,
-        handle: .Some(unpub),
-        next_gen,
-        sup_cfg: rt.sup_cfg.clone(),
-    }
-}
-
-priv fn finalize_stop_phase3_locked(
-    mut rt: RuntimeState,
-    service_id: str,
-    handle: bdev.runtime.SupervisedLaunch,
-    shut_out: bdev.runtime.ShutdownOutcome,
-    next_gen: u64,
-    final_state: bdev.contract.LifecycleState,
-) needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    let h = handle.clone()
-    match shut_out {
-        bdev.runtime.ShutdownOutcome.AlreadyExited { .. }
-        | bdev.runtime.ShutdownOutcome.GracefulExit { .. }
-        | bdev.runtime.ShutdownOutcome.KilledAfterGrace { .. } => {
-            h.confirmed_exited = true
-            h.ready_published = false
-            h.published_endpoint = .None
-            let _ = update_supervisor_launch_quiet(mut rt.supervisor, h)
-        },
-        bdev.runtime.ShutdownOutcome.Orphaned { reason } => {
-            h.confirmed_exited = false
-            h.ready_published = false
-            h.published_endpoint = .None
-            let _ = update_supervisor_launch_quiet(mut rt.supervisor, h)
-            let qport: Option<u16> = if h.port > 0u16 { .Some(h.port) } else { .None }
-            rt.supervisor.retain_unresolved_cleanup(bdev.runtime.CleanupRecord {
-                handle: h.clone(),
-                quarantined_port: qport,
-                reason: "stop_service failed closed: ${reason}",
-                last_outcome: shut_out.clone(),
-            })
-        },
-    }
-    let still_present = match rt.store.find_launch_record(service_id) {
-        .Some(rec) => rec.incarnation == h.incarnation.value,
-        .None => false,
-    }
-    if still_present {
-        finalize_shutdown_in_store(
-            mut rt.store,
-            mut rt.ports,
-            service_id,
-            h,
-            shut_out,
-            next_gen,
-            final_state,
-        )?
-    }
-}
-
-priv fn execute_stop_service_shared(
-    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
-    req: StopServiceRequest,
-) -> Result<bdev.contract.ServiceSnapshot, Error> needs {
-    std.sys.Fs,
-    std.os.Libc,
-    std.sys.Clock,
-    std.sys.Random,
-    std.sys.Process,
-    std.sys.ProcSys,
-    bdev.runtime.OsProcSys,
-} {
-    let phase1 = std.sync.Shared.with_mutex<RuntimeState, Result<PreparedStopWork, Error>>(
-        shared_rt,
-        |mut rt: RuntimeState| -> Result<PreparedStopWork, Error> {
-            try {
-                Result.Ok(prepare_stop_phase1_locked(
-                    mut rt,
-                    req.target,
-                    req.expected_generation,
-                    req.expected_process_identity,
-                    req.expected_process_id,
-                )?)
-            } catch {
-                err => Result.Err(err),
-            }
-        },
-    )
-    let prep = match phase1 {
-        Result.Ok(p) => p,
-        Result.Err(err) => return Result.Err(err),
-    }
-
-    let shut_pair: Option<(bdev.runtime.SupervisedLaunch, bdev.runtime.ShutdownOutcome)> = match prep.handle {
-        .Some(h) => {
-            let h_mut = h.clone()
-            let out = bdev.runtime.terminate_execution_tree(
-                mut h_mut,
-                prep.sup_cfg.graceful_shutdown_ms,
-                prep.sup_cfg.kill_reap_timeout_ms,
-                prep.sup_cfg.poll_interval_ms,
-            )
-            .Some((h_mut, out))
-        },
-        .None => .None,
-    }
-
-    std.sync.Shared.with_mutex<RuntimeState, Result<bdev.contract.ServiceSnapshot, Error>>(
-        shared_rt,
-        |mut rt: RuntimeState| -> Result<bdev.contract.ServiceSnapshot, Error> {
-            try {
-                if shut_pair is .Some((h_done, shut_out)) {
-                    finalize_stop_phase3_locked(
-                        mut rt,
-                        prep.current.service_id,
-                        h_done,
-                        shut_out,
-                        prep.next_gen,
-                        bdev.contract.LifecycleState.Stopped,
-                    )?
-                }
-                let updated = resolve_live_target(mut rt, prep.current.preview_id)?
-                let _ = rt.events.push(rt.store.event_cursor(), "service.stopped", std.json.encode(updated))
-                Result.Ok(updated)
-            } catch {
-                err => Result.Err(err),
-            }
-        },
-    )
-}
-
-priv fn execute_remove_worktree_shared(
-    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
-    req: RemoveWorktreeRequest,
-) -> Result<bdev.contract.ServiceSnapshot, Error> needs {
-    std.sys.Fs,
-    std.os.Libc,
-    std.sys.Clock,
-    std.sys.Random,
-    std.sys.Process,
-    std.sys.ProcSys,
-    bdev.runtime.OsProcSys,
-} {
-    let phase1 = std.sync.Shared.with_mutex<RuntimeState, Result<PreparedStopWork, Error>>(
-        shared_rt,
-        |mut rt: RuntimeState| -> Result<PreparedStopWork, Error> {
-            try {
-                Result.Ok(prepare_stop_phase1_locked(
-                    mut rt,
-                    req.target,
-                    req.expected_generation,
-                    req.expected_process_identity,
-                    req.expected_process_id,
-                )?)
-            } catch {
-                err => Result.Err(err),
-            }
-        },
-    )
-    let prep = match phase1 {
-        Result.Ok(p) => p,
-        Result.Err(err) => return Result.Err(err),
-    }
-
-    let shut_pair: Option<(bdev.runtime.SupervisedLaunch, bdev.runtime.ShutdownOutcome)> = match prep.handle {
-        .Some(h) => {
-            let h_mut = h.clone()
-            let out = bdev.runtime.terminate_execution_tree(
-                mut h_mut,
-                prep.sup_cfg.graceful_shutdown_ms,
-                prep.sup_cfg.kill_reap_timeout_ms,
-                prep.sup_cfg.poll_interval_ms,
-            )
-            .Some((h_mut, out))
-        },
-        .None => .None,
-    }
-
-    let reason = req.reason ?? "Removed via blood-localhost control API."
-    std.sync.Shared.with_mutex<RuntimeState, Result<bdev.contract.ServiceSnapshot, Error>>(
-        shared_rt,
-        |mut rt: RuntimeState| -> Result<bdev.contract.ServiceSnapshot, Error> {
-            try {
-                if shut_pair is .Some((h_done, shut_out)) {
-                    finalize_stop_phase3_locked(
-                        mut rt,
-                        prep.current.service_id,
-                        h_done,
-                        shut_out,
-                        prep.next_gen,
-                        bdev.contract.LifecycleState.Stopped,
-                    )?
-                }
-                let tombstoned = provide { bdev.identity.Store.AlreadyLocked } {
-                    try {
-                        bdev.identity.remove(rt.store.state_dir(), prep.current.preview_id, reason)?
-                    } catch {
-                        err => fail map_identity_error(err),
-                    }
-                }
-                rt.store.reload_from_disk()?
-                let _ = rt.events.push(rt.store.event_cursor(), "worktree.removed", std.json.encode(tombstoned))
-                Result.Ok(tombstoned)
-            } catch {
-                err => Result.Err(err),
-            }
         },
     )
 }
@@ -3747,28 +4423,7 @@ priv fn build_sse_backlog_body_shared(
     std.sys.Random,
 } {
     std.sync.Shared.with_mutex<RuntimeState, str>(shared_rt, |mut rt: RuntimeState| -> str {
-        let out = std.bytes.Bytes.new()
-        let backlog = rt.events.events_since(since_cursor)
-        if backlog.is_empty() && since_cursor == 0u64 {
-            let snap_res: Result<bdev.contract.ServiceList, Error> = try {
-                Result.Ok(rt.live_service_list()?)
-            } catch {
-                err => Result.Err(err),
-            }
-            if snap_res is Result.Ok(list) {
-                let snap_ev = Event {
-                    cursor: rt.events.last_cursor(),
-                    event_type: "snapshot",
-                    data_json: std.json.encode(list),
-                }
-                out.push_str(snap_ev.format_sse())
-            }
-        } else {
-            for b_i in 0u64..backlog.len() {
-                out.push_str(backlog[b_i].format_sse())
-            }
-        }
-        out.to_str() ?? ""
+        rt.initial_sse_response(since_cursor, false).strip_prefix(format_http1_sse_head(false)) ?? ""
     })
 }
 
@@ -4128,7 +4783,7 @@ priv fn flush_client_tx(
         let slice = conns[idx].tx.view_of()
         let off = conns[idx].tx_off
         let wr_res: Result<u64, i32> = try {
-            Result.Ok(send_raw_socket_nosigpipe(raw_fd, slice[off..slice.len])?)
+            Result.Ok(send_raw_socket(raw_fd, slice[off..slice.len])?)
         } catch {
             std.os.Errno { code } => Result.Err(code),
         }
@@ -4335,9 +4990,23 @@ pub fn Client.register_worktree(
     client: Client,
     path: str,
     service: str,
-) -> bdev.contract.ServiceSnapshot needs { std.os.Libc, std.sys.Poll, std.sys.Clock, PeerAuth } fails { Error } {
+) -> bdev.contract.ServiceSnapshot needs { std.sys.FsSys, std.os.Libc, std.sys.Poll, std.sys.Clock, PeerAuth } fails { Error } {
+    let trimmed = path.trim()
+    let abs_path = if trimmed.is_empty() || trimmed.starts_with("/") {
+        trimmed
+    } else {
+        let cwd = try {
+            std.sys.cwd()?
+        } catch {
+            std.sys.IoError { .. } => fail Error.BadRequest {
+                code: "CWD_UNAVAILABLE",
+                message: "Unable to resolve relative registration path '${trimmed}' against current working directory.",
+            },
+        }
+        std.path.normalize(std.path.join(cwd, trimmed))
+    }
     let body = std.json.encode(RegisterWorktreeRequest {
-        path: path.clone(),
+        path: abs_path,
         service: .Some(service.clone()),
     })
     let reply = send_unix_http_request(client.control_socket, "POST", "/v1/worktrees/register", [], body, 15_000u64)?

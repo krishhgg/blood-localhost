@@ -25,11 +25,12 @@ priv enum WaitReadyPhaseOutcome {
         handle: bdev.runtime.SupervisedLaunch,
         endpoint: bdev.kernel.LoopbackEndpoint,
         http_status: u16,
+        probe_deadline_ns: u64,
+        startup_deadline_ns: u64,
     },
     Failed {
         handle: bdev.runtime.SupervisedLaunch,
         failure: bdev.contract.FailureDetail,
-        unresolved_cleanup: Option<bdev.runtime.CleanupRecord>,
     },
     CancelledByLifecycle,
 }
@@ -373,14 +374,18 @@ priv fn phase1_prepare_and_spawn_for_run(
         }
     }
     let svc_name = req.service ?? bdev.identity.DEFAULT_SERVICE_NAME
+    if rt.shutdown_requested || !try_recover_store_sync(mut rt) { fail store_sync_degraded_error(rt) }
     let reg_snap = provide { bdev.identity.Store.AlreadyLocked } {
-        try {
-            bdev.identity.register(rt.store.state_dir(), req.cwd, svc_name)?
-        } catch {
-            err => fail map_identity_error(err),
+        let result: Result<bdev.contract.ServiceSnapshot, Error> = try {
+            Result.Ok(bdev.identity.register(rt.store.state_dir(), req.cwd, svc_name)?)
+        } catch { err => Result.Err(map_identity_error(err)) }
+        let synced = sync_store_after_identity_op_with_store(mut rt, result is Result.Err(_))
+        if synced is Result.Err(err) { fail err }
+        match result {
+            Result.Ok(registered) => registered,
+            Result.Err(err) => fail err,
         }
     }
-    rt.store.reload_from_disk()?
     if reg_snap.state == bdev.contract.LifecycleState.Removed {
         fail Error.HttpRejected {
             status: 410u16,
@@ -507,6 +512,7 @@ priv fn phase1_prepare_and_spawn_for_start(
     std.sys.ProcSys,
     bdev.runtime.OsProcSys,
 } fails { Error } {
+    if rt.shutdown_requested { fail store_sync_degraded_error(rt) }
     let current = resolve_live_target(mut rt, req.target)?
     if current.state == bdev.contract.LifecycleState.Removed {
         fail Error.HttpRejected {
@@ -673,8 +679,7 @@ priv fn spawn_prepared_phase1_locked(
         }
     }
 
-    let _ = rt.events.push(
-        rt.store.event_cursor(),
+    let _ = try_publish_daemon_event(mut rt,
         "service.starting",
         "{\"service_id\":\"${service_id}\",\"preview_id\":\"${preview_id}\",\"incarnation\":${handle.incarnation.value}}",
     )
@@ -715,17 +720,7 @@ priv fn phase2_wait_for_readiness(
         let still_active = std.sync.Shared.with_mutex<RuntimeState, bool>(
             shared_rt,
             |mut rt: RuntimeState| -> bool {
-                if rt.shutdown_requested {
-                    return false
-                }
-                let rec_opt = rt.store.find_launch_record(launched.service_id)
-                match rec_opt {
-                    .Some(rec) => {
-                        rec.incarnation == handle.incarnation.value
-                            && !(rec.phase is bdev.identity.PersistedLaunchPhase.Stopping | bdev.identity.PersistedLaunchPhase.Draining | bdev.identity.PersistedLaunchPhase.Orphaned)
-                    },
-                    .None => false,
-                }
+                can_complete_start(rt, launched)
             },
         )
         if !still_active {
@@ -767,7 +762,6 @@ priv fn phase2_wait_for_readiness(
                         log_cursor: cursor,
                         log_tail: tail,
                     },
-                    unresolved_cleanup: .None,
                 }
             },
             bdev.runtime.TreeExitStatus.Unavailable => {
@@ -775,12 +769,6 @@ priv fn phase2_wait_for_readiness(
                 // mid-execve or brief zombie window before waitpid reaps) before failing closed!
                 consecutive_unavailable += 1u64
                 if consecutive_unavailable >= 8u64 {
-                    let shut = bdev.runtime.terminate_execution_tree(
-                        mut handle,
-                        cfg.graceful_shutdown_ms,
-                        cfg.kill_reap_timeout_ms,
-                        cfg.poll_interval_ms,
-                    )
                     let secrets = collect_secrets_for_handle(shared_rt, handle)
                     let (cursor, tail) = bdev.runtime.read_redacted_log_tail(
                         handle.log_dir,
@@ -788,7 +776,6 @@ priv fn phase2_wait_for_readiness(
                         cfg.failure_tail_lines,
                         secrets,
                     )
-                    let unresolved = build_unresolved_cleanup(handle, shut, "process identity became unverifiable during startup")
                     return WaitReadyPhaseOutcome.Failed {
                         handle: handle.clone(),
                         failure: bdev.contract.FailureDetail {
@@ -801,17 +788,10 @@ priv fn phase2_wait_for_readiness(
                             log_cursor: cursor,
                             log_tail: tail,
                         },
-                        unresolved_cleanup: unresolved,
                     }
                 }
             },
             bdev.runtime.TreeExitStatus.IdentityMismatch { .. } => {
-                let shut = bdev.runtime.terminate_execution_tree(
-                    mut handle,
-                    cfg.graceful_shutdown_ms,
-                    cfg.kill_reap_timeout_ms,
-                    cfg.poll_interval_ms,
-                )
                 let secrets = collect_secrets_for_handle(shared_rt, handle)
                 let (cursor, tail) = bdev.runtime.read_redacted_log_tail(
                     handle.log_dir,
@@ -819,7 +799,6 @@ priv fn phase2_wait_for_readiness(
                     cfg.failure_tail_lines,
                     secrets,
                 )
-                let unresolved = build_unresolved_cleanup(handle, shut, "process identity became unverifiable during startup")
                 return WaitReadyPhaseOutcome.Failed {
                     handle: handle.clone(),
                     failure: bdev.contract.FailureDetail {
@@ -832,14 +811,13 @@ priv fn phase2_wait_for_readiness(
                         log_cursor: cursor,
                         log_tail: tail,
                     },
-                    unresolved_cleanup: unresolved,
                 }
             },
             bdev.runtime.TreeExitStatus.Running { root_alive, .. } => {
                 consecutive_unavailable = 0u64
                 if root_alive {
-                    let known_pids = collect_known_desc_pids(handle.known_descendants)
-                    let ownership = bdev.runtime.inspect_listener_ownership_with_known(
+                    let known_pids = collect_tracked_member_identities(handle.known_descendants)
+                    let ownership = bdev.runtime.inspect_listener_ownership_with_tracked(
                         handle.root_process,
                         handle.incarnation,
                         spec.port,
@@ -853,26 +831,9 @@ priv fn phase2_wait_for_readiness(
                                 let probe_dl = if probe_cap < startup_deadline_ns { probe_cap } else { startup_deadline_ns }
                                 match bdev.runtime.probe_http_readiness_until(endpoint, spec.readiness, probe_dl) {
                                     bdev.runtime.ReadinessProbeOutcome.Passed { status } => {
-                                        let recheck = bdev.runtime.inspect_listener_ownership_with_known(
-                                            handle.root_process,
-                                            handle.incarnation,
-                                            spec.port,
-                                            collect_known_desc_pids(handle.known_descendants),
-                                        )
-                                        if bdev.runtime.readiness_publish_endpoint_matches(
-                                            endpoint,
-                                            recheck,
-                                            handle.root_process,
-                                            handle.incarnation,
-                                            spec.port,
-                                        ) is .Some(verified_ep) {
-                                            handle.ready_published = true
-                                            handle.published_endpoint = .Some(verified_ep)
-                                            return WaitReadyPhaseOutcome.Ready {
-                                                handle,
-                                                endpoint: verified_ep,
-                                                http_status: status,
-                                            }
+                                        return WaitReadyPhaseOutcome.Ready {
+                                            handle, endpoint, http_status: status,
+                                            probe_deadline_ns: probe_dl, startup_deadline_ns,
                                         }
                                     },
                                     _ => (),
@@ -886,12 +847,6 @@ priv fn phase2_wait_for_readiness(
 
         let now = std.sys.Clock.now()
         if now >= startup_deadline_ns {
-            let shut = bdev.runtime.terminate_execution_tree(
-                mut handle,
-                cfg.graceful_shutdown_ms,
-                cfg.kill_reap_timeout_ms,
-                cfg.poll_interval_ms,
-            )
             let secrets = collect_secrets_for_handle(shared_rt, handle)
             let (cursor, tail) = bdev.runtime.read_redacted_log_tail(
                 handle.log_dir,
@@ -899,7 +854,6 @@ priv fn phase2_wait_for_readiness(
                 cfg.failure_tail_lines,
                 secrets,
             )
-            let unresolved = build_unresolved_cleanup(handle, shut, "startup readiness timed out")
             return WaitReadyPhaseOutcome.Failed {
                 handle: handle.clone(),
                 failure: bdev.contract.FailureDetail {
@@ -912,11 +866,28 @@ priv fn phase2_wait_for_readiness(
                     log_cursor: cursor,
                     log_tail: tail,
                 },
-                unresolved_cleanup: unresolved,
             }
         }
-        std.sys.Clock.sleep(std.time.millis(poll_ms.to_i64()))
+        let remaining = startup_deadline_ns - now
+        let interval = poll_ms * 1_000_000u64
+        let wait_ns = if interval < remaining { interval } else { remaining }
+        std.sys.Clock.sleep(std.time.nanos(wait_ns))
     }
+}
+
+priv fn can_complete_start(rt: RuntimeState, launched: LaunchedForWait) -> bool {
+    if rt.shutdown_requested { return false }
+    let .Some(rec) = rt.store.find_launch_record(launched.service_id) else { return false }
+    if !(rec.phase is bdev.identity.PersistedLaunchPhase.Starting)
+        || !matches_launch_record(rec, launched.handle) { return false }
+    let launches = rt.supervisor.launches_snapshot()
+    for i in 0u64..launches.len() {
+        let current = launches[i]
+        if matches_launch_record(rec, current) {
+            return !current.orphaned && !current.confirmed_exited && !current.ready_published
+        }
+    }
+    false
 }
 
 priv fn phase3_finalize_launch_locked(
@@ -932,139 +903,101 @@ priv fn phase3_finalize_launch_locked(
     std.sys.ProcSys,
     bdev.runtime.OsProcSys,
 } fails { Error } {
-    match outcome {
-        WaitReadyPhaseOutcome.CancelledByLifecycle => {
-            fail Error.Conflict {
-                code: "LAUNCH_CANCELLED",
-                message: "Service '${launched.preview_id}' launch was superseded or stopped before becoming ready.",
-                hint: .None,
+    if !try_recover_store_sync(mut rt) {
+        remember_failed_start(mut rt, launched.service_id, launched.handle)
+        fail store_sync_degraded_error(rt)
+    }
+    if !can_complete_start(rt, launched) || outcome is WaitReadyPhaseOutcome.CancelledByLifecycle {
+        fail Error.Conflict {
+            code: "LAUNCH_CANCELLED",
+            message: "Launch was stopped or superseded before readiness.",
+            hint: .None,
+        }
+    }
+    let h = launched.handle.clone()
+    let failure = launch_failure("READINESS_TIMEOUT", "readiness_probe",
+        "Listener ownership or the startup deadline changed before publication.")
+    if outcome is WaitReadyPhaseOutcome.Ready { handle, endpoint, http_status, probe_deadline_ns, startup_deadline_ns } {
+        h = handle.clone()
+        let verified: Result<Option<bdev.kernel.LoopbackEndpoint>, bdev.runtime.SupervisorError> = try {
+            rt.supervisor.update_active_launch(h.clone())?
+            Result.Ok(rt.supervisor.complete_adopted_readiness_probe(
+                h.service_id, h.incarnation, endpoint, http_status, launched.spec.readiness,
+                probe_deadline_ns, startup_deadline_ns,
+            )?)
+        } catch { err => Result.Err(err) }
+        if verified is Result.Ok(.Some(_)) {
+            let committed = provide { bdev.identity.Store.AlreadyLocked } {
+                commit_verified_launch_with_store(mut rt, launched.service_id, h, false)
             }
-        },
-        WaitReadyPhaseOutcome.Ready { handle, endpoint, http_status: _ } => {
-            let h = handle.clone()
-            // Final atomic single-writer check: ensure incarnation was NOT stopped/removed/superseded!
-            let active_ok = match rt.store.find_launch_record(launched.service_id) {
-                .Some(rec) => {
-                    launch_record_matches_handle(rec, h)
-                        && rec.phase is bdev.identity.PersistedLaunchPhase.Starting
-                },
-                .None => false,
-            }
-            if !active_ok || rt.shutdown_requested {
-                let _ = bdev.runtime.terminate_execution_tree(
-                    mut h,
-                    rt.sup_cfg.graceful_shutdown_ms,
-                    rt.sup_cfg.kill_reap_timeout_ms,
-                    rt.sup_cfg.poll_interval_ms,
-                )
-                fail Error.Conflict {
-                    code: "LAUNCH_CANCELLED",
-                    message: "Service '${launched.preview_id}' was stopped or removed during startup.",
-                    hint: .None,
-                }
-            }
-
-            // Final listener-ownership verification under single-writer lock right before route publish!
-            let final_check = bdev.runtime.inspect_listener_ownership_with_known(
-                h.root_process,
-                h.incarnation,
-                h.port,
-                collect_known_desc_pids(h.known_descendants),
-            )
-            let .Some(verified_ep) = bdev.runtime.readiness_publish_endpoint_matches(
-                endpoint,
-                final_check,
-                h.root_process,
-                h.incarnation,
-                h.port,
-            ) else {
-                let _ = bdev.runtime.terminate_execution_tree(
-                    mut h,
-                    rt.sup_cfg.graceful_shutdown_ms,
-                    rt.sup_cfg.kill_reap_timeout_ms,
-                    rt.sup_cfg.poll_interval_ms,
-                )
-                fail Error.SupervisorFailed {
-                    code: "LISTENER_OWNERSHIP_LOST",
-                    message: "Verified listener ownership changed before route publication.",
-                }
-            }
-
-            // Persist Running phase (NEVER persisting "ready": true to disk!).
-            rt.store.persist_launch_phase(
-                launched.service_id,
-                h.incarnation.value,
-                bdev.identity.PersistedLaunchPhase.Running,
-                launched.generation,
-                .None,
-                to_persisted_descendants(h.known_descendants),
-            )?
-            h.ready_published = true
-            h.published_endpoint = .Some(verified_ep)
-            try {
-                rt.supervisor.update_active_launch(h.clone())?
-            } catch {
-                err => fail Error.SupervisorFailed {
-                    code: "SUPERVISOR_UPDATE_FAILED",
-                    message: "failed publishing readiness to supervisor: ${err}",
-                },
+            if !committed {
+                fail store_sync_degraded_error(rt)
             }
             let snap = resolve_live_target(mut rt, launched.preview_id)?
-            let _ = rt.events.push(rt.store.event_cursor(), "service.ready", std.json.encode(snap))
-            (snap, true)
-        },
-        WaitReadyPhaseOutcome.Failed { handle, failure, unresolved_cleanup } => {
-            let h = handle.clone()
-            if unresolved_cleanup is .Some(clean_rec) {
-                bdev.runtime.quarantine_cleanup_port(mut rt.ports, clean_rec)
-                rt.supervisor.retain_unresolved_cleanup(clean_rec.clone())
-                rt.store.persist_launch_phase(
-                    launched.service_id,
-                    h.incarnation.value,
-                    bdev.identity.PersistedLaunchPhase.Orphaned,
-                    launched.generation,
-                    if h.port > 0u16 { .Some(h.port) } else { .None },
-                    to_persisted_descendants(h.known_descendants),
-                )?
-            } else {
-                h.confirmed_exited = true
-                h.ready_published = false
-                h.published_endpoint = .None
-                let _ = try {
-                    rt.supervisor.update_active_launch(h.clone())?
-                    true
-                } catch {
-                    bdev.runtime.SupervisorError.UnknownService { .. }
-                    | bdev.runtime.SupervisorError.StaleIncarnation { .. }
-                    | bdev.runtime.SupervisorError.SpawnFailed { .. }
-                    | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
-                    | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
-                    | bdev.runtime.SupervisorError.PersistenceFailed { .. }
-                    | bdev.runtime.SupervisorError.AdapterInvalid { .. }
-                    | bdev.runtime.SupervisorError.RuntimeFailed { .. } => false,
-                }
-                rt.store.clear_launch_record(
-                    launched.service_id,
-                    h.incarnation.value,
-                    bdev.contract.LifecycleState.Failed,
-                    launched.generation,
-                    .Some(failure.clone()),
-                )?
-                let _ = rt.ports.release(h.service_id, h.incarnation, h.port)
-            }
-            let snap = resolve_live_target(mut rt, launched.preview_id)?
-            let _ = rt.events.push(rt.store.event_cursor(), "service.failed", std.json.encode(snap))
-            (snap, false)
-        },
+            let _ = try_publish_daemon_event(mut rt, "service.ready", std.json.encode(snap))
+            return (snap, true)
+        }
+    }
+    if outcome is WaitReadyPhaseOutcome.Failed { handle, failure: detail } {
+        h = handle.clone()
+        failure = detail.clone()
+    }
+    // Only the current launch under the runtime lock may signal. Uncertain ownership
+    // permanently revokes this authority and retains the port for reconciliation.
+    if !h.confirmed_exited && !h.orphaned && failure.code != "PROCESS_UNVERIFIABLE" {
+        let _ = bdev.runtime.terminate_execution_tree(
+            mut h, rt.sup_cfg.graceful_shutdown_ms, rt.sup_cfg.kill_reap_timeout_ms, rt.sup_cfg.poll_interval_ms,
+        )
+    }
+    if h.confirmed_exited {
+        let _ = record_unexpected_exit(mut rt, launched.service_id, h, failure)
+    } else {
+        provide { bdev.identity.Store.AlreadyLocked } {
+            let _ = quarantine_launch_with_store(mut rt, launched.service_id, mut h, failure)
+        }
+    }
+    let snap = resolve_live_target(mut rt, launched.preview_id)?
+    (snap, false)
+}
+
+/// Commit the phase before releasing the mutex. Even a complete but unsynced
+/// journal frame must not leave a routable handle in memory.
+priv fn commit_verified_launch_with_store(
+    mut rt: RuntimeState, service_id: str, handle: bdev.runtime.SupervisedLaunch, adopted: bool,
+) -> bool needs { std.sys.Clock, bdev.identity.Store } {
+    let result: Result<(), Error> = try {
+        rt.store.persist_launch_phase_with_store(
+            service_id, handle.incarnation.value, bdev.identity.PersistedLaunchPhase.Running,
+            rt.store.generation_for(service_id), .None, map_descendants_for_store(handle.known_descendants), .None,
+        )?
+        Result.Ok(())
+    } catch { err => Result.Err(err) }
+    if result is Result.Err(_) {
+        update_supervisor_launch_quiet(mut rt.supervisor, handle)
+        if !adopted { remember_failed_start(mut rt, service_id, handle) }
+        rt.store_sync_degraded = true
+        schedule_store_recovery_backoff(mut rt)
+        return false
+    }
+    true
+}
+
+priv fn remember_failed_start(
+    mut rt: RuntimeState, service_id: str, handle: bdev.runtime.SupervisedLaunch,
+) {
+    if rt.store.find_launch_record(service_id) is .Some(rec) && matches_launch_record(rec, handle) {
+        rt.failed_starts.push(rec.clone())
     }
 }
 
-/// Reads bounded, redacted logs with exact monotonic `DecimalU64` cursor pagination and
-/// explicit `CURSOR_EXPIRED` handling.
+/// Read bounded and redacted service logs.
 pub fn read_service_logs_locked(
     mut rt: RuntimeState,
     req: ServiceLogsRequest,
 ) -> ServiceLogsResponse needs {
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
     std.sys.Fs,
     std.os.Libc,
     std.sys.Clock,
@@ -1192,6 +1125,9 @@ pub fn inspect_service_locked(
     mut rt: RuntimeState,
     target: str,
 ) -> InspectServiceResponse needs {
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
     std.sys.Fs,
     std.os.Libc,
     std.sys.Clock,
@@ -1221,6 +1157,9 @@ pub fn collect_diagnostics_locked(
     mut rt: RuntimeState,
     target_opt: Option<str>,
 ) -> DiagnosticsResponse needs {
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
     std.sys.Fs,
     std.os.Libc,
     std.sys.Clock,
@@ -1255,26 +1194,13 @@ pub fn collect_diagnostics_locked(
     }
 }
 
-/// A numeric incarnation alone cannot identify a process after recovery.
-pub fn launch_record_matches_handle(
-    rec: bdev.identity.PersistedLaunchRecord,
-    h: bdev.runtime.SupervisedLaunch,
-) -> bool {
-    rec.numeric_service_id == h.service_id.value && rec.incarnation == h.incarnation.value
-        && rec.port == h.port && rec.root_pid == h.root_process.pid
-        && rec.root_pgid == h.root_process.pgid
-        && rec.root_start_unix == h.root_process.start_unix
-        && rec.root_start_usec == h.root_process.start_usec
-        && rec.app_nonce_hex == bdev.runtime.format_launch_nonce_value(h.root_process.launch_nonce)
-}
-
 /// Routing, inspection and snapshots share the same publication condition.
 pub fn launch_is_published(
     rec: bdev.identity.PersistedLaunchRecord,
     h: bdev.runtime.SupervisedLaunch,
 ) -> bool {
     if !(rec.phase is bdev.identity.PersistedLaunchPhase.Running)
-        || !h.ready_published || h.confirmed_exited || !launch_record_matches_handle(rec, h)
+        || !h.has_verified_endpoint() || !matches_launch_record(rec, h)
     {
         return false
     }
@@ -1385,99 +1311,14 @@ pub fn stop_all_live_services_on_shutdown(
     std.sys.ProcSys,
     bdev.runtime.OsProcSys,
 } {
-    let snap = rt.store.snapshot()
-    for i in 0u64..snap.launch_records.len() {
-        let rec = snap.launch_records[i].clone()
-        // Never overwrite or clear fail-closed Orphaned records & their quarantined ports on shutdown!
-        if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned {
-            continue
-        }
-        let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
-        let inc = bdev.kernel.Incarnation { value: rec.incarnation }
-        let h_opt: Option<bdev.runtime.SupervisedLaunch> = try {
-            .Some(rt.supervisor.get_launch(sid, inc)?)
-        } catch {
-            bdev.runtime.SupervisorError.UnknownService { .. }
-            | bdev.runtime.SupervisorError.StaleIncarnation { .. }
-            | bdev.runtime.SupervisorError.SpawnFailed { .. }
-            | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
-            | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
-            | bdev.runtime.SupervisorError.PersistenceFailed { .. }
-            | bdev.runtime.SupervisorError.AdapterInvalid { .. }
-            | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
-        }
-        let .Some(handle) = h_opt else { continue }
-        if handle.confirmed_exited {
-            continue
-        }
-        let next_gen = rec.generation + 1u64
-        let _ = try {
-            persist_shutdown_phase(
-                mut rt.store,
-                rec.service_id,
-                handle,
-                bdev.identity.PersistedLaunchPhase.Stopping,
-                next_gen,
-            )?
-            true
-        } catch {
-            Error.AlreadyRunning { .. }
-            | Error.NotRunning { .. }
-            | Error.Busy { .. }
-            | Error.InvalidStateDir { .. }
-            | Error.InsecureLayout { .. }
-            | Error.PeerAuthRejected { .. }
-            | Error.StoreCorrupt { .. }
-            | Error.StoreIo { .. }
-            | Error.IpcError { .. }
-            | Error.IdentityFailed { .. }
-            | Error.Conflict { .. }
-            | Error.SupervisorFailed { .. }
-            | Error.ContractViolation { .. }
-            | Error.BadRequest { .. }
-            | Error.HttpRejected { .. } => false,
-        }
-        let shut_opt: Option<bdev.runtime.ShutdownOutcome> = try {
-            .Some(rt.supervisor.stop_incarnation(sid, inc)?)
-        } catch {
-            bdev.runtime.SupervisorError.UnknownService { .. }
-            | bdev.runtime.SupervisorError.StaleIncarnation { .. }
-            | bdev.runtime.SupervisorError.SpawnFailed { .. }
-            | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
-            | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
-            | bdev.runtime.SupervisorError.PersistenceFailed { .. }
-            | bdev.runtime.SupervisorError.AdapterInvalid { .. }
-            | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
-        }
-        if shut_opt is .Some(shut_out) {
-            let _ = try {
-                finalize_shutdown_in_store(
-                    mut rt.store,
-                    mut rt.ports,
-                    rec.service_id,
-                    handle,
-                    shut_out,
-                    next_gen,
-                    bdev.contract.LifecycleState.Stopped,
-                )?
-                true
-            } catch {
-                Error.AlreadyRunning { .. }
-                | Error.NotRunning { .. }
-                | Error.Busy { .. }
-                | Error.InvalidStateDir { .. }
-                | Error.InsecureLayout { .. }
-                | Error.PeerAuthRejected { .. }
-                | Error.StoreCorrupt { .. }
-                | Error.StoreIo { .. }
-                | Error.IpcError { .. }
-                | Error.IdentityFailed { .. }
-                | Error.Conflict { .. }
-                | Error.SupervisorFailed { .. }
-                | Error.ContractViolation { .. }
-                | Error.BadRequest { .. }
-                | Error.HttpRejected { .. } => false,
-            }
+    let launches = rt.store.snapshot().launch_records
+    for i in 0u64..launches.len() {
+        let rec = launches[i]
+        if rt.needs_store_recovery() { break }
+        provide { bdev.identity.Store.AlreadyLocked } {
+            let _ = stop_live_service_if_running_with_store(
+                mut rt, rec.service_id, rec.generation, bdev.contract.LifecycleState.Stopped,
+            ) ?? ()
         }
     }
 }
@@ -1681,17 +1522,6 @@ priv fn service_incarnation_log_dir(state_dir: str, service_id: str, incarnation
     )
 }
 
-priv fn collect_known_desc_pids(known: Vec<bdev.runtime.TrackedDescendant>) -> Vec<u32> {
-    let out: Vec<u32> = []
-    for i in 0u64..known.len() {
-        let p = known[i].pid
-        if p > 0u32 {
-            out.push(p)
-        }
-    }
-    out
-}
-
 priv fn collect_secrets_for_handle(
     shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
     handle: bdev.runtime.SupervisedLaunch,
@@ -1713,27 +1543,8 @@ priv fn collect_secrets_for_handle(
     secrets
 }
 
-priv fn build_unresolved_cleanup(
-    handle: bdev.runtime.SupervisedLaunch,
-    shut: bdev.runtime.ShutdownOutcome,
-    reason: str,
-) -> Option<bdev.runtime.CleanupRecord> {
-    match shut {
-        bdev.runtime.ShutdownOutcome.AlreadyExited { .. }
-        | bdev.runtime.ShutdownOutcome.GracefulExit { .. }
-        | bdev.runtime.ShutdownOutcome.KilledAfterGrace { .. } => .None,
-        bdev.runtime.ShutdownOutcome.Orphaned { reason: shut_reason } => .Some(bdev.runtime.CleanupRecord {
-            handle: handle.clone(),
-            quarantined_port: if handle.port > 0u16 { .Some(handle.port) } else { .None },
-            reason: "${reason}: ${shut_reason}",
-            last_outcome: shut.clone(),
-        }),
-    }
-}
-
 priv fn effective_runtime_event_cursor(rt: RuntimeState) -> u64 {
-    let persisted = rt.store.event_cursor()
-    if rt.events.last_cursor() > persisted { rt.events.last_cursor() } else { persisted }
+    rt.store.event_cursor()
 }
 
 /// Splits raw bytes into at most `limit` UTF-8 lines, returning `(lines, consumed_bytes, hit_limit)`
