@@ -58,6 +58,8 @@ pub struct RuntimeState {
     pub store_recovery_attempts: u64 = 0u64,
     pub pending_port_releases: Vec<PendingPortRelease> = [],
     pub failed_starts: Vec<bdev.identity.PersistedLaunchRecord> = [],
+    /// Process runs whose open streams both proxies must end.
+    priv revoked_runs: Vec<str> = [],
     pub next_inspection_ns: u64 = 0u64,
     pub inspection_index: u64 = 0u64,
     pub recovery_report: RecoveryReport,
@@ -1828,6 +1830,10 @@ priv enum AdoptedProbePhase {
 
 priv const LOST_READINESS_FIRST_RETRY_NS: u64 = 250_000_000u64
 priv const LOST_READINESS_MAX_RETRY_NS: u64 = 2_000_000_000u64
+/// New requests are refused at the first unreadable check. Streams that are already open end
+/// only after this many in a row over this long, so a short unreadable spell does not cut them.
+priv const REVOKE_STREAMS_AFTER_CHECKS: u64 = 8u64
+priv const REVOKE_STREAMS_AFTER_NS: u64 = 10_000_000_000u64
 
 priv struct AdoptedRevalidation {
     service_id: str,
@@ -1850,6 +1856,9 @@ priv struct AdoptedRevalidation {
     /// Set once clients were told the launch is not ready. After a daemon restart the last
     /// event they saw may still say it is.
     announced: bool = false,
+    /// Unreadable identity checks in a row, and when the first of them happened.
+    unreadable_checks: u64 = 0u64,
+    unreadable_since_ns: u64 = 0u64,
     phase: AdoptedProbePhase,
 }
 
@@ -2470,12 +2479,18 @@ priv fn run_server_with_barrier(
     let http_shutdown_grace_until_ns: u64 = 0u64
     let last_fanned_cursor: u64 = init_fanned_cursor
 
+    // Each proxy gets its own list, so ending streams never waits for the runtime mutex.
+    let http_revoked = std.sync.Shared.new_mutex<Vec<str>>([])
+    let https_revoked = std.sync.Shared.new_mutex<Vec<str>>([])
+    let (http_proxy, http_waker) = with_shared_waker(move http_proxy)
+    let (https_proxy, https_waker) = with_shared_waker(move https_proxy)
     let http_start_ch = std.sync.Channel.new<ProxyWorkerBundle>(1u64)
     let https_start_ch = std.sync.Channel.new<ProxyWorkerBundle>(1u64)
     send_proxy_worker_bundle(
         http_start_ch,
         ProxyWorkerBundle {
             proxy_opt: move http_proxy,
+            revoked_runs: http_revoked.share(),
             bound_port: http_port,
             is_tls: false,
         },
@@ -2484,6 +2499,7 @@ priv fn run_server_with_barrier(
         https_start_ch,
         ProxyWorkerBundle {
             proxy_opt: move https_proxy,
+            revoked_runs: https_revoked.share(),
             bound_port: https_port_opt ?? 0u16,
             is_tls: true,
         },
@@ -2720,7 +2736,7 @@ priv fn run_server_with_barrier(
                         advance_adopted_revalidations(mut rt, mut poller, mut conns, mut adopted_tasks, mut next_token)
                     })
                 }
-                std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+                let revoked = std.sync.Shared.with_mutex<RuntimeState, Vec<str>>(shared_rt, |mut rt: RuntimeState| -> Vec<str> {
                     if rt.needs_store_recovery() && std.sys.Clock.now() >= rt.next_store_recovery_ns {
                         let _ = try_recover_store_sync(mut rt)
                     }
@@ -2729,7 +2745,10 @@ priv fn run_server_with_barrier(
                     if !rt.needs_store_recovery() && rt.supervisor.pending_cleanup_count() > 0u64 {
                         let _ = rt.supervisor.reconcile_pending_cleanups()
                     }
+                    std.mem.replace<Vec<str>>(mut rt.revoked_runs, [])
                 })
+                revoke_streams(http_revoked, http_waker, revoked)
+                revoke_streams(https_revoked, https_waker, revoked)
                 if !control_socket_exists(sock_spec.socket_path) {
                     let rebind_res: Result<std.os.Fd, Error> = try {
                         Result.Ok(bind_control_socket(lock, sock_spec)?)
@@ -2860,6 +2879,10 @@ priv fn run_server_with_barrier(
     // 6. Release exclusive daemon.lock, control workers/channels, shared runtime, and stop flag last!
     close_proxy_worker_ch(move http_start_ch)
     close_proxy_worker_ch(move https_start_ch)
+    release_opt_waker(move http_waker)
+    release_opt_waker(move https_waker)
+    std.sync.Shared.release_mutex<Vec<str>>(move http_revoked)
+    std.sync.Shared.release_mutex<Vec<str>>(move https_revoked)
     lock.release()
     release_opt_barrier(move test_barrier)
     release_opt_waker(move main_waker_opt)
@@ -3613,9 +3636,18 @@ priv fn advance_adopted_revalidations(
                 continue
             },
             bdev.runtime.LaunchStanding.Controlled => {
+                tasks[idx].unreadable_checks = 0u64
                 update_supervisor_launch_quiet(mut runtime.supervisor, handle)
             },
             bdev.runtime.LaunchStanding.Unreadable => {
+                if tasks[idx].unreadable_checks == 0u64 { tasks[idx].unreadable_since_ns = now }
+                tasks[idx].unreadable_checks += 1u64
+                if tasks[idx].unreadable_checks >= REVOKE_STREAMS_AFTER_CHECKS
+                    && now - tasks[idx].unreadable_since_ns >= REVOKE_STREAMS_AFTER_NS {
+                    runtime.revoked_runs.push("prun_${tasks[idx].numeric_service_id}_${tasks[idx].incarnation}")
+                    // Start over, so that the proxies are asked at most once per span.
+                    tasks[idx].unreadable_checks = 0u64
+                }
                 retry_blocked_adoption(mut runtime, mut tasks, idx, mut handle, bdev.runtime.ReadinessLoss.IdentityUnreadable)
                 idx += 1u64
                 continue
@@ -4133,12 +4165,14 @@ pub fn RuntimeState.initial_sse_response(
 
 priv linear struct ProxyWorkerBundle {
     pub proxy_opt: Option<bdev.transport.BoundProxy>,
+    pub revoked_runs: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     pub bound_port: u16,
     pub is_tls: bool,
 }
 
 priv fn close_proxy_worker_bundle(move bundle: ProxyWorkerBundle) needs { std.sys.Net, std.sys.Poll } {
-    let ProxyWorkerBundle { proxy_opt, bound_port: _, is_tls: _ } = move bundle
+    let ProxyWorkerBundle { proxy_opt, revoked_runs, bound_port: _, is_tls: _ } = move bundle
+    std.sync.Shared.release_mutex<Vec<str>>(move revoked_runs)
     close_opt_proxy(move proxy_opt)
 }
 
@@ -4190,6 +4224,33 @@ priv fn wake_opt_waker(opt: Option<std.sync.Shared<std.sys.Waker>>) {
     }
 }
 
+priv fn with_shared_waker(
+    move proxy: Option<bdev.transport.BoundProxy>,
+) -> (Option<bdev.transport.BoundProxy>, Option<std.sync.Shared<std.sys.Waker>>) {
+    match move proxy {
+        .Some(p) => {
+            let waker: Option<std.sync.Shared<std.sys.Waker>> = try {
+                let w = p.waker()?
+                .Some(std.sync.Shared.new<std.sys.Waker>(move w))
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            (.Some(move p), move waker)
+        },
+        .None => (.None, .None),
+    }
+}
+
+priv fn revoke_streams(
+    list: std.sync.Shared<std.sync.Mutex<Vec<str>>>, waker: Option<std.sync.Shared<std.sys.Waker>>, runs: Vec<str>,
+) {
+    if runs.is_empty() || waker.is_none() { return }
+    std.sync.Shared.with_mutex<Vec<str>, ()>(list, |mut waiting: Vec<str>| {
+        for i in 0u64..runs.len() { waiting.push(runs[i].clone()) }
+    })
+    wake_opt_waker(waker)
+}
+
 priv fn run_optional_proxy_worker(
     move bundle: ProxyWorkerBundle,
     move rt_resolver: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
@@ -4198,7 +4259,7 @@ priv fn run_optional_proxy_worker(
     move work_ch: std.sync.Shared<std.sync.Channel<ControlWorkItem>>,
     move bridge_closed: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let ProxyWorkerBundle { proxy_opt, bound_port, is_tls } = move bundle
+    let ProxyWorkerBundle { proxy_opt, revoked_runs, bound_port, is_tls } = move bundle
     match move proxy_opt {
         .Some(proxy) => {
             let pw_res: Result<std.sys.Waker, std.sys.IoError> = try {
@@ -4211,6 +4272,7 @@ priv fn run_optional_proxy_worker(
                     let shared_waker = std.sync.Shared.new<std.sys.Waker>(move pw)
                     let resolver = RouteResolver {
                         work_ch: work_ch.share(), proxy_waker: shared_waker.share(),
+                        revoked_runs: move revoked_runs,
                         shared_rt: move rt_resolver,
                         bound_port,
                         is_tls,
@@ -4243,6 +4305,7 @@ priv fn run_optional_proxy_worker(
                 },
                 .Err(_) => {
                     proxy.close()
+                    std.sync.Shared.release_mutex<Vec<str>>(move revoked_runs)
                     std.sync.Shared.release_mutex<RuntimeState>(move rt_resolver)
                     std.sync.Shared.release_mutex<RuntimeState>(move rt_local)
                     std.sync.Shared.release_mutex<RuntimeState>(move rt_obs)
@@ -4252,6 +4315,7 @@ priv fn run_optional_proxy_worker(
             }
         },
         .None => {
+            std.sync.Shared.release_mutex<Vec<str>>(move revoked_runs)
             std.sync.Shared.release_mutex<RuntimeState>(move rt_resolver)
             std.sync.Shared.release_mutex<RuntimeState>(move rt_local)
             std.sync.Shared.release_mutex<RuntimeState>(move rt_obs)
