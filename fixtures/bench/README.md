@@ -46,6 +46,8 @@ A first start was stopped after one valid run, because the machine was too busy 
 
 A cell is one tool with one number of worktrees in one mode. "Others" is everything on the machine that does not belong to the run: not the tool, its servers, Chromium or the bench. A tool can therefore never make its own run invalid by using a lot of CPU.
 
+A process belongs to the run if the bench started it, directly or through other processes, or if it carries the session's ID in its environment. This was checked by watching every process that each tool starts, also when pwt puts a server to sleep and wakes it: the monitor counted none of them as others, while a process that was detached with an empty environment on purpose did show up.
+
 **Before a run starts**, over the last 10 seconds:
 
 - others use at most 25% of all CPU cores on average
