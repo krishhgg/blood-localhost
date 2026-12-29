@@ -237,7 +237,7 @@ test('ports in a row are free on both loopback addresses, also with the higher o
   try {
     for (const port of block) servers.push(await listen(port, '127.0.0.1'))
   } finally {
-    for (const server of servers) server.close()
+    await Promise.all(servers.map((server) => (server.close(), once(server, 'close'))))
   }
   // Only the taken port is offered, on one address after the other.
   for (const host of ['127.0.0.1', '::1']) {
@@ -254,5 +254,5 @@ test('ports in a row are free on both loopback addresses, also with the higher o
       }
     }
   }
-  await assert.rejects(freePortBlock(3, 2), /at least 3 higher/)
+  for (const offset of [2, undefined]) await assert.rejects(freePortBlock(3, offset), /at least 3 higher/)
 })

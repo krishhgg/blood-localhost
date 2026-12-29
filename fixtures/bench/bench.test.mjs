@@ -49,6 +49,8 @@ async function bench(adapter, overrides = {}) {
   return { result, records }
 }
 
+const teardownTimes = (records) => records.filter(({ metric }) => metric === 'teardown_ms')
+
 // The direct adapter with one thing broken.
 const broken = (change) => ({
   ...direct,
@@ -408,7 +410,7 @@ test('processes that outlive teardown fail the run and are then removed', async 
 test('Ctrl-C before the end of teardown means not measured, whatever the teardown then does', async () => {
   for (const dies of [true, false]) {
     const abort = new AbortController()
-    const { result } = await bench(broken((tool) => ({
+    const { result, records } = await bench(broken((tool) => ({
       async teardown() {
         abort.abort(new Error('Ctrl-C'))
         // The terminal sends the signal to the command of the tool too.
@@ -418,6 +420,7 @@ test('Ctrl-C before the end of teardown means not measured, whatever the teardow
     })), { count: 1, signal: abort.signal })
     assert.deepEqual([result.status, result.valid, result.stop, result.failed_in], ['not-measured', false, 'Ctrl-C', 'teardown'])
     assert.deepEqual(historyOf([{ type: 'run', ...result }]), [], '--resume would keep it')
+    assert.deepEqual(teardownTimes(records), [])
     const problems = result.problems.map(({ text }) => text).join('\n')
     if (dies) assert.match(problems, /failed \(SIGINT\)[^]*left running: 0 supervisor, [1-9]\d* workload/)
     else assert.equal(problems, '')
@@ -432,15 +435,27 @@ test('Ctrl-C while a leftover is waited for does not hide it', async () => {
   assert.match(result.problems.map(({ text }) => text).join(), /left running/)
 })
 
+test('a teardown with a failed step leaves no time behind', async () => {
+  const { result, records } = await bench(broken((tool) => ({
+    async teardown(failed) {
+      await tool.teardown(failed)
+      failed('no') // not even an Error
+    },
+  })), { count: 1 })
+  assert.deepEqual([result.status, result.reason], ['failed', 'teardown: no'])
+  assert.deepEqual(teardownTimes(records), [])
+})
+
 test('a step of the teardown that failed before Ctrl-C stays a failure', async () => {
   const abort = new AbortController()
-  const { result } = await bench(broken((tool) => ({
+  const { result, records } = await bench(broken((tool) => ({
     async teardown(failed) {
       await inTurn([() => Promise.reject(new Error('no')), () => abort.abort(new Error('Ctrl-C'))], failed)
       await tool.teardown(failed)
     },
   })), { count: 1, signal: abort.signal })
   assert.deepEqual([result.status, result.valid, result.stop, result.reason], ['failed', true, undefined, 'teardown: no'])
+  assert.deepEqual(teardownTimes(records), [])
 })
 
 test('requests that Chromium dropped because the network changed make the run invalid', async () => {
@@ -464,7 +479,7 @@ test('a teardown that is over its time limit leaves no time behind', async () =>
   later.resolve()
   await done
   await delay(10)
-  assert.equal(records.filter(({ metric }) => metric === 'teardown_ms').length, 0)
+  assert.deepEqual(teardownTimes(records), [])
 })
 
 test('every port that pwt listens on for an app is in the block that was free', async () => {
@@ -551,8 +566,9 @@ test('after an invalid run, readings from before do not count as quiet', async (
 })
 
 test('a tool that fails on a quiet machine has a valid run', async () => {
-  const { result } = await bench(broken(() => ({ start: async () => { throw new Error('no') } })))
+  const { result, records } = await bench(broken(() => ({ start: async () => { throw new Error('no') } })))
   assert.deepEqual([result.status, result.valid], ['failed', true])
+  assert.equal(teardownTimes(records).length, 1, 'the teardown itself was clean')
 })
 
 test('a machine that never gets quiet, and a preparation that fails, are not held against the tool', async () => {

@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
-import { runEach } from '../verify/cleanup.mjs'
+import { reason, runEach } from '../verify/cleanup.mjs'
 import { childEnvironment } from '../verify/environment.mjs'
 import { createWorkspace, replaceInFile } from '../verify/workspace.mjs'
 import { fileEventDelay } from './machine.mjs'
@@ -236,12 +236,17 @@ export async function runScenario({
     // pwt 0.4.0 refuses to stop a server within about half a second of a wake. Every tool gets the
     // same pause, and it is not part of the measurement.
     await delay(1000)
-    const failed = (error) => fail(new Error(`teardown: ${error.message}`))
+    let allWorked = true
+    const failed = (error) => {
+      allWorked = false
+      fail(new Error(`teardown: ${reason(error)}`))
+    }
     let ms
     const failures = await runEach([['teardown', async () => (ms = await timed(() => tool.teardown(failed)))]], teardownLimitMs)
     for (const failure of failures) fail(new Error(failure))
-    // Not inside the step: over the limit, it can still finish when the run has already ended.
-    if (!failures.length) sample('teardown_ms', ms)
+    // Only for a teardown that worked and that Ctrl-C did not disturb. Not inside the step: over the
+    // limit, it can still finish when the run has already ended.
+    if (allWorked && !failures.length && !signal?.aborted) sample('teardown_ms', ms)
   }
   let left = []
   await attempt([['process table', async () => (left = await waitUntilGone(tag, 5000))]])

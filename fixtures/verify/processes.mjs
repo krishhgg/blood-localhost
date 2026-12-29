@@ -26,7 +26,7 @@ async function isFree(port) {
 // The first of `count` ports in a row that are all free, and also free `offset` higher. Below the
 // ports that systems hand out by themselves, so that nobody gets one of them by chance.
 export async function freePortBlock(count, offset, pick = randomInt) {
-  if (offset < count) throw new Error(`the second ports have to be at least ${count} higher`)
+  if (!(offset >= count)) throw new Error(`the second ports have to be at least ${count} higher`)
   for (let tries = 0; tries < 100; tries++) {
     const first = pick(10_000, 32_768 - offset - count)
     const ports = Array.from({ length: count }, (_, i) => [first + i, first + i + offset]).flat()
