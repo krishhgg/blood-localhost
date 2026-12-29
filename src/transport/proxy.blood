@@ -348,6 +348,12 @@ priv struct ProxyConn {
     local_body_expected: u64,
     /// Announced body bytes that a refused request has not sent yet. Closing reads and drops them.
     local_body_unread: u64,
+    /// Finds the end of a chunked upload that is dropped. `.None` where its text cannot be read any more.
+    dropped_chunks: Option<http.ChunkedDecoder> = .None,
+    /// When dropping ends in any case, or 0 before it began. `closing_deadline_ns` is the earlier end after a pause.
+    drop_until_ns: u64 = 0u64,
+    /// The client waits for `100 Continue` and has sent nothing of its body.
+    body_held: bool = false,
     local_tx: std.bytes.Bytes,
     local_tx_off: u64,
     req_rx: std.bytes.Bytes,
@@ -393,6 +399,8 @@ priv struct Engine {
     next_request_id: u64,
     tls_server: Option<tls.TlsServer>,
     chunk_scratch: std.bytes.Bytes,
+    /// When the events now handled were read.
+    now_ns: u64,
 }
 
 /// Runs the non-blocking poller loop until `ProxyControl.stop()` is called or `Poll.wait` fails.
@@ -448,6 +456,7 @@ pub fn BoundProxy.run_with_local<R: RouteResolver + ?Discard, L: LocalHttpHandle
         next_request_id: 1u64,
         tls_server: move tls_server,
         chunk_scratch: std.bytes.Bytes.new(),
+        now_ns: 0u64,
     }
 
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
@@ -483,6 +492,7 @@ pub fn BoundProxy.run_with_local<R: RouteResolver + ?Discard, L: LocalHttpHandle
         }
 
         let after_ns = std.sys.Clock.now()
+        eng.now_ns = after_ns
         let woke = false
         for i in 0u64..ready.len() {
             let ev = ready[i]
@@ -513,6 +523,7 @@ pub fn BoundProxy.run_with_local<R: RouteResolver + ?Discard, L: LocalHttpHandle
         }
         engine_drain_local_completions<L, O>(mut eng, after_ns, mut local_handler, mut observer)
         let resume_ns = std.sys.Clock.now()
+        eng.now_ns = resume_ns
         engine_sweep_deadlines<O>(mut eng, resume_ns, mut observer)
         if !woke { continue }
         engine_abort_revoked<O>(mut eng, resolver.take_revoked_runs(), mut observer)
@@ -766,7 +777,9 @@ priv fn engine_sweep_deadlines<O: RequestObserver + ?Discard>(
         }
         let .Some(conn) = take_conn(mut eng, i.to_u32()) else { continue }
         if conn.client is ClientSide.Handshake { .. } || (conn.closing_deadline_ns > 0u64 && now_ns >= conn.closing_deadline_ns) {
-            teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.TimedOut, mut observer)
+            // A client that has its answer and only did not finish its upload in time is not a request that timed out.
+            let outcome = if conn.drop_until_ns > 0u64 { conn.pending_outcome } else { TerminalOutcome.TimedOut }
+            teardown_conn<O>(mut eng, move conn, true, outcome, mut observer)
         } else if conn.upstream is UpstreamSide.Connecting { .. } {
             let req_id = conn.request_id.clone()
             let preview_id = conn.route_preview_id.clone()
@@ -1507,6 +1520,7 @@ priv fn route_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, 
     } else {
         conn.req_body_mode = ReqBodyMode.Empty
     }
+    conn.body_held = parsed.head.expect_continue && conn.req_rx.len() == 0u64
 
     let dial_res: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
         Result.Ok(std.sys.Net.connect_start(target.addr)?)
@@ -1665,6 +1679,7 @@ priv fn local_error_response(status: u16, code: str, message: str) -> LocalHttpR
 /// its end is the end of the connection. Once an app is connected the head has left the buffer.
 priv fn body_still_to_come(conn: ProxyConn, parsed: ParsedRequestHead) -> u64 {
     let head = if conn.upstream is UpstreamSide.Open { .. } { 0u64 } else { parsed.end }
+    if parsed.head.expect_continue && conn.req_rx.len() <= head { return 0u64 }
     if parsed.head.chunked { std.u64.MAX } else { less(parsed.head.content_length, less(conn.req_rx.len(), head)) }
 }
 
@@ -1703,8 +1718,39 @@ priv fn refuse_late_body<O: RequestObserver + ?Discard>(
     )
 }
 
+/// For an answer that is complete while the client may still upload, because the app did not wait for
+/// the whole body or bdev itself answers: what is left of the body is dropped before the connection closes.
+priv fn note_unread_upload(mut eng: Engine, mut conn: ProxyConn) {
+    if conn.client_read_eof || conn.body_held { return }
+    match conn.req_body_mode {
+        ReqBodyMode.Empty | ReqBodyMode.Upgrade => (),
+        ReqBodyMode.Sized { remaining } => conn.local_body_unread = less(remaining, conn.req_rx.len()),
+        ReqBodyMode.Chunked { decoder } => if !decoder.is_done() {
+            conn.dropped_chunks = .Some(decoder)
+            conn.local_body_unread = std.u64.MAX
+            note_dropped(mut eng, mut conn)
+        },
+    }
+}
+
+/// Counts the bytes in `req_rx` as dropped. Bytes that are no valid chunks have no end, so the limits decide.
+priv fn note_dropped(mut eng: Engine, mut conn: ProxyConn) {
+    let .Some(dec) = conn.dropped_chunks else {
+        if conn.local_body_unread < std.u64.MAX { conn.local_body_unread = less(conn.local_body_unread, conn.req_rx.len()) }
+        return
+    }
+    let valid = try {
+        dec.feed(conn.req_rx.view_of(), mut eng.chunk_scratch)?
+        true
+    } catch { http.BadReply { .. } => false }
+    eng.chunk_scratch.clear()
+    conn.dropped_chunks = if valid { .Some(dec) } else { .None }
+    if valid && dec.is_done() { conn.local_body_unread = 0u64 }
+}
+
 /// Runs in `ExchangeStage.Closing`, after the answer was written. The client is told first that the
-/// answer is complete, so it need not wait for us to drop the rest of its body.
+/// answer is complete, so it need not wait for us to drop the rest of its body. It ends with the body, with
+/// the connection, after a pause of `drop_pause_ms`, or at the latest `tls_close_timeout_ms` after it began.
 priv fn drop_refused_body<O: RequestObserver + ?Discard>(
     mut eng: Engine,
     move conn: ProxyConn,
@@ -1717,6 +1763,7 @@ priv fn drop_refused_body<O: RequestObserver + ?Discard>(
     match move old_cl {
         ClientSide.Open { duplex } => {
             let is_tls = duplex.is_tls()
+            if is_tls { conn.dropped_chunks = .None }
             let open = if is_tls { end_tls_keep_socket(mut eng, mut conn, move duplex) } else { Option.Some(move duplex) }
             let .Some(d0) = move open else {
                 teardown_conn<O>(mut eng, move conn, false, outcome, mut observer)
@@ -1728,6 +1775,12 @@ priv fn drop_refused_body<O: RequestObserver + ?Discard>(
             }
             let steps: u64 = 0u64
             let blocked = false
+            let got_any = conn.drop_until_ns == 0u64
+            if got_any {
+                conn.drop_until_ns = if conn.closing_deadline_ns > 0u64 { conn.closing_deadline_ns } else {
+                    now_ns + eng.config.tls_close_timeout_ms * NS_PER_MS
+                }
+            }
             let left = loop (d: http.Duplex = move first) {
                 if conn.local_body_unread == 0u64 || steps >= MAX_MICRO_STEPS { break move d }
                 steps += 1u64
@@ -1735,7 +1788,8 @@ priv fn drop_refused_body<O: RequestObserver + ?Discard>(
                 let (d2, flow) = d.read(mut conn.req_rx, 16384u64)
                 match flow {
                     http.DuplexFlow.Moved { n } => {
-                        conn.local_body_unread = if n < conn.local_body_unread { conn.local_body_unread - n } else { 0u64 }
+                        if n > 0u64 { got_any = true }
+                        note_dropped(mut eng, mut conn)
                         if n == 0u64 && d2.needs_recv() {
                             blocked = true
                             break move d2
@@ -1753,6 +1807,10 @@ priv fn drop_refused_body<O: RequestObserver + ?Discard>(
                 }
             }
             conn.req_rx.clear()
+            if got_any {
+                let paused_ns = now_ns + eng.config.drop_pause_ms * NS_PER_MS
+                conn.closing_deadline_ns = if paused_ns < conn.drop_until_ns { paused_ns } else { conn.drop_until_ns }
+            }
             set_client_side(mut conn, ClientSide.Open { duplex: move left })
             if conn.local_body_unread == 0u64 {
                 begin_graceful_client_close<O>(mut eng, move conn, now_ns, outcome, mut observer)
@@ -2213,6 +2271,7 @@ priv fn drive_proxying<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Disca
         ProxyStepOutcome.FinishedClose => {
             close_upstream_only(mut eng, mut conn)
             transition_write_phase<O>(mut conn, WritePhase.Complete, mut observer)
+            note_unread_upload(mut eng, mut conn)
             begin_graceful_client_close<O>(mut eng, move conn, now_ns, TerminalOutcome.Clean, mut observer)
         },
         ProxyStepOutcome.UpstreamWriteFailed => {
@@ -2279,7 +2338,10 @@ priv fn proxy_micro_step<O: RequestObserver + ?Discard>(
     if !response_head_accepted(conn.resp_phase) && req_body_needs_more(conn.req_body_mode) && conn.c2u.available() > 0u64 {
         let body_res = pump_client_request_body(mut eng, mut conn)
         match body_res {
-            ReqBodyPumpResult.Moved => made_progress = true,
+            ReqBodyPumpResult.Moved => {
+                made_progress = true
+                conn.body_held = false
+            },
             ReqBodyPumpResult.Idle => (),
             ReqBodyPumpResult.Bad => return ProxyStepOutcome.BadClientBody,
         }
@@ -2573,6 +2635,7 @@ priv fn pump_upstream_response_head<O: RequestObserver + ?Discard>(
             }
             conn.resp_rx.consume(head_end)
             conn.resp_scan = 0u64
+            if span.status == 100u16 { conn.body_held = false }
             progress = true
             if conn.u2c.available() == 0u64 {
                 return RespHeadPumpResult.Progress
@@ -3329,7 +3392,8 @@ priv fn queue_error_and_drain<O: RequestObserver + ?Discard>(
         return
     }
     conn.stage = ExchangeStage.DrainingError
-    drive_draining_error<O>(mut eng, move conn, 0u64, mut observer)
+    let now_ns = eng.now_ns
+    drive_draining_error<O>(mut eng, move conn, now_ns, mut observer)
 }
 
 priv fn drive_draining_error<O: RequestObserver + ?Discard>(
@@ -3357,6 +3421,7 @@ priv fn drive_draining_error<O: RequestObserver + ?Discard>(
     match st {
         DrainStatus.Drained => {
             let out = conn.pending_outcome
+            note_unread_upload(mut eng, mut conn)
             begin_graceful_client_close<O>(mut eng, move conn, now_ns, out, mut observer)
         },
         DrainStatus.Blocked => {
