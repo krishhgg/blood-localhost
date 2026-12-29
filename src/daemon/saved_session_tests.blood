@@ -7,39 +7,62 @@ namespace bdev.daemon
 /// which leads a group but not the session, and ends. `parent`: it has a child there. Then the root ends or stays, as `argv[2]` says.
 priv const DETACHING_APP: str = "import os, sys, time\nd, root, worker = sys.argv[1:4]\ndef put(name):\n    with open(d + '/part', 'w') as f: f.write(str(os.getpid()))\n    os.rename(d + '/part', d + '/' + name)\nif os.fork() == 0:\n    os.setsid()\n    if worker == 'inner' and os.fork(): os._exit(0)\n    if worker == 'inner': os.setpgid(0, 0)\n    if worker == 'parent' and os.fork() == 0:\n        time.sleep(60)\n        os._exit(0)\n    os.execv(sys.executable, [sys.executable, '-c', 'import os, sys, time\\nd = sys.argv[1]\\nwith open(d + \"/part\", \"w\") as f: f.write(str(os.getpid()))\\nos.rename(d + \"/part\", d + \"/worker\")\\ntime.sleep(60)', d])\nwhile not os.path.exists(d + '/worker'): time.sleep(.005)\nif root == 'stays':\n    put('root')\n    time.sleep(60)\n"
 
-/// What the next daemon makes of the intent. `old`: an earlier bdev wrote it, without the session.
-priv fn recover_detaching_app(root: str, worker: str, old: bool) -> str needs {
-    std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+/// Saves a launch without its session and takes the field out of the file, as an earlier bdev wrote it.
+priv fn save_as_earlier(mut store: StateStore, dir: str, op: bdev.identity.JournalOp) needs {
+    std.sys.Fs, std.os.Libc,
+} fails { Error, std.sys.IoError, std.Malformed, TestFail } {
+    store.commit_ops([op.clone()], true)?
+    let path = std.path.join(dir, "state.json")
+    let text = std.sys.Fs.read_text(path)?
+    let old = text.replace("\"session_id\": null,", "")
+    if old == text || old.contains("\"session_id\"") { fail TestFail { msg: "the state still has a session" } }
+    std.sys.write_text(path, old)?
+}
+
+/// What the next daemon makes of the intent. `session`: "own" as it was saved, "none" as an earlier bdev
+/// wrote it, or "worker" for that of the worker, as if a daemon in that session had started it.
+priv fn recover_detaching_app(root: str, worker: str, session: str) -> str needs {
+    std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store,
 } fails { TestFail } {
     try {
         let tmp = std.r#test.TempDir.with_prefix("bdev-session-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path()
         let cfg = bdev.runtime.SupervisorConfig { log_writer: prepare_daemon_test_log_writer(dir)? }
-        let (store, _) = StateStore.open(std.path.join(dir, "state"))?
+        let state = std.path.join(dir, "state")
+        let repo = std.path.join(dir, "app")
+        init_test_git_repo(repo, "main")?
+        let sid = bdev.identity.register(state, repo, "default")?.service_id
+        let (store, _) = StateStore.open(state)?
         let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
         let spec = bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
-            command: ["python3", "-u", "-c", DETACHING_APP, dir.clone(), root.clone(), worker.clone()], cwd: dir.clone(),
+            command: ["python3", "-u", "-c", DETACHING_APP, dir.clone(), root.clone(), worker.clone()], cwd: repo.clone(),
             expected_port: pick_free_test_port()?, readiness: bdev.adapters.HttpReadinessContract { path: "/" },
         })?
-        let prep = prepare_and_persist_launch_intent(mut store, mut alloc, "svc_detaching", 1u64, spec, std.path.join(dir, "logs"),
+        let prep = prepare_and_persist_launch_intent(mut store, mut alloc, sid, 1u64, spec, std.path.join(dir, "logs"),
             1u64, LaunchCrashFault.None)?
         let app = spawn_and_record_launch(mut store, mut alloc, prep, spec, cfg, LaunchCrashFault.AfterSpawnBeforeRecord)?
-        if old {
-            let intent = store.snapshot().launch_intents[0u64].clone()
-            intent.session_id = .None
-            store.clear_launch_intent(intent.service_id, intent.incarnation, intent.attempt)?
-            provide { bdev.identity.Store.AlreadyLocked } { store.persist_launch_intent_with_store(intent)? }
-        }
         let up = wait_file_present(std.path.join(dir, if root == "stays" { "root" } else { "worker" }), 10_000u64)
         let written = std.sys.Fs.read_text(std.path.join(dir, "worker"))?
         let pid = (try { std.num.parse_u64(written.trim())? } catch { std.Malformed { .. } | std.Overflow {} => 0u64 }).to_u32()
         let seen = bdev.runtime.read_process_start_identity(pid)
         let until = std.sys.Clock.now() + 5_000_000_000u64
         while root != "stays" && !bdev.runtime.reap_exited_root(mut app) && std.sys.Clock.now() < until { wait_ms_helper(5i64) }
+        let of_worker = bdev.runtime.session_of(pid)
+        if session != "own" {
+            let intent = store.snapshot().launch_intents[0u64].clone()
+            intent.session_id = if session == "none" { .None } else { of_worker }
+            store.clear_launch_intent(intent.service_id, intent.incarnation, intent.attempt)?
+            if session == "none" {
+                save_as_earlier(mut store, state, bdev.identity.JournalOp.RecordLaunchIntent { intent, event_cursor: store.event_cursor() + 1u64 })?
+            } else {
+                provide { bdev.identity.Store.AlreadyLocked } { store.persist_launch_intent_with_store(intent)? }
+            }
+        }
+        let (next, _) = StateStore.open(state)?
         let sup = bdev.runtime.ServiceSupervisor.new(cfg)
         let next_alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
-        let report = recover_state(mut store, mut sup, mut next_alloc, cfg)?
+        let report = recover_state(mut next, mut sup, mut next_alloc, cfg)?
         let taken = match report.actions[0u64] {
             RecoveryAction.IntentRecoveredUnpublished { root_pid, .. } => {
                 if root_pid == app.root_process.pid { "the root" } else if root_pid == pid { "the worker" } else { "another process" }
@@ -47,54 +70,70 @@ priv fn recover_detaching_app(root: str, worker: str, old: bool) -> str needs {
             RecoveryAction.IntentQuarantinedAmbiguous { reason, .. } => "nothing (${reason})",
             _ => "nothing",
         }
-        let session = store.snapshot().launch_records[0u64].session_id
-        let ours = session.is_some() && session == bdev.runtime.session_of(std.sys.Process.pid())
+        // What is on disk now, read as `bdev list` and `bdev daemon stop` read it without a daemon.
+        let on_disk = bdev.identity.load_state(state)?.state.launch_records[0u64].session_id
+        let kept = if on_disk is .None { "none" } else if on_disk == bdev.runtime.session_of(std.sys.Process.pid()) { "own" } else if on_disk == of_worker { "worker" } else { "another" }
+        let shown = listed(state)?
+        let named = std.text.join(apps_that_may_run(saved_launches(state)?), ", ").contains(" ${pid}")
         let runs = seen is .Some(id) && bdev.runtime.is_process_identity_alive(pid, id.start_unix, id.start_usec) == .Some(true)
         // Its child is in the group that it leads.
         if runs && worker == "parent" { let _ = std.sys.ProcSys.kill(0i32 - pid.to_i32(), 9i32) }
         if runs { let _ = std.sys.ProcSys.kill(pid.to_i32(), 9i32) }
         kill_verified_handle_quiet(mut app)
-        "up=${up} took ${taken.replace("${pid}", "PID")}, held=${sup.launches_snapshot().len()} session saved=${ours} worker runs=${runs}"
+        "up=${up} took ${taken.replace("${pid}", "PID")}, held=${sup.launches_snapshot().len()} session=${kept} worker runs=${runs} named=${named}, ${shown.replace("${pid}", "PID")}"
     } catch {
         _ => fail TestFail { msg: "the app could not be prepared" },
     }
 }
 
-priv const NOT_THE_WORKER: str = "up=true took nothing (the app was not found, but process PID, which it started in another session, still runs), held=0"
+priv const GIVEN_UP: str = "the app was not found, but process PID, which it started in another session, still runs"
+
+/// The worker is left alone, and the saved state gives the service up and says why.
+priv fn not_the_worker(session: str) -> str {
+    "up=true took nothing (${GIVEN_UP}), held=0 session=${session} worker runs=true named=true, orphaned bdev can no longer tell that this launch is its own or that it has ended: ${GIVEN_UP}."
+}
 
 test "the next daemon does not take a detached worker for the app when only the intent was saved" {
-    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys } {
-        assert recover_detaching_app("ends", "leader", false)? == "${NOT_THE_WORKER} session saved=true worker runs=true"
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live } {
+        assert recover_detaching_app("ends", "leader", "own")? == not_the_worker("own")
     }
 }
 
 test "nor does it take one that leads only a group in the session of an ended worker" {
-    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys } {
-        assert recover_detaching_app("ends", "inner", false)? == "${NOT_THE_WORKER} session saved=true worker runs=true"
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live } {
+        assert recover_detaching_app("ends", "inner", "own")? == not_the_worker("own")
+    }
+}
+
+// Here the daemon that started the app was in another session than the next one. So the process in that
+// session is the app, and the one in the session of the next daemon is not.
+test "the next daemon goes by the saved session and not by its own" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live } {
+        assert recover_detaching_app("stays", "inner", "worker")? == "up=true took the worker, held=1 session=worker worker runs=true named=true, starting no failure"
     }
 }
 
 test "an intent without a session does not make a worker that leads its own session the app" {
-    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys } {
-        assert recover_detaching_app("ends", "leader", true)? == "${NOT_THE_WORKER} session saved=false worker runs=true"
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live } {
+        assert recover_detaching_app("ends", "leader", "none")? == not_the_worker("none")
     }
 }
 
 test "the next daemon takes the app and not its detached worker while both run" {
-    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys } {
-        assert recover_detaching_app("stays", "leader", false)? == "up=true took the root, held=1 session saved=true worker runs=true"
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live } {
+        assert recover_detaching_app("stays", "leader", "own")? == "up=true took the root, held=1 session=own worker runs=true named=true, starting no failure"
     }
 }
 
 test "a child of a detached worker does not keep the app from being taken" {
-    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys } {
-        assert recover_detaching_app("stays", "parent", false)? == "up=true took the root, held=1 session saved=true worker runs=true"
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live } {
+        assert recover_detaching_app("stays", "parent", "own")? == "up=true took the root, held=1 session=own worker runs=true named=true, starting no failure"
     }
 }
 
 test "a running app whose intent has no session gets the one that it is in" {
-    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys } {
-        assert recover_detaching_app("stays", "leader", true)? == "up=true took the root, held=1 session saved=true worker runs=true"
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live } {
+        assert recover_detaching_app("stays", "leader", "none")? == "up=true took the root, held=1 session=own worker runs=true named=true, starting no failure"
     }
 }
 
@@ -107,7 +146,8 @@ priv fn recover_recorded_app(old: bool) -> str needs {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path()
         let cfg = bdev.runtime.SupervisorConfig { log_writer: prepare_daemon_test_log_writer(dir)? }
-        let (store, _) = StateStore.open(std.path.join(dir, "state"))?
+        let state = std.path.join(dir, "state")
+        let (store, _) = StateStore.open(state)?
         let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
         let spec = bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
             command: ["python3", "-c", "import time; time.sleep(60)"], cwd: dir.clone(),
@@ -121,11 +161,12 @@ priv fn recover_recorded_app(old: bool) -> str needs {
         let recorded = own.is_some() && rec.session_id == own
         if old {
             rec.session_id = .None
-            store.persist_launch_started(rec)?
+            save_as_earlier(mut store, state, bdev.identity.JournalOp.RecordLaunchStarted { record: rec, event_cursor: store.event_cursor() + 1u64 })?
         }
+        let (next, _) = StateStore.open(state)?
         let sup = bdev.runtime.ServiceSupervisor.new(cfg)
         let next_alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
-        let _ = recover_state(mut store, mut sup, mut next_alloc, cfg)?
+        let _ = recover_state(mut next, mut sup, mut next_alloc, cfg)?
         let held = sup.launches_snapshot()
         let known = held.len() == 1u64 && held[0u64].session_id == own
         kill_verified_handle_quiet(mut app)
