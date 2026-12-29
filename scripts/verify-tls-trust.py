@@ -147,12 +147,16 @@ class Fixture:
 
 
 def linux_export_only(fx):
+    # Other programs share this folder. A mode of 0775 is normal with a umask of 002.
+    fx.export.mkdir(parents=True)
+    fx.export.chmod(0o775)
+    (fx.export / "other.crt").write_text("not ours")
     done = fx.tls("trust")
     assert done["action"] == "exported" and done["trust_backend"] == "linux-user-ca-dir", fx.brief(done)
     fx.shows(True, False, "only copied")
     text = fx.raw("status").stdout
     assert "trust_installed: true\ntrusted: false\n" in text and "trust_problem: The certificate was only copied" in text
-    copy = next(fx.export.iterdir())
+    copy = next(fx.export.glob("bdev-ca-*"))
     kept = copy.read_bytes()
     copy.unlink()
     fx.shows(False, False, "no longer")
@@ -161,6 +165,12 @@ def linux_export_only(fx):
     copy.write_bytes(kept)
     assert fx.tls("untrust")["action"] == "untrusted" and not copy.exists()
     fx.shows(False, False)
+    assert fx.export.stat().st_mode & 0o7777 == 0o775 and (fx.export / "other.crt").read_text() == "not ours"
+    # A folder that is gone takes nothing with it, and `trust` makes a new one.
+    fx.tls("trust")
+    shutil.rmtree(fx.export)
+    assert fx.tls("untrust")["action"] == "already_untrusted" and not fx.export.exists()
+    assert fx.tls("trust")["action"] == "exported" and fx.export.stat().st_mode & 0o022 == 0
 
 
 def linux_certutil_missing(fx):
