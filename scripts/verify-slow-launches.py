@@ -370,11 +370,20 @@ def endless_checkout(at):
     """Git needs minutes for one checkout. The daemon ends its apps and itself without waiting for that."""
     app = large_checkout(at, "endless", 20 * LARGE)["process"]["pid"]
     at.done(at.cli("list"), 9)
+    daemon = json.loads((at.state / "daemon.lock").read_text())["pid"]
+    children = [(int(pid), name) for pid, parent, name in processes() if int(parent) == daemon]
+    assert children and all("git" not in name for _, name in children), children
+    store = lambda: {one.name: one.read_bytes() for one in at.state.iterdir() if one.is_file() and one.name != "daemon.lock"}
     began = time.monotonic()
     at.done(at.cli("daemon", "stop"), 20)
     took = time.monotonic() - began
     print(f"     daemon stop while Git reads: {took:.1f} s", flush=True)
     assert took < 9, took
+    left = store()
+    time.sleep(.5)
+    assert store() == left, "something was written after the end"
+    alive = {int(pid) for pid, _, _ in processes()} & {daemon, *(pid for pid, _ in children)}
+    assert not alive, (alive, children)
     try:
         os.kill(app, 0)
     except ProcessLookupError:
@@ -383,6 +392,12 @@ def endless_checkout(at):
         assert states == {"stopped"}, states
         return
     raise AssertionError("the app is still there")
+
+
+def processes():
+    """The id, the parent and the name of each process."""
+    rows = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], text=True, capture_output=True, check=True).stdout.splitlines()
+    return [row.split(None, 2) for row in rows if len(row.split(None, 2)) == 3]
 
 
 def cpu_seconds(pid):
