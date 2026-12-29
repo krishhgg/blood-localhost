@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Checks with ordinary HTTP clients that an app's answer arrives although it comes before the upload has ended, and that
+a stop of the app or the daemon does not wait for such an upload. Takes about 5 seconds. Needs git, and uses curl and
+Node.js if they are there.
+
+Usage: verify-early-answer.py <bdev>
+"""
+
+import collections
+import http.client
+import json
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlsplit
+
+TRIES, BODY = 20, b"x" * (8 << 20)
+# Answers once it has the head, ends its side and reads the upload to its end, so it never breaks a connection itself.
+APP = """
+import os, socket, threading
+
+def serve(conn):
+    with conn:
+        data = b""
+        while b"\\r\\n\\r\\n" not in data:
+            part = conn.recv(65536)
+            if not part:
+                return
+            data += part
+        status = b"200 OK" if data.startswith(b"GET") else b"413 Payload Too Large"
+        conn.sendall(b"HTTP/1.1 " + status + b"\\r\\nContent-Length: 9\\r\\n\\r\\ntoo large")
+        conn.shutdown(socket.SHUT_WR)
+        try:
+            while conn.recv(65536):
+                pass
+        except OSError:
+            pass
+
+listener = socket.create_server(("127.0.0.1", int(os.environ["PORT"])))
+while True:
+    threading.Thread(target=serve, args=(listener.accept()[0],), daemon=True).start()
+"""
+NODE = """
+require('dns').lookup = (_, how, done) => how.all ? done(null, [{address: '127.0.0.1', family: 4}]) : done(null, '127.0.0.1', 4)
+const http = require('http'), [url, tries, size] = process.argv.slice(1), body = Buffer.alloc(+size, 120), seen = []
+const old = () => new Promise(done => {
+  const req = http.request(url, {method: 'POST', agent: false, headers: {'Content-Length': size}}, res => {
+    let text = ''; res.on('data', d => text += d); res.on('end', () => done(res.statusCode + ' ' + text)); res.on('error', e => done(e.code)) })
+  req.on('error', e => done(e.code)); req.end(body) })
+;(async () => {
+  for (let i = 0; i < tries; i++) {
+    seen.push(await old())
+    seen.push(await fetch(url, {method: 'POST', body}).then(async r => r.status + ' ' + await r.text()).catch(e => String(e.cause?.code)))
+  }
+  console.log(JSON.stringify(seen)) })()
+"""
+
+
+def main(bdev, home):
+    state, app = home / "state", home / "app"
+
+    def cli(*args, command=()):
+        ran = subprocess.run([bdev, *args, "--state-dir", state, "--json", *command], text=True, capture_output=True, timeout=60)
+        assert ran.returncode == 0, ran.stderr
+        return json.loads(ran.stdout)
+
+    app.mkdir()
+    (app / "app.py").write_text(APP)
+    (home / "upload").write_bytes(BODY)
+    subprocess.run(["git", "init", "-qb", "main"], cwd=app, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "fixture", "--allow-empty"], cwd=app, check=True)
+    cli("tls", "init")
+    try:
+        cli("daemon", "start", "--tls")
+        service = cli("run", "--cwd", app, "--adapter", "custom", command=("--", sys.executable, "app.py"))
+        trust = ssl.create_default_context(cafile=str(state / "tls" / "ca.pem"))
+        host = service["host"]
+        # Not every system knows that names below localhost are local.
+        look_up = socket.getaddrinfo
+        socket.getaddrinfo = lambda name, *rest, **more: look_up("127.0.0.1" if name == host else name, *rest, **more)
+        ports = {scheme: urlsplit(service[key]).port for scheme, key in (("http", "url"), ("https", "https_url"))}
+
+        def python_client(scheme):
+            # Sends the whole body before it looks for an answer, and gives up if that fails.
+            url = f"{scheme}://{host}:{ports[scheme]}/upload"
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=trust))
+            try:
+                return f"{opener.open(url, data=BODY, timeout=10).status}"
+            except urllib.error.HTTPError as err:
+                return f"{err.code} {err.read().decode()}"
+            except (OSError, http.client.HTTPException) as err:
+                return str(getattr(err, "reason", err))
+
+        def check(name, answers):
+            seen = collections.Counter(answers)
+            print(f"     {name}: {dict(seen)}")
+            assert set(seen) == {"413 too large"}, f"{name} lost the answer"
+
+        for scheme in ports:
+            check(f"Python over {scheme}", [python_client(scheme) for _ in range(TRIES)])
+            if shutil.which("curl"):
+                check(f"curl over {scheme}", [" ".join(reversed(subprocess.run([
+                    "curl", "-s", "--noproxy", "*", "--cacert", state / "tls" / "ca.pem", "--max-time", "10", "-H", "Expect:", "--data-binary",
+                    f"@{home / 'upload'}", "-w", "|%{http_code}", f"{scheme}://{host}:{ports[scheme]}/upload",
+                ], text=True, capture_output=True).stdout.split("|"))) for _ in range(TRIES)])
+        if shutil.which("node"):
+            ran = subprocess.run(["node", "-e", NODE, "--", f"http://{host}:{ports['http']}/upload", str(TRIES), str(len(BODY))], text=True, capture_output=True, timeout=60)
+            assert ran.returncode == 0, ran.stderr
+            check("Node.js, two clients", json.loads(ran.stdout))
+        print("PASS every client gets the answer that comes before its upload has ended")
+
+        def keep_uploading(answered):
+            with socket.create_connection(("127.0.0.1", ports["http"]), timeout=10) as client:
+                client.sendall(f"POST /upload HTTP/1.1\r\nHost: {host}:{ports['http']}\r\nContent-Length: 99999999\r\n\r\n".encode())
+                assert client.recv(4096).startswith(b"HTTP/1.1 413 ")
+                answered.set()
+                try:
+                    while True:
+                        client.sendall(b"x")
+                        time.sleep(0.05)
+                except OSError:
+                    pass
+
+        for name, args in (("the app", ("stop", service["preview_id"])), ("the daemon", ("daemon", "stop"))):
+            if name == "the daemon":
+                cli("start", service["preview_id"])
+            answered = [threading.Event() for _ in range(10)]
+            clients = [threading.Thread(target=keep_uploading, args=(event,)) for event in answered]
+            for client in clients:
+                client.start()
+            assert all(event.wait(10) for event in answered), "no answer"
+            began = time.monotonic()
+            cli(*args)
+            took = time.monotonic() - began
+            began = time.monotonic()
+            for client in clients:
+                client.join(10)
+            print(f"     stopping {name} took {took:.1f} s, the last upload was cut {time.monotonic() - began:.1f} s later")
+            assert took < 1.5, "the stop waited for the uploads"
+            assert not any(client.is_alive() for client in clients), "an upload was never cut"
+        print("PASS a stop does not wait for an upload whose answer is out")
+    finally:
+        subprocess.run([bdev, "daemon", "stop", "--state-dir", state, "--json"], capture_output=True, timeout=60)
+
+
+if __name__ == "__main__":
+    assert len(sys.argv) == 2, __doc__
+    with tempfile.TemporaryDirectory(prefix="bdev-early-", dir="/tmp") as folder:
+        main(str(Path(sys.argv[1]).resolve()), Path(folder).resolve())

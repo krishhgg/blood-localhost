@@ -138,13 +138,23 @@ When the proxy forwards traffic to an upstream preview server, it strips all inb
 
 `x-bdev-launch-nonce` is forbidden and never emitted.
 
+## Answers that come before the upload has ended
+
+An app may answer a request before it has the whole body, for example with a `413`. This holds for HTTP and HTTPS:
+
+- The client gets the whole answer with `Connection: close`. After it the proxy ends its sending side, over HTTPS with the TLS close message first.
+- The proxy then reads the rest of the body and drops it, so that a client which is still sending does not lose the answer. It stops when the body or the connection ends, after 1 second without data, and in any case 2 seconds after the answer. Over HTTPS it cannot see where the body ends, so there it stops when the client closes or at one of the two limits.
+- A client that sent `Expect: 100-continue` and nothing of its body is not waited for. A stop of the app or the daemon does not wait for such a connection either.
+- From the head of the answer on, the app gets no more of the body. An app that answers first and wants to store the rest of the upload gets only a part of it, and no error is reported to the client.
+- If the app itself resets its connection, its answer can be lost, as it can without the proxy.
+
 ## Control API access
 
 - The Unix control socket answers only the user who owns the daemon. It needs no token.
 - Over HTTP and HTTPS the control API answers on `bdev.localhost` only. Every request must send `X-Bdev-Control-Token` with the token from `<state_home>/control.token`, except `GET` and `HEAD` of `/v1/health` and `/v1/contract`. A missing, repeated or wrong token gets `403 INVALID_CONTROL_TOKEN`.
 - Every method except `GET` and `HEAD` must also send the exact `Origin` of the control listener. A `GET` or `HEAD` may leave `Origin` out, but one that is sent must match. Anything else gets `403 INVALID_ORIGIN`.
 - `GET /v1/control/token` answers over the Unix socket only.
-- Over HTTP and HTTPS these checks need only the request head. A refused request gets its answer at once, whatever its body is, and the connection ends right after it. The daemon keeps nothing of that body.
+- Over HTTP and HTTPS these checks need only the request head. A refused request gets its answer at once, whatever its body is, and the connection ends right after it. The daemon keeps nothing of that body. The limits for dropping it are the ones above.
 - Over HTTP and HTTPS a body needs a `Content-Length` of at most 1 MiB, otherwise the answer is `400 UNSUPPORTED_TRANSFER_ENCODING` or `413 PAYLOAD_TOO_LARGE`. All of it must arrive within 10 seconds of the head, otherwise the answer is `408 REQUEST_BODY_TIMEOUT` and nothing was done. A body that arrived in time but that the daemon could read only after those 10 seconds, for example because it was suspended, gets the same answer.
 - Over HTTP and HTTPS the answer to a `HEAD` has no body. Its `Content-Length` names the length of the body that was left out.
 - A host that cannot belong to a preview, such as `127.0.0.1`, gets `403 INVALID_CONTROL_HOST` for a path under `/v1/` and `404 ROUTE_NOT_FOUND` for any other.
