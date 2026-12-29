@@ -86,6 +86,9 @@ pub struct RuntimeState {
     /// An inspection of a published launch is running. There is never more than one.
     priv inspecting: bool = false,
     priv trees: TreeSampling = TreeSampling {},
+    /// How many files the daemon may have open, and when a connection last found no place. 0 is never.
+    priv open_files: u64 = 0u64,
+    priv files_short_ns: u64 = 0u64,
     pub recovery_report: RecoveryReport,
 }
 
@@ -292,7 +295,9 @@ priv fn dispatch_control_request_inner(
             return (method_not_allowed_response("GET"), .None)
         }
         let diag_res: Result<DiagnosticsResponse, Error> = try {
-            Result.Ok(collect_diagnostics_locked(mut rt, req.query_param("target"))?)
+            if req.query_param("scope") is .Some("daemon") { Result.Ok(daemon_diagnostics(rt)) } else {
+                Result.Ok(collect_diagnostics_locked(mut rt, req.query_param("target"))?)
+            }
         } catch {
             err => Result.Err(err),
         }
@@ -1700,6 +1705,7 @@ pub linear struct Server {
     priv https_proxy: Option<bdev.transport.BoundProxy>,
     priv https_proxy_ctrl: Option<bdev.transport.ProxyControl>,
     priv stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv places: bdev.transport.ConnPlaces,
     priv runtime: RuntimeState,
 }
 
@@ -1717,6 +1723,15 @@ priv fn close_opt_proxy(move opt: Option<bdev.transport.BoundProxy>) needs { std
     match move opt {
         .Some(p) => p.close(),
         .None => (),
+    }
+}
+
+priv fn with_places(
+    move opt: Option<bdev.transport.BoundProxy>, places: bdev.transport.ConnPlaces,
+) -> Option<bdev.transport.BoundProxy> {
+    match move opt {
+        .Some(p) => .Some(p.limit_conns(places.share())),
+        .None => .None,
     }
 }
 
@@ -1784,6 +1799,7 @@ pub fn Server.bind_with_store(
     // Only the daemon changes this for its process. If it fails, a launch that cannot be identified
     // is orphaned instead of stopped.
     let _ = bdev.runtime.keep_exited_children()
+    let open_files = bdev.runtime.raise_open_file_limit()
 
     let store_res: Result<(StateStore, StoreLoadSummary), Error> = try {
         Result.Ok(StateStore.open_with_store(verified.path)?)
@@ -2148,6 +2164,7 @@ pub fn Server.bind_with_store(
         last_incarnations: Map.new<str, u64>(),
         ready: true,
         shutdown_requested: false,
+        open_files,
         recovery_report,
     }
     keep_unheld_stops(mut runtime)
@@ -2164,17 +2181,20 @@ pub fn Server.bind_with_store(
         stop_flag: move ctrl_flag,
         waker: move waker,
     }
+    // Both proxies share the places, so neither can take the files that the other or the daemon needs.
+    let places = bdev.transport.ConnPlaces.new(most_proxied_conns(open_files))
     let srv = Server {
         lock: move lock,
         sock_spec,
         listener: move listener,
         poller: move poller,
         signals: move signals,
-        http_proxy: move http_proxy,
+        http_proxy: with_places(move http_proxy, places),
         http_proxy_ctrl: move http_proxy_ctrl,
-        https_proxy: move https_proxy,
+        https_proxy: with_places(move https_proxy, places),
         https_proxy_ctrl: move https_proxy_ctrl,
         stop_flag: move stop_flag,
+        places: move places,
         runtime,
     }
     (move srv, move ctrl)
@@ -2236,6 +2256,7 @@ priv fn run_server_with_barrier(
         https_proxy,
         https_proxy_ctrl,
         stop_flag,
+        places,
         runtime,
     } = move srv
 
@@ -2249,6 +2270,7 @@ priv fn run_server_with_barrier(
         runtime.recovery_report,
         std.sys.Clock.now(),
     )
+    let most_clients = most_control_clients(runtime.open_files)
     let shared_rt = std.sync.Shared.new_mutex<RuntimeState>(move runtime)
     let bridge_closed = std.sync.Shared.new_atomic<bool>(false)
     let queues = ControlQueues.new()
@@ -2265,6 +2287,7 @@ priv fn run_server_with_barrier(
     let ready_events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64u64)
     let shutdown_draining = false
     let listening = true
+    let accept_again_ns: u64 = 0u64
     let shutdown_grace_until_ns: u64 = 0u64
     let http_shutdown_grace_until_ns: u64 = 0u64
     let last_fanned_cursor: u64 = init_fanned_cursor
@@ -2443,7 +2466,7 @@ priv fn run_server_with_barrier(
                 compute_daemon_poll_wait_ns(shutdown_draining, rt.needs_store_recovery(), rt.next_store_recovery_ns, adopted_tasks, std.sys.Clock.now())
             })
             // A connection that cannot be taken now would only wake this loop again and again.
-            let takes_clients = !shutdown_draining && conns.len() < MAX_CLIENTS
+            let takes_clients = !shutdown_draining && conns.len() < most_clients && std.sys.Clock.now() >= accept_again_ns
             if takes_clients != listening {
                 listening = if takes_clients { register_listener(mut poller, listener) } else {
                     std.sys.Poll.deregister(mut poller, listener.borrow().raw_fd()) ?? ()
@@ -2479,13 +2502,20 @@ priv fn run_server_with_barrier(
                 }
                 if tok == TOKEN_LISTENER {
                     if !shutdown_draining {
-                        accept_pending_clients(
+                        let failed = accept_pending_clients(
                             listener,
                             mut poller,
                             mut conns,
                             mut next_token,
                             my_euid,
+                            most_clients,
                         )
+                        if failed is .Some(code) {
+                            // A waiting client would only wake this loop again and again.
+                            let now = std.sys.Clock.now()
+                            accept_again_ns = now + ACCEPT_PAUSE_NS
+                            if code == std.os.EMFILE || code == std.os.ENFILE { places.note_short(now) }
+                        }
                     }
                     continue
                 }
@@ -2535,6 +2565,7 @@ priv fn run_server_with_barrier(
                     if next_ready_inspection(mut rt) is .Some(seen) {
                         rt.inspecting = inspection_ch.try_send(seen) is .Ok(_)
                     }
+                    rt.files_short_ns = places.short_ns()
                     offer_tree_scan(mut rt, tree_ch)
                     queue_lost_readiness(rt, mut adopted_tasks)
                     while next_checkout_group(mut rt) is .Some(group) {
@@ -2686,6 +2717,7 @@ priv fn run_server_with_barrier(
     std.sync.Shared.release_atomic<bool>(move bridge_closed)
     std.sync.Shared.release_mutex<RuntimeState>(move shared_rt)
     std.sync.Shared.release_atomic<bool>(move stop_flag)
+    places.release()
 }
 
 priv fn adopted_revalidation_for(
@@ -4634,31 +4666,29 @@ priv fn register_listener(mut poller: std.sys.Poller, listener: std.os.Fd) -> bo
     } catch { std.sys.IoError { .. } => false }
 }
 
+/// Returns the error of an accept that failed although a client waits.
 priv fn accept_pending_clients(
     listener: std.os.Fd,
     mut poller: std.sys.Poller,
     mut conns: Vec<ClientConn>,
     mut next_token: u64,
     expected_uid: u32,
-) needs { std.os.Libc, std.sys.Poll, PeerAuth } {
+    most: u64,
+) -> Option<i32> needs { std.os.Libc, std.sys.Poll, PeerAuth } {
     loop {
-        if conns.len() >= MAX_CLIENTS {
-            break
-        }
+        if conns.len() >= most { return .None }
         let acc_res: Result<std.os.Fd, i32> = try {
             Result.Ok(std.os.unix_accept(listener)?)
         } catch {
             std.os.Errno { code } => Result.Err(code),
         }
-        let keep_going = match move acc_res {
-            Result.Ok(client_fd) => {
-                register_accepted_client(move client_fd, mut poller, mut conns, mut next_token, expected_uid)
-                true
+        match move acc_res {
+            Result.Ok(client_fd) => register_accepted_client(move client_fd, mut poller, mut conns, mut next_token, expected_uid),
+            Result.Err(code) => {
+                if code == std.os.EAGAIN { return .None }
+                // After these two the next client may still wait.
+                if code != std.os.EINTR && code != std.os.ECONNABORTED { return .Some(code) }
             },
-            Result.Err(code) => code == std.os.EINTR,
-        }
-        if !keep_going {
-            break
         }
     }
 }
@@ -5283,6 +5313,17 @@ pub fn Client.diagnostics(
     }
     let reply = send_unix_http_request(client.control_socket, "GET", target, [], "", 10_000u64)?
     decode_reply_or_error<DiagnosticsResponse>(client.control_socket, reply)?
+}
+
+/// What the daemon says about itself. An older daemon does not know the scope and answers for all services.
+pub fn Client.daemon_diagnostics(
+    client: Client,
+) -> Vec<DiagnosticItem> needs { std.os.Libc, std.sys.Poll, std.sys.Clock, PeerAuth } fails { Error } {
+    let reply = send_unix_http_request(client.control_socket, "GET", "/v1/diagnostics?scope=daemon", [], "", 10_000u64)?
+    let all = decode_reply_or_error<DiagnosticsResponse>(client.control_socket, reply)?.diagnostics
+    let own: Vec<DiagnosticItem> = []
+    for i in 0u64..all.len() { if all[i].service_id is .None { own.push(all[i].clone()) } }
+    own
 }
 
 pub fn Client.shutdown(

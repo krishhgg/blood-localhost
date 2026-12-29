@@ -52,6 +52,8 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 
 - At most four starts or runs, and four stops or removals, happen at the same time. Up to 40 more of each kind wait until one ends. A stop or removal cancels a start of the same preview that still waits. Other previews keep answering.
 - Each request opens a new connection to the app, even when the browser reuses its own.
+- About 400 connections to previews can be open at a time. The daemon raises its limit on open files to 1024 and keeps some for its own work. When no place is left, connections that only wait for their next request are closed first. Then new ones are closed at once, and `bdev status` says why. With a lower hard limit there are fewer: 80 with 256 files.
+- Apps inherit that limit. On a Mac, where a shell usually has 256, an app sees a soft limit of 1024 open files.
 - If a disk hangs without an error, `bdev list`, `status`, `inspect`, `logs` and the state and diagnostics requests can block all previews until it answers.
 - Control requests over HTTP and HTTPS cannot use chunked transfer encoding. Their body can be at most 1 MiB and must arrive within 10 seconds.
 - Over HTTP, `/v1/events` sends the saved events and then ends. Following new events works only on the control socket.
