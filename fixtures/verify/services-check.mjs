@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, before, test } from 'node:test'
 import { childEnvironment } from './environment.mjs'
-import { waitFor } from './processes.mjs'
+import { parseProcesses, waitFor } from './processes.mjs'
 import { keysIn, messagingServices, randomName, withPostgres, withRedis } from './services.mjs'
 import { createWorkspace } from './workspace.mjs'
 
@@ -277,6 +277,26 @@ test('api, worker and reset, started directly, refuse data they did not create',
   })
 })
 
+test('a reset leaves a namespace alone whose name continues with :sidebar', async () => {
+  const own = { SQLITE_PATH: sqliteFile(`${keep}-short`), REDIS_NAMESPACE: `${keep}-short` }
+  const { started, output } = await runProgram('api', own)
+  assert.ok(started, output)
+  const nested = `${own.REDIS_NAMESPACE}:sidebar`
+  await withRedis(redisUrl, async (client) => {
+    await client.set(`${nested}:owner`, 'someone-else')
+    await client.set(`${nested}:sidebar:1`, 'keep me')
+    await client.lPush(`${nested}:jobs`, 'keep me')
+    await client.lPush(`${nested}:jobs:processing`, 'keep me')
+  })
+  const before = await everything()
+  await withRedis(redisUrl, (client) => client.set(`${own.REDIS_NAMESPACE}:sidebar:1`, 'our own cache'))
+  const { code, output: report } = await runProgram('reset', own)
+  assert.equal(code, 0, report)
+  // Our own cache is gone and everything else is the same. Resetting rewrites our database file.
+  const { files, ...after } = await everything()
+  assert.deepEqual(after, { databases: before.databases, rows: before.rows, redis: before.redis })
+})
+
 test('api and worker refuse a namespace that someone else marks first', async () => {
   for (const program of ['api', 'worker']) {
     const namespace = `${keep}-race-${program}`
@@ -348,7 +368,7 @@ async function silentServer() {
     for (const socket of sockets) socket.destroy()
     server.close()
   }
-  return { address: `127.0.0.1:${server.address().port}`, close }
+  return { address: `127.0.0.1:${server.address().port}`, close, connections: () => sockets.size }
 }
 
 test('an unusable Redis or PostgreSQL address fails in bounded time and leaves nothing', () =>
@@ -438,3 +458,50 @@ for (const [moment, ready] of [['the setup', /^/], ['the checks', /^ok   GET \/_
       }
     }))
 }
+
+test('Ctrl-C ends an installation that would take minutes', async () => {
+  const tmp = await mkdtemp(join(tmpdir(), 'bdev-fixture-run-'))
+  const registry = await silentServer()
+  const processes = async () => {
+    const args = ['-A', '-o', 'pid=,ppid=,pgid=,lstart=,stat=,command=']
+    return parseProcesses((await run('ps', args, { env: { ...process.env, LC_ALL: 'C' } })).output)
+  }
+  const child = spawn('node', ['verify.mjs', 'vite-app'], {
+    cwd: import.meta.dirname,
+    env: {
+      ...process.env,
+      FIXTURE_TMPDIR: tmp,
+      npm_config_cache: join(dir, 'empty-npm-cache'),
+      npm_config_registry: `http://${registry.address}`,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let installs = []
+  const stillRunning = async () => {
+    const keys = new Set((await processes()).map(({ key }) => key))
+    return installs.filter(({ key }) => keys.has(key))
+  }
+  try {
+    let output = ''
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => (output += chunk))
+    const closed = once(child, 'close')
+    await waitFor('both installations', async () => {
+      installs = (await processes()).filter(({ ppid, command }) => ppid === child.pid && /npm ci/.test(command))
+      return installs.length === 2 && registry.connections() >= 2
+    })
+    const began = performance.now()
+    child.kill('SIGINT')
+    const tooLong = setTimeout(() => child.kill('SIGKILL'), 10_000)
+    const [code] = await closed
+    clearTimeout(tooLong)
+    assert.equal(code, 130, `exit ${code} after ${Math.round(performance.now() - began)} ms\n${output}`)
+    assert.doesNotMatch(output, /NOT REMOVED/)
+    assert.deepEqual(await stillRunning(), [])
+    assert.deepEqual(await readdir(tmp), [])
+  } finally {
+    child.kill('SIGKILL')
+    for (const { pid } of await stillRunning()) process.kill(pid, 'SIGKILL')
+    registry.close()
+    await rm(tmp, { recursive: true, force: true, maxRetries: 5 })
+  }
+})

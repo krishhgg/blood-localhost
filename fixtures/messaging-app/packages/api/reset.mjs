@@ -18,8 +18,11 @@ try {
     if ((await db.state(owner)) !== 'ours') refuse(db.name)
     if ((await namespaceState(redis, settings)) !== 'ours') refuse(`the Redis namespace ${redisNamespace}`)
     await reseed(db)
-    // Only the keys the app writes. A longer namespace can start with this one.
-    await redis.del([...(await keysIn(redis, `${redisNamespace}:sidebar`)), queue, `${queue}:processing`])
+    // Only the keys the app writes. A longer namespace can start with this one, even with its sidebar
+    // keys, so those have to end in a user number.
+    const sidebar = `${redisNamespace}:sidebar`
+    const cached = (await keysIn(redis, sidebar)).filter((key) => /^:\d+$/.test(key.slice(sidebar.length)))
+    await redis.del([...cached, queue, `${queue}:processing`])
   } finally {
     redis.destroy()
   }

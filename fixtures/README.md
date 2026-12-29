@@ -79,7 +79,7 @@ Two more scripts check the checker:
 CHECK_REDIS_URL=redis://127.0.0.1:6379 \
   CHECK_POSTGRES_URL=postgres://user:password@127.0.0.1:5432/postgres \
   node --test services-check.mjs
-# Breaks a copy of a fixture in 16 ways. Each must fail at the check meant for it.
+# Breaks a copy of a fixture in 17 ways. Each must fail at the check meant for it.
 node breaks.mjs --redis-url redis://127.0.0.1:6379
 ```
 

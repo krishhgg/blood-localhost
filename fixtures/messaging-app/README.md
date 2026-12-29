@@ -54,6 +54,6 @@ Open `/conversations/42` and delete it. The API always returns 200 and always re
 
 The sidebar is cached per user. The broken version clears the cache key for the conversation instead. The cosmetic fix only hides the row in the open tab. Commit a different `deleteMode` in `fixture.config.json` to give a branch its own fix.
 
-Every delete queues a job that summarizes the remaining conversations. The stub charges 3 micro-dollars per input token and 15 per output token, where a token is a word. For the seed data after deleting 42, that is 34 input tokens, 3 output tokens and 147 micro-dollars. `GET /api/jobs` shows attempts and cost. `GET /v1/usage` on the stub shows its totals.
+Every delete queues a job that summarizes the remaining conversations. The stub charges 3 micro-dollars per input token and 15 per output token, where a token is a word. For the seed data after deleting 42, that is 34 input tokens, 3 output tokens and 147 micro-dollars. `GET /api/jobs` shows attempts and cost. `GET /v1/usage` on the stub shows its totals. A killed worker's job is picked up again when a worker starts, and an attempt whose result is already stored does not run again. If the worker is killed after the model has answered but before the result is stored, the call is repeated and charged again.
 
 Hot-edit target: `packages/web/src/hot-edit.jsx`

@@ -30,9 +30,8 @@ async function summarize({ userId, attempt }) {
   return response.json()
 }
 
-async function run(raw) {
-  const job = JSON.parse(raw)
-  let next = null
+// Calls the model once, stores the outcome and returns the new status.
+async function attempt(job) {
   try {
     const { text, usage, cost_microusd: cost } = await summarize(job)
     await db.query(
@@ -41,18 +40,22 @@ async function run(raw) {
       [job.attempt, text, usage.input_tokens, usage.output_tokens, cost, job.id],
     )
     console.log(`job ${job.id} done on attempt ${job.attempt}`)
+    return 'done'
   } catch (error) {
-    const retry = job.attempt < MAX_ATTEMPTS
     console.error(`job ${job.id} attempt ${job.attempt} failed: ${error.message}`)
-    await db.query('update jobs set status = $1, attempts = $2 where id = $3', [
-      retry ? 'retrying' : 'failed',
-      job.attempt,
-      job.id,
-    ])
-    if (retry) next = JSON.stringify({ ...job, attempt: job.attempt + 1 })
+    const status = job.attempt < MAX_ATTEMPTS ? 'retrying' : 'failed'
+    await db.query('update jobs set status = $1, attempts = $2 where id = $3', [status, job.attempt, job.id])
+    return status
   }
+}
+
+async function run(raw) {
+  const job = JSON.parse(raw)
+  // A worker that was killed can have stored the outcome of this attempt without removing the entry.
+  const [{ status: stored, attempts } = {}] = await db.query('select status, attempts from jobs where id = $1', [job.id])
+  const status = attempts >= job.attempt ? stored : await attempt(job)
   const done = redis.multi().lRem(processing, 1, raw)
-  if (next) done.lPush(queue, next)
+  if (status === 'retrying') done.lPush(queue, JSON.stringify({ ...job, attempt: job.attempt + 1 }))
   await done.exec()
 }
 

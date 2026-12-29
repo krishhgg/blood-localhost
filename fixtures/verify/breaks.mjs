@@ -17,6 +17,7 @@ const SHARED = `broken_${randomBytes(6).toString('hex')}`
 
 const ISOLATION = 'deletes and jobs in one running worktree change nothing in the other'
 const ONE_JOB = 'bug: delete returns 200, the sidebar still shows conversation 42, and one job runs'
+const KILLED_WORKER = 'a job that a killed worker had taken runs exactly once after a restart'
 const LOOPBACK = 'listens on 127.0.0.1 and no other address'
 const API = 'packages/api/server.mjs'
 const REDIS = 'packages/shared/redis.mjs'
@@ -59,8 +60,8 @@ const BREAKS = [
     'job queued twice',
     'messaging-app',
     [[API, '      await redis.lPush(queue,', "      await redis.lPush(queue, JSON.stringify({ id: jobId, userId: user.id, attempt: 1 }))\n      await redis.lPush(queue,"]],
-    ONE_JOB,
-    /model calls or cost/,
+    KILLED_WORKER,
+    /one delete queued more than one entry/,
   ],
   [
     'two job rows',
@@ -134,8 +135,15 @@ const BREAKS = [
     'jobs of a killed worker are lost',
     'messaging-app',
     [[WORKER, "  while (await redis.lMove(processing, queue, 'LEFT', 'RIGHT'));\n", '']],
-    'a job that a killed worker had taken runs exactly once after a restart',
+    KILLED_WORKER,
     /an empty queue/,
+  ],
+  [
+    'finished job runs again',
+    'messaging-app',
+    [[WORKER, 'attempts >= job.attempt', 'false']],
+    'a finished job that a killed worker left in Redis does not run again',
+    /the model was called again/,
   ],
 ]
 

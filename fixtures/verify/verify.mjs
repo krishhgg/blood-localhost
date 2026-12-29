@@ -150,6 +150,7 @@ let workspace
 let browser
 let services
 let interrupted = false
+const interruption = new AbortController()
 let settingUp
 let cleaning
 
@@ -200,13 +201,21 @@ async function removeEverything() {
 process.on('SIGINT', async () => {
   if (interrupted) process.exit(130)
   interrupted = true
+  interruption.abort(new Error('interrupted'))
   console.error('Cleaning up. Press Ctrl-C again to exit without it.')
   await cleanUp()
   process.exit(130)
 })
 
 try {
-  workspace = await setUp(() => createWorkspace(fixtureDir, { branches: ['competing'], hotEditFile: hotEdit }))
+  workspace = await setUp(() =>
+    createWorkspace(fixtureDir, {
+      branches: ['competing'],
+      hotEditFile: hotEdit,
+      signal: interruption.signal,
+      onFolder: (folder) => (workspace = folder),
+    }),
+  )
   if (messaging) {
     services = messagingServices({ redisUrl: options['redis-url'], postgresUrl: options['postgres-url'] })
     await setUp(() => services.create(workspace.worktrees))

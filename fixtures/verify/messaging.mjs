@@ -51,7 +51,9 @@ export async function messagingChecks({ check, start, openPage, browser, worktre
   const queueLengths = ({ env }) =>
     redis(async (client) => {
       const queue = `${env.REDIS_NAMESPACE}:jobs`
-      return { waiting: await client.lLen(queue), taken: await client.lLen(`${queue}:processing`) }
+      // In one step, because a retry can move the job between two separate reads.
+      const [waiting, taken] = await client.multi().lLen(queue).lLen(`${queue}:processing`).exec()
+      return { waiting, taken }
     })
   // A job is in one of the two lists until it is finished, and a retry moves it in one step.
   const idle = (app) =>
@@ -254,14 +256,33 @@ export async function messagingChecks({ check, start, openPage, browser, worktre
     await first.server.signal(pid, 'SIGSTOP')
     await deleteConversation(first, 42)
     // Redis hands the job to the stopped worker, which can do nothing with it.
-    await waitFor('the worker to take the job', async () => {
-      return isDeepStrictEqual(await queueLengths(first), { waiting: 0, taken: 1 })
-    })
+    await waitFor('the worker to take the job', async () => (await queueLengths(first)).taken)
+    // Only visible here, because the worker skips a second entry for a finished job.
+    assert.deepEqual(await queueLengths(first), { waiting: 0, taken: 1 }, 'one delete queued more than one entry')
     assert.equal((await usageOf(first)).calls, 0)
     await first.server.signal(pid, 'SIGKILL')
     await stop(first)
     const second = await start(main, 'PORT')
     const usage = await assertOneJob(second, 1)
+    await stop(second)
+    return usage
+  })
+
+  await check('a finished job that a killed worker left in Redis does not run again', async () => {
+    await reset(main)
+    const first = await start(main, 'PORT')
+    await deleteConversation(first, 42)
+    await assertOneJob(first, 1)
+    const jobs = await jobsOf(first)
+    await stop(first)
+    const entry = JSON.stringify({ id: jobs[0].id, userId: 1, attempt: 1 })
+    await redis((client) => client.lPush(`${main.env.REDIS_NAMESPACE}:jobs:processing`, entry))
+    const second = await start(main, 'PORT')
+    await idle(second)
+    assert.deepEqual(await jobsOf(second), jobs)
+    // The stub counts from zero again after a restart.
+    const usage = await usageOf(second)
+    assert.deepEqual(usage, { calls: 0, failed: 0, cost_microusd: 0 }, 'the model was called again')
     await stop(second)
     return usage
   })
