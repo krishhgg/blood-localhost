@@ -84,17 +84,28 @@ def identity(pid):
 
 
 def log_writers(state):
-    """The running log writers of this run's apps, told by their log folder: PID to what identity() says."""
-    seen = subprocess.run(["ps", "-axww", "-o", "pid=,command="], text=True, capture_output=True, timeout=10, check=True)
-    pids = [int(line.split()[0]) for line in seen.stdout.splitlines() if f" __log-writer --dir {state}/logs/" in line]
-    return {pid: was for pid in pids if (was := identity(pid)) is not None}
+    """The running log writers of this run's apps: PID to its log folder and what identity() says."""
+    def look():
+        mark = " __log-writer --dir "
+        seen = subprocess.run(["ps", "-axww", "-o", "pid=,command="], text=True, capture_output=True, timeout=10, check=True)
+        return {int(line.split()[0]): line.split(mark)[1].split(" --")[0] for line in seen.stdout.splitlines()
+                if f"{mark}{state}/logs/" in line}
+
+    found = {pid: (folder, identity(pid)) for pid, folder in look().items()}
+    # A PID can get a new owner between the two questions. The identity counts only if it is a log writer's.
+    still = look()
+    return {pid: (folder, was) for pid, (folder, was) in found.items() if was is not None and still.get(pid) == folder}
 
 
-def wait_for_writers(writers, seconds=10):
-    """A log writer is a process of its own. It saves the end of the log after its app and the daemon have ended."""
+def wait_for_end(writers, seconds=10):
+    """Waits for what writes into this run's folder: PID to a name and what identity() says.
+
+    A log writer is a process of its own. It saves the end of the log when the last process that
+    holds its pipe has ended, whether the daemon still runs or not.
+    """
     end = time.monotonic() + seconds
-    while left := {pid: was for pid, was in writers.items() if identity(pid) == was}:
-        assert time.monotonic() < end, f"log writers still running {seconds} seconds after their apps ended: {left}"
+    while left := {pid: name for pid, (name, was) in writers.items() if identity(pid) == was}:
+        assert time.monotonic() < end, f"still running after {seconds} seconds and writing into this run's folder: {left}"
         time.sleep(0.02)
 
 
@@ -162,6 +173,9 @@ def verify(binary, root):
     started = {}
     idle = []
     cli("daemon", "start")
+    daemon = json.loads((state / "daemon.lock").read_text())["pid"]
+    daemon_was = identity(daemon)
+    assert daemon_was is not None, "the daemon has ended"
     try:
         launch = ("--", "python3", "-u", "app.py")
         started_at = time.monotonic()
@@ -213,20 +227,25 @@ def verify(binary, root):
         for p in idle:
             p.kill()
             p.wait()
-        writers = log_writers(state)
+        writers = {daemon: ("the daemon", daemon_was)}
         try:
-            cli("daemon", "stop")
+            try:
+                writers |= log_writers(state)
+            finally:
+                cli("daemon", "stop")
         finally:
-            for pid, was in started.items():
+            # The daemon first: it would go on writing there, and it is still up only if its stop failed.
+            # An app process is not a check yet: a stop can miss a worker in another session whose parent has ended.
+            for what, pid, was in [("the daemon", daemon, daemon_was), *(("the app", *app) for app in started.items())]:
                 if was is not None and identity(pid) == was:
-                    # Not a check yet: a stop can miss a worker in another session whose parent has ended.
-                    print(f"NOTE process {pid} of the app was still running after `daemon stop`, so this script ends it")
+                    print(f"NOTE process {pid} of {what} still ran when `daemon stop` was over, so this script ends it")
                     try:
                         os.kill(pid, 9)
                     except ProcessLookupError:
                         pass
-        # Its log folder can be deleted only when nobody writes there any more.
-        wait_for_writers(writers)
+            # The folder can be deleted only when nobody writes there any more, also after a failed stop.
+            # The second look finds the writer of a start that was cut off.
+            wait_for_end(writers | log_writers(state))
 
 
 if __name__ == "__main__":
