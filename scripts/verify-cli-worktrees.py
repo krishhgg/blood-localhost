@@ -25,8 +25,8 @@ def verify(binary, root):
             cwd=cwd, text=True, capture_output=True, timeout=30,
         )
         if error:
-            assert result.returncode != 0, result.stdout
-            assert json.loads(result.stderr or result.stdout)["error"]["code"] == error, result
+            assert result.returncode != 0 and not result.stdout, result
+            assert json.loads(result.stderr)["error"]["code"] == error, result
             return
         assert result.returncode == 0 and not result.stderr, result
         return json.loads(result.stdout)

@@ -2,6 +2,7 @@
 commands which only read leave a changed checkout to the next request or start."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from http.client import HTTPConnection
 import json
 import os
@@ -50,14 +51,22 @@ class Fixture:
         return self
 
     def __exit__(self, *_):
-        for pid in [self.daemon, *self.pids]:
+        # The slash keeps apart fixtures where one name starts with the other, such as `unreadable`.
+        def left():
+            lines = subprocess.run(["ps", "-axww", "-o", "pid=,stat=,command="], text=True, capture_output=True).stdout
+            rows = [line.split(None, 2) for line in lines.splitlines() if f"{self.root}/" in line]
+            return [int(row[0]) for row in rows if not row[1].startswith("Z")]
+
+        for pid in {self.daemon, *self.pids, *left()}:
             if self.alive(pid):
-                os.kill(pid, signal.SIGKILL)
+                with suppress(ProcessLookupError):  # It ended after the look.
+                    os.kill(pid, signal.SIGKILL)
+        until(lambda: not left())  # The folder is removed next.
 
     def alive(self, pid):
         """True while `pid` runs and its command line names this fixture's own folder."""
         proc = subprocess.run(["ps", "-ww", "-o", "stat=,command=", "-p", str(pid)], text=True, capture_output=True)
-        return bool(pid) and str(self.root) in proc.stdout and not proc.stdout.lstrip().startswith("Z")
+        return bool(pid) and f"{self.root}/" in proc.stdout and not proc.stdout.lstrip().startswith("Z")
 
     def json(self, *args, command=()):
         proc = subprocess.run([self.binary, *map(str, args), "--state-dir", str(self.state), "--json", *map(str, command)],
@@ -357,6 +366,46 @@ def renumbered_unproven(fx):
     return f"{seen}, and a new preview after 'bdev remove'"
 
 
+# What the commands and the HTTP routes that only read answer, by the last word of their name.
+FIELDS = {
+    "list": {"event_cursor", "services"},
+    "status": {"event_cursor", "services"},
+    "diagnostics": {"event_cursor", "diagnostics"},
+    "inspect": {"event_cursor", "service", "endpoint", "diagnostics"},
+    "logs": {"service_id", "preview_id", "from_cursor", "next_cursor", "earliest_cursor", "available_end_cursor",
+             "lines", "truncated", "dropped_bytes", "write_error_count", "writer_exited"},
+}
+# How a preview is shown whose checkout changed while its app kept running: state, ready and failure code.
+SHOWN = {
+    "untouched": ("ready", True, None),
+    "deleted": ("removed", False, GONE[1]),
+    "replaced": ("removed", False, GONE[1]),
+    "moved": ("starting", False, None),
+    "hidden": ("starting", False, UNSURE[1]),
+}
+
+
+def check_read(kind, route, targeted, failed, text, name, other):
+    """Compare one answer about the preview `name` with what `kind` must give."""
+    data = json.loads(text)
+    assert data.pop("schema") == "blood-localhost/v1", (route, text)
+    if targeted and SHOWN[kind][0] == "removed":
+        assert failed and set(data) == {"error"} and data["error"]["code"] == GONE[1], (route, text)
+        return
+    assert not failed and data.pop("daemon_id") and set(data) == FIELDS[route], (route, text)
+    if route == "logs":
+        assert data["preview_id"] == name and isinstance(data["lines"], list), text
+    shown = data.get("services", [data["service"]] if "service" in data else [])
+    states = {snap["preview_id"]: (snap["state"], snap["ready"], (snap["failure"] or {}).get("code")) for snap in shown}
+    if route in ("list", "status"):
+        assert states == {name: SHOWN[kind], other: SHOWN["untouched"]}, (route, states)
+    elif route == "inspect":
+        assert states == {name: SHOWN[kind]} and bool(data["endpoint"]) == SHOWN[kind][1], (route, text)
+    if "diagnostics" in data:
+        found = [(item["code"], item["preview_id"]) for item in data["diagnostics"]]
+        assert found == ([("SERVICE_NOT_READY", name)] if kind == "hidden" else []), (route, found)
+
+
 def reads(kind):
     """Neither the saved registry nor the app may change, whatever happened to the checkout."""
     def case(fx):
@@ -399,12 +448,16 @@ def reads(kind):
             for args in (["inspect", name], ["logs", name], ["list"], ["status"]):
                 proc = subprocess.run([fx.binary, *args, "--state-dir", str(fx.state), "--json"], text=True,
                                       capture_output=True, timeout=60)
-                assert proc.stdout or proc.stderr, args
+                assert bool(proc.returncode) != bool(proc.stdout) == (not proc.stderr), (args, proc)
+                check_read(kind, args[0], name in args, proc.returncode, proc.stdout or proc.stderr, name,
+                           other["preview_id"])
                 answers[args[0]] = proc.returncode
             for route in ("diagnostics", f"diagnostics?target={name}", f"services/inspect?target={name}",
                           f"services/logs?target={name}"):
                 status, text = http(f"/v1/{route}")
-                assert status not in (403, 404, 405) and (status == 200 or kind != "untouched"), (route, status, text)
+                assert status == (GONE[0] if "?" in route and SHOWN[kind][0] == "removed" else 200), (route, status, text)
+                check_read(kind, route.split("?")[0].split("/")[-1], "?" in route, status != 200, text, name,
+                           other["preview_id"])
                 answers[route.split("?")[0]] = status
         time.sleep(1)
         after = saved()
@@ -412,7 +465,6 @@ def reads(kind):
         assert after[1] == before[1], [
             {key: (old[key], new[key]) for key in old if old[key] != new[key]} for old, new in zip(before[1], after[1])]
         assert fx.alive(snap["process"]["pid"]) and fx.alive(other["process"]["pid"]), "an app was stopped"
-        assert kind != "untouched" or not any(answers[k] for k in ("inspect", "logs", "list", "status")), answers
         # The comparison does notice a change: a request for the preview is allowed to make one.
         if kind in ("deleted", "replaced"):
             assert fx.answers(snap, 1)[-1] == GONE and saved()[0] != before[0]

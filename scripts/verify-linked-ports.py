@@ -206,5 +206,15 @@ http.server.HTTPServer(("127.0.0.1", port), App).serve_forever()
     print("PASS saved listener permissions, corrupt state and symlink refusal")
 
 
+def end(binary, state):
+    """End the daemon and its apps, also after a failure or Ctrl-C."""
+    # A daemon that was killed left its apps behind. A new one takes them over, and its stop ends them.
+    for action in ("start", "stop"):
+        subprocess.run([binary, "daemon", action, "--state-dir", state], capture_output=True, timeout=90)
+
+
 if __name__ == "__main__":
-    verify(sys.argv[1], sys.argv[2], Path(sys.argv[3]))
+    try:
+        verify(sys.argv[1], sys.argv[2], Path(sys.argv[3]))
+    finally:
+        end(sys.argv[1], sys.argv[2])

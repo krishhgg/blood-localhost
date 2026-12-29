@@ -438,5 +438,15 @@ else:
     print("PASS removed and replaced previews, writes, upgrades, foreign port reuse and durable tombstones")
 
 
+def end(binary, state):
+    """End the daemon and its apps, also after a failure or Ctrl-C."""
+    # A daemon that was killed left its apps behind. A new one takes them over, and its stop ends them.
+    for action in ("start", "stop"):
+        subprocess.run([binary, "daemon", action, "--state-dir", state], capture_output=True, timeout=90)
+
+
 if __name__ == "__main__":
-    verify(sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]))
+    try:
+        verify(sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]))
+    finally:
+        end(sys.argv[1], sys.argv[2])

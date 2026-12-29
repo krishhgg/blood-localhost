@@ -1,6 +1,7 @@
 """Check what `bdev stop`, `bdev daemon stop` and a failed start claim against the processes that run."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from http.client import HTTPConnection
 import ctypes
 import errno
@@ -70,14 +71,18 @@ class Fixture:
 
     def __exit__(self, *_):
         # `alive` checks that a PID still runs from this fixture before it is signaled.
-        for pid in [self.daemon, *self.pids, *self.left(self.root)]:
+        # The slash keeps apart fixtures where one name starts with the other, such as `unidentified`.
+        folder = f"{self.root}/"
+        for pid in [self.daemon, *self.pids, *self.left(folder)]:
             if self.alive(pid):
-                os.kill(pid, signal.SIGKILL)
+                with suppress(ProcessLookupError):  # It ended after the look.
+                    os.kill(pid, signal.SIGKILL)
+        until(lambda: not self.left(folder))  # The folder is removed next.
 
     def alive(self, pid):
         """True while `pid` runs and its command line names this fixture's own folder."""
         proc = subprocess.run(["ps", "-ww", "-o", "stat=,command=", "-p", str(pid)], text=True, capture_output=True)
-        return bool(pid) and str(self.root) in proc.stdout and not proc.stdout.lstrip().startswith("Z")
+        return bool(pid) and f"{self.root}/" in proc.stdout and not proc.stdout.lstrip().startswith("Z")
 
     def left(self, folder):
         """Every running process whose command line names `folder`, which lies in this fixture."""
