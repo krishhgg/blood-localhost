@@ -85,4 +85,6 @@ node breaks.mjs --redis-url redis://127.0.0.1:6379
 
 Add `--evidence out.json` to save the results, or `--channel chrome` to use an installed Chrome. The fixtures are self-contained, so a few files exist more than once. `check-copies.mjs` fails when the copies drift apart.
 
+[`bench`](bench) uses the same fixtures to compare dev-server tools: waiting times, memory and CPU.
+
 Everything here was written for this repository and is covered by its [license](../LICENSE). Dependencies are installed from npm and are not included.
