@@ -45,8 +45,11 @@ async function openSqlite(path) {
   // Opened on first use, because opening a file that does not exist creates it.
   let db
   const open = () => {
-    if (!db) mkdirSync(dirname(path), { recursive: true })
-    return (db ??= new DatabaseSync(path, { timeout: 5000 }))
+    if (db) return db
+    mkdirSync(dirname(path), { recursive: true })
+    db = new DatabaseSync(path)
+    db.exec('pragma busy_timeout = 5000') // older Node.js 22 releases ignore the `timeout` option
+    return db
   }
   return {
     name: `sqlite:${basename(path)}`,
