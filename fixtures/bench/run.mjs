@@ -102,7 +102,7 @@ const session = {
 
 const file = values.resume ?? values.out
 if (values.resume) await claim(file)
-abort.signal.throwIfAborted() // before anything is written, and nothing below waits until then
+abort.signal.throwIfAborted() // before anything is written
 const emit = (record) => appendFileSync(file, `${JSON.stringify({ ...record, rules_commit: code.rules_commit })}\n`)
 let history = []
 if (values.resume) {
@@ -111,6 +111,7 @@ if (values.resume) {
   Object.assign(session, { id: records[0].id, started: records[0].started })
   // Only if the bench was killed outright. Nobody else has this ID.
   await killTagged(session.id, 'BENCH_SESSION')
+  abort.signal.throwIfAborted()
   emit({ type: 'resume', pid: process.pid, at: new Date().toISOString(), finished_runs: history.length, cut_bytes: cut })
   console.log(`continuing after ${history.length} finished runs`)
 } else {
@@ -150,10 +151,13 @@ try {
     // A trial counts every run, so its history does too.
     history: values.trial ? history.map((run) => ({ ...run, valid: true })) : history,
     deadline,
+    signal: abort.signal,
     async attempt(place, { afterInvalid }) {
       const result = await scenario({ ...place, afterInvalid })
       if (!result.stop) failed += failedRuns([result], values.trial).length
       const notes = [result.status !== 'cut-short' && result.reason, ...result.invalid_because.map((why) => `INVALID: ${why}`)].filter(Boolean)
+      // What went wrong besides the interruption is not in the reason.
+      if (result.stop) notes.push(...result.problems.map(({ text }) => text))
       const about = `round ${place.round}  ${place.tool} x${place.worktrees} ${place.mode}`
       console.log(`${about}: ${result.status} ${result.took_seconds}s after waiting ${result.waited_seconds}s${notes.length ? ` (${notes.join('; ')})` : ''}`)
       // The records of a trial still say which runs were invalid.

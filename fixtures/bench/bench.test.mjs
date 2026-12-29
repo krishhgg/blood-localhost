@@ -174,6 +174,15 @@ test('no run starts after the time limit, and Ctrl-C ends the plan', async () =>
   assert.deepEqual([late.end, late.log.length], [{ complete: false, reason: 'not finished within 24 hours' }, 0])
   const stopped = await plan(() => ({ valid: false, stop: 'Ctrl-C' }))
   assert.deepEqual([stopped.end, stopped.log.length], [{ complete: false, reason: 'Ctrl-C' }, 1])
+  // While a run finishes: no other run starts, and the plan does not end as complete after the last one.
+  const { log } = await plan(() => ({ valid: true }))
+  for (const last of [1, log.length]) {
+    const abort = new AbortController()
+    let runs = 0
+    const attempt = () => (++runs === last && abort.abort(new Error('Ctrl-C')), { valid: true })
+    const { end } = await plan(attempt, { signal: abort.signal })
+    assert.deepEqual([end, runs], [{ complete: false, reason: 'Ctrl-C' }, last])
+  }
 })
 
 test('a plan that is interrupted anywhere goes on exactly as if it had not been', async () => {

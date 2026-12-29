@@ -146,6 +146,13 @@ const BREAKS = [
     /the model was called again/,
   ],
   [
+    'two entries queued in one call',
+    'messaging-app',
+    [[API, "await redis.lPush(queue, JSON.stringify({ id: jobId, userId: user.id, attempt: 1 }))", "await redis.lPush(queue, Array(2).fill(JSON.stringify({ id: jobId, userId: user.id, attempt: 1 })))"]],
+    ONE_JOB,
+    /entries put into the queue/,
+  ],
+  [
     'retry is queued twice',
     'messaging-app',
     [[WORKER, 'done.lPush(queue, ', "done.lPush(queue, JSON.stringify({ ...job, attempt: job.attempt + 1 })).lPush(queue, "]],

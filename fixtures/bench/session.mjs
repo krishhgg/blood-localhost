@@ -70,7 +70,7 @@ export const failedRuns = (runs, trial) => runs.filter(({ valid, status }) => (v
 // Lets one process at a time continue a file. Two that start together would both find it stopped. The
 // kernel frees the name when the process ends, however it ends, so nothing stale can be left.
 export async function claim(file) {
-  const { dev, ino } = statSync(file)
+  const { dev, ino } = statSync(file, { bigint: true })
   const server = createServer((socket) => socket.destroy()).listen(`\0blood-localhost-bench-${dev}-${ino}`)
   try {
     await once(server, 'listening')
@@ -78,6 +78,7 @@ export async function claim(file) {
     if (error.code !== 'EADDRINUSE') throw error
     throw new Error(`cannot continue ${file}: another bench is continuing it`)
   }
+  server.on('error', () => {}) // the name stays taken, whatever happens to a connection
   return server.unref()
 }
 

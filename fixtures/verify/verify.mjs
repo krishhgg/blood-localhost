@@ -209,7 +209,7 @@ for (const [name, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
     if (interrupted) process.exit(code)
     interrupted = true
     interruption.abort(new Error('interrupted'))
-    console.error('Cleaning up. Press Ctrl-C again to exit without it.')
+    console.error('Cleaning up. Another Ctrl-C or SIGTERM exits without it.')
     await cleanUp()
     process.exit(code)
   })
