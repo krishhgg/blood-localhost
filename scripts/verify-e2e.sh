@@ -1372,6 +1372,11 @@ python3 "${REPO_ROOT}/scripts/verify-checkout-offline.py" "${BDEV_BIN}" >"${EVID
 record_scenario "drive-12-checkout-offline" "Checkouts deleted, replaced, moved, unmounted, unreadable or renumbered while no daemon ran" 0 "passed" \
   "49-checkout-offline.txt"
 
+# Uses a throwaway HOME for each case. Without certutil it says that it skipped the NSS cases.
+python3 "${REPO_ROOT}/scripts/verify-tls-trust.py" "${BDEV_BIN}" >"${EVIDENCE_DIR}/49-tls-user-trust.txt"
+record_scenario "drive-12-tls-user-trust" "Exported, installed and trusted told apart, and trust and untrust after failed or interrupted steps" 0 "passed" \
+  "49-tls-user-trust.txt"
+
 CHECKOUT_REPO="${SCRATCH_DIR}/repos/admission-main"
 init_repo "${CHECKOUT_REPO}" main
 python3 "${REPO_ROOT}/scripts/verify-checkout-admission.py" "${BDEV_BIN}" "${LIVE_PROXY_STATE_DIR}" "${CHECKOUT_REPO}" \
