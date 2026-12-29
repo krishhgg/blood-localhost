@@ -9,6 +9,7 @@ Usage: verify-slow-launches.py <bdev>
 import http.client
 import json
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -100,12 +101,27 @@ class Fixture:
         return self.cli("run", "--cwd", repo, "--adapter", "custom", "--ready-timeout-ms", limit_ms, "--state-dir",
                         self.state, "--json", "--", "python3", "app.py", f"{self.root}/", mode)
 
+    def connect(self, limit=10):
+        """A connection to the control socket. Its queue is short, so a crowd can find it full: then macOS refuses the
+        connection and Linux says that it would block."""
+        path = json.loads((self.state / "discovery.json").read_text())["control_socket"]
+        until = time.monotonic() + limit
+        while True:
+            conn = socket.socket(socket.AF_UNIX)
+            conn.settimeout(5)
+            try:
+                conn.connect(path)
+                self.conns.append(conn)
+                return conn
+            except (ConnectionRefusedError, BlockingIOError):
+                conn.close()
+                assert time.monotonic() < until, f"no connection, {len(self.conns)} others are open"
+                time.sleep(.01)
+
     def send(self, path, body=None):
         """Sends one request over the control socket and leaves its answer for `answer`."""
-        conn = socket.socket(socket.AF_UNIX)
-        self.conns.append(conn)
+        conn = self.connect()
         conn.settimeout(40)
-        conn.connect(json.loads((self.state / "discovery.json").read_text())["control_socket"])
         text = "" if body is None else json.dumps(body)
         conn.sendall(f"{'GET' if body is None else 'POST'} {path} HTTP/1.1\r\nHost: bdev.localhost\r\n"
                      f"Content-Length: {len(text)}\r\nConnection: close\r\n\r\n{text}".encode())
@@ -220,7 +236,10 @@ def stops(at):
 
 def overtaken(at):
     """A stop or removal that comes after a waiting start or run cancels it. A start that comes after a stop runs."""
-    names = ("started", "ran", "removed", "gone")
+    # Every folder is on a branch with its own name.
+    names = ("started", "ran", "removed", "gone", "branch", "again", "branch-again")
+    for name in names:
+        at.repo(name, name)
     known = {name: json.loads(at.done(at.run(name, "serves"))) for name in names}
     for one in known.values():
         at.done(at.cli("stop", one["preview_id"]))
@@ -232,7 +251,10 @@ def overtaken(at):
     assert len(holders) == WORKERS, len(holders)
     first = {
         "started": at.send("/v1/services/start", {"target": known["started"]["preview_id"]}),
-        "by branch": at.send("/v1/services/start", {"target": known["ran"]["worktree_id"]}),
+        "by worktree": at.send("/v1/services/start", {"target": known["ran"]["worktree_id"]}),
+        "by branch": at.send("/v1/services/start", {"target": "branch"}),
+        "branch again": at.send("/v1/services/start", {"target": "branch-again"}),
+        "again": at.send_run(at.root / "again"),
         "ran": at.send_run(at.root / "ran"),
         "removed": at.send_run(at.root / "removed"),
         "gone": at.send_run(at.root / "gone"),
@@ -243,9 +265,15 @@ def overtaken(at):
     said = {name: at.answer(at.send(f"/v1/{path}", {"target": target}))[0] for name, path, target in (
         ("started", "services/stop", known["started"]["preview_id"]), ("ran", "services/stop", known["ran"]["host"]),
         ("removed", "worktrees/remove", known["removed"]["preview_id"]),
+        ("branch", "worktrees/remove", known["branch"]["preview_id"]), ("again", "worktrees/remove", known["again"]["host"]),
+        ("branch-again", "worktrees/remove", "branch-again"),
         # These two name nothing that is registered now.
         ("gone", "worktrees/remove", known["gone"]["preview_id"]), ("fresh", "worktrees/remove", "only-here"))}
-    assert said == {"started": 200, "ran": 200, "removed": 200, "gone": 410, "fresh": 404}, said
+    assert said == {"started": 200, "ran": 200, "removed": 200, "branch": 200, "again": 200, "branch-again": 200,
+                    "gone": 410, "fresh": 404}, said
+    for name in ("again", "branch-again"):  # The same folder gets a new preview.
+        status, made = at.answer(at.send("/v1/worktrees/register", {"path": str(at.root / name)}))
+        assert status == 200 and made["preview_id"] != known[name]["preview_id"], made
     again = at.send("/v1/services/start", {"target": known["started"]["preview_id"]})
     at.arrived()
     for one in holders:
@@ -262,51 +290,63 @@ def overtaken(at):
     assert at.answer(again)[0] == 200, "the start after the stop did not run"
     states = sorted((one["worktree_path"].rsplit("/", 1)[1], one["state"]) for one in at.services())
     states = [one for one in states if not one[0].startswith("slow")]
-    assert states == [("gone", "removed"), ("left-alone", "ready"), ("other", "ready"), ("ran", "stopped"),
+    assert states == [("again", "removed"), ("again", "stopped"), ("branch", "removed"), ("branch-again", "removed"),
+                      ("branch-again", "stopped"), ("gone", "removed"), ("left-alone", "ready"), ("other", "ready"), ("ran", "stopped"),
                       ("removed", "removed"), ("started", "ready")], states
 
 
 def crowd(at):
-    """More starts and stops over the control socket than it has places. `daemon stop` still gets one."""
+    """More starts and stops over the control socket than it has places. The surplus is refused, and a quick request and
+    `daemon stop` get their turn at once, all while the first four apps still take their time to end."""
     apps = [json.loads(at.done(at.run(f"holds{i}", "holds")))["preview_id"] for i in range(WORKERS)]
     at.slow_starts()
     before = at.daemon_cpu(1.5)
-    began, turned_away = time.monotonic(), 0
-    for i in range(80):
-        for path, target in (("start", "none"), ("stop", apps[i % WORKERS])):
-            while True:
-                try:
-                    at.send(f"/v1/services/{path}", {"target": target})
-                    break
-                except OSError:  # The queue of the socket is full. The daemon empties it, unless it has no places left.
-                    if time.monotonic() > began + 3:
-                        turned_away += 1
-                        break
-                    time.sleep(.01)
-    used = at.daemon_cpu(1.5)
+    waiting = [at.send("/v1/services/start", {"target": "none"}) for _ in range(80)]
     began = time.monotonic()
-    at.done(at.cli("daemon", "stop"), 20)
-    took = time.monotonic() - began
-    print(f"     160 more, {turned_away} of them without a place: {before * 100:.0f} %, then {used * 100:.0f} % of a core, "
-          f"daemon stop {took:.1f} s", flush=True)
-    assert not turned_away and used < before + .3 and took < 9, (turned_away, before, used, took)
+    waiting += [at.send("/v1/services/stop", {"target": app}) for app in apps]
+    at.wait(lambda: len(list(at.root.glob("asked-*"))) == WORKERS, "the first four stops run", 3)
+    waiting += [at.send("/v1/services/stop", {"target": apps[i % WORKERS]}) for i in range(80 - WORKERS)]
+    quick_began = time.monotonic()
+    quick = at.send("/v1/health")
+    quick.settimeout(1)
+    status = at.answer(quick)[0]
+    quick_took = time.monotonic() - quick_began
+    used = at.daemon_cpu(.8)
+    refused, waiting = answered(waiting)
+    stop = at.cli("daemon", "stop")
+    at.wait(lambda: select.select(waiting, [], [], 0)[0], "whoever waits hears of the end", 3)
+    alive = [int(mark.name.split("-")[1]) for mark in at.root.glob("asked-*")]
+    alive = [pid for pid in alive if subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True).stdout.strip()]
+    accepted = time.monotonic() - began
+    at.done(stop, 20)
+    print(f"     160 more, {len(refused)} refused, health after {quick_took * 1000:.0f} ms, daemon stop accepted {accepted:.1f} s after "
+          f"the stops with {len(alive)} apps alive, {before * 100:.0f} %, then {used * 100:.0f} % of a core", flush=True)
+    assert status == 200 and quick_took < .5, (status, quick_took)
+    # Four of each kind run and 25 wait. Of the starts, six were there before.
+    assert len(refused) == 160 - 2 * 29 + AT_ONCE, len(refused)
+    assert {(code, body["error"]["code"]) for code, body in refused} == {(503, "DAEMON_BUSY")}, refused[0]
+    assert len(alive) == WORKERS and used < before + .3, (alive, before, used)
+    ended = []
+    for conn in waiting:
+        try:
+            ended.append(at.answer(conn))
+        except (AssertionError, ConnectionResetError):  # The daemon does not wait for the four stops that run.
+            pass
+    assert len(ended) >= len(waiting) - WORKERS, (len(ended), len(waiting))
+    assert {(code, body["error"]["code"]) for code, body in ended if code != 200} == {(503, "DAEMON_BUSY")}, ended
+
+
+def answered(conns):
+    """The answers that are there, and the connections that still wait for one."""
+    ready = select.select(conns, [], [], 0)[0]
+    return [Fixture.answer(conn) for conn in ready], [conn for conn in conns if conn not in ready]
 
 
 def silent(at):
     """Clients that say nothing take all places of the control socket. The next one waits, at no cost, and gets the first free one."""
-    path = json.loads((at.state / "discovery.json").read_text())["control_socket"]
     until = time.monotonic() + 10
     while len(at.conns) < 130:
-        conn = socket.socket(socket.AF_UNIX)
-        conn.settimeout(5)
-        try:
-            conn.connect(path)
-        except ConnectionRefusedError:  # macOS turns clients away that come faster than the daemon takes them.
-            conn.close()
-            assert time.monotonic() < until, len(at.conns)
-            time.sleep(.01)
-            continue
-        at.conns.append(conn)
+        at.connect(until - time.monotonic())
     late = at.send("/v1/health")
     used = at.daemon_cpu(1.5)
     began = time.monotonic()

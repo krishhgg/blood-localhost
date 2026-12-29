@@ -28,7 +28,11 @@ HOST, MIB = "bdev.localhost", 1_048_576
 UPLOAD = """import http.server, os, socketserver
 class App(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        size = int(self.headers.get("Content-Length", 0))
+        if self.headers.get("Transfer-Encoding"):
+            while size := int(self.rfile.readline(), 16):
+                self.rfile.read(size + 2)
+        self.rfile.read(size)
         self.send_response(200)
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -294,6 +298,8 @@ def main(bdev, state):
                 "head": (head_of("GET", "/v1/health")[:-2] + b"X-Pad: ", b"\r\n\r\n", " 200 "),
                 "body": (head_of("POST", "/v1/services/stop", *allowed, size) + b'{"target":"none"}', MIB - 17, " 404 "),
                 "upload": (head_of("POST", "/", size, "Connection: close", host=app), MIB, " 200 "),
+                # One chunk of a MiB.
+                "chunked": (head_of("POST", "/", "Transfer-Encoding: chunked", "Connection: close", host=app) + b"100000\r\n", MIB, " 200 "),
                 "start": (head_of("POST", "/v1/services/run", *allowed, f"Content-Length: {len(start)}") + start, b"", " 503 "),
             }
             bad = []
@@ -317,9 +323,31 @@ def main(bdev, state):
                         client.talk(0.5)
                         quiet(f"{stage}, replies read")
                         client.write(b" " * (rest - client.spaces) if isinstance(rest, int) else rest)
+                        client.write(b"\r\n0\r\n\r\n" if stage == "chunked" else b"")
                         assert want in client.talk(15).partition("\r\n")[0], client.said[:200]
                     except (AssertionError, OSError) as err:
                         bad.append(f"{stage}: {type(err).__name__} {err}")
+            assert not bad, "; ".join(bad)
+
+        def key_update_with_data(scheme):
+            """New keys are asked for in the middle of a request, in one packet with the rest of it. Nothing comes after that."""
+            app = cli("run", "--cwd", str(repo("packet")), "--adapter", "custom", "--state-dir", str(state), "--json", "--",
+                      sys.executable, "-c", UPLOAD, at=None)["host"]
+            close, bad = "Connection: close", []
+            for stage, first, rest, want in (
+                ("head", head_of("GET", "/v1/health", close)[:-2], b"\r\n", " 200 "),
+                ("body", head_of("POST", "/v1/services/stop", origin(scheme), f"X-Bdev-Control-Token: {token}", close,
+                                 "Content-Length: 17"), b'{"target":"none"}', " 404 "),
+                ("upload", head_of("POST", "/", close, "Content-Length: 5", host=app), b"hello", " 200 "),
+                ("chunked", head_of("POST", "/", close, "Transfer-Encoding: chunked", host=app), b"5\r\nhello\r\n0\r\n\r\n", " 200 "),
+            ):
+                with Tls(ports["https_port"], HOST) as client:
+                    client.write(first)
+                    client.talk(.5)
+                    client.ask_for_keys()
+                    client.write(rest)
+                    if want not in client.talk(5).partition("\r\n")[0]:
+                        bad.append(f"{stage}: {client.said[:100]}")
             assert not bad, "; ".join(bad)
 
         def key_updates_after_refusal(scheme):
@@ -403,7 +431,7 @@ def main(bdev, state):
                  for case in (refused_first, refused_during_upload, late_body, whole_body, head, other_host)]
         cases.append(("http", late_while_suspended))
         # The last ones measure the daemon, so they run alone.
-        alone = (end_after_more, key_updates, key_updates_after_refusal, key_updates_before_connect)
+        alone = (end_after_more, key_update_with_data, key_updates, key_updates_after_refusal, key_updates_before_connect)
         for together in (cases, *([("https", case)] for case in alone if "https" in schemes)):
             chosen = [one for one in together if len(sys.argv) < 3 or one[1].__name__ in sys.argv[2:]]
             with ThreadPoolExecutor(7) as pool:
