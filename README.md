@@ -21,6 +21,29 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 - **Live dual-stack proxy, authenticated HTTP control plane, explicit opt-in local HTTPS trust, secret-free diagnostics, and live daemon CLI (`src/transport/`, `src/daemon/`, `bdev run|start|stop|remove|logs|inspect`, `bdev tls init|status|trust|untrust`).** Wires the non-blocking dual-stack (`127.0.0.1` and `[::1]`) HTTP/1.1, SSE, WS, and optional TLS 1.3 HTTPS/WSS proxy into the resident daemon with fail-closed 96-bit CSPRNG engine nonces and 256-bit TLS handshake seeds. The daemon saves proxy ports per state directory so bookmarked URLs survive restarts. A busy saved port fails startup. Pass an explicit port to override it or zero for OS allocation. HTTPS still requires `--tls` or `--https-port` at startup. Each new request checks checkout identity before forwarding. After a linked checkout moves, use `bdev start <target>` to relaunch at the new path with the same bookmark. Unreadable metadata returns 503 and can recover in place. Routes strictly by exact persisted `ServiceSnapshot.host` to supervisor-verified IPv4 or IPv6 loopback endpoints under single-writer lock authority, strips spoofed `x-bdev-*` headers and injects authoritative `x-bdev-*` linkage headers and W3C `traceparent`/`tracestate`, returns structured `410 WORKTREE_REMOVED`, `404 ROUTE_NOT_FOUND`, and `503` non-ready responses, and strips preview `Set-Cookie` headers targeting `Domain=bdev.localhost`. Serves the loopback HTTP control plane on `bdev.localhost:<port>` without permissive CORS headers, enforcing exact `Host`, exact listener `Origin`, and constant-time `X-Bdev-Control-Token` (`0600` `control.token`, never in `discovery.json` or cookies) on every mutating method. Inspects allowlisted config files (`vite.config.*`, `next.config.*`, `package.json`, `.env.example`, `.env.sample`, `.env.template`, never `.env` or secret files) plus runtime redirect and cookie telemetry in `GET /v1/diagnostics` and `bdev inspect`. Manages persistent P-256 CA and multi-SAN leaf certificates under `<state_home>/tls/` (`0700`/`0600`) with explicit opt-in `bdev tls trust`/`untrust` (supporting user-level OS trust backends and isolated `--trust-store-dir` mode, never mutating trust stores on `daemon start`).
 - **Verification skills and scripts.** Includes the end-to-end verification skill at [.cursor/skills/verify-blood-localhost/](.cursor/skills/verify-blood-localhost/), the formal verification skill at [.cursor/skills/verify-blood-localhost-formal/SKILL.md](.cursor/skills/verify-blood-localhost-formal/SKILL.md), and [scripts/verify-e2e.sh](scripts/verify-e2e.sh).
 
+### Current limits
+
+**Starting an app**
+
+- `bdev` picks a free port before it starts the app. If another process takes that port first, the start fails and `bdev` does not try another port. An app that exits on a busy port fails at once with `PROCESS_EXITED_BEFORE_READY`. An app that keeps running without the port fails at the readiness deadline with `READINESS_TIMEOUT`. Run the command again.
+- `--raw` does not pass a port to your command, so the port in the command must match `--port`. If that port is busy, the start fails in the same two ways, and the message does not say that the port is the cause.
+- The command must stay running as long as its server does. If a wrapper exits before the server is ready, the start fails. If it exits later, previews answer `503 SERVICE_ORPHANED` and `bdev stop` refuses to stop the server that is left. End that process yourself.
+- On macOS, a command that starts with a system shell, such as `/bin/sh`, `/bin/bash` or a `#!/bin/sh` script, fails with `LAUNCH_SPAWN_FAILED` if the shell stays running as the parent of the server. macOS hides the environment of its own programs, so `bdev` cannot confirm that the process is the one it started. Put `exec` in front of the server command in the script, or start the server without a shell.
+- An app that removes `BDEV_LAUNCH_NONCE` from its own environment cannot be identified. `bdev` refuses its requests, keeps its port reserved and never signals it.
+
+**Stopping**
+
+- `bdev daemon stop` ends apps one after another. The command waits 10 seconds plus 6 for each app, at most 60 in total, and then fails with `DAEMON_STOP_TIMEOUT`. The daemon may still finish after that.
+- `bdev daemon stop` never signals an app that it cannot identify. The daemon ends, the command fails with `DAEMON_STOP_INCOMPLETE` and names the process. End it yourself.
+- With four slow stops at once, all previews answer 503 until one of them ends.
+- If `daemon.lock` is deleted from the state directory while the daemon runs, `bdev daemon stop` answers `DAEMON_NOT_RUNNING` although the daemon is still there. End the daemon process yourself.
+
+**Serving previews**
+
+- Each request opens a new connection to the app, even when the browser reuses its own.
+- If a disk hangs without an error, `bdev list` can block all previews until it answers.
+- If a disk is unmounted and another disk without the checkout takes its place at the same path, the system can give it the same device number. `bdev` then treats the worktree as deleted, and its preview answers 410 from then on.
+
 ### Planned capabilities
 
 The items below are target architecture and are not implemented yet:
