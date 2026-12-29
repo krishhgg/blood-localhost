@@ -8,11 +8,12 @@
 /// 3. Every `Sut` wraps the real production `bdev.kernel.State`, drives `bdev.kernel.step`, stores
 ///    `last_effects` outside `Sut.observe` and `Snapshot.save`, clears `last_effects` on every
 ///    accepted step, and verifies both projected state AND exact ordered `Vec<Effect>` outputs.
-/// 4. Illegal actions are offered in each model's action alphabet (`Model.step == .None`) and
-///    verified to fail with `verify.Refused {}` while leaving observable state unchanged.
+/// 4. Every refinement drives all actions in every state. One the model does not allow
+///    (`Model.step == .None`) must fail with `verify.Refused {}` and leave observable state
+///    unchanged. Every model except the memory budget model also offers illegal requests.
 /// 5. Includes all 10 exact finite models, temporal liveness under honest fairness, concurrent
 ///    linearizability (including indeterminate calls and coupled cross-service budget LRU),
-///    predeclared positive/negative `ReachTracker` non-vacuity checks, and all 61 pinned mutants.
+///    predeclared positive/negative `ReachTracker` non-vacuity checks, and all 62 pinned mutants.
 namespace bdev.kernel
 
 // ===========================================================================
@@ -6751,15 +6752,22 @@ impl verify.Sut<EvictSnap, EvictAct> for EvictSut {
                     sut.kernel = out.state
                     sut.last_effects = out.effects
                     sut.setup_done = true
+                } else if (sut.mutant is EvictMutant.EvictsUnmeasuredService)
+                    && !will_evict && proj > EVICT_BUDGET && evict_ref_eligible_s2(abs)
+                {
+                    // Mutant #62: the budget puts s2 to sleep although nobody measured it.
+                    let out = sut_step_or_refuse(sut.kernel, Event.InitiateDrain {
+                        service_id: ServiceId { value: 3u64 },
+                        expected_revision: sut.kernel.services[2u64].revision,
+                        now_tick: 0u64,
+                    })?
+                    sut.kernel = out.state
+                    sut.last_effects = out.effects
+                    sut.setup_done = true
+                    if will_repeat { sut.repeated_tick_done = true }
                 } else {
-                    // Mutant #62: the budget may choose a service nobody measured. A measurement of
-                    // zero bytes makes it a candidate and changes no total.
-                    let ignores_missing_rss = (sut.mutant is EvictMutant.EvictsUnmeasuredService)
-                        && !will_evict && proj > EVICT_BUDGET && evict_ref_eligible_s2(abs)
-                    if ignores_missing_rss { sut.kernel.services[2u64].metrics.rss_bytes = .Some(0u64) }
                     let out = sut_step_or_refuse(sut.kernel, Event.MemoryBudgetTick { budget_bytes: EVICT_BUDGET, now_tick: 0u64 })?
                     sut.kernel = out.state
-                    if ignores_missing_rss { sut.kernel.services[2u64].metrics.rss_bytes = .None }
                     sut.last_effects = out.effects
                     sut.setup_done = true
                     if will_repeat { sut.repeated_tick_done = true }
@@ -13033,7 +13041,8 @@ test "formal_mutant_57: mutant_unsent_signal_orphans" {
 // ===========================================================================
 // MODEL 10: Memory nobody measured, and when a budget check has nothing to say
 // Domain: 1 pinned service and 2 launches. A launch can time out before its process is reported,
-// and that process can then start late, never start, or exit. Budget checks run with a budget
+// and that process can then start late, never start, get out of our control, or exit. The service
+// can be removed while nothing of its own runs. Budget checks run with a budget
 // above and below the 60 bytes a measured run uses. The service is pinned, so a check only
 // reports; choosing victims belongs to the eviction model.
 // ===========================================================================
@@ -13044,6 +13053,7 @@ priv enum MemRun {
     Starting,
     Unmeasured,
     Measured,
+    Removed,
 }
 
 /// What is left of a launch that timed out before its process was reported.
@@ -13052,6 +13062,7 @@ priv enum MemLeftover {
     None,
     MayStart,
     Running,
+    OutOfControl,
 }
 
 @derive(Copy, Eq, Hash)
@@ -13070,8 +13081,11 @@ priv enum MemAct {
     Measure,
     ProcessExit,
     LateProcess,
+    LateProcessUncontrolled,
     LateProcessNeverStarted,
+    LateProcessControlLost,
     LateProcessExit,
+    RemoveWorktree,
     CheckRoomyBudget,
     CheckTightBudget,
 }
@@ -13102,12 +13116,20 @@ priv fn mem_step_inner(s: MemAbs, a: MemAct) -> Option<MemAbs> {
         MemAct.LateProcess => {
             if s.leftover is MemLeftover.MayStart { .Some(MemAbs { leftover: MemLeftover.Running, ..s }) } else { .None }
         },
+        MemAct.LateProcessUncontrolled => {
+            if s.leftover is MemLeftover.MayStart { .Some(MemAbs { leftover: MemLeftover.OutOfControl, ..s }) } else { .None }
+        },
+        MemAct.LateProcessControlLost => {
+            if s.leftover is MemLeftover.Running { .Some(MemAbs { leftover: MemLeftover.OutOfControl, ..s }) } else { .None }
+        },
         MemAct.LateProcessNeverStarted => {
             if s.leftover is MemLeftover.MayStart { .Some(MemAbs { leftover: MemLeftover.None, leftover_inc: 0u8, ..s }) } else { .None }
         },
         MemAct.LateProcessExit => {
-            if s.leftover is MemLeftover.Running { .Some(MemAbs { leftover: MemLeftover.None, leftover_inc: 0u8, ..s }) } else { .None }
+            if !(s.leftover is MemLeftover.Running || s.leftover is MemLeftover.OutOfControl) { return .None }
+            .Some(MemAbs { leftover: MemLeftover.None, leftover_inc: 0u8, ..s })
         },
+        MemAct.RemoveWorktree => if s.run is MemRun.Down { .Some(MemAbs { run: MemRun.Removed, ..s }) } else { .None },
         MemAct.CheckRoomyBudget | MemAct.CheckTightBudget => .Some(s),
     }
 }
@@ -13118,19 +13140,22 @@ impl verify.Model<MemAbs, MemAct> for MemoryModel {
     }
 
     fn actions(_m: Self, s: MemAbs, mut out: Vec<MemAct>) {
-        let all: [MemAct; 10] = [
+        let all: [MemAct; 13] = [
             MemAct.Start,
             MemAct.LaunchOk,
             MemAct.LaunchTimeout,
             MemAct.Measure,
             MemAct.ProcessExit,
             MemAct.LateProcess,
+            MemAct.LateProcessUncontrolled,
             MemAct.LateProcessNeverStarted,
+            MemAct.LateProcessControlLost,
             MemAct.LateProcessExit,
+            MemAct.RemoveWorktree,
             MemAct.CheckRoomyBudget,
             MemAct.CheckTightBudget,
         ]
-        for i: u64 in 0u64..10u64 {
+        for i: u64 in 0u64..13u64 {
             if mem_step_inner(s, all[i]) is .Some(_) { out.push(all[i]) }
         }
     }
@@ -13157,6 +13182,9 @@ impl verify.Named<MemAct> for MemoryModel {
             MemAct.LateProcess => "late_process",
             MemAct.LateProcessNeverStarted => "late_process_never_started",
             MemAct.LateProcessExit => "late_process_exit",
+            MemAct.LateProcessUncontrolled => "late_process_uncontrolled",
+            MemAct.LateProcessControlLost => "late_process_control_lost",
+            MemAct.RemoveWorktree => "remove_worktree",
             MemAct.CheckRoomyBudget => "check_roomy_budget",
             MemAct.CheckTightBudget => "check_tight_budget",
         }
@@ -13173,6 +13201,8 @@ priv enum MemMutant {
 priv struct MemSut {
     priv mutant: MemMutant,
     priv kernel: State,
+    /// The state before the last action, for the ids of its effects.
+    priv before: State,
     priv last_effects: Vec<Effect>,
 }
 
@@ -13185,7 +13215,7 @@ priv fn MemSut.new(mutant: MemMutant) -> MemSut {
         is_worker: false,
         job_observation_trusted: true,
     }).state
-    MemSut { mutant, kernel, last_effects: [] }
+    MemSut { mutant, kernel: kernel.clone(), before: kernel, last_effects: [] }
 }
 
 priv fn mem_leftover_of(svc: ServiceRecord) -> Option<SupersededSpawn> {
@@ -13195,20 +13225,22 @@ priv fn mem_leftover_of(svc: ServiceRecord) -> Option<SupersededSpawn> {
 priv fn project_mem(state: State) -> MemAbs {
     let svc = state.services[0u64]
     let leftover = mem_leftover_of(svc)
+    let out_of_control = !svc.orphaned_launches.is_empty()
     MemAbs {
         run: match svc.state {
             InternalState.Starting => MemRun.Starting,
             InternalState.Ready => if svc.metrics.rss_bytes is .Some(_) { MemRun.Measured } else { MemRun.Unmeasured },
+            InternalState.Removed => MemRun.Removed,
             _ => MemRun.Down,
         },
         inc: svc.current_incarnation.value.to_u8(),
         leftover: match leftover {
             .Some(l) => if l.process is .Some(_) { MemLeftover.Running } else { MemLeftover.MayStart },
-            .None => MemLeftover.None,
+            .None => if out_of_control { MemLeftover.OutOfControl } else { MemLeftover.None },
         },
         leftover_inc: match leftover {
             .Some(l) => l.incarnation.value.to_u8(),
-            .None => 0u8,
+            .None => if out_of_control { svc.orphaned_launches[0u64].incarnation.value.to_u8() } else { 0u8 },
         },
     }
 }
@@ -13219,6 +13251,7 @@ impl verify.Snapshot<State> for MemSut {
     }
 
     fn restore(mut sut: Self, move snap: State) {
+        sut.before = snap.clone()
         sut.kernel = snap
         sut.last_effects = []
     }
@@ -13248,19 +13281,20 @@ priv fn mem_pending_effect(sut: MemSut) -> EffectId fails { verify.Refused } {
     op.effect_id
 }
 
-priv fn mem_exit(mut sut: MemSut, incarnation: Incarnation) fails { verify.Refused } {
+priv fn mem_inspect(mut sut: MemSut, incarnation: Incarnation, watch_seq: u64, inspection: InspectionOutcome) fails { verify.Refused } {
     mem_drive(mut sut, Event.ProcessInspectionObserved {
         service_id: ServiceId { value: 1u64 },
         incarnation,
         launch_nonce: mem_process(incarnation.value).launch_nonce,
-        source: ObservationSource.Unsolicited { watch_seq: 1u64 },
-        inspection: InspectionOutcome.ConfirmedExited { exit_code: .Some(0i32), signal: .None },
+        source: ObservationSource.Unsolicited { watch_seq },
+        inspection,
     })?
 }
 
 impl verify.Sut<State, MemAct> for MemSut {
     fn reset(mut sut: Self) {
         sut.kernel = MemSut.new(sut.mutant).kernel
+        sut.before = sut.kernel.clone()
         sut.last_effects = []
     }
 
@@ -13270,6 +13304,7 @@ impl verify.Sut<State, MemAct> for MemSut {
 
     fn apply(mut sut: Self, a: MemAct) fails { verify.Refused } {
         sut.last_effects = []
+        sut.before = sut.kernel.clone()
         let service_id = ServiceId { value: 1u64 }
         let svc = sut.kernel.services[0u64].clone()
         let incarnation = svc.current_incarnation
@@ -13277,13 +13312,18 @@ impl verify.Sut<State, MemAct> for MemSut {
         // there are at most two launches and one leftover. The other models cover stale reports.
         let leftover_may_start = mem_leftover_of(svc) is .Some(l) && l.process is .None
         let leftover_runs = mem_leftover_of(svc) is .Some(l) && l.process is .Some(_)
+        let out_of_control = !svc.orphaned_launches.is_empty()
+        let running = svc.state is InternalState.Starting || svc.state is InternalState.Ready
+        let exited = InspectionOutcome.ConfirmedExited { exit_code: .Some(0i32), signal: .None }
         let expected = match a {
-            MemAct.Start => !(svc.state is InternalState.Starting || svc.state is InternalState.Ready) && incarnation.value < 2u64,
-            MemAct.LaunchTimeout => svc.superseded_spawns.is_empty(),
+            MemAct.Start => !running && incarnation.value < 2u64,
+            MemAct.LaunchTimeout => svc.superseded_spawns.is_empty() && !out_of_control,
+            MemAct.RemoveWorktree => !running,
             MemAct.Measure => (svc.state is InternalState.Ready) && svc.metrics.rss_bytes is .None,
             MemAct.ProcessExit => svc.state is InternalState.Ready,
-            MemAct.LateProcess | MemAct.LateProcessNeverStarted => leftover_may_start,
-            MemAct.LateProcessExit => leftover_runs,
+            MemAct.LateProcess | MemAct.LateProcessUncontrolled | MemAct.LateProcessNeverStarted => leftover_may_start,
+            MemAct.LateProcessControlLost => leftover_runs,
+            MemAct.LateProcessExit => leftover_runs || out_of_control,
             MemAct.LaunchOk | MemAct.CheckRoomyBudget | MemAct.CheckTightBudget => true,
         }
         if !expected { fail verify.Refused {} }
@@ -13327,14 +13367,17 @@ impl verify.Sut<State, MemAct> for MemSut {
                 job_observation_trusted: true,
                 now_tick: 1u64,
             })?,
-            MemAct.ProcessExit => mem_exit(mut sut, incarnation)?,
-            MemAct.LateProcess => {
+            MemAct.ProcessExit => mem_inspect(mut sut, incarnation, 1u64, exited)?,
+            MemAct.LateProcess | MemAct.LateProcessUncontrolled => {
                 let .Some(leftover) = mem_leftover_of(svc) else { fail verify.Refused {} }
                 mem_drive(mut sut, Event.ProcessSpawned {
                     service_id,
                     incarnation: leftover.incarnation,
                     effect_id: leftover.spawn_effect_id,
-                    process: mem_process(leftover.incarnation.value),
+                    process: ProcessEvidence {
+                        control_capable: a is MemAct.LateProcess,
+                        ..mem_process(leftover.incarnation.value)
+                    },
                 })?
             },
             MemAct.LateProcessNeverStarted => {
@@ -13346,18 +13389,31 @@ impl verify.Sut<State, MemAct> for MemSut {
                     reason: SpawnFailureReason.ExecFailed,
                 })?
             },
-            MemAct.LateProcessExit => {
+            MemAct.LateProcessControlLost => {
                 let .Some(leftover) = mem_leftover_of(svc) else { fail verify.Refused {} }
-                mem_exit(mut sut, leftover.incarnation)?
+                let process = ProcessEvidence { control_capable: false, ..mem_process(leftover.incarnation.value) }
+                mem_inspect(mut sut, leftover.incarnation, 1u64, InspectionOutcome.Observed { process })?
             },
+            MemAct.LateProcessExit => {
+                let launch = if out_of_control {
+                    svc.orphaned_launches[0u64].incarnation
+                } else {
+                    let .Some(leftover) = mem_leftover_of(svc) else { fail verify.Refused {} }
+                    leftover.incarnation
+                }
+                mem_inspect(mut sut, launch, 2u64, exited)?
+            },
+            MemAct.RemoveWorktree => mem_drive(mut sut, Event.RemoveWorktree { service_id, expected_revision: svc.revision })?,
             MemAct.CheckRoomyBudget | MemAct.CheckTightBudget => {
                 let budget_bytes = if a is MemAct.CheckRoomyBudget { MEM_ROOMY } else { MEM_TIGHT }
                 if sut.mutant is MemMutant.LeftoverLaunchNotReported {
                     // Mutant #60: looks only at the current run.
                     sut.kernel.services[0u64].superseded_spawns = []
+                    sut.kernel.services[0u64].orphaned_launches = []
                 }
                 mem_drive(mut sut, Event.MemoryBudgetTick { budget_bytes, now_tick: 1u64 })?
                 sut.kernel.services[0u64].superseded_spawns = svc.superseded_spawns
+                sut.kernel.services[0u64].orphaned_launches = svc.orphaned_launches
                 if (sut.mutant is MemMutant.ReportWithNothingToSay) && sut.last_effects.is_empty() {
                     // Mutant #61: reports even though all memory is measured and within budget.
                     sut.last_effects.push(Effect.BudgetUnmet { report: mem_want_report(project_mem(sut.kernel), budget_bytes) })
@@ -13371,8 +13427,8 @@ priv fn mem_want_report(s: MemAbs, budget_bytes: u64) -> BudgetUnmetReport {
     let service_id = ServiceId { value: 1u64 }
     let rss = if s.run is MemRun.Measured { MEM_RSS } else { 0u64 }
     let has_leftover = !(s.leftover is MemLeftover.None)
-    let up = !(s.run is MemRun.Down)
     let serving = s.run is MemRun.Measured || s.run is MemRun.Unmeasured
+    let up = serving || s.run is MemRun.Starting
     let blockers: Vec<EvictionBlocker> = if serving { [EvictionBlocker.Pinned] } else { [EvictionBlocker.NotReady, EvictionBlocker.Pinned] }
     BudgetUnmetReport {
         budget_bytes,
@@ -13388,25 +13444,68 @@ priv fn mem_want_report(s: MemAbs, budget_bytes: u64) -> BudgetUnmetReport {
     }
 }
 
-/// A budget check says exactly what the reference expects. The other models pin the effects of
-/// launches and exits, so here those only must not mention the budget.
-priv fn check_mem_out(s: MemAbs, a: MemAct, sut: MemSut) -> bool {
-    let budget_bytes = match a {
-        MemAct.CheckRoomyBudget => MEM_ROOMY,
-        MemAct.CheckTightBudget => MEM_TIGHT,
-        _ => {
-            for i: u64 in 0u64..sut.last_effects.len() {
-                if sut.last_effects[i] is Effect.BudgetUnmet { .. } { return false }
-            }
-            return true
+/// The exact effects of one action, in order.
+priv fn mem_want_effects(s: MemAbs, a: MemAct, before: State) -> Vec<Effect> {
+    let service_id = ServiceId { value: 1u64 }
+    let incarnation = Incarnation { value: s.inc.to_u64() }
+    let leftover = Incarnation { value: s.leftover_inc.to_u64() }
+    let reason = OrphanReason.ProcessControlUnavailable
+    match a {
+        MemAct.Start => {
+            let launch = Incarnation { value: incarnation.value + 1u64 }
+            [
+                Effect.ReservePort { service_id, incarnation: launch, effect_id: dec_effect_id(before, 0u64), attempt: 1u32 },
+                Effect.ArmStartupTimer { service_id, incarnation: launch, effect_id: dec_effect_id(before, 1u64) },
+                Effect.SpawnProcess {
+                    service_id,
+                    incarnation: launch,
+                    effect_id: dec_effect_id(before, 2u64),
+                    port: mem_port(launch.value),
+                    launch_nonce: mem_process(launch.value).launch_nonce,
+                },
+            ]
+        },
+        MemAct.LaunchOk => [
+            Effect.ProbeReadiness { service_id, incarnation, effect_id: dec_effect_id(before, 0u64), port: mem_port(incarnation.value) },
+            Effect.CancelStartupTimer {
+                service_id,
+                incarnation,
+                effect_id: before.services[0u64].startup_deadline_id ?? EffectId { value: 0u64 },
+            },
+        ],
+        MemAct.LaunchTimeout | MemAct.Measure => [],
+        MemAct.ProcessExit => [Effect.ReleasePort { service_id, incarnation, port: mem_port(incarnation.value) }],
+        MemAct.LateProcess => [Effect.SendSignal {
+            service_id,
+            incarnation: leftover,
+            effect_id: dec_effect_id(before, 0u64),
+            signal: SignalKind.Terminate,
+            expected_process: mem_process(leftover.value),
+        }],
+        MemAct.LateProcessUncontrolled | MemAct.LateProcessControlLost => [
+            Effect.QuarantinePort { service_id, incarnation: leftover, port: mem_port(leftover.value), reason },
+            Effect.RecordOrphaned { service_id, incarnation: leftover, reason },
+        ],
+        MemAct.LateProcessNeverStarted => [Effect.ReleasePort { service_id, incarnation: leftover, port: mem_port(leftover.value) }],
+        MemAct.LateProcessExit => {
+            // The port of a launch out of our control stays quarantined.
+            if s.leftover is MemLeftover.OutOfControl { return [] }
+            [Effect.ReleasePort { service_id, incarnation: leftover, port: mem_port(leftover.value) }]
+        },
+        MemAct.RemoveWorktree => [Effect.PersistTombstone {
+            service_id,
+            revision: Revision { value: before.services[0u64].revision.value + 1u64 },
+        }],
+        MemAct.CheckRoomyBudget | MemAct.CheckTightBudget => {
+            let report = mem_want_report(s, if a is MemAct.CheckRoomyBudget { MEM_ROOMY } else { MEM_TIGHT })
+            if report.unknown_rss_services.is_empty() && report.remaining_deficit_bytes == 0u64 { return [] }
+            [Effect.BudgetUnmet { report }]
         },
     }
-    let report = mem_want_report(s, budget_bytes)
-    if report.unknown_rss_services.is_empty() && report.remaining_deficit_bytes == 0u64 {
-        sut.last_effects.is_empty()
-    } else {
-        sut.last_effects == [Effect.BudgetUnmet { report }]
-    }
+}
+
+priv fn check_mem_out(s: MemAbs, a: MemAct, sut: MemSut) -> bool {
+    sut.last_effects == mem_want_effects(s, a, sut.before)
 }
 
 priv fn mem_refine(name: str, mutant: MemMutant) -> verify.Proof<MemAct> needs { std.test.Asserts } {
@@ -13961,13 +14060,13 @@ test "formal_reachability: predeclared positive and negative guard sites all rea
 }
 
 // ===========================================================================
-// MASTER 61-MUTANT AGGREGATE GATE: verify.assert_all_break over all 61 mutants
+// MASTER 62-MUTANT AGGREGATE GATE: verify.assert_all_break over all 62 mutants
 // (30 covering exact ordered effects, late PortReserved disposal,
 // held/quarantined port protection + 9 Option A descendant ownership, post-spawn
 // collision retry, foreign-listener signal refusal, waiter preservation, retry
 // bound, launch-nonce process/metrics/listener correlation, and unknown-RSS
 // budget uncertainty suppression, 8 shared lifecycle decisions, 9 rules for
-// apps that are running and not ready, 2 for the worker mark, and 2 for budget reports)
+// apps that are running and not ready, 2 for the worker mark, and 3 for the memory budget)
 // ===========================================================================
 
 @tag("formal")
