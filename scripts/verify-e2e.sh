@@ -34,7 +34,7 @@ cleanup_scratch() {
   if [[ -n "${BDEV_BIN:-}" && -x "${BDEV_BIN}" && -d "${DAEMON_STATE_DIR}" ]]; then
     "${BDEV_BIN}" daemon stop --state-dir "${DAEMON_STATE_DIR}" >/dev/null 2>&1 || true
   fi
-  if [[ -x "${BDEV_BIN}" && -d "${SCRATCH_DIR}/daemon-probe/daemon-probe-state" ]]; then
+  if [[ -n "${BDEV_BIN:-}" && -x "${BDEV_BIN}" && -d "${SCRATCH_DIR}/daemon-probe/daemon-probe-state" ]]; then
     "${BDEV_BIN}" daemon stop --state-dir "${SCRATCH_DIR}/daemon-probe/daemon-probe-state" >/dev/null 2>&1 || true
   fi
   if [[ -n "${BDEV_BIN:-}" && -x "${BDEV_BIN}" && -d "${LIVE_PROXY_STATE_DIR}" ]]; then
@@ -913,7 +913,7 @@ PY
 check_mode_0600 "${LIVE_PROXY_STATE_DIR}/control.token"
 check_mode_0600 "${LIVE_PROXY_STATE_DIR}/discovery.json"
 cp "${LIVE_PROXY_STATE_DIR}/discovery.json" "${EVIDENCE_DIR}/42-live-discovery.json"
-python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} \
+run_validate_contract \
   --payload-only \
   --payload "${EVIDENCE_DIR}/42-live-daemon-start.json" \
   --payload "${EVIDENCE_DIR}/42-live-discovery.json"
@@ -1048,7 +1048,7 @@ EOF
   >"${EVIDENCE_DIR}/44-live-run-v6.json" 2>"${EVIDENCE_DIR}/44-live-run-v6.stderr.txt"
 [[ ! -s "${EVIDENCE_DIR}/44-live-run-v6.stderr.txt" ]] || { echo "error: unexpected stderr on live bdev run v6" >&2; exit 1; }
 
-python3 "${REPO_ROOT}/scripts/validate-contract.py" ${VALIDATE_FLAGS[@]+"${VALIDATE_FLAGS[@]}"} \
+run_validate_contract \
   --payload-only \
   --payload "${EVIDENCE_DIR}/43-live-run-v4.json" \
   --payload "${EVIDENCE_DIR}/44-live-run-v6.json"
