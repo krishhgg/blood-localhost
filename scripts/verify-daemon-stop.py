@@ -202,6 +202,8 @@ def wrapper(fx):
     (snap["home"] / "leave").touch()
     until(lambda: not fx.alive(root))
     until(lambda: fx.status(snap) != 200)
+    # The preview can answer 503 while the daemon still holds the launch. A stop would then rightly end the child.
+    until(lambda: fx.json("list")["services"][0]["state"] == "orphaned")
     fx.refused(fx.run("daemon", "stop"), "DAEMON_STOP_INCOMPLETE", snap["host"], child)
     assert fx.alive(child)
     return "a child that outlives its wrapper is named instead of a success"
