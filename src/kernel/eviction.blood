@@ -53,46 +53,87 @@ pub fn is_eviction_eligible(svc: ServiceRecord, config: Config, now_tick: u64) -
     eviction_blockers(svc, config, now_tick).len() == 0u64
 }
 
-/// Whether `svc` currently occupies physical memory in the host OS.
+/// Whether `svc` may occupy physical memory in the host OS.
 ///
 /// Services in `Draining` and `Stopping` still occupy physical memory until `ConfirmedExited`
-/// clears `svc.process` and transitions them out of live execution.
+/// clears `svc.process` and transitions them out of live execution. An app that is running and not
+/// ready does so too. An earlier launch may still be running until its exit is confirmed, or until
+/// its spawn is known to have failed.
 pub fn occupies_physical_memory(svc: ServiceRecord) -> bool {
     svc.has_live_process()
+        || has_unmeasured_launch(svc)
         || svc.state is InternalState.Starting
         || svc.state is InternalState.Ready
+        || svc.state is InternalState.ListenerLost
+        || svc.state is InternalState.RootUnreadable
         || svc.state is InternalState.Draining
         || svc.state is InternalState.Stopping
         || svc.state is InternalState.Orphaned
 }
 
+/// Whether a launch other than the current run may still be running. Nothing measures its memory.
+priv fn has_unmeasured_launch(svc: ServiceRecord) -> bool {
+    !svc.superseded_spawns.is_empty() || !svc.orphaned_launches.is_empty()
+}
+
+/// What the memory budget needs to know about one service. A caller that keeps its own records
+/// can fill this in without building a `ServiceRecord`.
+@derive(Eq, Hash)
+pub struct MemoryCandidate {
+    pub service_id: ServiceId,
+    pub eviction: EvictionInput,
+    pub last_active_at: u64,
+    /// Without this, `rss_bytes` is ignored and the service is never chosen.
+    pub may_hold_memory: bool,
+    /// Measured memory of the current run; `.None` if it was not measured.
+    pub rss_bytes: Option<u64>,
+    /// Another launch of this service may still be running. Nobody measures its memory, so it is
+    /// reported even without `may_hold_memory`.
+    pub unmeasured_launch: bool,
+}
+
+/// Copies the budget-relevant facts of every service, in the same order.
+pub fn memory_candidates(services: Vec<ServiceRecord>, config: Config, now_tick: u64) -> Vec<MemoryCandidate> {
+    let out: Vec<MemoryCandidate> = []
+    for i: u64 in 0u64..services.len() {
+        let svc = services[i]
+        out.push(MemoryCandidate {
+            service_id: svc.service_id,
+            eviction: svc.eviction_input(config, now_tick),
+            last_active_at: svc.last_active_at,
+            may_hold_memory: occupies_physical_memory(svc),
+            rss_bytes: svc.metrics.rss_bytes,
+            unmeasured_launch: has_unmeasured_launch(svc),
+        })
+    }
+    out
+}
+
 /// Computes physical RSS, pending-reclaim RSS, projected post-reclamation RSS, unknown-RSS
-/// services, and pending-reclamation services across `services` using checked arithmetic.
-pub fn compute_memory_accounting(services: Vec<ServiceRecord>) -> MemoryAccounting fails { StepError } {
+/// services, and pending-reclamation services using checked arithmetic.
+pub fn compute_memory_accounting(candidates: Vec<MemoryCandidate>) -> MemoryAccounting fails { StepError } {
     let physical_rss: u64 = 0u64
     let pending_reclaim: u64 = 0u64
     let unknown_rss: Vec<ServiceId> = []
     let pending_services: Vec<ServiceId> = []
 
-    for i: u64 in 0u64..services.len() {
-        let svc = services[i]
-        if !occupies_physical_memory(svc) {
+    for i: u64 in 0u64..candidates.len() {
+        let c = candidates[i]
+        if c.unmeasured_launch || (c.may_hold_memory && c.rss_bytes is .None) {
+            unknown_rss.push(c.service_id)
+        }
+        if !c.may_hold_memory {
             continue
         }
-        let reclaiming = svc.state.is_reclaiming()
+        let reclaiming = c.eviction.state.is_reclaiming()
         if reclaiming {
-            pending_services.push(svc.service_id)
+            pending_services.push(c.service_id)
         }
-        match svc.metrics.rss_bytes {
-            .Some(bytes) => {
-                physical_rss = checked_add_u64(physical_rss, bytes)?
-                if reclaiming {
-                    pending_reclaim = checked_add_u64(pending_reclaim, bytes)?
-                }
-            },
-            .None => {
-                unknown_rss.push(svc.service_id)
-            },
+        if c.rss_bytes is .Some(bytes) {
+            physical_rss = checked_add_u64(physical_rss, bytes)?
+            if reclaiming {
+                pending_reclaim = checked_add_u64(pending_reclaim, bytes)?
+            }
         }
     }
 
@@ -106,21 +147,23 @@ pub fn compute_memory_accounting(services: Vec<ServiceRecord>) -> MemoryAccounti
     }
 }
 
-/// Selects the index of the next deterministic LRU eviction victim from `services`.
+/// Selects the index of the next deterministic LRU eviction victim.
 ///
-/// Picks the strictly oldest `last_active_at` among eligible services, breaking ties by
-/// smallest `service_id.value`.
-pub fn select_lru_victim_index(services: Vec<ServiceRecord>, config: Config, now_tick: u64) -> Option<u64> {
+/// Picks the strictly oldest `last_active_at` among eligible services whose own memory was
+/// measured above zero bytes, breaking ties by smallest `service_id.value`. Nothing shows that
+/// putting any other service to sleep helps, so another one might then be put to sleep without need.
+pub fn select_lru_victim_index(candidates: Vec<MemoryCandidate>) -> Option<u64> {
     let best: Option<u64> = .None
-    for i: u64 in 0u64..services.len() {
-        let candidate = services[i]
-        if !is_eviction_eligible(candidate, config, now_tick) {
+    for i: u64 in 0u64..candidates.len() {
+        let candidate = candidates[i]
+        let frees_memory = candidate.may_hold_memory && (candidate.rss_bytes ?? 0u64) > 0u64
+        if !frees_memory || !decide_eviction_blockers(candidate.eviction).is_empty() {
             continue
         }
         best = match best {
             .None => .Some(i),
             .Some(cur_idx) => {
-                let current = services[cur_idx]
+                let current = candidates[cur_idx]
                 let older = candidate.last_active_at < current.last_active_at
                 let tied_smaller_id = candidate.last_active_at == current.last_active_at
                     && candidate.service_id.value < current.service_id.value
@@ -135,29 +178,31 @@ pub fn select_lru_victim_index(services: Vec<ServiceRecord>, config: Config, now
     best
 }
 
-/// Builds a `BudgetUnmetReport` from the current service list and memory accounting.
+/// Builds a `BudgetUnmetReport` from the candidates and their memory accounting.
 ///
 /// Explicitly separates blocked non-reclaiming live services (with exact blocker lists),
-/// unknown-RSS services, and services already pending reclamation.
+/// unknown-RSS services, services skipped only because they were not measured, and services
+/// already pending reclamation.
 pub fn build_budget_unmet_report(
-    services: Vec<ServiceRecord>,
+    candidates: Vec<MemoryCandidate>,
     accounting: MemoryAccounting,
     budget_bytes: u64,
-    config: Config,
-    now_tick: u64,
 ) -> BudgetUnmetReport fails { StepError } {
     let blocked: Vec<BlockedService> = []
-    for i: u64 in 0u64..services.len() {
-        let svc = services[i]
-        if !occupies_physical_memory(svc) || svc.state.is_reclaiming() {
+    let skipped: Vec<ServiceId> = []
+    for i: u64 in 0u64..candidates.len() {
+        let c = candidates[i]
+        if !c.may_hold_memory || c.eviction.state.is_reclaiming() {
             continue
         }
-        let reasons = eviction_blockers(svc, config, now_tick)
+        let reasons = decide_eviction_blockers(c.eviction)
         if reasons.len() > 0u64 {
             blocked.push(BlockedService {
-                service_id: svc.service_id,
+                service_id: c.service_id,
                 blockers: reasons,
             })
+        } else if c.rss_bytes is .None {
+            skipped.push(c.service_id)
         }
     }
 
@@ -175,6 +220,36 @@ pub fn build_budget_unmet_report(
         remaining_deficit_bytes: remaining_deficit,
         blocked_services: blocked,
         unknown_rss_services: accounting.unknown_rss_services.clone(),
+        skipped_unmeasured_services: skipped,
         pending_reclaim_services: accounting.pending_reclaim_services.clone(),
     }
+}
+
+/// What one look at the memory budget calls for.
+@derive(Eq)
+pub enum MemoryBudgetDecision {
+    /// All memory is measured and within the budget.
+    NothingToReport,
+    /// Put the service at this index to sleep, then look again.
+    Evict { index: u64 },
+    Report { report: BudgetUnmetReport },
+}
+
+/// Decides the next step for the memory budget. Memory that is already being freed counts as
+/// freed when choosing whether to evict more, but is reported until it is really gone. Memory
+/// nobody measured is always reported, never causes an eviction by itself, and never makes its
+/// service the victim. A service measured at zero bytes is never the victim either.
+pub fn decide_memory_budget(
+    candidates: Vec<MemoryCandidate>,
+    budget_bytes: u64,
+) -> MemoryBudgetDecision fails { StepError } {
+    let accounting = compute_memory_accounting(candidates)?
+    if accounting.projected_rss_bytes > budget_bytes {
+        if select_lru_victim_index(candidates) is .Some(index) {
+            return MemoryBudgetDecision.Evict { index }
+        }
+    } else if accounting.physical_rss_bytes <= budget_bytes && accounting.unknown_rss_services.is_empty() {
+        return MemoryBudgetDecision.NothingToReport
+    }
+    MemoryBudgetDecision.Report { report: build_budget_unmet_report(candidates, accounting, budget_bytes)? }
 }

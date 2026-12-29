@@ -5,7 +5,8 @@ A test can keep its name and pass while its body does nothing. This reads the so
 each `formal_mutant_NN` body, and the aggregate test, to be exactly: build the reference space,
 run the pinned mutant against it, and assert that the pinned operation fails with the pinned kind.
 Any other statement fails the check, also in the helpers those tests call. Every run also makes edits that must be refused and checks that
-they are. Last, it compares the numbers in the documentation with the tests.
+they are. Last, it compares the numbers in the documentation with the tests. The comments in the source must
+state the right number of mutants too.
 """
 import re
 import sys
@@ -70,6 +71,11 @@ MUTANTS = [
     ("mutant_removal_signals_unreadable_process", "NrMutant.RemovalSignalsUnreadableProcess", "remove_worktree", "ConformDrift"),
     ("mutant_unsent_removal_signal_not_retried", "NrMutant.UnsentRemovalSignalNotRetried", "signal_unverifiable", "ConformDrift"),
     ("mutant_unsent_signal_orphans", "NrMutant.UnsentSignalOrphans", "signal_unverifiable", "ConformDrift"),
+    ("mutant_job_report_does_not_mark_worker", "DecMutant.JobReportDoesNotMarkWorker", "report_jobs", "ConformDrift"),
+    ("mutant_worker_mark_lost_on_exit", "DecMutant.WorkerMarkLostOnExit", "process_exit", "ConformDrift"),
+    ("mutant_leftover_launch_not_reported", "MemMutant.LeftoverLaunchNotReported", "check_roomy_budget", "ConformOutput"),
+    ("mutant_budget_report_with_nothing_to_say", "MemMutant.ReportWithNothingToSay", "check_roomy_budget", "ConformOutput"),
+    ("mutant_budget_evicts_unmeasured_service", "EvictMutant.EvictsUnmeasuredService", "budget_tick", "ConformDrift"),
 ]
 
 AGGREGATE = f"formal_mutants_all_{len(MUTANTS)}: verify.assert_all_break catches all {len(MUTANTS)} pinned mutants"
@@ -87,15 +93,22 @@ REFINE_ARGS = (
 
 
 # These models have one helper that builds the space and refines it, so their tests only call it.
-SHORT_FORMS = {"DecMutant": r'dec_refine\("\w+", {}, true\)', "NrMutant": r'nr_refine\("\w+", {}\)'}
+# A row for one mutant wins over the row for its enum: that mutant needs another starting case.
+SHORT_FORMS = {
+    "DecMutant": r'dec_refine\("\w+", {}, true\)',
+    "DecMutant.JobReportDoesNotMarkWorker": r'dec_refine_not_registered\("\w+", {}\)',
+    "DecMutant.WorkerMarkLostOnExit": r'dec_refine_not_registered\("\w+", {}\)',
+    "NrMutant": r'nr_refine\("\w+", {}\)',
+    "MemMutant": r'mem_refine\("\w+", {}\)',
+}
 
 
-def refine_helper(params: str, returns: str, model: str, state: str, tag: str, sut: str) -> str:
+def refine_helper(name: str, params: str, returns: str, model: str, built: str, state: str, tag: str, sut: str) -> str:
     """The exact text of a helper that builds a model's space and refines the kernel against it."""
     prefix, act = tag.capitalize(), returns
     return (
-        f"priv fn {tag}_refine({params}) -> verify.Proof<{act}> needs {{ std.test.Asserts }} {{ "
-        f"let sp = verify.spec<{model.split(' ')[0]}, {prefix}Abs, {act}>({model}) "
+        f"priv fn {name}({params}) -> verify.Proof<{act}> needs {{ std.test.Asserts }} {{ "
+        f"let sp = verify.spec<{model}, {prefix}Abs, {act}>({built}) "
         f'let graph = sp.explore(.{{ name: "{SPACE_NAMES[tag]}", deadlock: true }}) '
         f"let sut = {prefix}Sut.new({sut}) "
         "sp.try_refine_out( graph, mut sut, .{ name: name.clone(), max_stutter: 0u64 }, "
@@ -104,13 +117,45 @@ def refine_helper(params: str, returns: str, model: str, state: str, tag: str, s
     )
 
 
-SPACE_NAMES = {"dec": "formal_decisions", "nr": "formal_not_ready"}
+def dec_wrapper(head: str, restartable: str, as_worker: str) -> str:
+    """The exact text of a helper that only chooses the starting case for `dec_refine_case`."""
+    return (
+        f"priv fn {head}) -> verify.Proof<DecAct> needs {{ std.test.Asserts }} {{ "
+        f"dec_refine_case(name, mutant, DecisionModel {{ {restartable}, registered_as_worker: {as_worker} }})"
+    )
+
+
+SPACE_NAMES = {"dec": "formal_decisions", "nr": "formal_not_ready", "mem": "formal_memory_budget"}
 # A looser stutter bound or output check in a helper would weaken every test that calls it.
-HELPERS = {
-    "dec_refine": refine_helper(
-        "name: str, mutant: DecMutant, restartable: bool", "DecAct", "DecisionModel { restartable }", "DecSnap", "dec", "mutant, restartable"
+REFINE_HELPERS = {
+    "dec_refine_case": refine_helper(
+        "dec_refine_case", "name: str, mutant: DecMutant, case: DecisionModel", "DecAct", "DecisionModel", "case", "DecSnap", "dec", "mutant, case"
     ),
-    "nr_refine": refine_helper("name: str, mutant: NrMutant", "NrAct", "NotReadyModel {}", "State", "nr", "mutant"),
+    "nr_refine": refine_helper("nr_refine", "name: str, mutant: NrMutant", "NrAct", "NotReadyModel", "NotReadyModel {}", "State", "nr", "mutant"),
+    "mem_refine": refine_helper("mem_refine", "name: str, mutant: MemMutant", "MemAct", "MemoryModel", "MemoryModel {}", "State", "mem", "mutant"),
+}
+
+
+def output_check(tag: str, extra: str = "") -> str:
+    """The exact text of a model's output check: all effects, in order. Only the clean proof needs
+    it where the mutants pin drift, so a check that accepts everything would go unnoticed."""
+    prefix = tag.capitalize()
+    return (
+        f"priv fn check_{tag}_out(s: {prefix}Abs, a: {prefix}Act, sut: {prefix}Sut) -> bool {{ "
+        f"sut.last_effects == {tag}_want_effects(s, a, sut.before{extra})"
+    )
+
+
+OUTPUT_CHECKS = {
+    "check_dec_out": output_check("dec", ", sut.case.restartable"),
+    "check_nr_out": output_check("nr"),
+    "check_mem_out": output_check("mem"),
+}
+HELPERS = {
+    **REFINE_HELPERS,
+    **OUTPUT_CHECKS,
+    "dec_refine": dec_wrapper("dec_refine(name: str, mutant: DecMutant, restartable: bool", "restartable", "true"),
+    "dec_refine_not_registered": dec_wrapper("dec_refine_not_registered(name: str, mutant: DecMutant", "restartable: true", "false"),
 }
 
 
@@ -134,7 +179,7 @@ def pin(op: str, kind: str) -> str:
 
 
 def short_call(mutant: str) -> "str | None":
-    form = SHORT_FORMS.get(mutant.split(".")[0])
+    form = SHORT_FORMS.get(mutant) or SHORT_FORMS.get(mutant.split(".")[0])
     return form and form.replace("{}", re.escape(mutant))
 
 
@@ -192,14 +237,24 @@ def helper_text(source: str, name: str) -> str:
     return flat(source[start:end])
 
 
+def wrong_counts(text: str, unit: str, total: int) -> "list[str]":
+    """Every "9 mutants", "all 9 pinned mutants" or "9-MUTANT" whose number is not the total."""
+    stated = re.finditer(rf"\b(\d+)[ -](?:[\w-]+ )?{unit}s?\b", text, re.IGNORECASE)
+    return [found[0] for found in stated if int(found[1]) != total]
+
+
 def check(source: str) -> None:
     for what, pattern in FORBIDDEN.items():
         if found := pattern.search(source):
             raise Drift(f"line {source.count(chr(10), 0, found.start()) + 1} contains {what}, which could hide a test")
+    if wrong := wrong_counts(source, "mutant", len(MUTANTS)):
+        raise Drift(f"the source must count {len(MUTANTS)} mutants, found: {wrong}")
 
     for name, expected in HELPERS.items():
         if helper_text(source, name) != expected:
-            raise Drift(f'helper "{name}" no longer refines with exact steps and the exact output check')
+            if name in OUTPUT_CHECKS:
+                raise Drift(f'"{name}" no longer compares all effects of an action in order')
+            raise Drift(f'helper "{name}" no longer refines the pinned case with exact steps and the exact output check')
 
     for number, row in enumerate(MUTANTS, 1):
         title = f"formal_mutant_{number:02d}: {row[0]}"
@@ -248,11 +303,22 @@ def decoys(source: str) -> "list[tuple[str, str, str]]":
 
     loosened = [
         (f"{what} in {name}", in_helper(name, old, new), f'helper "{name}" no longer refines')
-        for name in HELPERS
+        for name in REFINE_HELPERS
         for what, old, new in (
             ("a larger stutter bound", r"max_stutter: 0u64", "max_stutter: 9u64"),
             ("no output check", r"check_\w+\([^)]*\)", "true"),
         )
+    ]
+    loosened += [
+        (f"an output check {name} that accepts everything", in_helper(name, r"\{\n.*", "{\n    true"), f'"{name}" no longer compares')
+        for name in OUTPUT_CHECKS
+    ]
+    name = "dec_refine_not_registered"
+    loosened.append(("another starting case in " + name, in_helper(name, r"false", "true"), f'helper "{name}" no longer refines'))
+    total = len(MUTANTS)
+    loosened += [
+        (f'the old count in "{stated}"', source.replace(stated, stated.replace(str(total), str(total - 1)), 1), "the source must count")
+        for stated in (f"all {total} pinned mutants", f"MASTER {total}-MUTANT", f"over all {total} mutants")
     ]
     raw_copy = f'\npriv const COPY: str = r#"{test}"#\n'
     return loosened + [
@@ -294,10 +360,9 @@ def check_documents(source: str, root: Path) -> None:
             if not stated or any(found != phrase for found in stated):
                 raise Drift(f"{name} must say \"{phrase}\", found: {stated or 'nothing'}")
         # Other wordings of the same totals, such as "all 9 mutants".
-        for unit, total in (("mutants", len(MUTANTS)), ("required tests", required)):
-            wrong = [found[0] for found in re.finditer(rf"\b(\d+) (?:[\w-]+ )?{unit}\b", text) if int(found[1]) != total]
-            if wrong:
-                raise Drift(f"{name} must count {total} {unit}, found: {wrong}")
+        for unit, total in (("mutant", len(MUTANTS)), ("required test", required)):
+            if wrong := wrong_counts(text, unit, total):
+                raise Drift(f"{name} must count {total} {unit}s, found: {wrong}")
 
 
 def main() -> int:

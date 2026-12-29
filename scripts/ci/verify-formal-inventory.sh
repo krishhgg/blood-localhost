@@ -173,6 +173,7 @@ required_tests = [
     "bdev.kernel.formal_composed_lifecycle: exact explore and production refine_out",
     "bdev.kernel.formal_shared_decisions: exact explore and production refine_out",
     "bdev.kernel.formal_shared_decisions_not_restartable: asleep service needs an explicit start",
+    "bdev.kernel.formal_shared_decisions_first_job_report: a job report marks a worker for good",
     "bdev.kernel.formal_linearizability: concurrent wake, cancel, indeterminate, and coupled cross-service budget LRU",
     "bdev.kernel.formal_reachability: predeclared positive and negative guard sites all reached",
     "bdev.kernel.formal_mutant_01: mutant_drop_incarnation_check",
@@ -224,6 +225,7 @@ required_tests = [
     "bdev.kernel.formal_mutant_47: mutant_finished_work_not_activity",
     "bdev.kernel.formal_mutant_48: mutant_orphan_keeps_rss",
     "bdev.kernel.formal_not_ready: exact explore and production refine_out",
+    "bdev.kernel.formal_memory_budget: exact explore and production refine_out",
     "bdev.kernel.formal_mutant_49: mutant_unreadable_check_orphans",
     "bdev.kernel.formal_mutant_50: mutant_unreadable_start_times_out",
     "bdev.kernel.formal_mutant_51: mutant_streams_aborted_by_count_alone",
@@ -233,7 +235,12 @@ required_tests = [
     "bdev.kernel.formal_mutant_55: mutant_removal_signals_unreadable_process",
     "bdev.kernel.formal_mutant_56: mutant_unsent_removal_signal_not_retried",
     "bdev.kernel.formal_mutant_57: mutant_unsent_signal_orphans",
-    "bdev.kernel.formal_mutants_all_57: verify.assert_all_break catches all 57 pinned mutants",
+    "bdev.kernel.formal_mutant_58: mutant_job_report_does_not_mark_worker",
+    "bdev.kernel.formal_mutant_59: mutant_worker_mark_lost_on_exit",
+    "bdev.kernel.formal_mutant_60: mutant_leftover_launch_not_reported",
+    "bdev.kernel.formal_mutant_61: mutant_budget_report_with_nothing_to_say",
+    "bdev.kernel.formal_mutant_62: mutant_budget_evicts_unmeasured_service",
+    "bdev.kernel.formal_mutants_all_62: verify.assert_all_break catches all 62 pinned mutants",
 ]
 
 for key in ("executed", "passed", "cached", "failed", "skipped", "refused", "omitted"):
