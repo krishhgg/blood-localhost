@@ -454,6 +454,7 @@ pub struct SupervisedLaunch {
     /// Grows whenever published readiness ends, so a later publication never looks like this one.
     priv publications_ended: u64 = 0u64,
     priv verified_readiness: Option<VerifiedReadinessEvidence> = .None,
+    priv nonce_gap: NonceGap = NonceGap {},
     pub last_rss_bytes: Option<u64>,
     pub last_cpu_ns: Option<u64>,
 }
@@ -1283,7 +1284,11 @@ priv fn inspect_execution_tree_impl(
         handle.confirmed_exited = false
         return TreeExitStatus.Unavailable
     } else {
-        match inspect_process(handle.root_process) {
+        let root = handle.root_process
+        let (found, no_nonce) = inspect_process_nonce(root)
+        if no_nonce { handle.nonce_gap.note(root.pid, root.start_unix, root.start_usec, std.sys.Clock.now()) }
+        else if !(found is bdev.kernel.InspectionOutcome.ConfirmedExited { .. }) { handle.nonce_gap.end(std.sys.Clock.now()) }
+        match found {
             bdev.kernel.InspectionOutcome.Observed { process } => {
                 handle.root_process = process
                 true
@@ -1462,6 +1467,7 @@ priv fn inspect_execution_tree_impl(
             continue
         }
         if matches_known_descendant_pid_start(handle.known_descendants, cand) {
+            if !root_alive { note_descendant_gap(mut handle, all_procs) }
             clear_handle_readiness(mut handle)
             handle.confirmed_exited = false
             return TreeExitStatus.Unavailable
@@ -1551,7 +1557,9 @@ pub fn collect_confirmed_exit(
 }
 
 /// What a stop reports when it saw no exit. Only a confirmed different process or a confirmed loss
-/// of control is orphaned. Everything else stays ours, for a later attempt.
+/// of control is orphaned. A root that has readably carried no launch nonce for long enough counts
+/// as lost here and nowhere else, because only a stop needs an end. Everything else stays ours, for a
+/// later attempt.
 priv fn exit_not_confirmed(mut handle: SupervisedLaunch, reason: str) -> ShutdownOutcome needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, OsProcSys,
 } {
@@ -1560,7 +1568,9 @@ priv fn exit_not_confirmed(mut handle: SupervisedLaunch, reason: str) -> Shutdow
     if handle.holds_unidentified_root() { return ShutdownOutcome.Unconfirmed { reason: reason.clone() } }
     let never_identified = handle.root_process.start_unix == 0i64 && !handle.root_process.control_capable
         && !handle.root_reaped
+    let root = handle.root_process
     if handle.orphaned || never_identified || descendant_left_control(handle)
+        || handle.nonce_gap.is_lasting(root.pid, root.start_unix, root.start_usec)
         || launch_standing(handle, TreeExitStatus.Unavailable) is LaunchStanding.Lost {
         handle.orphaned = true
         return ShutdownOutcome.Orphaned { reason: reason.clone() }
@@ -1573,20 +1583,49 @@ priv fn exit_not_confirmed(mut handle: SupervisedLaunch, reason: str) -> Shutdow
 priv fn descendant_left_control(handle: SupervisedLaunch) -> bool needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, OsProcSys,
 } {
-    if !handle.root_reaped { return false }
+    // The exit of an adopted root is never collected, so it is looked up.
+    if !handle.root_reaped
+        && !(inspect_process(handle.root_process) is bdev.kernel.InspectionOutcome.ConfirmedExited { .. }) { return false }
     let scan = os_enumerate_basic_procs()
     if scan.scan_incomplete { return false }
     for i in 0u64..scan.procs.len() {
         let cand = scan.procs[i]
-        if cand.is_zombie || !matches_known_descendant_pid_start(handle.known_descendants, cand)
-            || matches_known_descendant(handle.known_descendants, cand) { continue }
+        if !left_its_group(handle, cand) { continue }
         match os_read_candidate_launch_nonce(cand.pid) {
             NonceReadOutcome.Found { nonce } => { if nonce != handle.root_process.launch_nonce { return true } },
-            NonceReadOutcome.NotPresent => { if nonce_stays_absent(cand) { return true } },
+            NonceReadOutcome.NotPresent => {
+                // An earlier daemon started an adopted launch, and little is known about what it did.
+                let gone = if handle.root_reaped { nonce_stays_absent(cand) }
+                    else { handle.nonce_gap.is_lasting(cand.pid, cand.start_unix, cand.start_usec) }
+                if gone { return true }
+            },
             NonceReadOutcome.AmbiguousOrMalformed => (),
         }
     }
     false
+}
+
+priv fn left_its_group(handle: SupervisedLaunch, cand: BasicProcInfo) -> bool {
+    !cand.is_zombie && matches_known_descendant_pid_start(handle.known_descendants, cand)
+        && !matches_known_descendant(handle.known_descendants, cand)
+}
+
+/// Counts a reading of a descendant that left its group after the root exited. With several of them
+/// it follows the one with the lowest PID, so that one gap is about one process.
+priv fn note_descendant_gap(mut handle: SupervisedLaunch, procs: Vec<BasicProcInfo>) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, OsProcSys,
+} {
+    let first: Option<BasicProcInfo> = .None
+    for i in 0u64..procs.len() {
+        if left_its_group(handle, procs[i]) && (first.is_none() || (first is .Some(f) && procs[i].pid < f.pid)) {
+            first = .Some(procs[i])
+        }
+    }
+    let .Some(left) = first else { return }
+    let now = std.sys.Clock.now()
+    let absent = os_read_candidate_launch_nonce(left.pid) is NonceReadOutcome.NotPresent
+        && is_process_identity_alive(left.pid, left.start_unix, left.start_usec) == .Some(true)
+    if absent { handle.nonce_gap.note(left.pid, left.start_unix, left.start_usec, now) } else { handle.nonce_gap.end(now) }
 }
 
 /// On Linux a process shows an empty environment while it is inside `exec`, even when it keeps
@@ -2114,9 +2153,11 @@ priv fn adopt_unpublished(
 ///
 /// Adopts ONLY when ALL five fields `(pid, pgid, start_unix, start_usec, launch_nonce)` verify
 /// via `inspect_process` AND `control_capable == true` AND `pgid == pid`.
-/// Fails closed to `AdoptOutcome.Orphaned` on any mismatch or missing nonce. An unreadable
-/// process is not a confirmed loss: it is adopted unpublished with `readiness_loss` set, so
-/// its record and port are kept and no request or signal reaches it until it verifies.
+/// Fails closed to `AdoptOutcome.Orphaned` on any mismatch. A process that cannot be read, or that
+/// shows no nonce at the moment, is not a confirmed loss: it is adopted unpublished with
+/// `readiness_loss` set, so its record and port are kept and no request or signal reaches it until it
+/// verifies. If it never does, a stop gives it up once its nonce has been missing for long enough.
+/// The same holds when the root has exited and a descendant that left its group cannot be verified.
 pub fn adopt_persisted_launch(
     record: PersistedLaunchHandle,
 ) -> AdoptOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, OsProcSys } {
@@ -3534,6 +3575,7 @@ pub fn ServiceSupervisor.finish_stop(
         if sup.launches[idx].publications_ended > handle.publications_ended {
             handle.publications_ended = sup.launches[idx].publications_ended
         }
+        handle.nonce_gap = sup.launches[idx].nonce_gap.joined(handle.nonce_gap)
         sup.launches[idx] = handle
     }
 }
@@ -3713,6 +3755,7 @@ pub fn ServiceSupervisor.update_active_launch(
     }
     let handle = move handle_in
     validate_and_normalize_handle_readiness(mut handle)?
+    handle.nonce_gap = cur.nonce_gap.joined(handle.nonce_gap)
     sup.launches[idx] = move handle
 }
 
