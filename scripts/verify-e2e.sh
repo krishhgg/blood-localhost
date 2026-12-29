@@ -1423,7 +1423,7 @@ record_scenario "drive-12-slow-launches" "Other previews, status, stop and daemo
   "49-slow-launches.txt"
 
 python3 "${REPO_ROOT}/scripts/verify-early-answer.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-early-answer.txt"
-record_scenario "drive-12-early-answer" "Answers that come before the upload has ended reach Python, curl and Node.js, and a stop does not wait for the upload" 0 "passed" \
+record_scenario "drive-12-early-answer" "Answers that come before the upload has ended reach Python, curl and Node.js, an app that stores the upload after its answer gets all of it, and a stop does not wait" 0 "passed" \
   "49-early-answer.txt"
 
 python3 "${REPO_ROOT}/scripts/verify-checkout-offline.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-checkout-offline.txt"

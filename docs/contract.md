@@ -140,13 +140,15 @@ When the proxy forwards traffic to an upstream preview server, it strips all inb
 
 ## Answers that come before the upload has ended
 
-An app may answer a request before it has the whole body, for example with a `413`. This holds for HTTP and HTTPS:
+An app may answer a request before it has the whole body, for example with a `413`, or with a `202` and store the body afterwards. This holds for HTTP and HTTPS:
 
-- The client gets the whole answer with `Connection: close`. After it the proxy ends its sending side, over HTTPS with the TLS close message first.
-- The proxy then reads the rest of the body and drops it, so that a client which is still sending does not lose the answer. It stops when the body or the connection ends, after 1 second without data, and in any case 2 seconds after the answer. Over HTTPS it cannot see where the body ends, so there it stops when the client closes or at one of the two limits.
-- A client that sent `Expect: 100-continue` and nothing of its body is not waited for. A stop of the app or the daemon does not wait for such a connection either.
-- From the head of the answer on, the app gets no more of the body. An app that answers first and wants to store the rest of the upload gets only a part of it, and no error is reported to the client.
-- If the app itself resets its connection, its answer can be lost, as it can without the proxy.
+- The client gets the answer at once. The rest of the body still goes to the app for as long as the app keeps its side of the connection open, however slowly it reads. There is no time limit for that, as for any other upload.
+- The answer says `Connection: close` only if the app said so, or if its end is marked by the end of the connection. If the whole body reached the app, the connection can take the next request. If the upload broke off, the proxy closes the connection. It never sends the request again.
+- An app gets no `Connection: close` in a request with a body. Some servers would stop reading once they have answered.
+- Once the app has closed its side, or only its sending side, it gets no more of the body. The proxy ends its own sending side after the answer, over HTTPS with the TLS close message first. Then it reads the rest of the body and drops it, so that a client which is still sending does not lose the answer. It stops when the body or the connection ends, after 1 second without data, and in any case after 2 seconds. Over HTTPS it cannot see where the body ends, so there it stops when the client closes or at one of the two limits. An app that closes only its sending side and still reads therefore gets a part of the body.
+- A client that sent `Expect: 100-continue` and nothing of its body is not waited for.
+- A stop of the app or the daemon treats the rest of the upload like any other running upload.
+- If the app resets its connection, its answer can be lost, as it can without the proxy.
 
 ## Control API access
 

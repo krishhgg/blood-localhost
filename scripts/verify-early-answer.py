@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Checks with ordinary HTTP clients that an app's answer arrives although it comes before the upload has ended, and that
-a stop of the app or the daemon does not wait for such an upload. Takes about 5 seconds. Needs git, and uses curl and
+"""Checks with ordinary HTTP clients that an app's answer arrives although it comes before the upload has ended, that an app
+which answers first and then stores the upload gets every byte of it, and that a stop of the app or the daemon does not
+wait for such uploads. Takes about 15 seconds. Needs git, and uses curl and
 Node.js if they are there.
 
 Usage: verify-early-answer.py <bdev>
 """
 
 import collections
+import hashlib
 import http.client
 import json
 import shutil
@@ -48,6 +50,27 @@ listener = socket.create_server(("127.0.0.1", int(os.environ["PORT"])))
 while True:
     threading.Thread(target=serve, args=(listener.accept()[0],), daemon=True).start()
 """
+# Answers once it has the head and then stores the upload. `/slow` first pauses for longer than any limit for dropping.
+# A GET returns the hash of every upload that arrived whole.
+STORE = """
+const seen = {}
+require('http').createServer((req, res) => {
+  if (req.method === 'GET') return res.end(JSON.stringify(seen))
+  const hash = require('crypto').createHash('sha256')
+  req.on('data', part => hash.update(part)).on('end', () => { seen[req.url] = hash.digest('hex') }).on('error', () => {})
+  if (req.url.includes('slow')) { req.pause(); setTimeout(() => req.resume(), 2500) }
+  res.writeHead(202, {'Content-Length': 2}); res.end('ok')
+}).listen(process.env.PORT, '127.0.0.1')
+"""
+# Writes its upload in parts and has the answer long before the last one.
+STREAM = """
+const http = require('http'), [host, port, path, size] = process.argv.slice(1), hash = require('crypto').createHash('sha256')
+const req = http.request({host: '127.0.0.1', port, path, method: 'POST', headers: {Host: host, ...(+size ? {'Content-Length': size} : {})}}, res => res.resume())
+req.on('error', () => {})
+;(async () => {
+  for (let i = 0; i < 64; i++) { const part = Buffer.alloc(32768, 'part ' + i); hash.update(part); req.write(part); await new Promise(done => setTimeout(done, 5)) }
+  req.end(() => { console.log(hash.digest('hex')); setTimeout(() => process.exit(), 200) }) })()
+"""
 NODE = """
 require('dns').lookup = (_, how, done) => how.all ? done(null, [{address: '127.0.0.1', family: 4}]) : done(null, '127.0.0.1', 4)
 const http = require('http'), [url, tries, size] = process.argv.slice(1), body = Buffer.alloc(+size, 120), seen = []
@@ -62,6 +85,62 @@ const old = () => new Promise(done => {
   }
   console.log(JSON.stringify(seen)) })()
 """
+
+
+def check_stored(cli, service, trust):
+    """Every way of sending goes to the app directly and through bdev, and the hash of what the app stored has to match."""
+    host, look_up = service["host"], socket.getaddrinfo
+    socket.getaddrinfo = lambda name, *rest, **more: look_up("127.0.0.1" if name == host else name, *rest, **more)
+    ways = {"direct": cli("inspect", service["preview_id"])["endpoint"]["port"]}
+    ways |= {scheme: urlsplit(service[key]).port for scheme, key in (("http", "url"), ("https", "https_url"))}
+    parts = [f"part {number} ".encode() * 4096 for number in range(64)]
+    body, sent = b"".join(parts), {}
+
+    def connect(way):
+        if way == "https":
+            return http.client.HTTPSConnection(host, ways[way], timeout=15, context=trust)
+        return http.client.HTTPConnection(host, ways[way], timeout=15)
+
+    def paused():
+        for number, part in enumerate(parts):
+            if number in (5, 40):
+                time.sleep(1.3)
+            yield part
+
+    def send(way):
+        # One connection for all of them where the app keeps it open: a leftover of one upload would break the next request.
+        client = connect(way)
+        for name, data in (("sized", body), ("chunked", iter(parts)), ("slow", body), ("paused", paused())):
+            path = f"/{name}-{way}"
+            client.request("POST", path, data, {"Content-Length": str(len(body))} if data is body else {}, encode_chunked=data is not body)
+            answer = client.getresponse()
+            assert (answer.status, answer.read()) == (202, b"ok"), path
+            sent[path] = hashlib.sha256(body).hexdigest()
+        client.close()
+
+    def stream(way, size):
+        path = f"/stream{size}-{way}"
+        ran = subprocess.run(["node", "-e", STREAM, "--", host, str(ways[way]), path, str(size)], text=True, capture_output=True, timeout=30)
+        sent[path] = ran.stdout.strip() or ran.stderr
+
+    jobs = [threading.Thread(target=send, args=(way,)) for way in ways]
+    jobs += [threading.Thread(target=stream, args=(way, size)) for way in ("direct", "http") for size in (64 * 32768, 0)]
+    for job in jobs:
+        job.start()
+    for job in jobs:
+        job.join()
+    assert len(sent) == 4 * len(ways) + 4, "a client failed"
+    until = time.monotonic() + 5
+    while True:
+        client = connect("direct")
+        client.request("GET", "/")
+        stored = json.loads(client.getresponse().read())
+        if stored == sent or time.monotonic() > until:
+            break
+        time.sleep(0.1)
+    wrong = sorted(path for path in sent if stored.get(path) != sent[path])
+    assert not wrong, f"not stored whole: {wrong}"
+    print(f"PASS an app that answers first and then stores the upload got every byte of all {len(sent)} uploads")
 
 
 def main(bdev, home):
@@ -116,6 +195,17 @@ def main(bdev, home):
             assert ran.returncode == 0, ran.stderr
             check("Node.js, two clients", json.loads(ran.stdout))
         print("PASS every client gets the answer that comes before its upload has ended")
+
+        if shutil.which("node"):
+            store = home / "store"
+            store.mkdir()
+            (store / "app.js").write_text(STORE)
+            subprocess.run(["git", "init", "-qb", "main"], cwd=store, check=True)
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "fixture", "--allow-empty"], cwd=store, check=True)
+            keeps = cli("run", "--cwd", store, "--adapter", "custom", command=("--", "node", "app.js"))
+            check_stored(cli, keeps, trust)
+        else:
+            print("     no Node.js, so storing after the answer was not checked")
 
         def keep_uploading(answered):
             with socket.create_connection(("127.0.0.1", ports["http"]), timeout=10) as client:
