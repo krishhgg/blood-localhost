@@ -349,6 +349,9 @@ else:
                 with conn:
                     conn.settimeout(1)
                     assert conn.recv(1) == b"", "joined listener received request bytes"
+        # Its recovery saves an event, so let it finish before the next part looks at the files.
+        wait_until(lambda: any(snap["preview_id"] == owner["preview_id"] and snap["ready"]
+                               for snap in cli("status")["services"]))
     print("PASS a replaced worker socket is accepted and a listener joining the port is refused")
 
     linked = repo.with_name("live-linked")

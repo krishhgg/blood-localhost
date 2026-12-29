@@ -36,6 +36,14 @@ pub struct RuntimeState {
     priv queued_stops: Vec<StopJob> = [],
     /// Set while the stop worker runs.
     priv stops_in_background: bool = false,
+    /// Set while the checkout workers run.
+    priv checks_in_background: bool = false,
+    /// Services whose checkout still has to be checked, and those that a worker is checking.
+    priv checkout_wanted: Vec<str> = [],
+    priv checkout_running: Vec<str> = [],
+    /// Devices that have a check running.
+    priv checkout_devices: Vec<str> = [],
+    priv checkout_answers: Vec<CheckoutAnswer> = [],
     /// Stops that ended without a confirmed exit. The records stay `Stopping`.
     priv unconfirmed_stops: Vec<StopJob> = [],
     priv next_stop_retry_ns: u64 = 0u64,
@@ -133,7 +141,7 @@ pub fn RuntimeState.live_service_list(
     }
     let persisted = rt.store.snapshot()
     let base_list = try {
-        bdev.identity.project_resident_list(persisted)?
+        bdev.identity.project_list(persisted)?
     } catch {
         err => fail map_identity_error(err),
     }
@@ -1602,6 +1610,8 @@ priv struct AdoptedRevalidation {
     /// Unreadable identity checks in a row, and when the first of them happened.
     unreadable_checks: u64 = 0u64,
     unreadable_since_ns: u64 = 0u64,
+    /// Attempts in a row that only waited for the check of the checkout.
+    checkout_waits: u64 = 0u64,
     phase: AdoptedProbePhase,
 }
 
@@ -2231,7 +2241,11 @@ priv fn run_server_with_barrier(
     let https_start_ch = std.sync.Channel.new<ProxyWorkerBundle>(1u64)
     let inspection_ch = std.sync.Channel.new<ReadyInspection>(1u64)
     let stop_ch = std.sync.Channel.new<StopWork>(1u64)
-    std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| { rt.stops_in_background = true })
+    std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+        rt.stops_in_background = true
+        begin_checkout_checks(mut rt)
+    })
+    let checkout_ch = std.sync.Channel.new<CheckoutGroup>(1u64)
     send_proxy_worker_bundle(
         http_start_ch,
         ProxyWorkerBundle {
@@ -2335,6 +2349,18 @@ priv fn run_server_with_barrier(
 
         let stop_worker = fork {
             run_stop_worker(shared_rt.share(), stop_ch, share_opt_waker(main_waker_opt))
+        }
+        let checkout_worker_0 = fork {
+            run_checkout_worker(shared_rt.share(), checkout_ch, bridge_closed.share(), share_opt_waker(main_waker_opt),
+                share_opt_barrier(test_barrier))
+        }
+        let checkout_worker_1 = fork {
+            run_checkout_worker(shared_rt.share(), checkout_ch, bridge_closed.share(), share_opt_waker(main_waker_opt),
+                share_opt_barrier(test_barrier))
+        }
+        let checkout_worker_2 = fork {
+            run_checkout_worker(shared_rt.share(), checkout_ch, bridge_closed.share(), share_opt_waker(main_waker_opt),
+                share_opt_barrier(test_barrier))
         }
 
         if ready_fd is .Some(rfd) {
@@ -2504,6 +2530,10 @@ priv fn run_server_with_barrier(
                         rt.inspecting = inspection_ch.try_send(seen) is .Ok(_)
                     }
                     queue_lost_readiness(rt, mut adopted_tasks)
+                    while next_checkout_group(mut rt) is .Some(group) {
+                        if !(checkout_ch.try_send(group.clone()) is .Ok(_)) { break }
+                        checkout_group_accepted(mut rt, group)
+                    }
                     let next: Option<StopWork> = provide { bdev.identity.Store.AlreadyLocked } { next_stop_work(mut rt) }
                     if next is .Some(work) && stop_ch.try_send(work.clone()) is .Ok(_) {
                         stop_work_accepted(mut rt, work)
@@ -2590,7 +2620,12 @@ priv fn run_server_with_barrier(
         let _ = std.tasks.Task.join(move inspection_worker)
         stop_ch.close()
         let _ = std.tasks.Task.join(move stop_worker)
+        checkout_ch.close()
+        let _ = std.tasks.Task.join(move checkout_worker_0)
+        let _ = std.tasks.Task.join(move checkout_worker_1)
+        let _ = std.tasks.Task.join(move checkout_worker_2)
     }
+    std.sync.Channel.close_drain<CheckoutGroup>(move checkout_ch) { move _unread => () }
     std.sync.Channel.close_drain<StopWork>(move stop_ch) { move _unread => () }
     std.sync.Channel.close_drain<ReadyInspection>(move inspection_ch) { move _unread => () }
 
@@ -3566,6 +3601,8 @@ priv fn advance_adopted_revalidations(
             continue
         }
 
+        prepare_checkout_answer(mut runtime, tasks[idx].service_id, probe_start_ns)
+
         // Step 3: Open non-blocking loopback TCP socket for bounded HTTP readiness probe.
         let addr = match probed_ep.family {
             bdev.kernel.LoopbackFamily.Ipv4 => std.sys.SocketAddr.localhost(probed_ep.port),
@@ -3736,16 +3773,19 @@ priv fn drive_adopted_probe_sending(
 }
 
 priv fn adopted_checkout(
-    runtime: RuntimeState, service_id: str,
-) -> Option<bdev.identity.RouteCheckout> needs { std.sys.Fs, std.os.Libc } {
-    let .Some(rec) = runtime.store.find_launch_record(service_id) else { return .None }
-    for i in 0u64..runtime.store.state.entries.len() {
-        let entry = runtime.store.state.entries[i]
-        if entry.service_id != service_id { continue }
-        if !launch_at_checkout_cwd(runtime.store.state, rec, entry.worktree_root) { return .None }
-        return .Some(bdev.identity.probe_route_checkout(entry))
+    mut runtime: RuntimeState, service_id: str,
+) -> AdoptedCheckout needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let .Some(rec) = runtime.store.find_launch_record(service_id) else { return AdoptedCheckout.Moved }
+    let entry = for i in 0u64..runtime.store.state.entries.len() {
+        if runtime.store.state.entries[i].service_id == service_id { break runtime.store.state.entries[i].clone() }
+    } else { return AdoptedCheckout.Moved }
+    if !launch_at_checkout_cwd(runtime.store.state, rec, entry.worktree_root) { return AdoptedCheckout.Moved }
+    if runtime.checks_in_background { return take_checkout_answer(mut runtime, entry) }
+    match bdev.identity.probe_route_checkout(entry) {
+        bdev.identity.RouteCheckout.Live => AdoptedCheckout.Live,
+        bdev.identity.RouteCheckout.Unavailable { .. } => AdoptedCheckout.Unavailable,
+        bdev.identity.RouteCheckout.Removed | bdev.identity.RouteCheckout.Moved { .. } => AdoptedCheckout.Moved,
     }
-    .None
 }
 
 priv fn drive_adopted_probe_event(
@@ -3922,13 +3962,18 @@ priv fn drive_adopted_probe_event(
             // Check the binding at completion, before publishing either the
             // supervisor endpoint or the event for the current generation.
             if st >= tasks[idx].readiness.min_status && st <= tasks[idx].readiness.max_status {
-                match adopted_checkout(runtime, tasks[idx].service_id) {
-                    .Some(.Live) => (),
-                    .Some(.Unavailable) => {
+                match adopted_checkout(mut runtime, tasks[idx].service_id) {
+                    AdoptedCheckout.Live => { tasks[idx].checkout_waits = 0u64 },
+                    AdoptedCheckout.Pending if tasks[idx].checkout_waits < CHECKOUT_SHORT_WAITS => {
+                        tasks[idx].checkout_waits += 1u64
+                        tasks[idx].next_attempt_ns = now_after + CHECKOUT_PENDING_RETRY_NS
+                        return
+                    },
+                    AdoptedCheckout.Pending | AdoptedCheckout.Unavailable => {
                         tasks[idx].next_attempt_ns = now_after + tasks[idx].retry_interval_ns
                         return
                     },
-                    _ => {
+                    AdoptedCheckout.Moved => {
                         remove_adopted_task(mut poller, mut tasks, idx)
                         return
                     },

@@ -1,0 +1,380 @@
+"""Check what a preview answers when its checkout changed while no daemon was running."""
+
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+
+APP = """
+import http.server, os
+from pathlib import Path
+class App(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"original")
+    def log_message(self, *args):
+        pass
+http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_forever()
+"""
+
+
+def git(*args):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *map(str, args)],
+                   check=True, capture_output=True, timeout=20)
+
+
+class Fixture:
+    def __init__(self, binary, base, name):
+        self.binary, self.root = binary, Path(base) / name
+        self.state, self.pids, self.daemon = self.root / "state", set(), 0
+        self.root.mkdir()
+
+    def __enter__(self):
+        self.main = self.root / "main"
+        git("init", "-q", "-b", "main", self.main)
+        git("-C", self.main, "commit", "-q", "--allow-empty", "-m", "start")
+        (self.root / "app.py").write_text(APP)
+        self.boot()
+        return self
+
+    def __exit__(self, *_):
+        for pid in [self.daemon, *self.pids]:
+            if self.alive(pid):
+                os.kill(pid, signal.SIGKILL)
+
+    def alive(self, pid):
+        """True while `pid` runs and its command line names this fixture's own folder."""
+        proc = subprocess.run(["ps", "-ww", "-o", "stat=,command=", "-p", str(pid)], text=True, capture_output=True)
+        return bool(pid) and str(self.root) in proc.stdout and not proc.stdout.lstrip().startswith("Z")
+
+    def json(self, *args, command=()):
+        proc = subprocess.run([self.binary, *map(str, args), "--state-dir", str(self.state), "--json", *map(str, command)],
+                              text=True, capture_output=True, timeout=60)
+        assert proc.returncode == 0 and not proc.stderr, proc.stderr
+        return json.loads(proc.stdout)
+
+    def error(self, *args):
+        """The code of a command that must fail."""
+        proc = subprocess.run([self.binary, *map(str, args), "--state-dir", str(self.state), "--json"],
+                              text=True, capture_output=True, timeout=60)
+        assert proc.returncode and not proc.stdout, (proc.returncode, proc.stdout, proc.stderr)
+        return json.loads(proc.stderr)["error"]["code"]
+
+    def renumber(self):
+        """Save another device number for every checkout, as if its disk had been mounted anew."""
+        def edit(value):
+            for key, part in value.items() if isinstance(value, dict) else enumerate(value):
+                if key in ("root_id", "git_dir_id", "common_dir_id"):
+                    part["dev"] += 1_000_000
+                elif isinstance(part, (dict, list)):
+                    edit(part)
+            return value
+
+        state, journal, lines = self.state / "state.json", self.state / "journal.jsonl", []
+        state.write_text(json.dumps(edit(json.loads(state.read_text())), indent=2) + "\n")
+        for line in journal.read_text().splitlines():
+            record = json.loads(line)
+            assert sealed(record["seq"], record["op"]) == (record["len"], record["crc32c"]), "the journal format changed"
+            record["len"], record["crc32c"] = sealed(record["seq"], edit(record["op"]))
+            lines.append(json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n")
+        journal.write_text("".join(lines))
+
+    def boot(self):
+        self.json("daemon", "start")
+        self.daemon = json.loads((self.state / "daemon.lock").read_text())["pid"]
+
+    def crash(self):
+        os.kill(self.daemon, signal.SIGKILL)
+        until(lambda: not self.alive(self.daemon))
+
+    def linked(self, name):
+        path = self.root / name
+        git("-C", self.main, "worktree", "add", "-q", "-b", name, path)
+        return path
+
+    def run(self, path):
+        snap = self.json("run", "--cwd", path, "--adapter", "custom",
+                         command=("--", sys.executable, "-u", self.root / "app.py"))
+        self.pids.add(snap["process"]["pid"])
+        assert snap["ready"] and self.get(snap) == (200, "")
+        return snap
+
+    def get(self, snap):
+        """The status and error code of the original bookmark. It never asks the daemon first."""
+        url = urlsplit(snap["url"])
+        client = HTTPConnection("127.0.0.1", url.port, timeout=10)
+        try:
+            client.request("GET", "/", headers={"Host": url.netloc})
+            reply = client.getresponse()
+            body = reply.read()
+        finally:
+            client.close()
+        return reply.status, "" if reply.status == 200 else json.loads(body)["error"]["code"]
+
+    def answers(self, snap, seconds=3):
+        """Every different answer over a while, in order."""
+        seen, deadline = [], time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            now = self.get(snap)
+            if not seen or seen[-1] != now:
+                seen.append(now)
+            time.sleep(.1)
+        return seen
+
+
+def sealed(seq, op):
+    """The length and CRC-32C that the journal stores with an operation."""
+    data, crc = json.dumps(op, separators=(",", ":"), ensure_ascii=False).encode(), 0xFFFFFFFF
+    for byte in f"{seq}:{len(data)}:".encode() + data:
+        crc ^= byte
+        for _ in range(8):
+            crc = crc >> 1 ^ (0x82F63B78 if crc & 1 else 0)
+    return len(data), f"{crc ^ 0xFFFFFFFF:08x}"
+
+
+def until(predicate, seconds=10):
+    deadline = time.monotonic() + seconds
+    while not predicate():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(.02)
+
+
+GONE = (410, "WORKTREE_REMOVED")
+UNSURE = (503, "WORKTREE_METADATA_UNAVAILABLE")
+
+
+def ends_gone(fx, snap, running):
+    seen = fx.answers(snap)
+    assert seen[-1] == GONE and (200, "") not in seen, seen
+    code = fx.error("resolve", snap["preview_id"])
+    assert code == GONE[1], code
+    pid = snap["process"]["pid"]
+    until(lambda: not fx.alive(pid))
+    fx.crash()
+    fx.boot()
+    assert fx.answers(snap, 1) == [GONE], "the 410 did not survive another restart"
+    return seen
+
+
+def change(fx, path, kind):
+    if kind == "deleted":
+        shutil.rmtree(path)
+    elif kind == "removed":
+        git("-C", fx.main, "worktree", "remove", "--force", path)
+    elif kind == "replaced":
+        git("-C", fx.main, "worktree", "remove", "--force", path)
+        git("-C", fx.main, "worktree", "add", "-q", path, path.name)
+
+
+def gone(kind, main, running):
+    def case(fx):
+        path = fx.root / "solo" if main else fx.linked("feature")
+        if main:
+            git("init", "-q", "-b", "solo", path)
+        snap = fx.run(path)
+        if not running:
+            fx.json("stop", snap["preview_id"])
+        fx.crash()
+        if main and kind == "replaced":
+            shutil.rmtree(path)
+            git("init", "-q", "-b", "solo", path)
+        else:
+            change(fx, path, kind)
+        fx.boot()
+        seen = ends_gone(fx, snap, running)
+        return f"{seen}"
+    case.__name__ = f"{'main' if main else 'linked'}_{kind}_{'running' if running else 'stopped'}"
+    return case
+
+
+def moved(fx):
+    path = fx.linked("feature")
+    snap = fx.run(path)
+    fx.crash()
+    target = fx.root / "elsewhere"
+    git("-C", fx.main, "worktree", "move", path, target)
+    fx.boot()
+    seen = fx.answers(snap)
+    assert GONE not in seen and (200, "") not in seen, seen
+    return f"{seen}"
+
+
+def stays_unsure(fx, snap, *words):
+    """The page and `resolve` both say 503, also after another restart, and nothing is made permanent."""
+    seen = fx.answers(snap, 2)
+    assert seen[-1] == UNSURE and GONE not in seen and (200, "") not in seen, seen
+    failure = fx.json("resolve", snap["preview_id"])["failure"]
+    assert failure["code"] == UNSURE[1] and all(word in failure["message"] for word in words), failure
+    fx.crash()
+    fx.boot()
+    again = fx.answers(snap, 2)
+    assert again[-1] == UNSURE and GONE not in again and (200, "") not in again, again
+    assert "tombstone_worktree" not in (fx.state / "journal.jsonl").read_text()
+    entry = json.loads((fx.state / "state.json").read_text())["entries"][0]
+    assert entry["preview_id"] == snap["preview_id"] and entry["state"] != "removed", entry
+    return f"{seen}"
+
+
+def away(name, hide, back, *words, main=False, renumber=False):
+    """A checkout that cannot be found or read for a while. `hide` and `back` get its containing folder."""
+    def case(fx):
+        disk = fx.root / "disk"
+        disk.mkdir()
+        path = disk / "feature"
+        if main:
+            git("init", "-q", "-b", "solo", path)
+        else:
+            path = fx.linked("disk/feature")
+        snap = fx.run(path)
+        fx.crash()
+        if renumber:
+            fx.renumber()
+        hide(fx, disk)
+        try:
+            fx.boot()
+            seen = stays_unsure(fx, snap, f"bdev remove {snap['preview_id']}", *words)
+        finally:
+            back(fx, disk)
+        until(lambda: fx.get(snap) == (200, ""))
+        assert fx.json("resolve", snap["preview_id"])["url"] == snap["url"]
+        return f"{seen}, and 200 once it was back"
+    case.__name__ = name
+    return case
+
+
+def set_aside(fx, disk):
+    disk.rename(fx.root / "aside")
+
+
+def put_back(fx, disk):
+    (fx.root / "aside").rename(disk)
+
+
+def empty_mount(fx, disk):
+    set_aside(fx, disk)
+    (disk / "feature").mkdir(parents=True)
+
+
+def mount_again(fx, disk):
+    shutil.rmtree(disk)
+    put_back(fx, disk)
+
+
+def lock_and_hide(fx, disk):
+    git("-C", fx.main, "worktree", "lock", disk / "feature")
+    (disk / "feature").rename(fx.root / "aside")
+
+
+def unhide(fx, disk):
+    (fx.root / "aside").rename(disk / "feature")
+
+
+AWAY = [
+    away("unreadable", lambda fx, disk: (disk / "feature").chmod(0), lambda fx, disk: (disk / "feature").chmod(0o755)),
+    away("unreadable_parent", lambda fx, disk: disk.chmod(0), lambda fx, disk: disk.chmod(0o755)),
+    away("unreadable_parent_main", lambda fx, disk: disk.chmod(0), lambda fx, disk: disk.chmod(0o755), main=True),
+    away("parent_missing", set_aside, put_back, "folder that contained it"),
+    away("parent_missing_main", set_aside, put_back, "folder that contained it", main=True),
+    away("empty_mount_point", empty_mount, mount_again, "another device", renumber=True),
+    away("empty_mount_point_main", empty_mount, mount_again, "another device", main=True, renumber=True),
+    away("locked", lock_and_hide, unhide, "locked"),
+]
+
+
+def removed_by_hand(fx):
+    (fx.root / "disk").mkdir()
+    snap = fx.run(fx.linked("disk/feature"))
+    fx.crash()
+    shutil.rmtree(fx.root / "disk")
+    fx.boot()
+    stays_unsure(fx, snap)
+    fx.json("remove", snap["preview_id"])
+    assert fx.get(snap) == GONE
+    until(lambda: not fx.alive(snap["process"]["pid"]))
+    return "parent gone for good, then 'bdev remove'"
+
+
+def renumbered(main):
+    def case(fx):
+        path = fx.root / "solo" if main else fx.linked("feature")
+        if main:
+            git("init", "-q", "-b", "solo", path)
+        snap = fx.run(path)
+        fx.crash()
+        fx.renumber()
+        fx.boot()
+        until(lambda: fx.get(snap) == (200, ""))
+        now = fx.json("resolve", snap["preview_id"])
+        assert [now[k] for k in ("url", "worktree_id")] == [snap[k] for k in ("url", "worktree_id")]
+        assert now["process"]["pid"] == snap["process"]["pid"]
+        saved = [json.loads(line)["op"] for line in (fx.state / "journal.jsonl").read_text().splitlines()]
+        assert any(op["op"] == "relocate_worktree" and op["root_id"]["dev"] == path.stat().st_dev for op in saved)
+        return "taken over by the daemon, same URL and process"
+    case.__name__ = f"renumbered_{'main' if main else 'linked'}"
+    return case
+
+
+def renumbered_run(fx):
+    path = fx.linked("feature")
+    snap = fx.run(path)
+    fx.json("stop", snap["preview_id"])
+    fx.crash()
+    fx.renumber()
+    again = fx.json("register", "--path", path)
+    assert (again["preview_id"], again["host"]) == (snap["preview_id"], snap["host"]), again
+    fx.boot()
+    assert fx.run(path)["url"] == snap["url"]
+    return "'register' and 'run' keep the preview ID and URL"
+
+
+def renumbered_unproven(fx):
+    """Without the ID file in the Git folder nothing proves that it is the same checkout."""
+    path = fx.root / "solo"
+    git("init", "-q", "-b", "solo", path)
+    (path / ".git").chmod(0o555)
+    try:
+        snap = fx.run(path)
+        fx.crash()
+        fx.renumber()
+        fx.boot()
+        seen = stays_unsure(fx, snap, f"bdev remove {snap['preview_id']}")
+        fx.json("remove", snap["preview_id"])
+        assert fx.run(path)["preview_id"] != snap["preview_id"] and fx.get(snap) == GONE
+    finally:
+        (path / ".git").chmod(0o755)
+    return f"{seen}, and a new preview after 'bdev remove'"
+
+
+def main():
+    cases = [gone(kind, own, running) for kind in ("deleted", "removed", "replaced") for own in (False, True)
+             for running in (True, False) if not (own and kind == "removed")] + [
+                moved, *AWAY, removed_by_hand, renumbered(False), renumbered(True), renumbered_run, renumbered_unproven]
+    chosen = [case for case in cases if case.__name__ in sys.argv[2:]] or cases
+    binary = str(Path(sys.argv[1]).resolve())
+
+    def run(case):
+        with Fixture(binary, base, case.__name__) as fx:
+            return case(fx)
+
+    with tempfile.TemporaryDirectory(prefix="bdev-offline-", dir="/tmp") as base, ThreadPoolExecutor(4) as pool:
+        base = os.path.realpath(base)
+        failed = 0
+        for case, job in [(case, pool.submit(run, case)) for case in chosen]:
+            try:
+                print("PASS", case.__name__, job.result(), flush=True)
+            except Exception as err:  # Report every case before failing.
+                failed += 1
+                print("FAIL", case.__name__, type(err).__name__, err, flush=True)
+    sys.exit(1 if failed else 0)
+
+
+main()

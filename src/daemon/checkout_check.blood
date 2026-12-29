@@ -1,0 +1,188 @@
+/// Looks at registered checkouts that no request asked about: all of them once at daemon start, and
+/// later those of launches that wait to become ready. A folder can sit on a mount that never
+/// answers, so no check holds the runtime mutex and each device keeps at most one worker busy.
+namespace bdev.daemon
+
+/// The path a test barrier uses to hold the check of one service.
+priv const CHECKOUT_BARRIER_PATH: str = "/checkout/"
+priv const CHECKOUT_RECHECK_NS: u64 = 1_000_000_000u64
+/// A check usually answers within a moment. One that hangs does not keep the launch probed this fast.
+priv const CHECKOUT_PENDING_RETRY_NS: u64 = 200_000_000u64
+priv const CHECKOUT_SHORT_WAITS: u64 = 10u64
+/// How old an answer may be when a launch becomes ready. Each request still checks for itself.
+priv const CHECKOUT_ANSWER_MAX_AGE_NS: u64 = 2_000_000_000u64
+
+priv struct CheckoutAnswer { entry: bdev.identity.WorktreeRecord, observed: bdev.identity.RouteCheckout, at_ns: u64 }
+
+/// Checkouts on the same devices, checked one after another.
+priv struct CheckoutGroup { devices: str, entries: Vec<bdev.identity.WorktreeRecord> }
+
+/// Sees a removal or a move twice before it believes it.
+priv fn observe_route_checkout(entry: bdev.identity.WorktreeRecord) -> bdev.identity.RouteCheckout needs {
+    std.sys.Fs, std.os.Libc,
+} {
+    let observed = bdev.identity.probe_route_checkout(entry)
+    if observed is bdev.identity.RouteCheckout.Removed | bdev.identity.RouteCheckout.Moved { .. }
+        && bdev.identity.probe_route_checkout(entry) != observed {
+        return bdev.identity.RouteCheckout.Unavailable { reason: "The registered checkout is changing." }
+    }
+    observed
+}
+
+priv fn begin_checkout_checks(mut rt: RuntimeState) {
+    rt.checks_in_background = true
+    for i in 0u64..rt.store.state.entries.len() {
+        let entry = rt.store.state.entries[i]
+        if entry.state != bdev.contract.LifecycleState.Removed { rt.checkout_wanted.push(entry.service_id.clone()) }
+    }
+}
+
+priv fn want_checkout_check(mut rt: RuntimeState, service_id: str) {
+    if !rt.checkout_wanted.contains(service_id) && !rt.checkout_running.contains(service_id) {
+        rt.checkout_wanted.push(service_id.clone())
+    }
+}
+
+priv fn next_checkout_group(mut rt: RuntimeState) -> Option<CheckoutGroup> {
+    if rt.needs_store_recovery() || rt.shutdown_requested { return .None }
+    let picked: Option<str> = .None
+    let entries: Vec<bdev.identity.WorktreeRecord> = []
+    for i in 0u64..rt.store.state.entries.len() {
+        let entry = rt.store.state.entries[i]
+        if entry.state == bdev.contract.LifecycleState.Removed || !rt.checkout_wanted.contains(entry.service_id) { continue }
+        let devices = "${entry.root_id.dev}/${entry.git_dir_id.dev}"
+        if rt.checkout_devices.contains(devices) { continue }
+        if picked is .Some(p) && p != devices { continue }
+        picked = .Some(devices)
+        entries.push(entry.clone())
+    }
+    let .Some(devices) = picked else { return .None }
+    .Some(CheckoutGroup { devices, entries })
+}
+
+/// Called after a worker accepted `group`.
+priv fn checkout_group_accepted(mut rt: RuntimeState, group: CheckoutGroup) {
+    rt.checkout_devices.push(group.devices.clone())
+    for i in 0u64..group.entries.len() {
+        remove_group(mut rt.checkout_wanted, group.entries[i].service_id)
+        rt.checkout_running.push(group.entries[i].service_id.clone())
+    }
+}
+
+/// Records what was seen, unless the registration changed since. A certain removal or move is
+/// saved, and the stops that follow go to the stop worker.
+priv fn apply_checkout_check(
+    mut rt: RuntimeState, entry: bdev.identity.WorktreeRecord, observed: bdev.identity.RouteCheckout,
+) needs { std.sys.Clock, bdev.identity.Store } {
+    remove_group(mut rt.checkout_running, entry.service_id)
+    forget_checkout_answer(mut rt, entry.service_id)
+    if rt.shutdown_requested || is_service_removed_in_store(rt.store, entry.service_id) { return }
+    if rt.needs_store_recovery() || !registration_unchanged(rt, entry) {
+        want_checkout_check(mut rt, entry.service_id)
+        return
+    }
+    if observed is bdev.identity.RouteCheckout.Live | bdev.identity.RouteCheckout.Unavailable { .. } {
+        rt.checkout_answers.push(CheckoutAnswer { entry: entry.clone(), observed: observed.clone(), at_ns: std.sys.Clock.now() })
+        return
+    }
+    let Result.Ok(jobs) = settle_checkout_with_store(mut rt, entry, observed) else {
+        want_checkout_check(mut rt, entry.service_id)
+        return
+    }
+    for i in 0u64..jobs.len() { rt.queued_stops.push(jobs[i].clone()) }
+    if observed is bdev.identity.RouteCheckout.Moved { .. } { want_checkout_check(mut rt, entry.service_id) }
+}
+
+priv fn forget_checkout_answer(mut rt: RuntimeState, service_id: str) {
+    let kept: Vec<CheckoutAnswer> = []
+    for i in 0u64..rt.checkout_answers.len() {
+        if rt.checkout_answers[i].entry.service_id != service_id { kept.push(rt.checkout_answers[i].clone()) }
+    }
+    rt.checkout_answers = kept
+}
+
+/// What a launch that could become ready now has to know about its checkout.
+@derive(Copy)
+priv enum AdoptedCheckout {
+    Live,
+    /// The check is still open.
+    Pending,
+    Unavailable,
+    /// The launch belongs to another path than its registration.
+    Moved,
+}
+
+/// Asks for a check when a readiness probe starts, so that the answer is there when it ends.
+priv fn prepare_checkout_answer(mut rt: RuntimeState, service_id: str, now_ns: u64) {
+    if !rt.checks_in_background { return }
+    for i in 0u64..rt.checkout_answers.len() {
+        let answer = rt.checkout_answers[i]
+        if answer.entry.service_id == service_id && now_ns < answer.at_ns + CHECKOUT_RECHECK_NS { return }
+    }
+    want_checkout_check(mut rt, service_id)
+}
+
+/// Uses up one recent answer that says the checkout is there. Without one it asks for a check.
+priv fn take_checkout_answer(mut rt: RuntimeState, entry: bdev.identity.WorktreeRecord) -> AdoptedCheckout needs { std.sys.Clock } {
+    for i in 0u64..rt.checkout_answers.len() {
+        let answer = rt.checkout_answers[i].clone()
+        if answer.entry.service_id != entry.service_id || !registration_unchanged(rt, answer.entry) { continue }
+        if answer.observed is bdev.identity.RouteCheckout.Live {
+            forget_checkout_answer(mut rt, entry.service_id)
+            if std.sys.Clock.now() < answer.at_ns + CHECKOUT_ANSWER_MAX_AGE_NS { return AdoptedCheckout.Live }
+            break
+        }
+        if std.sys.Clock.now() >= answer.at_ns + CHECKOUT_RECHECK_NS { want_checkout_check(mut rt, entry.service_id) }
+        return AdoptedCheckout.Unavailable
+    }
+    want_checkout_check(mut rt, entry.service_id)
+    AdoptedCheckout.Pending
+}
+
+/// The answer for a preview that is not ready because its checkout cannot be verified. Asking
+/// again starts another check, so the preview recovers once the folder is back.
+priv fn unavailable_checkout_response(
+    mut rt: RuntimeState, hostname: str, now_ns: u64,
+) -> Option<bdev.transport.RouteDecision> {
+    if rt.shutdown_requested || rt.needs_store_recovery() { return .None }
+    for i in 0u64..rt.checkout_answers.len() {
+        let answer = rt.checkout_answers[i].clone()
+        if bdev.transport.ascii_lower_owned(answer.entry.host) != hostname { continue }
+        let bdev.identity.RouteCheckout.Unavailable { reason } = answer.observed else { return .None }
+        if !registration_unchanged(rt, answer.entry) { return .None }
+        if now_ns >= answer.at_ns + CHECKOUT_RECHECK_NS { want_checkout_check(mut rt, answer.entry.service_id) }
+        return .Some(checkout_unavailable(answer.entry, reason))
+    }
+    .None
+}
+
+priv fn run_checkout_worker(
+    move shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    checkout_ch: std.sync.Channel<CheckoutGroup>,
+    move bridge_closed: std.sync.Shared<std.sync.Atomic<bool>>,
+    move main_waker_opt: Option<std.sync.Shared<std.sys.Waker>>,
+    move test_barrier: Option<ControlTestBarrier>,
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    loop {
+        let next: Option<CheckoutGroup> = try { .Some(checkout_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+        let .Some(group) = next else { break }
+        for i in 0u64..group.entries.len() {
+            let entry = group.entries[i]
+            maybe_wait_on_control_test_barrier(test_barrier, ControlRequest {
+                method: "", path: "${CHECKOUT_BARRIER_PATH}${entry.service_id}", query: "hold=http", headers: [], body: "",
+            }, bridge_closed)
+            let observed = observe_route_checkout(entry)
+            std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+                provide { bdev.identity.Store.AlreadyLocked } { apply_checkout_check(mut rt, entry, observed) }
+            })
+        }
+        std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+            remove_group(mut rt.checkout_devices, group.devices)
+        })
+        wake_opt_waker(main_waker_opt)
+    }
+    release_opt_barrier(move test_barrier)
+    release_opt_waker(move main_waker_opt)
+    std.sync.Shared.release_atomic<bool>(move bridge_closed)
+    std.sync.Shared.release_mutex<RuntimeState>(move shared_rt)
+}

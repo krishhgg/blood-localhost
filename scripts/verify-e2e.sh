@@ -1368,6 +1368,10 @@ python3 "${REPO_ROOT}/scripts/verify-daemon-stop.py" "${BDEV_BIN}" >"${EVIDENCE_
 record_scenario "drive-12-daemon-stop" "Stop answers checked against the processes that still run, slow apps, and a crash during a stop" 0 "passed" \
   "49-daemon-stop.txt"
 
+python3 "${REPO_ROOT}/scripts/verify-checkout-offline.py" "${BDEV_BIN}" >"${EVIDENCE_DIR}/49-checkout-offline.txt"
+record_scenario "drive-12-checkout-offline" "Checkouts deleted, replaced, moved, unmounted, unreadable or renumbered while no daemon ran" 0 "passed" \
+  "49-checkout-offline.txt"
+
 CHECKOUT_REPO="${SCRATCH_DIR}/repos/admission-main"
 init_repo "${CHECKOUT_REPO}" main
 python3 "${REPO_ROOT}/scripts/verify-checkout-admission.py" "${BDEV_BIN}" "${LIVE_PROXY_STATE_DIR}" "${CHECKOUT_REPO}" \

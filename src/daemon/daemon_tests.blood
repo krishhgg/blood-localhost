@@ -4033,13 +4033,11 @@ test "failed store reload enters store_sync_degraded mode blocking readiness and
                     let deg_run: Result<bool, TestFail> = try {
                         let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
                         // Service is adopted unpublished (returning 503). Commit a Removed tombstone on disk
-                        // (bypassing daemon memory), then make state.json unreadable (000) so reload fails!
-                        let _ = try { std.sys.Fs.remove_tree(repo)?; true } catch { std.sys.IoError { .. } => fail TestFail { msg: "remove repo failed" } }
+                        // (bypassing daemon memory), then make state.json unreadable (000) so reload fails! The
+                        // checkout itself stays, because the daemon would otherwise save its removal too.
                         provide { bdev.identity.Store.AlreadyLocked } {
-                            let _: Result<bdev.contract.ServiceSnapshot, bdev.identity.Error> = try {
-                                Result.Ok(bdev.identity.resolve(state_dir, reg.preview_id)?)
-                            } catch {
-                                e => Result.Err(e),
+                            let _ = try { bdev.identity.remove(state_dir, reg.preview_id, "removed by the test")? } catch {
+                                _ => fail TestFail { msg: "tombstone failed" },
                             }
                         }
                         let _ = try { let _ = test_run_cmd(["chmod", "000", state_json_path.clone()])?; true } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => fail TestFail { msg: "chmod 000 failed" } }
@@ -8983,6 +8981,127 @@ test "checkout admission rechecks a connected request before writing and keeps s
         }
         assert test_res is Result.Ok(true)
     }
+}
+
+test "a checkout check that hangs at daemon start does not hold up the checks on another device" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.ProcSys,
+        bdev.runtime.OsProcSys,
+        PeerAuth.Live,
+        bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-checkout-hang-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let state_dir = std.path.join(tmp.path(), "state")
+        let slow_repo = std.path.join(tmp.path(), "slow")
+        let gone_repo = std.path.join(tmp.path(), "gone")
+        init_test_git_repo(slow_repo, "feat/slow")?
+        init_test_git_repo(gone_repo, "feat/gone")?
+        let slow = bdev.identity.register(state_dir, slow_repo, "default")?
+        let gone = bdev.identity.register(state_dir, gone_repo, "default")?
+        let device_now = 0u64
+        {
+            // Another device number stands for a disk of its own.
+            let (store, _) = StateStore.open(state_dir)?
+            let entry = for i in 0u64..store.state.entries.len() {
+                if store.state.entries[i].preview_id == slow.preview_id { break store.state.entries[i].clone() }
+            } else { fail TestFail { msg: "no registration" } }
+            device_now = entry.root_id.dev
+            let cursor = store.event_cursor() + 1u64
+            store.commit_ops([bdev.identity.JournalOp.RelocateWorktree {
+                preview_id: entry.preview_id.clone(), worktree_root: entry.worktree_root.clone(),
+                git_dir: entry.git_dir.clone(), common_dir: entry.common_dir.clone(),
+                root_id: next_device(entry.root_id), git_dir_id: next_device(entry.git_dir_id), common_dir_id: next_device(entry.git_dir_id),
+                revision: entry.last_revision.clone(), event_cursor: cursor,
+            }], true)?
+        }
+        std.sys.Fs.remove_tree(gone_repo)?
+
+        let entered = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        let release = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        defer {
+            release_shared_waitflag(move entered)
+            release_shared_waitflag(move release)
+        }
+        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+        defer close_server_ctrl_ch(move ctrl_ch)
+        let held = false
+        let gone_answer = ""
+        let slow_answer = ""
+        let saved_while_held = 0u64
+        let saved_after = 0u64
+        scope {
+            let srv_task = fork {
+                let (srv, ctrl) = Server.bind(ServerConfig { state_dir: state_dir.clone(), install_signals: false })?
+                let barrier = ControlTestBarrier {
+                    target_path: "${CHECKOUT_BARRIER_PATH}${slow.service_id}",
+                    http_entered: entered.share(), http_release: release.share(),
+                    https_entered: entered.share(), https_release: release.share(),
+                    timeout_ns: 15_000_000_000u64,
+                }
+                send_server_ctrl(ctrl_ch, move ctrl)
+                run_server_with_barrier(move srv, .None, .Some(move barrier))
+            }
+            let ctrl_opt = recv_server_ctrl(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(ctrl) => {
+                    defer stop_and_release_server_ctrl(move ctrl)
+                    let port = ctrl.http_port()
+                    held = std.sync.Shared.with<std.sync.WaitFlag, bool>(
+                        entered, |wf: std.sync.WaitFlag| -> bool { wf.wait_timeout(5_000_000_000u64) },
+                    )
+                    for _ in 0u64..100u64 {
+                        gone_answer = preview_status_line(port, gone.host)
+                        if gone_answer.contains(" 410 ") { break }
+                        wait_ms_helper(20i64)
+                    }
+                    slow_answer = preview_status_line(port, slow.host)
+                    saved_while_held = saved_root_device(state_dir, slow.preview_id)
+                    std.sync.Shared.with<std.sync.WaitFlag, ()>(release, |wf: std.sync.WaitFlag| { wf.notify_all() })
+                    for _ in 0u64..100u64 {
+                        saved_after = saved_root_device(state_dir, slow.preview_id)
+                        if saved_after == device_now { break }
+                        wait_ms_helper(20i64)
+                    }
+                },
+            }
+            let srv_res = srv_task.join()
+            let _ = srv_res?
+        }
+        assert held
+        assert gone_answer == "HTTP/1.1 410 Gone"
+        assert slow_answer.starts_with("HTTP/1.1 503 ")
+        assert saved_while_held == device_now + 1u64
+        assert saved_after == device_now
+    }
+}
+
+priv fn next_device(id: bdev.identity.DirIdentity) -> bdev.identity.DirIdentity {
+    bdev.identity.DirIdentity { dev: id.dev + 1u64, inode: id.inode, inode_hi: id.inode_hi }
+}
+
+priv fn preview_status_line(port: u16, host: str) -> str needs { std.sys.Net } {
+    let reply = try {
+        send_tcp_http_raw(port, "GET / HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n\r\n")?
+    } catch { std.sys.IoError { .. } => "io_error" }
+    let end = reply.find("\r\n") ?? reply.len()
+    reply[0u64..end].clone()
+}
+
+priv fn saved_root_device(state_dir: str, preview_id: str) -> u64 needs { bdev.identity.Store } {
+    let loaded: Result<bdev.identity.LoadedState, bdev.identity.Error> = try {
+        Result.Ok(bdev.identity.load_state(state_dir)?)
+    } catch { e => Result.Err(e) }
+    let Result.Ok(disk) = loaded else { return 0u64 }
+    for i in 0u64..disk.state.entries.len() {
+        if disk.state.entries[i].preview_id == preview_id { return disk.state.entries[i].root_id.dev }
+    }
+    0u64
 }
 
 test "adoption requires the registered cwd for readiness snapshots and service.ready events" {

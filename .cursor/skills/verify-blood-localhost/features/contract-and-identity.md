@@ -10,6 +10,7 @@ Contract and worktree identity lets a user inspect the machine-readable `blood-l
 - `live-revision-tracking` reflects branch switches, branch renames, dirty working trees, detached HEAD, and unborn branches against real Git state without changing preview IDs.
 - `relocation-and-copy-guard` preserves identity across `git worktree move` and defeats `cp -R` admin-dir copies by minting a fresh identity.
 - `readonly-and-nested-tombstone` registers read-only repos gracefully and permanently tombstones deleted nested worktrees with `WORKTREE_REMOVED` (`410`) without falling back to a parent repo or resurrecting tombstoned routes.
+- `unavailable-is-not-removed` answers `503 WORKTREE_METADATA_UNAVAILABLE`, never a tombstone, while a checkout is unreadable, on another device, locked by Git or missing together with its parent folder, and names `bdev remove <preview_id>`. A checkout that only got a new device number keeps its preview ID and URL if its ID file still matches.
 - `concurrent-and-strict-cli` keeps concurrent registrations consistent under file locking and rejects bogus flags, unknown subcommands, and ambiguous selectors on stderr with nonzero exit codes and empty stdout.
 
 ## How to get to it (user POV)
