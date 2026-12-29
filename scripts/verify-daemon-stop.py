@@ -1,10 +1,11 @@
-"""Check what `bdev stop` and `bdev daemon stop` claim against the processes that really run."""
+"""Check what `bdev stop`, `bdev daemon stop` and a failed start claim against the processes that run."""
 
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -65,7 +66,7 @@ class Fixture:
 
     def __exit__(self, *_):
         # `alive` checks that a PID still runs from this fixture before it is signaled.
-        for pid in [self.daemon, *self.pids]:
+        for pid in [self.daemon, *self.pids, *self.left(self.root)]:
             if self.alive(pid):
                 os.kill(pid, signal.SIGKILL)
 
@@ -73,6 +74,12 @@ class Fixture:
         """True while `pid` runs and its command line names this fixture's own folder."""
         proc = subprocess.run(["ps", "-ww", "-o", "stat=,command=", "-p", str(pid)], text=True, capture_output=True)
         return bool(pid) and str(self.root) in proc.stdout and not proc.stdout.lstrip().startswith("Z")
+
+    def left(self, folder):
+        """Every running process whose command line names `folder`, which lies in this fixture."""
+        lines = subprocess.run(["ps", "-axww", "-o", "pid=,stat=,command="], text=True, capture_output=True).stdout
+        rows = [line.split(None, 2) for line in lines.splitlines() if str(folder) in line]
+        return [int(row[0]) for row in rows if not row[1].startswith("Z")]
 
     def run(self, *args, command=()):
         return subprocess.run([self.binary, *map(str, args), "--state-dir", str(self.state), *map(str, command)],
@@ -194,6 +201,75 @@ def stuck(fx):
     return "a daemon that does not end in time is reported with the app that still runs"
 
 
+def unreadable_shells(fx):
+    """Shells whose environment the system hides from their own user."""
+    if sys.platform == "darwin":
+        return ["/bin/sh", "sh", "bash", "/bin/bash", "/bin/zsh"]
+    # Linux hides it for a program that its user may run but not read.
+    shell = fx.root / "unreadable-sh"
+    shutil.copy("/bin/sh", shell)
+    shell.chmod(0o111)
+    return [shell]
+
+
+def unidentified(fx):
+    """A root whose environment cannot be read fails the start. Its app must not stay behind."""
+    script = fx.root / "app.py"
+    script.write_text(APP)
+    shells = unreadable_shells(fx)
+    refused = 0
+    for number, (shell, mode, from_file) in enumerate(
+        [(shell, "plain", False) for shell in shells] + [(shells[0], "holds", False), (shells[-1], "plain", True)]
+    ):
+        repo, home = fx.root / f"repo{number}", fx.root / f"home{number}"
+        home.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", f"b{number}", repo], check=True)
+        line = f"'{sys.executable}' -u '{script}' {mode} '{home}'; true"
+        command = [shell, "-c", line]
+        if from_file:
+            start = home / "start"
+            start.write_text(f"#!{'/bin/sh' if sys.platform == 'darwin' else shell}\n{line}\n")
+            start.chmod(0o755)
+            command = [start]
+        proc = fx.run("run", "--cwd", repo, "--adapter", "custom", "--json", command=("--", *command))
+        def service(repo=os.path.realpath(repo)):
+            return next(row for row in fx.json("list")["services"] if row["worktree_path"] == repo)
+        if proc.returncode == 0:
+            # Some installed shells can be read, and then the start works.
+            fx.run("stop", service()["preview_id"])
+        else:
+            refused += 1
+            assert "LAUNCH_SPAWN_FAILED" in proc.stderr, proc.stderr
+        until(lambda: not fx.left(home), 15)
+        until(lambda: service()["state"] == ("failed" if proc.returncode else "stopped"))
+    assert refused, "no start failed, so nothing was tested"
+    assert fx.run("daemon", "stop").returncode == 0
+    return f"{refused} starts that could not be verified left no process behind"
+
+
+def unidentified_crash(fx):
+    script, repo, home = fx.root / "app.py", fx.root / "repo", fx.root / "home"
+    script.write_text(APP)
+    home.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", repo], check=True)
+    line = f"trap '' TERM; '{sys.executable}' -u '{script}' holds '{home}'; true"
+    proc = fx.run("run", "--cwd", repo, "--adapter", "custom", command=("--", unreadable_shells(fx)[0], "-c", line))
+    assert proc.returncode != 0 and "LAUNCH_SPAWN_FAILED" in proc.stderr, proc
+    assert fx.left(home), "the app ended before the daemon could be killed"
+    os.kill(fx.daemon, signal.SIGKILL)
+    until(lambda: not fx.alive(fx.daemon))
+    kept = fx.left(home)
+    assert kept
+    fx.json("daemon", "start")
+    fx.daemon = json.loads((fx.state / "daemon.lock").read_text())["pid"]
+    assert fx.json("list")["services"][0]["state"] == "orphaned"
+    time.sleep(3)
+    assert set(kept) <= set(fx.left(home)), "a process was signaled that only the earlier daemon could prove"
+    proc = fx.run("daemon", "stop")
+    assert proc.returncode != 0 and "DAEMON_STOP_INCOMPLETE" in proc.stderr, proc
+    return "a daemon killed while it ends such a start leaves the app alone and names it"
+
+
 def crash(fx):
     snap = fx.app("holds")
     pid = snap["process"]["pid"]
@@ -218,7 +294,7 @@ def crash(fx):
 
 
 def main():
-    cases = [plain, slow, pending, hidden, wrapper, stuck, crash]
+    cases = [plain, slow, pending, hidden, wrapper, stuck, unidentified, unidentified_crash, crash]
     chosen = [case for case in cases if case.__name__ in sys.argv[2:]] or cases
     binary = str(Path(sys.argv[1]).resolve())
 
