@@ -153,8 +153,13 @@ else:
         after = durable()
         if after != before:
             old, new = before[1][1], after[1][1]
-            added = new[len(old):].decode() if new.startswith(old) else "the journal was rewritten"
-            raise AssertionError(f"read-only projection changed durable state, added to the journal: {added!r}")
+            if new == old:
+                change = "the journal has the same content, so state.json or only a file time changed"
+            elif new.startswith(old):
+                change = f"added to the journal: {new[len(old):].decode(errors='replace')!r}"
+            else:
+                change = "the journal was rewritten"
+            raise AssertionError(f"read-only projection changed durable state: {change}")
 
     def get(svc, expected, method="GET", tls=False, upgrade=False):
         url = urlsplit(svc["https_url" if tls else "url"])
