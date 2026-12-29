@@ -521,6 +521,21 @@ test "a stop goes by its first look at a launch that nobody held" {
     }
 }
 
+/// Nothing can be written or read as long as a directory is in the place of the journal.
+priv fn break_journal(mut rt: RuntimeState) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let journal = std.path.join(rt.store.state_dir(), bdev.identity.JOURNAL_FILE_NAME)
+    std.sys.Fs.rename(journal, "${journal}.aside")?
+    std.sys.Fs.make_dir_all(journal)?
+    let cursor = rt.store.event_cursor() + 1u64
+    rt.store.commit_op(bdev.identity.JournalOp.AdvanceEventCursor { event_cursor: cursor }, false) ?? ()
+    journal
+}
+
+priv fn mend_journal(journal: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = std.sys.Process.run(std.sys.argv_command(["rmdir", journal.clone()]))?
+    std.sys.Fs.rename("${journal}.aside", journal)?
+}
+
 /// A failed start whose result cannot be saved because the state is out of order already.
 priv fn save_result_later(outcome: bdev.runtime.ShutdownOutcome) -> str needs {
     std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store,
@@ -543,15 +558,9 @@ priv fn save_result_later(outcome: bdev.runtime.ShutdownOutcome) -> str needs {
         stop_failed_spawn_locked(mut pair.rt, sid, app, "SUPERVISOR_REGISTER_FAILED", "The launch could not be registered.")?
         let .Some(StopWork.Launch { job }) = next_stop_work(mut pair.rt) else { return "no work" }
         stop_work_accepted(mut pair.rt, StopWork.Launch { job: job.clone() })
-        // Nothing can be written or read as long as a directory is in the place of the journal.
-        let journal = std.path.join(pair.rt.store.state_dir(), bdev.identity.JOURNAL_FILE_NAME)
-        std.sys.Fs.rename(journal, "${journal}.aside")?
-        std.sys.Fs.make_dir_all(journal)?
-        let cursor = pair.rt.store.event_cursor() + 1u64
-        pair.rt.store.commit_op(bdev.identity.JournalOp.AdvanceEventCursor { event_cursor: cursor }, false) ?? ()
+        let journal = break_journal(mut pair.rt)?
         let _ = finish_stop_with_store(mut pair.rt, StopResult { job: job.clone(), handle: job.handle.clone(), outcome: outcome.clone() }) ?? .None
-        let _ = std.sys.Process.run(std.sys.argv_command(["rmdir", journal.clone()]))?
-        std.sys.Fs.rename("${journal}.aside", journal)?
+        mend_journal(journal)?
         let during = phases_of(pair)
         let recovered = try_recover_store_sync_with_store(mut pair.rt)
         work_once(mut pair.rt)
@@ -623,7 +632,8 @@ priv fn back_to_intent(mut store: StateStore, app: bdev.runtime.SupervisedLaunch
 
 /// A daemon starts with a running launch and an older one. `first`, `last`: the older one was being
 /// stopped, cannot be read, and has this place in the list. `newer-intent`: so too, but of the newer
-/// one only the intent was saved. `starting`, `intent`: no one has stopped the older one yet.
+/// one only the intent was saved. `running`: so too, but the newer one had been ready before.
+/// `starting`, `intent`: no one has stopped the older one yet.
 priv fn restart_with_two(how: str) -> str needs {
     std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store,
     std.tasks.Tasks, PeerAuth,
@@ -642,6 +652,7 @@ priv fn restart_with_two(how: str) -> str needs {
     }
     if stopped { save_phase(mut pair.rt, sid, old, bdev.identity.PersistedLaunchPhase.Stopping)? }
     if how == "intent" { back_to_intent(mut pair.rt.store, old, sid)? }
+    if how == "running" { save_phase(mut pair.rt, sid, pair.apps[1u64], bdev.identity.PersistedLaunchPhase.Running)? }
     if how == "newer-intent" { back_to_intent(mut pair.rt.store, pair.apps[1u64], sid)? }
     let before = "steered=${steer(pair.controls[0u64], if stopped { "hide" } else { "serve" })} ${phases_of(pair)}"
     let dir = pair.rt.store.state_dir()
@@ -665,13 +676,19 @@ priv fn restart_with_two(how: str) -> str needs {
                 wait_ms_helper(1_500i64)
                 let during = "old=${is_running(old)} records=${phases_on_disk(dir, old)}"
                 // Nobody asks for it: the daemon itself finishes the stop.
-                let shown = steer(pair.controls[0u64], "serve")
+                let shown = show_again(pair.controls[0u64], old.root_process)
                 let until = std.sys.Clock.now() + 8_000_000_000u64
                 while phases_on_disk(dir, old).contains("old") && std.sys.Clock.now() < until { wait_ms_helper(50i64) }
                 let after = "old=${is_running(old)} new=${is_running(pair.apps[1u64])} records=${phases_on_disk(dir, old)}"
+                // The end of the older one leaves the newer one in service, wherever its record is.
                 // The supervisor holds the newer one, so a stop of the service ends it.
-                let stop = try { send_change(Client.discover_live(dir)?, pair.reg.preview_id, "stop") } catch { err => err.message() }
-                seen = "${before}; ${during}; shown=${shown} ${after}; stop=${stop} new=${is_running(pair.apps[1u64])} records=${phases_on_disk(dir, old)}"
+                let (state, stop) = try {
+                    let client = Client.discover_live(dir)?
+                    let ready = wait_service_snapshot_matching(client, pair.reg.preview_id, bdev.contract.LifecycleState.Ready, 8_000u64)
+                    let state = if ready is .Some(s) && s.failure.is_none() { "ready" } else { "not ready" }
+                    (state, send_change(client, pair.reg.preview_id, "stop"))
+                } catch { err => ("not asked", err.message()) }
+                seen = "${before}; ${during}; shown=${shown} ${after} ${state}; stop=${stop} new=${is_running(pair.apps[1u64])} records=${phases_on_disk(dir, old)}"
             },
         }
         let _ = task.join()?
@@ -698,9 +715,11 @@ test "a new daemon keeps the newest launch and goes on stopping the older one, i
         std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
         std.tasks.PoolTasks, PeerAuth.Live,
     } {
-        let after = "shown=true old=false new=true records=new; stop=stopped new=false records="
+        let after = "shown=true old=false new=true records=new ready; stop=stopped new=false records="
         assert restart_with_two("first")?
             == "steered=true old:Stopping,new:Starting; old=true records=old:Stopping,new; ${after}"
+        assert restart_with_two("running")?
+            == "steered=true old:Stopping,new:Running; old=true records=old:Stopping,new; ${after}"
         assert restart_with_two("last")?
             == "steered=true new:Starting,old:Stopping; old=true records=new,old:Stopping; ${after}"
         assert restart_with_two("newer-intent")?
@@ -715,12 +734,14 @@ test "the end of the daemon keeps the reason of a stop and goes on with its coun
     provide {
         std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
     } {
-        for lost in [false, true] {
+        // `unsaved`: the supervisor holds the launch, and the state has to be read again first.
+        for (lost, unsaved) in [(false, false), (true, false), (false, true)] {
             let tmp = std.r#test.TempDir.with_prefix("bdev-end-")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let pair = start_recorded_apps(tmp.path(), 1u64)?
             defer end_apps(mut pair)
             let steered = steer(pair.controls[0u64], if lost { "bare" } else { "hide" })
+            if unsaved { pair.rt.supervisor.register_launch(pair.apps[0u64].clone())? }
             stop_failed_spawn_locked(mut pair.rt, pair.reg.service_id, pair.apps[0u64], "SUPERVISOR_REGISTER_FAILED",
                 "The launch could not be registered.")?
             let began = std.sys.Clock.now()
@@ -729,6 +750,10 @@ test "the end of the daemon keeps the reason of a stop and goes on with its coun
             while lost && std.sys.Clock.now() - began < 8_600_000_000u64 { wait_ms_helper(200i64); work_once(mut pair.rt) }
             let before = phases_of(pair)
             if !lost { steered = steer(pair.controls[0u64], "serve") && steered }
+            if unsaved {
+                mend_journal(break_journal(mut pair.rt)?)?
+                assert pair.rt.needs_store_recovery()
+            }
             stop_all_live_services_on_shutdown(mut pair.rt)
             assert steered && before == "old:Stopping"
             assert "records=${phases_of(pair)} ${listed(pair.rt.store.state_dir())?} running=${is_running(pair.apps[0u64])}"

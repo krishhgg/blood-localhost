@@ -1,0 +1,352 @@
+namespace bdev.daemon
+
+// Every pair of saved phases that two launches of one service can have, in both orders of their
+// records. A service gets only one launch by now, so such a pair comes from an older state.
+//
+// R1. Nothing of a service starts to run or is published while one of its launches is orphaned.
+// R2. The daemon shows what the saved state says, and an orphaned launch comes first.
+// R3. A change of an older launch does not touch what the entry says about the newest one.
+
+priv fn short(phase: bdev.identity.PersistedLaunchPhase) -> str { "${phase}".replace("PersistedLaunchPhase.", "") }
+
+/// What a service with these launches is, before any of them has been verified.
+priv fn state_for(old: bdev.identity.PersistedLaunchPhase, new: bdev.identity.PersistedLaunchPhase) -> str {
+    if old == bdev.identity.PersistedLaunchPhase.Orphaned || new == bdev.identity.PersistedLaunchPhase.Orphaned { return "orphaned" }
+    if new == bdev.identity.PersistedLaunchPhase.Starting || new == bdev.identity.PersistedLaunchPhase.Running { "starting" } else { "draining" }
+}
+
+/// Writes a phase as an older version could, past the rules of the store.
+priv fn write_phase(mut store: StateStore, sid: str, incarnation: u64, phase: bdev.identity.PersistedLaunchPhase) needs {
+    std.sys.Fs, std.os.Libc,
+} fails { Error } {
+    let failure: Option<bdev.contract.FailureDetail> = if phase == bdev.identity.PersistedLaunchPhase.Orphaned {
+        .Some(launch_failure("GIVEN_UP", "stop", "Launch ${incarnation} was given up."))
+    } else { .None }
+    let known = if store.find_launch(sid, incarnation) is .Some(rec) { rec.known_descendants.clone() } else { [] }
+    store.commit_op(bdev.identity.JournalOp.UpdateLaunchPhase {
+        service_id: sid.clone(), incarnation, phase, generation: store.generation_for(sid), quarantined_port: .None,
+        known_descendants: known, failure, event_cursor: store.event_cursor() + 1u64,
+    }, false)?
+}
+
+/// Moves the record of this launch to the end of the list.
+priv fn move_to_end(mut store: StateStore, sid: str, incarnation: u64) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let .Some(rec) = store.find_launch(sid, incarnation) else { return }
+    store.commit_op(bdev.identity.JournalOp.ClearLaunchRecord {
+        service_id: sid.clone(), incarnation, final_state: bdev.contract.LifecycleState.Stopped,
+        generation: rec.generation, failure: .None, event_cursor: store.event_cursor() + 1u64,
+    }, false)?
+    store.commit_op(bdev.identity.JournalOp.RecordLaunchStarted { record: rec, event_cursor: store.event_cursor() + 1u64 }, false)?
+}
+
+/// The state and reason of the only service as the daemon shows them.
+priv fn shown_by(rt: RuntimeState) -> str needs {
+    std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, bdev.identity.Store,
+} fails { Error } {
+    let base = try { bdev.identity.list(rt.store.state_dir())?.services[0u64] } catch { err => fail map_identity_error(err) }
+    let snap = overlay_live_service_snapshot(base, rt.store.snapshot(), rt.supervisor.launches_snapshot(), [], 80u16, .None, "")
+    "${snap.state.wire_name()}${if snap.ready { " ready" } else { "" }} ${if snap.failure is .Some(f) { f.message } else { "no failure" }}"
+}
+
+priv fn answer(res: Result<(), Error>) -> str {
+    match res {
+        Result.Ok(()) => "ok",
+        Result.Err(Error.Conflict { code, .. }) => code.clone(),
+        Result.Err(err) => err.message(),
+    }
+}
+
+/// One pair in the saved state alone. Returns what is wrong with it.
+priv fn check_saved_pair(root: str, repo: str, old: bdev.identity.PersistedLaunchPhase, new: bdev.identity.PersistedLaunchPhase, old_last: bool) -> Vec<str> needs {
+    std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store,
+} fails { Error } {
+    let dir = std.path.join(root, "${short(old)}-${short(new)}-${old_last}")
+    let sid = try { bdev.identity.register(dir, repo, "default")?.service_id } catch { err => fail map_identity_error(err) }
+    let (store, _) = StateStore.open(dir)?
+    store.persist_launch_started(plain_record(sid, 1u64, 5u64, bdev.identity.PersistedLaunchPhase.Starting))?
+    store.persist_launch_started(plain_record(sid, 2u64, 7u64, bdev.identity.PersistedLaunchPhase.Starting))?
+    if old_last { move_to_end(mut store, sid, 1u64)? }
+    // The older one changes last, which must not hide the newest one.
+    write_phase(mut store, sid, 2u64, new)?
+    write_phase(mut store, sid, 1u64, old)?
+    let cfg = bdev.runtime.SupervisorConfig { log_writer: bdev.runtime.LogWriterExecutable { program: "true", prefix_args: [] } }
+    let rt = make_test_runtime_state(move store, bdev.runtime.ServiceSupervisor.new(cfg),
+        bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {}), cfg.clone())
+    let wrong: Vec<str> = []
+    let state = state_for(old, new)
+    let saved = listed(dir) ?? "unreadable"
+    let given_up = if old == bdev.identity.PersistedLaunchPhase.Orphaned { "Launch 1 was given up." } else if new == bdev.identity.PersistedLaunchPhase.Orphaned { "Launch 2 was given up." } else { "no failure" }
+    if saved != "${state} ${given_up}" { wrong.push("saved ${saved}") }
+    let shown = shown_by(rt)?
+    if shown != saved { wrong.push("shown ${shown}, saved ${saved}") }
+    if rt.store.find_launch_record(sid) is .Some(rec) && rec.incarnation != 2u64 { wrong.push("goes by the older launch") }
+    // R1 for each launch that was not given up itself.
+    for inc in [1u64, 2u64] {
+        let from = if inc == 1u64 { old } else { new }
+        if state != "orphaned" || from == bdev.identity.PersistedLaunchPhase.Orphaned { continue }
+        for to in [bdev.identity.PersistedLaunchPhase.Starting, bdev.identity.PersistedLaunchPhase.Running, from] {
+            if to == from && inc == 1u64 { continue }
+            let got = answer(try { rt.store.persist_launch_phase(sid, inc, to, 9u64, .None, [])?; Result.Ok(()) } catch { err => Result.Err(err) })
+            if got != if to == from { "ok" } else { "SERVICE_ORPHANED" } { wrong.push("${inc} to ${short(to)}: ${got}") }
+        }
+    }
+    // R3, for a change and for the end of the older launch, also in the next daemon.
+    if old != bdev.identity.PersistedLaunchPhase.Orphaned {
+        let other = Option.Some(launch_failure("OLD", "stop", "The older app failed."))
+        rt.store.persist_launch_phase_with_failure(sid, 1u64, bdev.identity.PersistedLaunchPhase.Stopping, 9u64, .None, [], other)?
+        let changed = listed(dir) ?? "unreadable"
+        rt.store.clear_launch_record(sid, 1u64, bdev.contract.LifecycleState.Failed, 9u64, other)?
+        let ended = listed(dir) ?? "unreadable"
+        let (next, _) = StateStore.open(dir)?
+        let entry = next.snapshot().entries[0u64]
+        if changed != saved || ended != saved || entry.state.wire_name() != state { wrong.push("after the older one ${changed}, ${ended}, ${entry.state.wire_name()}") }
+        let after = shown_by(rt)?
+        if after != saved { wrong.push("shown after the older one ${after}") }
+    }
+    wrong
+}
+
+test "every pair of saved launches keeps the rules in the store and in what the daemon shows" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-pairs-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "app")
+        init_test_git_repo(repo, "main")?
+        let phases = [bdev.identity.PersistedLaunchPhase.Starting, bdev.identity.PersistedLaunchPhase.Running, bdev.identity.PersistedLaunchPhase.Draining, bdev.identity.PersistedLaunchPhase.Stopping, bdev.identity.PersistedLaunchPhase.Orphaned]
+        let rows = 0u64
+        let bad: Vec<str> = []
+        for old in phases {
+            for new in phases {
+                for old_last in [false, true] {
+                    rows += 1u64
+                    let wrong = check_saved_pair(tmp.path(), repo, old, new, old_last)?
+                    let order = if old_last { "new:${short(new)},old:${short(old)}" } else { "old:${short(old)},new:${short(new)}" }
+                    if !wrong.is_empty() { bad.push("[${order}] ${std.text.join(wrong, "; ")}") }
+                }
+            }
+        }
+        assert rows == 50u64
+        assert "${bad.len()} bad rows\n${std.text.join(bad, "\n")}" == "0 bad rows\n"
+    }
+}
+
+/// How a launch was saved when the daemon ended. `Intent`: the daemon ended right after the spawn.
+/// `Lost`: saved as running, but its process now belongs to someone else.
+@derive(std.Show, Copy)
+priv enum Saved { Runs, Ends, GivenUp, Intent, Lost }
+
+/// Not ours any more: it gets no signal, and its service is orphaned.
+priv fn is_given_up(saved: Saved) -> bool { saved is Saved.GivenUp | Saved.Lost }
+
+/// `Unreadable`: those that have to stop cannot be identified until a stop is asked for.
+@derive(Copy)
+priv enum Apps { Readable, Unreadable }
+
+/// A daemon starts with two real apps. Returns what is wrong afterwards.
+priv fn check_restart(old: Saved, new: Saved, old_last: bool, how: Apps) -> Vec<str> needs {
+    std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store,
+} fails { TestFail, Error } {
+    let tmp = try { std.r#test.TempDir.with_prefix("bdev-pair-")? } catch { _ => fail TestFail { msg: "temp dir" } }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let pair = start_recorded_apps(tmp.path(), 2u64)?
+    defer end_apps(mut pair)
+    let sid = pair.reg.service_id.clone()
+    let dir = pair.rt.store.state_dir()
+    let incs: Vec<u64> = [pair.apps[0u64].incarnation.value, pair.apps[1u64].incarnation.value]
+    let saved = [old, new]
+    for i in 0u64..2u64 { if saved[i] is Saved.Intent { back_to_intent(mut pair.rt.store, pair.apps[i], sid)? } }
+    if old_last { move_to_end(mut pair.rt.store, sid, incs[0u64])? }
+    for i in 0u64..2u64 {
+        if saved[i] is Saved.Runs | Saved.Lost { write_phase(mut pair.rt.store, sid, incs[i], bdev.identity.PersistedLaunchPhase.Running)? }
+        if saved[i] is Saved.Ends { write_phase(mut pair.rt.store, sid, incs[i], bdev.identity.PersistedLaunchPhase.Stopping)? }
+        if saved[i] is Saved.GivenUp { write_phase(mut pair.rt.store, sid, incs[i], bdev.identity.PersistedLaunchPhase.Orphaned)? }
+    }
+    let orphaned = is_given_up(old) || is_given_up(new)
+    let serves = (new is Saved.Runs | Saved.Intent) && !orphaned
+    // Which of the two has to stop, and which is left alone because it was given up.
+    let stops = [!is_given_up(old), !is_given_up(new) && !serves]
+    let wrong: Vec<str> = []
+    for i in 0u64..2u64 { if saved[i] is Saved.Lost && !steer(pair.controls[i], "other") { wrong.push("not lost") } }
+    if how is Apps.Unreadable {
+        for i in 0u64..2u64 { if stops[i] && !steer(pair.controls[i], "hide") { wrong.push("not hidden") } }
+    }
+
+    let cfg = pair.rt.sup_cfg.clone()
+    let (store, _) = StateStore.open(dir)?
+    let sup = bdev.runtime.ServiceSupervisor.new(cfg)
+    let ports = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+    let report = recover_state(mut store, mut sup, mut ports, cfg)?
+    let tasks = build_initial_adopted_revalidations(store, report, std.sys.Clock.now())
+    let rt = make_test_runtime_state(move store, move sup, move ports, cfg.clone())
+    rt.recovery_report = report
+    rt.stops_in_background = true
+    keep_unheld_stops(mut rt)
+
+    // R1: only the newest launch can become ready, and none beside a launch that was given up.
+    let may_serve: Vec<u64> = []
+    for i in 0u64..tasks.len() { if correlate_adopted_handle(rt, tasks[i]) is .Some(_) { may_serve.push(tasks[i].incarnation) } }
+    if may_serve != if serves { [incs[1u64]] } else { [] } { wrong.push("may serve ${may_serve} of ${incs}") }
+    // A launch that was given up gets no signal, and the others end unless they cannot be identified.
+    let waits: Vec<bool> = []
+    for i in 0u64..2u64 {
+        waits.push(stops[i] && how is Apps.Unreadable)
+        let runs = is_running(pair.apps[i])
+        if runs != (!stops[i] || waits[i]) { wrong.push("app ${i} running=${runs}") }
+    }
+    // The supervisor holds the newest one, and an older one waits apart from it.
+    let held: Vec<u64> = []
+    let launches = rt.supervisor.launches_snapshot()
+    for i in 0u64..launches.len() { if !launches[i].orphaned && !launches[i].confirmed_exited { held.push(launches[i].incarnation.value) } }
+    if held != if serves || waits[1u64] { [incs[1u64]] } else { [] } { wrong.push("held ${held} of ${incs}") }
+    let apart: Vec<u64> = []
+    for i in 0u64..rt.unconfirmed_stops.len() { apart.push(rt.unconfirmed_stops[i].handle.incarnation.value) }
+    if apart != if waits[0u64] { [incs[0u64]] } else { [] } { wrong.push("apart ${apart} of ${incs}") }
+    // R2
+    let state = if orphaned { "orphaned" } else if serves { "starting" } else if waits[0u64] || waits[1u64] { "draining" } else { "stopped" }
+    let disk = listed(dir)?
+    let shown = shown_by(rt)?
+    if !disk.starts_with(state) || shown != disk { wrong.push("shown ${shown}, saved ${disk}, not ${state}") }
+
+    // The way out: a stop ends all that is still ours, and after a launch was given up it says what to do.
+    for i in 0u64..2u64 { if waits[i] && !steer(pair.controls[i], "serve") { wrong.push("not shown") } }
+    let left = !phases_of(pair).is_empty()
+    let stop = ask(mut rt, "/v1/services/stop", pair.reg.preview_id)
+    for _ in 0u64..2u64 { work_once(mut rt) }
+    for i in 0u64..2u64 {
+        if is_running(pair.apps[i]) != is_given_up(saved[i]) { wrong.push("app ${i} after the stop running=${is_running(pair.apps[i])}") }
+    }
+    if left && orphaned && stop != "SERVICE_ORPHANED" { wrong.push("stop answers ${stop}") }
+    let hint = try { ensure_service_not_currently_live(rt, sid, "preview")?; "none needed" } catch {
+        Error.Conflict { hint: .Some(text), .. } => text.clone(),
+        err => err.message(),
+    }
+    if orphaned != hint.contains("bdev remove") || orphaned == (hint == "none needed") { wrong.push("start says ${hint}") }
+    if orphaned && !(orphaned_service_error(sid) is Error.Conflict { hint: .Some(text), .. } && text.contains("bdev remove")) { wrong.push("no way out") }
+    if orphaned {
+        let removed = ask(mut rt, "/v1/worktrees/remove", pair.reg.preview_id)
+        if removed != "removed" { wrong.push("remove answers ${removed}") }
+    }
+    wrong
+}
+
+priv fn restart_rows(pairs: Vec<(Saved, Saved)>, how: Apps) -> str needs {
+    std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store,
+} fails { TestFail, Error } {
+    let bad: Vec<str> = []
+    for (old, new) in pairs {
+        for old_last in [false, true] {
+            // An intent is in a list of its own.
+            if old_last && (old is Saved.Intent || new is Saved.Intent || how is Apps.Unreadable) { continue }
+            let wrong = check_restart(old, new, old_last, how)?
+            if !wrong.is_empty() { bad.push("[${if old_last { "new:${new},old:${old}" } else { "old:${old},new:${new}" }}] ${std.text.join(wrong, "; ")}") }
+        }
+    }
+    "${bad.len()} bad rows\n${std.text.join(bad, "\n")}"
+}
+
+test "a restart with two launches, the older one running, keeps the rules" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        assert restart_rows([(Saved.Runs, Saved.Runs), (Saved.Runs, Saved.Ends), (Saved.Runs, Saved.GivenUp)], Apps.Readable)? == "0 bad rows\n"
+    }
+}
+
+test "a restart with two launches, the older one being stopped, keeps the rules" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        assert restart_rows([(Saved.Ends, Saved.Runs), (Saved.Ends, Saved.Ends), (Saved.Ends, Saved.GivenUp)], Apps.Readable)? == "0 bad rows\n"
+    }
+}
+
+test "a restart with two launches, the older one given up, keeps the rules" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        assert restart_rows([(Saved.GivenUp, Saved.Runs), (Saved.GivenUp, Saved.Ends), (Saved.GivenUp, Saved.GivenUp)], Apps.Readable)? == "0 bad rows\n"
+    }
+}
+
+test "a restart with two launches, one of them lost to another process, keeps the rules" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        assert restart_rows([(Saved.Lost, Saved.Runs), (Saved.Lost, Saved.Intent), (Saved.Runs, Saved.Lost), (Saved.Ends, Saved.Lost)],
+            Apps.Readable)? == "0 bad rows\n"
+    }
+}
+
+test "a restart with a launch and only the intent of another keeps the rules" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        assert restart_rows([(Saved.Runs, Saved.Intent), (Saved.Ends, Saved.Intent), (Saved.GivenUp, Saved.Intent),
+            (Saved.Intent, Saved.Runs), (Saved.Intent, Saved.Ends), (Saved.Intent, Saved.GivenUp)], Apps.Readable)? == "0 bad rows\n"
+    }
+}
+
+test "a restart with two launches that cannot be read keeps the rules" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        assert restart_rows([(Saved.Runs, Saved.Runs), (Saved.Runs, Saved.Ends), (Saved.Runs, Saved.GivenUp), (Saved.Ends, Saved.GivenUp),
+            (Saved.GivenUp, Saved.Runs)], Apps.Unreadable)? == "0 bad rows\n"
+    }
+}
+
+test "a launch that waits for its first check is not published once an older one is given up" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-late-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let pair = start_recorded_apps(tmp.path(), 2u64)?
+        defer end_apps(mut pair)
+        let sid = pair.reg.service_id.clone()
+        let newer = pair.apps[1u64].clone()
+        pair.rt.supervisor.register_launch(newer.clone())?
+        write_phase(mut pair.rt.store, sid, newer.incarnation.value, bdev.identity.PersistedLaunchPhase.Running)?
+        let .Some(rec) = pair.rt.store.find_launch(sid, newer.incarnation.value) else { fail TestFail { msg: "no record" } }
+        let task = adopted_revalidation_for(rec, std.sys.Clock.now())
+        let before = correlate_adopted_handle(pair.rt, task).is_some()
+        write_phase(mut pair.rt.store, sid, pair.apps[0u64].incarnation.value, bdev.identity.PersistedLaunchPhase.Orphaned)?
+        assert before && correlate_adopted_handle(pair.rt, task).is_none()
+        // One that already serves goes on, and what it is made of can still be saved.
+        pair.rt.store.persist_launch_phase(sid, newer.incarnation.value, bdev.identity.PersistedLaunchPhase.Running, 9u64, .None, rec.known_descendants)?
+        // A request that cannot be served names the same state as `bdev list`.
+        let entry = pair.rt.store.snapshot().entries[0u64]
+        assert compute_effective_nonready_state(entry, pair.rt.store.find_launch_record(sid), pair.rt.supervisor.launches_snapshot())
+            == bdev.contract.LifecycleState.Orphaned
+    }
+}
+
+test "a launch that is recorded beside another one keeps the rules" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-record-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "state")
+        let repo = std.path.join(tmp.path(), "app")
+        init_test_git_repo(repo, "main")?
+        let sid = bdev.identity.register(dir, repo, "default")?.service_id
+        let (store, _) = StateStore.open(dir)?
+        store.persist_launch_started(plain_record(sid, 2u64, 7u64, bdev.identity.PersistedLaunchPhase.Starting))?
+        store.persist_launch_phase_with_failure(sid, 2u64, bdev.identity.PersistedLaunchPhase.Stopping, 7u64, .None, [],
+            .Some(launch_failure("NEW", "stop", "The new app failed.")))?
+        // R3: the record of an older launch says nothing about the newest one.
+        store.persist_launch_started(plain_record(sid, 1u64, 5u64, bdev.identity.PersistedLaunchPhase.Starting))?
+        assert listed(dir)? == "draining The new app failed."
+        // R1: beside an orphaned launch none starts, but one that has to be stopped is not lost.
+        write_phase(mut store, sid, 1u64, bdev.identity.PersistedLaunchPhase.Orphaned)?
+        let beside: Vec<str> = []
+        for phase in [bdev.identity.PersistedLaunchPhase.Starting, bdev.identity.PersistedLaunchPhase.Running, bdev.identity.PersistedLaunchPhase.Stopping] {
+            beside.push(answer(try { store.persist_launch_started(plain_record(sid, 3u64, 9u64, phase))?; Result.Ok(()) } catch { err => Result.Err(err) }))
+        }
+        assert std.text.join(beside, " ") == "SERVICE_ORPHANED SERVICE_ORPHANED ok"
+        assert listed(dir)? == "orphaned Launch 1 was given up."
+    }
+}
