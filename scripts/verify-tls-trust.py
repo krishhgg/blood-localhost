@@ -36,7 +36,7 @@ case $1 in
   find-certificate) [ -e "$HOME/locked" ] && exit 36
     [ -e "$chain" ] && printf 'SHA-256 hash: %s\\nSHA-1 hash: AB\\n' "$(tr a-f A-F <"$chain")"; exit 0 ;;
   verify-cert) [ -e "$chain.trusted" ] ;;
-  add-trusted-cert) cp "$HOME/fp" "$chain"; refused && exit 1; touch "$chain.trusted" ;;
+  add-trusted-cert) [ -e "$HOME/err" ] && cp "$HOME/err" "$HOME/err-seen"; cp "$HOME/fp" "$chain"; refused && exit 1; touch "$chain.trusted" ;;
   delete-certificate)
     case " $* " in *" -t "*)
       refused && exit 1
@@ -299,6 +299,17 @@ def macos_stand_in(fx):
     (fx.home / "locked").touch()
     fx.shows(None, False, "keychain")
     (fx.home / "locked").unlink()
+
+    # The window can be out of sight, so the terminal says it first. JSON readers get only JSON.
+    fx.tls("untrust")
+    with open(fx.home / "err", "w") as err:
+        subprocess.run([fx.binary, "tls", "trust", "--state-dir", fx.state], env=fx.env, check=True, timeout=30,
+                       stdout=subprocess.DEVNULL, stderr=err)
+    seen = (fx.home / "err-seen").read_text()
+    assert "macOS may ask for your password in a window" in seen, seen
+    (fx.home / "err").unlink()
+    assert "in a window" in fx.raw("untrust").stderr
+    assert not fx.raw("trust", "--json").stderr
 
     # A user who refuses keeps both, and the next attempt still knows what to remove.
     refuse.touch()
