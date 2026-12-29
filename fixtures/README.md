@@ -70,7 +70,7 @@ node check-copies.mjs
 
 `messaging-app` needs `--redis-url`. With `--postgres-url` it uses PostgreSQL, otherwise SQLite. The servers come from these flags only. `DATABASE_URL`, `REDIS_URL` and similar variables in your shell are not passed on.
 
-A run creates databases and Redis keys whose names start with `fixture_` and a random ID, and removes only those. Anything it could not remove is printed as `NOT REMOVED` and fails the run. Ctrl-C stops the servers and runs the same cleanup. A second Ctrl-C exits at once and leaves running servers, databases and keys behind, and so can Ctrl-C in the two scripts below. Use disposable servers.
+A run creates databases and Redis keys whose names start with `fixture_` and a random ID, and removes only those. Anything it could not remove is printed as `NOT REMOVED` and fails the run. Ctrl-C or `SIGTERM` stops the servers and runs the same cleanup. A second one of either exits at once and leaves running servers, databases and keys behind, and so can Ctrl-C or `SIGTERM` in the two scripts below. Use disposable servers.
 
 Two more scripts check the checker:
 
@@ -79,7 +79,7 @@ Two more scripts check the checker:
 CHECK_REDIS_URL=redis://127.0.0.1:6379 \
   CHECK_POSTGRES_URL=postgres://user:password@127.0.0.1:5432/postgres \
   node --test services-check.mjs
-# Breaks a copy of a fixture in 17 ways. Each must fail at the check meant for it.
+# Breaks a copy of a fixture in 20 ways. Each must fail at the check meant for it.
 node breaks.mjs --redis-url redis://127.0.0.1:6379
 ```
 

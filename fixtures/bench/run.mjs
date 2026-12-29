@@ -1,8 +1,8 @@
 // Measures dev-server tools side by side on this repository's fixtures. See README.md.
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { copyFile, mkdir, mkdtemp } from 'node:fs/promises'
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFile, mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { parseArgs } from 'node:util'
@@ -15,7 +15,7 @@ import { startMonitor } from './monitor.mjs'
 import { killTagged } from './processes.mjs'
 import { measureAll, RULES, TRIAL } from './rules.mjs'
 import { FIXTURES, runScenario } from './scenario.mjs'
-import { describeCode, failedRuns, historyOf, resumeFile } from './session.mjs'
+import { claim, describeCode, failedRuns, historyOf, resumeFile } from './session.mjs'
 
 const ADAPTERS = { direct, portless, pwt }
 
@@ -70,9 +70,13 @@ const abort = new AbortController()
 for (const name of ['SIGINT', 'SIGTERM']) process.once(name, () => abort.abort(new Error(`stopped by ${name}`)))
 // Closed and waited for however the bench ends, also by an error before the first run. A browser that
 // is only killed can leave its folder in the temporary one.
-await using browser = await chromium.launch({ channel: values.channel, handleSIGINT: false, handleSIGTERM: false })
+const browser = await chromium.launch({ channel: values.channel, handleSIGINT: false, handleSIGTERM: false })
+let closing
+const closeBrowser = () => (closing ??= browser.close())
+await using _ = { [Symbol.asyncDispose]: closeBrowser }
 // Ends whatever step is waiting on a page, and the run then cleans up.
-abort.signal.addEventListener('abort', () => browser.close().catch(() => {}))
+abort.signal.addEventListener('abort', () => closeBrowser().catch(() => {}))
+abort.signal.throwIfAborted() // a signal during the launch, which the listener has missed
 
 // The memory of a program file is divided between all processes that use the same file, and that
 // includes other people's. With a Node.js file of our own, their servers cannot make ours look smaller.
@@ -96,8 +100,9 @@ const session = {
   machine: describeMachine(), versions, rules, options: { ...options, tools, modes, worktrees: counts }, ...code,
 }
 
-abort.signal.throwIfAborted() // before anything is written
 const file = values.resume ?? values.out
+if (values.resume) await claim(file)
+abort.signal.throwIfAborted() // before anything is written
 const emit = (record) => appendFileSync(file, `${JSON.stringify({ ...record, rules_commit: code.rules_commit })}\n`)
 let history = []
 if (values.resume) {
@@ -106,10 +111,11 @@ if (values.resume) {
   Object.assign(session, { id: records[0].id, started: records[0].started })
   // Only if the bench was killed outright. Nobody else has this ID.
   await killTagged(session.id, 'BENCH_SESSION')
+  abort.signal.throwIfAborted()
   emit({ type: 'resume', pid: process.pid, at: new Date().toISOString(), finished_runs: history.length, cut_bytes: cut })
   console.log(`continuing after ${history.length} finished runs`)
 } else {
-  await mkdir(dirname(file), { recursive: true })
+  mkdirSync(dirname(file), { recursive: true })
   writeFileSync(file, '', { flag: 'wx' }) // never mixes two sessions or overwrites one
   emit(session)
 }
@@ -122,8 +128,6 @@ const measuring = (on) => {
   if (on) writeFileSync(values['busy-file'], `${process.pid}\n`)
   else rmSync(values['busy-file'], { force: true })
 }
-measuring(false) // left by a bench that was killed
-process.on('exit', () => measuring(false))
 
 const cells = counts.flatMap((worktrees) => modes.flatMap((mode) => tools.map((tool) => ({ tool, worktrees, mode }))))
 const can = ({ tool, mode }) => mode !== 'sleep' || !ADAPTERS[tool].unsupported.sleep
@@ -133,10 +137,13 @@ const scenario = ({ tool, worktrees, ...rest }) =>
     options, emit, signal: abort.signal, monitor, rules, env, deadline, measuring, log: console.log,
   })
 
-const monitor = startMonitor(session.id)
+let monitor
 let failed = failedRuns(history, values.trial).length
 let end = { complete: false, reason: 'the bench itself failed' }
 try {
+  measuring(false) // left by a bench that was killed
+  process.on('exit', () => measuring(false))
+  monitor = startMonitor(session.id)
   if (!values.resume) for (const cell of cells) if (!can(cell)) await scenario(cell) // only records that it cannot
   end = await measureAll({
     cells: cells.filter(can),
@@ -144,10 +151,13 @@ try {
     // A trial counts every run, so its history does too.
     history: values.trial ? history.map((run) => ({ ...run, valid: true })) : history,
     deadline,
+    signal: abort.signal,
     async attempt(place, { afterInvalid }) {
       const result = await scenario({ ...place, afterInvalid })
       if (!result.stop) failed += failedRuns([result], values.trial).length
       const notes = [result.status !== 'cut-short' && result.reason, ...result.invalid_because.map((why) => `INVALID: ${why}`)].filter(Boolean)
+      // After an interruption, also what is not in the reason, such as servers that were left running.
+      if (abort.signal.aborted || result.stop) notes.push(...result.problems.map(({ text }) => text).filter((text) => text !== result.reason))
       const about = `round ${place.round}  ${place.tool} x${place.worktrees} ${place.mode}`
       console.log(`${about}: ${result.status} ${result.took_seconds}s after waiting ${result.waited_seconds}s${notes.length ? ` (${notes.join('; ')})` : ''}`)
       // The records of a trial still say which runs were invalid.
@@ -156,7 +166,7 @@ try {
   })
 } finally {
   emit({ type: 'end', ended: new Date().toISOString(), ...end })
-  monitor.stop()
+  monitor?.stop()
 }
 console.log(`raw results: ${file}`)
 if (!end.complete) console.error(`INCOMPLETE, not a result: ${end.reason}`)

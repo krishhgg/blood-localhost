@@ -85,6 +85,7 @@ export async function runScenario({
   }
 
   try {
+    signal?.throwIfAborted()
     const branches = Array.from({ length: count }, (_, i) => `wt${i + 1}`)
     const { hotEditFile } = FIXTURES[options.fixture]
     workspace = await createWorkspace(join(import.meta.dirname, '..', options.fixture), { branches, hotEditFile, signal })
@@ -202,6 +203,8 @@ export async function runScenario({
     fileEvents.after = await fileEventDelay(workspace.root)
   } catch (caught) {
     error = signal?.aborted ? signal.reason : caught
+    // Ctrl-C must not hide that something else went wrong too, such as an npm that could not be ended.
+    if (phase === 'prepare' && caught !== error) problems.push({ phase, text: caught.message })
     status = 'failed'
     if (caught instanceof WrongBranchError) status = 'wrong-branch'
     if (caught instanceof NoLongerValid) status = 'cut-short'
@@ -214,7 +217,8 @@ export async function runScenario({
   phase = 'teardown'
   const fail = (caught) => {
     problems.push({ phase, text: caught.message })
-    if (status === 'passed') [status, error] = ['failed', caught]
+    // Ctrl-C in a terminal also reaches the commands of the tool, so a failure after it proves nothing.
+    if (status === 'passed' && !signal?.aborted) [status, error] = ['failed', caught]
   }
   const attempt = async (steps) => {
     for (const failure of await runEach(steps)) fail(new Error(failure))
@@ -229,6 +233,9 @@ export async function runScenario({
   }
   let left = []
   await attempt([['process table', async () => (left = await waitUntilGone(tag, 5000))]])
+  // The teardown ends here. Ctrl-C before this point disturbed it, so a run that had not failed yet
+  // starts again. One that had failed keeps that result.
+  if (signal?.aborted && status === 'passed') [status, error, stop] = ['not-measured', signal.reason, signal.reason.message]
   if (left.length) {
     // Counted before the cleanup, so cleaning up never hides a leak.
     const count = (role) => left.filter((entry) => entry.role === role).length

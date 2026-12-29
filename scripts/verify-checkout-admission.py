@@ -124,6 +124,13 @@ else:
         (path / "marker").write_text(branch)
         (path / "app/marker").write_text(branch)
 
+    def events_since(cursor):
+        sock = json.loads((state / "discovery.json").read_text())["control_socket"]
+        return subprocess.check_output([
+            "curl", "--silent", "--show-error", "--fail", "--noproxy", "*", "--max-time", "5",
+            "--unix-socket", sock, f"http://localhost/v1/events?follow=false&since={cursor}",
+        ], text=True)
+
     def projection(service, path, ready, unavailable=False):
         def durable():
             return [(f.stat().st_mtime_ns, f.read_bytes()) for f in (state / "state.json", state / "journal.jsonl")]
@@ -142,8 +149,12 @@ else:
                 assert snap["failure"]["code"] == "WORKTREE_METADATA_UNAVAILABLE"
             if cursor is None:
                 cursor = view["event_cursor"]
-            assert view["event_cursor"] == cursor
-        assert durable() == before, "read-only projection changed durable state"
+            assert view["event_cursor"] == cursor, f"events after cursor {cursor}:\n{events_since(cursor)}"
+        after = durable()
+        if after != before:
+            old, new = before[1][1], after[1][1]
+            added = new[len(old):].decode() if new.startswith(old) else "the journal was rewritten"
+            raise AssertionError(f"read-only projection changed durable state, added to the journal: {added!r}")
 
     def get(svc, expected, method="GET", tls=False, upgrade=False):
         url = urlsplit(svc["https_url" if tls else "url"])
@@ -242,14 +253,9 @@ else:
     get(adopted, 503)
     get(adopted, 503, method="POST")
     get(adopted, 503, tls=True)
-    sock = json.loads((state / "discovery.json").read_text())["control_socket"]
 
     def ready_events():
-        stream = subprocess.check_output([
-            "curl", "--silent", "--show-error", "--fail", "--noproxy", "*", "--max-time", "5",
-            "--unix-socket", sock, "http://localhost/v1/events?follow=false",
-        ], text=True)
-        return [json.loads(line[6:]) for frame in stream.split("\n\n") if "event: service.ready\n" in frame
+        return [json.loads(line[6:]) for frame in events_since(0).split("\n\n") if "event: service.ready\n" in frame
                 for line in frame.splitlines() if line.startswith("data: ")]
 
     events = ready_events()
@@ -355,6 +361,8 @@ else:
         # Its recovery saves an event, so let it finish before the next part looks at the files.
         wait_until(lambda: any(snap["preview_id"] == owner["preview_id"] and snap["ready"]
                                for snap in cli("status")["services"]))
+        # The next inspection also saves the replacement worker, which could fall into that part.
+        cli("stop", owner["preview_id"])
     print("PASS a replaced worker socket is accepted and a listener joining the port is refused")
 
     linked = repo.with_name("live-linked")

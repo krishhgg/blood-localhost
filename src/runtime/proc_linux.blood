@@ -5,7 +5,8 @@
 /// - Parses `/proc/<pid>/stat` safely even when `<comm>` contains spaces or parentheses `)`.
 /// - Converts kernel boot ticks via `/proc/stat` `btime` + `sysconf(_SC_CLK_TCK)`.
 /// - Reads `/proc/<pid>/environ` strictly on candidate owned launches (never persisted/logged).
-/// - Reads namespace-accurate `/proc/<pid>/net/{tcp,tcp6}`, handling IPv4-mapped IPv6
+/// - Lists the listeners on a port with `sock_diag`, or from `/proc/<pid>/net/{tcp,tcp6}` when the
+///   process is in another network namespace or the kernel does not answer. Handles IPv4-mapped IPv6
 ///   `::ffff:127.0.0.1`, wildcard `0.0.0.0`/`::` rejection, disappearing FDs, inode reuse,
 ///   and shared socket ownership fail-closed.
 /// - Delivers signals via `pidfd_open` + immediate 5-tuple identity revalidation +
@@ -20,6 +21,8 @@ priv const LINUX_SYS_PIDFD_OPEN: i64 = 434i64
 
 priv const LINUX_MAX_PROC_SMALL_BYTES: u64 = 262_144u64
 priv const LINUX_MAX_PROC_LARGE_BYTES: u64 = 4_194_304u64
+/// How often the kernel is asked for the listeners on a port before the whole table is read.
+priv const LINUX_DIAG_TRIES: u64 = 3u64
 
 @derive(Copy, Eq, Ord, Hash, Show)
 priv enum ProcFileRead {
@@ -45,7 +48,7 @@ priv struct LinuxStatFields {
     rss_pages: u64,
 }
 
-/// One listening TCP entry parsed from `/proc/<pid>/net/tcp` or `/proc/<pid>/net/tcp6`.
+/// One listening TCP socket, from `sock_diag` or from `/proc/<pid>/net/{tcp,tcp6}`.
 @derive(Copy, Eq, Ord, Hash, Show)
 priv struct LinuxNetListenEntry {
     endpoint: bdev.kernel.LoopbackEndpoint,
@@ -821,48 +824,72 @@ priv fn linux_read_euid_of(pid_path: str) -> Option<u32> needs { std.sys.Fs } {
     parse_linux_status_euid(text)
 }
 
-/// Reads namespace-accurate listening TCP sockets on `expected_port` from
-/// `/proc/<ns_pid_path>/net/tcp` and `/proc/<ns_pid_path>/net/tcp6`.
+/// Every listening TCP socket on `port` in the network namespace of `/proc/<ns_pid_path>`, or
+/// `.None` if that is not certain.
 priv fn linux_read_ns_listening_entries(
-    ns_pid_path: str,
-    expected_port: u16,
+    ns_pid_path: str, port: u16,
+) -> Option<Vec<LinuxNetListenEntry>> needs { std.sys.Fs, std.os.Libc } {
+    linux_listening_entries_from(ns_pid_path, port) { => linux_diag_listeners(port) }
+}
+
+/// Asks the kernel through `ask` for just this port, which costs the same with any number of
+/// connections. That answers only for our own namespace. For another one, or without a complete
+/// answer, it reads the whole table.
+priv fn linux_listening_entries_from(
+    ns_pid_path: str, port: u16, ask: () -> Option<Vec<LinuxNetListenEntry>> from { ask },
 ) -> Option<Vec<LinuxNetListenEntry>> needs { std.sys.Fs } {
+    if linux_shares_net_namespace(ns_pid_path) {
+        for _ in 0u64..LINUX_DIAG_TRIES { if ask() is .Some(rows) { return .Some(rows) } }
+    }
     let hits: Vec<LinuxNetListenEntry> = []
-    let buf4 = std.bytes.Bytes.new()
-    let rd4 = read_proc_file_bounded("/proc/${ns_pid_path}/net/tcp", LINUX_MAX_PROC_LARGE_BYTES, mut buf4)
-    if !(rd4 is ProcFileRead.Ok) {
+    if !(linux_read_listening_table("/proc/${ns_pid_path}/net/tcp", false, port, mut hits) is ProcFileRead.Ok) {
         return .None
     }
-    let text4 = try { buf4.to_str()? } catch { std.Malformed {} => return .None }
-    let lines4 = text4.lines()
-    for i in 1u64..lines4.len() {
-        if parse_linux_proc_net_tcp_line(lines4[i], false) is .Some(entry) {
-            if entry.endpoint.port == expected_port {
-                hits.push(entry)
-            }
-        }
-    }
-
-    let buf6 = std.bytes.Bytes.new()
-    let rd6 = read_proc_file_bounded("/proc/${ns_pid_path}/net/tcp6", LINUX_MAX_PROC_LARGE_BYTES, mut buf6)
-    match rd6 {
-        ProcFileRead.Ok => {
-            let text6 = try { buf6.to_str()? } catch { std.Malformed {} => return .None }
-            let lines6 = text6.lines()
-            for i in 1u64..lines6.len() {
-                if parse_linux_proc_net_tcp_line(lines6[i], true) is .Some(entry) {
-                    if entry.endpoint.port == expected_port {
-                        hits.push(entry)
-                    }
-                }
-            }
-        },
+    match linux_read_listening_table("/proc/${ns_pid_path}/net/tcp6", true, port, mut hits) {
         // Systems compiled without IPv6 omit `/proc/<pid>/net/tcp6` (`NotFound`); any other
         // error (`Denied`/truncated) fails closed.
-        ProcFileRead.NotFound => (),
-        ProcFileRead.Denied | ProcFileRead.TruncatedOrError => return .None,
+        ProcFileRead.Ok | ProcFileRead.NotFound => .Some(hits),
+        ProcFileRead.Denied | ProcFileRead.TruncatedOrError => .None,
     }
-    .Some(hits)
+}
+
+/// A link that cannot be read counts as another namespace.
+priv fn linux_shares_net_namespace(ns_pid_path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.read_link("/proc/${ns_pid_path}/ns/net")? == std.sys.Fs.read_link("/proc/self/ns/net")? } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Adds the listening sockets on `port` from one whole TCP table to `hits`. The rows can come in any
+/// order: gVisor mixes listening sockets and connections.
+priv fn linux_read_listening_table(
+    path: str, is_v6: bool, port: u16, mut hits: Vec<LinuxNetListenEntry>,
+) -> ProcFileRead needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    let status = read_proc_file_bounded(path, LINUX_MAX_PROC_LARGE_BYTES, mut buf)
+    if !(status is ProcFileRead.Ok) { return status }
+    let text = try { buf.to_str()? } catch { std.Malformed {} => return ProcFileRead.TruncatedOrError }
+    let lines = text.lines()
+    for i in 1u64..lines.len() {
+        let cols = split_ascii_ws(lines[i])
+        if cols.is_empty() { continue }
+        if cols.len() >= 4u64 && !ascii_hex_eq_upper(cols[3u64], "0A") { continue }
+        match parse_linux_proc_net_tcp_line(lines[i], is_v6) {
+            .Some(entry) => if entry.endpoint.port == port { hits.push(entry) },
+            // It could be a foreign listener on our port, unless it shows another port.
+            .None => if cols.len() < 4u64 || (linux_local_port(cols[1u64]) ?? port) == port {
+                return ProcFileRead.TruncatedOrError
+            },
+        }
+    }
+    ProcFileRead.Ok
+}
+
+/// The port of a local address such as `0100007F:1F90`.
+priv fn linux_local_port(local: str) -> Option<u16> {
+    let n = local.len()
+    if n < 5u64 || local.byte(n - 5u64) != ':' { return .None }
+    parse_hex_u16_4(local[n - 4u64..n])
 }
 
 @derive(Copy, Eq)
@@ -1104,7 +1131,7 @@ priv fn linux_inspect_listener_on_port(
     }
 
     // Post-scan revalidation: confirm root 5-tuple (when root is alive), listener start time,
-    // AND socket inode still present in `/proc/<listener_pid>/net/{tcp,tcp6}` (defeats inode
+    // AND the same socket still listening in the listener's network namespace (defeats inode
     // reuse / PID recycling).
     if root_alive {
         match inspect_process(verified_root) {

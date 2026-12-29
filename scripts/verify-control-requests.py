@@ -291,6 +291,30 @@ def main(bdev, state):
         def head_of(method, path, *more, host=HOST):
             return "\r\n".join([f"{method} {path} HTTP/1.1", f"Host: {host}:{ports['https_port']}", *more, "", ""]).encode()
 
+        def fill(what, client, first):
+            """The client sends `first`, asks for new keys and reads no reply until the daemon stops reading. Proves that the
+            replies fill the connection, and that this alone stopped it. Returns when the request began."""
+            # Making them takes most of the time on a busy machine, so it happens before the request begins.
+            ready = 60_000 if sys.platform == "linux" else 30_000
+            client.write(first)
+            for _ in range(ready // 100):
+                client.ask_100()
+            before = resident_mib(daemon_pid())
+            began = time.monotonic()
+            # The body has to be there after 10 s and the start answers after 12 s, so the flood ends before.
+            taken = client.flood(MIB - 100, 6, ready)
+            took, grown = time.monotonic() - began, resident_mib(daemon_pid()) - before
+            print(f"     {what}: {taken} key updates taken in {took:.1f} s, {grown:.1f} MiB more memory", flush=True)
+            assert taken is not None, f"the daemon still took key updates when the {took:.1f} s of the flood were over"
+            assert len(first) + client.spaces < 60_000, f"{client.spaces} bytes sent, so a size limit may have stopped it"
+            unread = client.unread()
+            assert unread > 1000, f"the daemon stopped, but only {unread} bytes of its replies wait to be read"
+            assert grown < 8, f"{grown:.1f} MiB more memory"
+            quiet(f"{what}, no reply read")
+            # Nothing moved in that time.
+            assert not client.step(0, False) and client.out and client.unread() == unread, "the connection was not stuck"
+            return began
+
         def key_updates(scheme):
             """A client asks for new keys and reads no reply, at each stage of a request. The daemon stops reading, so neither
             its memory nor its CPU time grows. Once the client reads again its request goes on."""
@@ -313,25 +337,8 @@ def main(bdev, state):
             for stage, (first, rest, want) in stages.items():
                 with Tls(ports["https_port"], HOST) as client:
                     try:
-                        # Making them takes most of the time on a busy machine, so it happens before the request begins.
-                        ready = 60_000 if sys.platform == "linux" else 30_000
-                        client.write(first)
-                        for _ in range(ready // 100):
-                            client.ask_100()
-                        before = resident_mib(daemon_pid())
-                        began = time.monotonic()
-                        # The body has to be there after 10 s and the start answers after 12 s, so the flood ends before.
-                        taken = client.flood(MIB - 100, 6, ready)
-                        took, grown = time.monotonic() - began, resident_mib(daemon_pid()) - before
-                        print(f"     {stage}: {taken} key updates taken in {took:.1f} s, {grown:.1f} MiB more memory", flush=True)
-                        assert taken is not None, f"the daemon still took key updates when the {took:.1f} s of the flood were over"
-                        assert len(first) + client.spaces < 60_000, f"{client.spaces} bytes sent, so a size limit may have stopped it"
-                        unread = client.unread()
-                        assert unread > 1000, f"the daemon stopped, but only {unread} bytes of its replies wait to be read"
-                        assert grown < 8, f"{grown:.1f} MiB more memory"
-                        quiet(f"{stage}, no reply read")
-                        # Nothing moved in that time, and the time limits of the body and the start were still running.
-                        assert not client.step(0, False) and client.out and client.unread() == unread, "the connection was not stuck"
+                        began = fill(stage, client, first)
+                        # The time limits of the body and the start were still running.
                         assert time.monotonic() - began < 10, "too slow: the time limit of the request was over"
                         client.talk(0.5)
                         assert not client.said, f"answered before the request was over: {client.said[:200]}"
@@ -423,12 +430,8 @@ def main(bdev, state):
                     waiting.append(one)
                 time.sleep(0.5)
                 with Tls(ports["https_port"], made["host"]) as client:
-                    client.write(head_of("GET", "/", host=made["host"])[:-2] + b"X-Pad: ")
-                    client.flood(40_000, 5)
+                    fill("before connecting", client, head_of("GET", "/", host=made["host"])[:-2] + b"X-Pad: ")
                     client.write(b"\r\n\r\n")
-                    while client.step(0.5, False) and client.out:
-                        pass
-                    time.sleep(1)  # The daemon gets through all of it before the client reads.
                     client.talk(1)
                     quiet("connecting")
                     assert " 504 " in client.talk(10).partition("\r\n")[0], client.said[:200]

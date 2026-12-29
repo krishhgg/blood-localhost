@@ -57,26 +57,44 @@ async function createWorktrees(root, fixtureDir, { branches, hotEditFile, signal
     await git(worktree.dir, 'commit', '--quiet', '--all', '--message', `label ${worktree.branch}`)
     worktree.revision = await git(worktree.dir, 'rev-parse', 'HEAD')
   }
-  const installs = await Promise.allSettled(worktrees.map(({ dir }) => install(dir, signal)))
-  for (const { reason } of installs) if (reason) throw reason
+  await installAll(worktrees, signal)
   return worktrees
 }
 
+// One failure ends the other installs, and every one has ended when this returns.
+async function installAll(worktrees, signal) {
+  const failed = new AbortController()
+  const either = AbortSignal.any([failed.signal, ...(signal ? [signal] : [])])
+  const reasons = new Set()
+  await Promise.all(
+    worktrees.map(({ dir }) =>
+      install(dir, either).catch((error) => {
+        reasons.add(error)
+        failed.abort(error)
+      }),
+    ),
+  )
+  // An interruption is only the answer if nothing else went wrong, such as an npm that stayed.
+  const others = [...reasons].filter((error) => error !== signal?.reason)
+  if (others.length > 1) throw new Error(others.map(({ message }) => message).join('\n'), { cause: others[0] })
+  for (const error of others.length ? others : reasons) throw error
+}
+
 async function install(dir, signal) {
-  signal?.throwIfAborted()
+  signal.throwIfAborted()
   const args = ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline']
   const npm = startProcess('npm', args, { cwd: dir, env: childEnvironment() })
   let stop
   const aborted = new Promise((_, reject) => {
     stop = () => npm.kill().then(() => reject(signal.reason), reject)
   })
-  signal?.addEventListener('abort', stop)
+  signal.addEventListener('abort', stop)
   try {
     const { code, signal: killedBy, error } = await Promise.race([npm.exited, aborted])
-    if (signal?.aborted) await aborted // the folder is removed next, so npm has to be gone
+    if (signal.aborted) await aborted // the folder is removed next, so npm has to be gone
     if (code !== 0) throw new Error(`npm ci failed (${error ?? killedBy ?? code}):\n${npm.output()}`)
   } finally {
-    signal?.removeEventListener('abort', stop) // one signal can serve many installs
+    signal.removeEventListener('abort', stop)
   }
 }
 
