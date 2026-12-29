@@ -69,18 +69,16 @@ const { uncommitted, ...code } = describeCode(fixture)
 if (uncommitted && !values.trial) throw new Error('commit the rules and the code first, so that the results can name them')
 
 const abort = new AbortController()
-const browser = await chromium.launch({ channel: values.channel, handleSIGINT: false, handleSIGTERM: false })
-for (const name of ['SIGINT', 'SIGTERM']) {
-  process.once(name, () => {
-    abort.abort(new Error(`stopped by ${name}`))
-    browser.close().catch(() => {}) // ends whatever step is waiting on a page, and the run then cleans up
-  })
-}
+for (const name of ['SIGINT', 'SIGTERM']) process.once(name, () => abort.abort(new Error(`stopped by ${name}`)))
+// Closed and waited for however the bench ends, also by an error before the first run. A browser that
+// is only killed can leave its folder in the temporary one.
+await using browser = await chromium.launch({ channel: values.channel, handleSIGINT: false, handleSIGTERM: false })
+// Ends whatever step is waiting on a page, and the run then cleans up.
+abort.signal.addEventListener('abort', () => browser.close().catch(() => {}))
 
 // The memory of a program file is divided between all processes that use the same file, and that
 // includes other people's. With a Node.js file of our own, their servers cannot make ours look smaller.
 const nodeDir = await mkdtemp(join(tmpdir(), 'bench-node-'))
-// However the bench ends. An error can come before the first run, for example if --out exists.
 process.on('exit', () => rmSync(nodeDir, { recursive: true, force: true }))
 await copyFile(process.execPath, join(nodeDir, 'node'))
 
@@ -100,6 +98,7 @@ const session = {
   machine: describeMachine(), versions, rules, options: { ...options, tools, modes, worktrees: counts }, ...code,
 }
 
+abort.signal.throwIfAborted() // before anything is written
 const file = values.resume ?? values.out
 const emit = (record) => appendFileSync(file, `${JSON.stringify({ ...record, rules_commit: code.rules_commit })}\n`)
 let history = []
@@ -162,7 +161,6 @@ try {
 } finally {
   emit({ type: 'end', ended: new Date().toISOString(), ...end })
   monitor.stop()
-  await browser.close()
 }
 console.log(`raw results: ${file}`)
 if (!end.complete) console.error(`INCOMPLETE, not a result: ${end.reason}`)

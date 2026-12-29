@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { getEventListeners, once } from 'node:events'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { cpus, tmpdir } from 'node:os'
@@ -442,25 +443,36 @@ test('a finished install no longer listens for Ctrl-C', async () => {
   assert.equal(getEventListeners(signal, 'abort').length, 0)
 })
 
-test('an error before the first run leaves nothing in the temporary folder', async () => {
+test('an error or a signal before the first run leaves nothing in the temporary folder', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'bench-test-'))
+  const [old, TMPDIR] = [join(dir, 'old.jsonl'), join(dir, 'tmp')]
+  const channel = process.env.BENCH_CHANNEL ? ['--channel', process.env.BENCH_CHANNEL] : []
+  const start = async (args, reason, meanwhile = () => {}) => {
+    const child = spawn(process.execPath, ['run.mjs', '--trial', ...channel, ...args], {
+      cwd: import.meta.dirname, env: { ...process.env, TMPDIR, NODE_DISABLE_COMPILE_CACHE: '1' }, stdio: ['ignore', 'ignore', 'pipe'],
+    })
+    let errors = ''
+    child.stderr.on('data', (chunk) => (errors += chunk))
+    const closed = once(child, 'close')
+    await meanwhile(child)
+    const [code] = await closed
+    assert.equal(code, 1, errors)
+    assert.match(errors, reason)
+    assert.deepEqual(await readdir(TMPDIR), [], args[0])
+  }
   try {
-    const [out, TMPDIR] = [join(dir, 'out.jsonl'), join(dir, 'tmp')]
     await mkdir(TMPDIR)
-    await writeFile(out, 'half a session\n')
-    const channel = process.env.BENCH_CHANNEL ? ['--channel', process.env.BENCH_CHANNEL] : []
-    for (const [option, reason] of [['--out', /EEXIST/], ['--resume', /JSON/]]) {
-      const child = spawn(process.execPath, ['run.mjs', '--trial', ...channel, option, out], {
-        cwd: import.meta.dirname, env: { ...process.env, TMPDIR, NODE_DISABLE_COMPILE_CACHE: '1' }, stdio: ['ignore', 'ignore', 'pipe'],
-      })
-      let errors = ''
-      child.stderr.on('data', (chunk) => (errors += chunk))
-      const [code] = await once(child, 'close')
-      assert.equal(code, 1)
-      assert.match(errors, reason)
-      assert.deepEqual(await readdir(TMPDIR), [], option)
-    }
-    assert.equal(await readFile(out, 'utf8'), 'half a session\n')
+    await writeFile(old, 'half a session\n')
+    await start(['--out', old], /EEXIST/)
+    await start(['--resume', old], /JSON/)
+    assert.equal(await readFile(old, 'utf8'), 'half a session\n')
+    // The first folder appears when the browser is about to start.
+    const unused = join(dir, 'new.jsonl')
+    await start(['--out', unused], /stopped by SIGINT/, async (child) => {
+      while (!(await readdir(TMPDIR)).length && child.exitCode === null) await delay(2)
+      child.kill('SIGINT')
+    })
+    assert.equal(existsSync(unused), false)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
