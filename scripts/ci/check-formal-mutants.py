@@ -4,10 +4,12 @@
 A test can keep its name and pass while its body does nothing. This reads the source and requires
 each `formal_mutant_NN` body, and the aggregate test, to be exactly: build the reference space,
 run the pinned mutant against it, and assert that the pinned operation fails with the pinned kind.
-Any other statement fails the check.
+Any other statement fails the check, also in the helpers those tests call. Every run also makes edits that must be refused and checks that
+they are. Last, it compares the numbers in the documentation with the tests.
 """
 import re
 import sys
+from pathlib import Path
 
 # Position is the mutant number: name, SUT mutant, operation that must fail, failure kind.
 MUTANTS = [
@@ -59,6 +61,15 @@ MUTANTS = [
     ("mutant_lost_job_trust_restored_on_restart", "DecMutant.LostJobTrustRestoredOnRestart", "launch_ok", "ConformDrift"),
     ("mutant_finished_work_not_activity", "DecMutant.FinishedWorkNotActivity", "finish_page", "ConformDrift"),
     ("mutant_orphan_keeps_rss", "DecMutant.OrphanKeepsRss", "lose_control", "ConformDrift"),
+    ("mutant_unreadable_check_orphans", "NrMutant.UnreadableCheckOrphans", "check_unreadable", "ConformDrift"),
+    ("mutant_unreadable_start_times_out", "NrMutant.UnreadableStartTimesOut", "startup_deadline", "ConformDrift"),
+    ("mutant_streams_aborted_by_count_alone", "NrMutant.StreamsAbortedByCountAlone", "check_unreadable", "ConformDrift"),
+    ("mutant_unreadable_count_not_reset", "NrMutant.UnreadableCountNotReset", "check_verified", "ConformDrift"),
+    ("mutant_lost_listener_stops_app", "NrMutant.LostListenerStopsApp", "lose_listener", "ConformDrift"),
+    ("mutant_recovery_skips_listener_proof", "NrMutant.RecoverySkipsListenerProof", "check_verified", "ConformDrift"),
+    ("mutant_removal_signals_unreadable_process", "NrMutant.RemovalSignalsUnreadableProcess", "remove_worktree", "ConformDrift"),
+    ("mutant_unsent_removal_signal_not_retried", "NrMutant.UnsentRemovalSignalNotRetried", "signal_unverifiable", "ConformDrift"),
+    ("mutant_unsent_signal_orphans", "NrMutant.UnsentSignalOrphans", "signal_unverifiable", "ConformDrift"),
 ]
 
 AGGREGATE = f"formal_mutants_all_{len(MUTANTS)}: verify.assert_all_break catches all {len(MUTANTS)} pinned mutants"
@@ -75,6 +86,45 @@ REFINE_ARGS = (
 )
 
 
+# These models have one helper that builds the space and refines it, so their tests only call it.
+SHORT_FORMS = {"DecMutant": r'dec_refine\("\w+", {}, true\)', "NrMutant": r'nr_refine\("\w+", {}\)'}
+
+
+def refine_helper(params: str, returns: str, model: str, state: str, tag: str, sut: str) -> str:
+    """The exact text of a helper that builds a model's space and refines the kernel against it."""
+    prefix, act = tag.capitalize(), returns
+    return (
+        f"priv fn {tag}_refine({params}) -> verify.Proof<{act}> needs {{ std.test.Asserts }} {{ "
+        f"let sp = verify.spec<{model.split(' ')[0]}, {prefix}Abs, {act}>({model}) "
+        f'let graph = sp.explore(.{{ name: "{SPACE_NAMES[tag]}", deadlock: true }}) '
+        f"let sut = {prefix}Sut.new({sut}) "
+        "sp.try_refine_out( graph, mut sut, .{ name: name.clone(), max_stutter: 0u64 }, "
+        f"|o: {state}| -> {prefix}Abs {{ project_{tag}(o) }}, "
+        f"|s: {prefix}Abs, a: {act}, c: {prefix}Sut| -> bool {{ check_{tag}_out(s, a, c) }}, )"
+    )
+
+
+SPACE_NAMES = {"dec": "formal_decisions", "nr": "formal_not_ready"}
+# A looser stutter bound or output check in a helper would weaken every test that calls it.
+HELPERS = {
+    "dec_refine": refine_helper(
+        "name: str, mutant: DecMutant, restartable: bool", "DecAct", "DecisionModel { restartable }", "DecSnap", "dec", "mutant, restartable"
+    ),
+    "nr_refine": refine_helper("name: str, mutant: NrMutant", "NrAct", "NotReadyModel {}", "State", "nr", "mutant"),
+}
+
+
+# A string can hold a copy of a test that never runs, while an escaped title names the real one.
+# The tests need neither escapes nor such strings. Without them, a line that starts a test is a test.
+FORBIDDEN = {
+    "a backslash": re.compile(r"\\"),
+    "a raw string": re.compile(r'(?<!\w)r#*"'),
+    "a triple-quoted string": re.compile(r'"""'),
+}
+
+GUARD_TEST = "formal_reachability: predeclared positive and negative guard sites all reached"
+
+
 class Drift(Exception):
     pass
 
@@ -83,7 +133,13 @@ def pin(op: str, kind: str) -> str:
     return rf'\.\{{ op: \.Some\("{op}"\), kind: \.Some\(verify\.FailureKind\.{kind}\) \}}'
 
 
+def short_call(mutant: str) -> "str | None":
+    form = SHORT_FORMS.get(mutant.split(".")[0])
+    return form and form.replace("{}", re.escape(mutant))
+
+
 def single_body(name: str, mutant: str, op: str, kind: str) -> str:
+    call = short_call(mutant)
     sut = re.escape(mutant.split(".")[0].removesuffix("Mutant") + "Sut")
     mutant = re.escape(mutant)
     judged = rf'verify\.breaks\( "{name}", (?P=proof), {pin(op, kind)}, \)\.assert_caught\(\)'
@@ -91,15 +147,16 @@ def single_body(name: str, mutant: str, op: str, kind: str) -> str:
         rf"let sut = {sut}\.new\({mutant}\) "
         rf"let (?P<proof>\w+) = sp\.try_refine_out\( explored\.space, mut sut, {REFINE_ARGS}, \) "
     )
-    short_form = rf'let (?P<proof>\w+) = dec_refine\("\w+", {mutant}, true\) '
-    return (short_form if mutant.startswith("Dec") else long_form) + judged
+    short_form = rf"let (?P<proof>\w+) = {call} "
+    return (short_form if call else long_form) + judged
 
 
 def aggregate_statement(number: int, name: str, mutant: str, op: str, kind: str) -> str:
+    call = short_call(mutant)
+    if call:
+        return rf'let v{number} = verify\.breaks\("{name}", {call}, {pin(op, kind)}\) '
     sut = re.escape(mutant.split(".")[0].removesuffix("Mutant") + "Sut")
     mutant = re.escape(mutant)
-    if mutant.startswith("Dec"):
-        return rf'let v{number} = verify\.breaks\("{name}", dec_refine\("\w+", {mutant}, true\), {pin(op, kind)}\) '
     return (
         rf"let s{number} = {sut}\.new\({mutant}\) "
         rf'let v{number} = verify\.breaks\("{name}", sp_(?P<g>\w+)\.try_refine_out\(g_(?P=g), mut s{number}, {REFINE_ARGS}\), '
@@ -116,11 +173,34 @@ def body_of(source: str, title: str) -> str:
     end = source.find("\n}\n", start)
     if end < 0:
         raise Drift(f'found no closing brace on its own line, followed by a newline, for test "{title}"')
-    lines = (line.strip() for line in source[start:end].split("\n"))
+    return flat(source[start:end])
+
+
+def flat(text: str) -> str:
+    """The code on one line, without comment lines."""
+    lines = (line.strip() for line in text.split("\n"))
     return " ".join(" ".join(line for line in lines if line and not line.startswith("//")).split())
 
 
+def helper_text(source: str, name: str) -> str:
+    if len(re.findall(rf"\bfn\s+{name}\b", source)) != 1 or source.count(f"\npriv fn {name}(") != 1:
+        raise Drift(f'expected helper "{name}" exactly once, as: priv fn {name}(')
+    start = source.index(f"\npriv fn {name}(")
+    end = source.find("\n}\n", start)
+    if end < 0:
+        raise Drift(f'found no closing brace on its own line for helper "{name}"')
+    return flat(source[start:end])
+
+
 def check(source: str) -> None:
+    for what, pattern in FORBIDDEN.items():
+        if found := pattern.search(source):
+            raise Drift(f"line {source.count(chr(10), 0, found.start()) + 1} contains {what}, which could hide a test")
+
+    for name, expected in HELPERS.items():
+        if helper_text(source, name) != expected:
+            raise Drift(f'helper "{name}" no longer refines with exact steps and the exact output check')
+
     for number, row in enumerate(MUTANTS, 1):
         title = f"formal_mutant_{number:02d}: {row[0]}"
         if not re.fullmatch(single_body(*row), body_of(source, title)):
@@ -148,6 +228,78 @@ def check(source: str) -> None:
         raise Drift(f"the aggregate test no longer asserts exactly verdicts v1 to v{len(MUTANTS)}")
 
 
+def decoys(source: str) -> "list[tuple[str, str, str]]":
+    """Edits that weaken a test or stop mutant 1 from being tested: what each is, the text, and why it is refused."""
+    title = f"formal_mutant_01: {MUTANTS[0][0]}"
+    start = source.index(f'\ntest "{title}" {{\n')
+    end = source.index("\n}\n", start) + 3
+    test = source[start:end]
+
+    def replaced(new: str) -> str:
+        return source[:start] + new + source[end:]
+
+    def empty(written_title: str) -> str:
+        return f"\ntest {written_title} {{\n    assert true\n}}\n"
+
+    def in_helper(name: str, old: str, new: str) -> str:
+        at = source.index(f"\npriv fn {name}(")
+        stop = source.index("\n}\n", at)
+        return source[:at] + re.sub(old, new, source[at:stop], count=1) + source[stop:]
+
+    loosened = [
+        (f"{what} in {name}", in_helper(name, old, new), f'helper "{name}" no longer refines')
+        for name in HELPERS
+        for what, old, new in (
+            ("a larger stutter bound", r"max_stutter: 0u64", "max_stutter: 9u64"),
+            ("no output check", r"check_\w+\([^)]*\)", "true"),
+        )
+    ]
+    raw_copy = f'\npriv const COPY: str = r#"{test}"#\n'
+    return loosened + [
+        ("an empty test", replaced(empty(f'"{title}"')), "no longer runs exactly"),
+        ("a raw copy and a title with \\x66", replaced(empty(f'"\\x66{title[1:]}"') + raw_copy), "a backslash"),
+        ("a raw copy and a title with \\u{66}", replaced(empty(f'"\\u{{66}}{title[1:]}"') + raw_copy), "a backslash"),
+        ("a raw copy and no test", replaced(raw_copy), "a raw string"),
+        ("a triple-quoted copy and no test", replaced(f'\npriv const COPY: str = """{test}"""\n'), "a triple-quoted"),
+        ("a commented-out test", replaced(test.replace("\n", "\n// ")), "exactly once"),
+    ]
+
+
+def check_decoys(source: str) -> None:
+    for what, edited, reason in decoys(source):
+        try:
+            check(edited)
+        except Drift as drift:
+            if reason in str(drift):
+                continue
+        raise Drift(f"this check no longer refuses {what}")
+
+
+def check_documents(source: str, root: Path) -> None:
+    kinds = re.findall(r"(?<!\w)rt\.expect\(verify\.ReachKind\.(\w+), ", body_of(source, GUARD_TEST))
+    sites, invariants = kinds.count("Reachable"), kinds.count("Always")
+    guards = f"{sites + invariants} exercised guards ({sites} reachable sites and {invariants} invariants)"
+    mutants = f"{len(MUTANTS)} pinned mutants"
+    inventory = (root / "scripts/ci/verify-formal-inventory.sh").read_text(encoding="utf-8")
+    required = len(re.findall(r'^    "bdev\.kernel\.formal_', inventory, re.MULTILINE))
+    for name, expected in (
+        ("README.md", (guards, mutants)),
+        ("AGENTS.md", (mutants,)),
+        (".cursor/skills/verify-blood-localhost-formal/SKILL.md", (guards, mutants)),
+    ):
+        text = (root / name).read_text(encoding="utf-8")
+        for phrase in expected:
+            unit = phrase.split("(")[0].strip().split(" ", 1)[1]
+            stated = re.findall(rf"\d+ {unit}(?: \([^)]*\))?" if "(" in phrase else rf"\d+ {unit}", text)
+            if not stated or any(found != phrase for found in stated):
+                raise Drift(f"{name} must say \"{phrase}\", found: {stated or 'nothing'}")
+        # Other wordings of the same totals, such as "all 9 mutants".
+        for unit, total in (("mutants", len(MUTANTS)), ("required tests", required)):
+            wrong = [found[0] for found in re.finditer(rf"\b(\d+) (?:[\w-]+ )?{unit}\b", text) if int(found[1]) != total]
+            if wrong:
+                raise Drift(f"{name} must count {total} {unit}, found: {wrong}")
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: check-formal-mutants.py FORMAL_TESTS", file=sys.stderr)
@@ -156,6 +308,8 @@ def main() -> int:
         source = f.read()
     try:
         check(source)
+        check_decoys(source)
+        check_documents(source, Path(__file__).resolve().parents[2])
     except Drift as drift:
         print(f"error: {drift}", file=sys.stderr)
         return 1

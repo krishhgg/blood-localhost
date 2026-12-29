@@ -513,6 +513,7 @@ priv fn continue_post_spawn_collision_retry(
     state.services[idx].published_endpoint = .None
     state.services[idx].last_process_watch_seq = 0u64
     state.services[idx].last_listener_watch_seq = 0u64
+    clear_unreadable(mut state, idx, mut effects)
     reset_process_metrics(mut state, idx)
     if needs_release {
         effects.push(Effect.ReleasePort {
@@ -542,6 +543,177 @@ priv fn continue_post_spawn_collision_retry(
     })
 }
 
+/// Forgets earlier unreadable inspections. Called when one succeeds and when a launch ends.
+priv fn clear_unreadable(mut state: State, idx: u64, mut effects: Vec<Effect>) {
+    state.services[idx].unreadable_checks = 0u64
+    state.services[idx].unreadable_time_elapsed = false
+    if state.services[idx].unreadable_timer_id is .Some(teff) {
+        state.services[idx].unreadable_timer_id = .None
+        effects.push(Effect.CancelUnreadableTimer {
+            service_id: state.services[idx].service_id,
+            incarnation: state.services[idx].current_incarnation,
+            effect_id: teff,
+        })
+    }
+}
+
+priv fn send_terminate(
+    mut state: State,
+    idx: u64,
+    process: ProcessEvidence,
+    mut effects: Vec<Effect>,
+) fails { StepError } {
+    let eff_id = alloc_effect_id(mut state)?
+    state.services[idx].pending_op = .Some(PendingOp { kind: PendingOpKind.SendSignal, effect_id: eff_id })
+    state.services[idx].termination_signaled = true
+    effects.push(Effect.SendSignal {
+        service_id: state.services[idx].service_id,
+        incarnation: state.services[idx].current_incarnation,
+        effect_id: eff_id,
+        signal: SignalKind.Terminate,
+        expected_process: process,
+    })
+}
+
+priv fn request_probe(mut state: State, idx: u64, port: u16, mut effects: Vec<Effect>) fails { StepError } {
+    let probe_eff = alloc_effect_id(mut state)?
+    state.services[idx].pending_op = .Some(PendingOp { kind: PendingOpKind.ProbeReadiness, effect_id: probe_eff })
+    effects.push(Effect.ProbeReadiness {
+        service_id: state.services[idx].service_id,
+        incarnation: state.services[idx].current_incarnation,
+        effect_id: probe_eff,
+        port,
+    })
+}
+
+/// Stops routing to a live process and cancels its drain. Requests that sent nothing yet are
+/// answered now, because another process may own the port. Open streams stay.
+priv fn suspend_route(mut state: State, idx: u64, mut effects: Vec<Effect>) fails { StepError } {
+    cancel_drain_timer_if_armed(mut state, idx, mut effects)
+    state.services[idx].published_endpoint = .None
+    let kept: Vec<ActiveLease> = []
+    for i: u64 in 0u64..state.services[idx].active_leases.len() {
+        let lease = state.services[idx].active_leases[i]
+        if lease.phase is WritePhase.PreCommit {
+            state.services[idx].metrics = drop_lease_counter(state.services[idx].metrics, lease.kind)?
+            effects.push(Effect.RejectRequest {
+                request_id: lease.request_id,
+                status: 503u16,
+                code: RejectCode.ServiceNotReady,
+            })
+        } else {
+            kept.push(lease)
+        }
+    }
+    state.services[idx].active_leases = kept
+}
+
+/// Waits in `ListenerLost` for a probe to prove the listener again.
+priv fn enter_listener_lost(mut state: State, idx: u64, mut effects: Vec<Effect>) fails { StepError } {
+    let port_res = state.services[idx].port_reservation
+    let .Some(port) = port_res.reserved_port_for(state.services[idx].current_incarnation) else {
+        fail StepError.InvalidStateForOperation
+    }
+    suspend_route(mut state, idx, mut effects)?
+    state.services[idx].state = InternalState.ListenerLost
+    request_probe(mut state, idx, port, mut effects)?
+}
+
+/// Holds a live launch whose process cannot be identified: no signal, nothing given up.
+priv fn enter_root_unreadable(mut state: State, idx: u64, mut effects: Vec<Effect>) fails { StepError } {
+    suspend_route(mut state, idx, mut effects)?
+    reject_all_waiters(mut state, idx, 503u16, RejectCode.ServiceNotReady, mut effects)
+    state.services[idx].state = InternalState.RootUnreadable
+    state.services[idx].pending_op = .None
+    // Nothing measures it while it is unreadable.
+    state.services[idx].metrics.rss_bytes = .None
+    if state.services[idx].active_leases.len() > 0u64 {
+        let timer_eff = alloc_effect_id(mut state)?
+        state.services[idx].unreadable_timer_id = .Some(timer_eff)
+        effects.push(Effect.ArmUnreadableTimer {
+            service_id: state.services[idx].service_id,
+            incarnation: state.services[idx].current_incarnation,
+            effect_id: timer_eff,
+        })
+    }
+}
+
+priv fn abort_streams_if_unreadable_too_long(mut state: State, idx: u64, mut effects: Vec<Effect>) fails { StepError } {
+    let svc = state.services[idx]
+    if decide_unreadable_abort(
+        svc.unreadable_checks,
+        state.config.unreadable_checks_before_abort,
+        svc.unreadable_time_elapsed,
+    ) {
+        fail_active_leases_on_loss(mut state, idx, 503u16, RejectCode.ServiceNotReady, mut effects)?
+    }
+}
+
+/// Gives up a launch already known to be out of our control, whatever the inspection says: a
+/// process that cannot be signaled is not merely unreadable. Returns whether it did.
+priv fn orphan_if_control_was_lost(mut state: State, idx: u64, mut effects: Vec<Effect>) -> bool fails { StepError } {
+    let svc = state.services[idx].clone()
+    let already_given_up = svc.state is InternalState.Orphaned || svc.state is InternalState.Removed
+    let .Some(process) = svc.process else { return false }
+    if already_given_up || (svc.signal_authorized && process.control_capable) { return false }
+    transition_to_orphaned(mut state, idx, OrphanReason.ProcessControlUnavailable, mut effects)?
+    true
+}
+
+/// Records one inspection that could not identify the process. That proves nothing, so a start
+/// keeps waiting, and a stop or removal already under way keeps waiting for the exit.
+priv fn note_unreadable_root(mut state: State, idx: u64, mut effects: Vec<Effect>) fails { StepError } {
+    if orphan_if_control_was_lost(mut state, idx, mut effects)? { return }
+    if state.services[idx].termination_signaled { return }
+    let cur = state.services[idx].state
+    let routed = cur is InternalState.Ready || cur is InternalState.Draining || cur is InternalState.ListenerLost
+    if !(routed || cur is InternalState.Starting || cur is InternalState.RootUnreadable) {
+        return
+    }
+    if state.services[idx].unreadable_checks == 0u64
+        || state.services[idx].unreadable_checks < state.config.unreadable_checks_before_abort
+    {
+        state.services[idx].unreadable_checks = state.services[idx].unreadable_checks + 1u64
+    }
+    if routed {
+        enter_root_unreadable(mut state, idx, mut effects)?
+    } else if cur is InternalState.RootUnreadable {
+        abort_streams_if_unreadable_too_long(mut state, idx, mut effects)?
+    }
+}
+
+/// Records that the process was identified as ours and can be controlled.
+priv fn note_verified_root(mut state: State, idx: u64, mut effects: Vec<Effect>) fails { StepError } {
+    if orphan_if_control_was_lost(mut state, idx, mut effects)? { return }
+    clear_unreadable(mut state, idx, mut effects)
+    let svc = state.services[idx].clone()
+    if svc.state is InternalState.RootUnreadable {
+        enter_listener_lost(mut state, idx, mut effects)?
+    } else if svc.state is InternalState.Removed && svc.signal_authorized && !svc.termination_signaled {
+        // The removal was accepted while nothing could be signaled safely.
+        if svc.process is .Some(proc) { send_terminate(mut state, idx, proc, mut effects)? }
+    }
+}
+
+/// Takes back a stop whose signal was not sent because the process could not be identified.
+priv fn undo_unsent_signal(mut state: State, idx: u64, mut effects: Vec<Effect>) fails { StepError } {
+    state.services[idx].termination_signaled = false
+    state.services[idx].pending_op = .None
+    if state.services[idx].state is InternalState.Removed {
+        return
+    }
+    state.services[idx].unreadable_checks = 1u64
+    if state.services[idx].port_reservation is PortReservation.CollisionRetry { failed_port, incarnation, .. } {
+        state.services[idx].port_reservation = PortReservation.Reserved { port: failed_port, incarnation }
+        if state.services[idx].state is InternalState.Starting {
+            // The next readable probe finds the foreign listener again and repeats the retry.
+            request_probe(mut state, idx, failed_port, mut effects)?
+            return
+        }
+    }
+    enter_root_unreadable(mut state, idx, mut effects)?
+}
+
 priv fn transition_to_orphaned(
     mut state: State,
     idx: u64,
@@ -557,6 +729,7 @@ priv fn transition_to_orphaned(
         })
     }
     emit_cancel_startup_timer_if_armed(mut state, idx, mut effects)
+    clear_unreadable(mut state, idx, mut effects)
     state.services[idx].state = InternalState.Orphaned
     state.services[idx].revision = next_revision_checked(state.services[idx].revision)?
     state.services[idx].pending_op = .None
@@ -698,6 +871,7 @@ priv fn finalize_confirmed_exit(
         })
     }
     emit_cancel_startup_timer_if_armed(mut state, idx, mut effects)
+    clear_unreadable(mut state, idx, mut effects)
     reset_process_metrics(mut state, idx)
     emit_release_port_if_held(mut state, idx, mut effects)
 
@@ -729,7 +903,10 @@ priv fn finalize_confirmed_exit(
                 mut effects,
             )
         },
-        InternalState.Ready | InternalState.Draining => {
+        InternalState.Ready
+            | InternalState.Draining
+            | InternalState.ListenerLost
+            | InternalState.RootUnreadable => {
             state.services[idx].state = InternalState.Failed
             fail_active_leases_on_loss(mut state, idx, 502u16, RejectCode.UpstreamFailedPreCommit, mut effects)?
             reject_all_waiters(mut state, idx, 503u16, RejectCode.ProcessExitedBeforeReady, mut effects)
@@ -854,6 +1031,7 @@ priv fn record_superseded_inflight_spawn(
             port,
             port_released: false,
             signal_effect_id: .None,
+            signaled: false,
             last_watch_seq: 0u64,
             process: .None,
         })
@@ -912,6 +1090,9 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                 process: .None,
                 signal_authorized: false,
                 termination_signaled: false,
+                unreadable_checks: 0u64,
+                unreadable_timer_id: .None,
+                unreadable_time_elapsed: false,
                 last_process_watch_seq: 0u64,
                 last_listener_watch_seq: 0u64,
                 metrics_incarnation: .None,
@@ -973,6 +1154,8 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                 })
             }
             emit_cancel_startup_timer_if_armed(mut next, idx, mut effects)
+            let root_unreadable = next.services[idx].has_unreadable_root()
+            clear_unreadable(mut next, idx, mut effects)
             record_superseded_inflight_spawn(mut next, idx, mut effects)
             next.services[idx].state = InternalState.Removed
             next.services[idx].published_endpoint = .None
@@ -995,20 +1178,10 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                 next.services[idx].pending_op = .None
                 match next.services[idx].process {
                     .Some(proc) => {
-                        if next.services[idx].signal_authorized && proc.control_capable {
-                            let eff_id = alloc_effect_id(mut next)?
-                            next.services[idx].pending_op = .Some(PendingOp {
-                                kind: PendingOpKind.SendSignal,
-                                effect_id: eff_id,
-                            })
-                            next.services[idx].termination_signaled = true
-                            effects.push(Effect.SendSignal {
-                                service_id,
-                                incarnation: next.services[idx].current_incarnation,
-                                effect_id: eff_id,
-                                signal: SignalKind.Terminate,
-                                expected_process: proc,
-                            })
+                        if root_unreadable {
+                            // The signal waits for the next inspection that identifies the process.
+                        } else if next.services[idx].signal_authorized && proc.control_capable {
+                            send_terminate(mut next, idx, proc, mut effects)?
                         } else {
                             orphan_removed_process(mut next, idx, OrphanReason.ProcessControlUnavailable, mut effects)
                         }
@@ -1053,6 +1226,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
             let seq_eff = EffectId { value: sample_seq }
             let eligible_state = (svc.state is InternalState.Starting)
                 || (svc.state is InternalState.Ready)
+                || (svc.state is InternalState.ListenerLost)
                 || (svc.state is InternalState.Draining)
                 || (svc.state is InternalState.Stopping)
             if svc.state is InternalState.Removed {
@@ -1143,7 +1317,10 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                     next.services[idx].state = InternalState.Ready
                     note_activity(mut next, idx, ActivityEvent.LaunchReady, now_tick)
                 },
-                InternalState.Starting | InternalState.Ready => (),
+                InternalState.Starting
+                    | InternalState.Ready
+                    | InternalState.ListenerLost
+                    | InternalState.RootUnreadable => (),
                 InternalState.Stopping | InternalState.Orphaned => fail StepError.InvalidStateForOperation,
                 InternalState.Removed => fail StepError.ServiceRemoved,
             }
@@ -1159,12 +1336,17 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                     next.services[idx].state = InternalState.Stopped
                     next.services[idx].revision = next_revision_checked(next.services[idx].revision)?
                 },
-                InternalState.Starting | InternalState.Ready | InternalState.Draining => {
+                InternalState.Starting | InternalState.Ready | InternalState.ListenerLost | InternalState.Draining => {
+                    if next.services[idx].has_unreadable_root() { fail StepError.InvalidStateForOperation }
                     cancel_drain_timer_if_armed(mut next, idx, mut effects)
                     reject_all_waiters(mut next, idx, 503u16, RejectCode.ServiceStopped, mut effects)
                     stop_current_launch(mut next, idx, StopTarget.Stop, mut effects)?
                 },
-                InternalState.Stopping | InternalState.Orphaned => fail StepError.InvalidStateForOperation,
+                // An unreadable process may not be signaled, so the caller gets an error and the
+                // launch stays as it is.
+                InternalState.RootUnreadable | InternalState.Stopping | InternalState.Orphaned => {
+                    fail StepError.InvalidStateForOperation
+                },
                 InternalState.Removed => fail StepError.ServiceRemoved,
             }
         },
@@ -1484,7 +1666,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
             let svc = next.services[idx].clone()
             if svc.state is InternalState.Removed {
                 emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.ServiceRemoved)
-            } else if !(svc.state is InternalState.Starting) {
+            } else if !(svc.state is InternalState.Starting || svc.state is InternalState.ListenerLost) {
                 emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.UnexpectedState)
             } else if svc.current_incarnation != incarnation {
                 emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.IncarnationMismatch)
@@ -1512,7 +1694,10 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                         transition_to_orphaned(mut next, idx, OrphanReason.ProcessIdentityMismatch, mut effects)?
                     },
                     InspectionOutcome.Unavailable => {
-                        transition_to_orphaned(mut next, idx, OrphanReason.ProcessControlUnavailable, mut effects)?
+                        note_unreadable_root(mut next, idx, mut effects)?
+                        if next.services[idx].state is InternalState.Starting {
+                            request_probe(mut next, idx, expected_port, mut effects)?
+                        }
                     },
                     InspectionOutcome.Observed { process: observed_proc } => {
                         if !ProcessEvidence.matches_identity(expected_proc, observed_proc) {
@@ -1522,7 +1707,8 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                                 next.services[idx].process = .Some(observed_proc)
                             }
                             transition_to_orphaned(mut next, idx, OrphanReason.ProcessControlUnavailable, mut effects)?
-                        } else if listener is ListenerOwnership.ForeignOwner { .. } {
+                        } else if (svc.state is InternalState.Starting) && (listener is ListenerOwnership.ForeignOwner { .. }) {
+                            clear_unreadable(mut next, idx, mut effects)
                             // Port bound by a foreign process during startup handoff: NEVER
                             // publish route and NEVER signal the foreign listener!
                             if svc.port_attempts < next.config.max_port_retries {
@@ -1577,6 +1763,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                                 fail StepError.InvalidStateForOperation
                             }
                             emit_cancel_startup_timer_if_armed(mut next, idx, mut effects)
+                            clear_unreadable(mut next, idx, mut effects)
                             next.services[idx].state = InternalState.Ready
                             next.services[idx].pending_op = .None
                             next.services[idx].port_reservation = PortReservation.BoundByIncarnation {
@@ -1584,7 +1771,10 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                                 incarnation,
                             }
                             next.services[idx].published_endpoint = .Some(verified_endpoint)
-                            note_activity(mut next, idx, ActivityEvent.LaunchReady, now_tick)
+                            // Getting its listener back is not activity; becoming ready is, once.
+                            if !(svc.port_reservation is PortReservation.BoundByIncarnation { .. }) {
+                                note_activity(mut next, idx, ActivityEvent.LaunchReady, now_tick)
+                            }
                             let waiters = next.services[idx].waiters.clone()
                             let remaining: Vec<WakeWaiter> = []
                             for i: u64 in 0u64..waiters.len() {
@@ -1608,17 +1798,8 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                             // NotListening, Unavailable, or probe not yet passing: refuse to publish
                             // Ready and re-probe with a fresh probe effect ID while keeping the
                             // incarnation-scoped `startup_deadline_id` intact.
-                            let probe_eff = alloc_effect_id(mut next)?
-                            next.services[idx].pending_op = .Some(PendingOp {
-                                kind: PendingOpKind.ProbeReadiness,
-                                effect_id: probe_eff,
-                            })
-                            effects.push(Effect.ProbeReadiness {
-                                service_id,
-                                incarnation,
-                                effect_id: probe_eff,
-                                port: expected_port,
-                            })
+                            clear_unreadable(mut next, idx, mut effects)
+                            request_probe(mut next, idx, expected_port, mut effects)?
                         }
                     },
                 }
@@ -1639,6 +1820,10 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                 emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.IncarnationMismatch)
             } else if svc.startup_deadline_id != .Some(effect_id) {
                 emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.EffectIdMismatch)
+            } else if svc.has_unreadable_root() {
+                // The start may well have worked, so this is not a startup failure.
+                next.services[idx].startup_deadline_id = .None
+                enter_root_unreadable(mut next, idx, mut effects)?
             } else {
                 // Failed startup cleanup does NOT require listener ownership — only verified
                 // process ownership evidence (`signal_authorized && control_capable`).
@@ -1900,6 +2085,25 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
             }
         },
 
+        Event.UnreadableTimerExpired { service_id, incarnation, effect_id } => {
+            let .Some(idx) = next.find_service_index(service_id) else {
+                emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.UnknownService)
+                return StepOutput { state: next, effects }
+            }
+            let svc = next.services[idx].clone()
+            if svc.state is InternalState.Removed {
+                emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.ServiceRemoved)
+            } else if svc.current_incarnation != incarnation {
+                emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.IncarnationMismatch)
+            } else if svc.unreadable_timer_id != .Some(effect_id) {
+                emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.EffectIdMismatch)
+            } else {
+                next.services[idx].unreadable_timer_id = .None
+                next.services[idx].unreadable_time_elapsed = true
+                abort_streams_if_unreadable_too_long(mut next, idx, mut effects)?
+            }
+        },
+
         Event.SignalResultObserved { service_id, incarnation, effect_id, outcome } => {
             let .Some(idx) = next.find_service_index(service_id) else {
                 emit_stale(mut effects, service_id, incarnation, effect_id, StaleReason.UnknownService)
@@ -1910,6 +2114,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                 match outcome {
                     SignalOutcome.Signaled => {
                         next.services[idx].superseded_spawns[sup_idx].signal_effect_id = .None
+                        next.services[idx].superseded_spawns[sup_idx].signaled = true
                     },
                     SignalOutcome.AlreadyExited => {
                         let done = remove_superseded_at(mut next, idx, sup_idx)
@@ -1938,20 +2143,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                         })
                     },
                     SignalOutcome.UnverifiableOrphaned => {
-                        let done = remove_superseded_at(mut next, idx, sup_idx)
-                        emit_quarantine_port(
-                            mut next,
-                            idx,
-                            done.incarnation,
-                            done.port,
-                            OrphanReason.SignalUnverifiable,
-                            mut effects,
-                        )
-                        effects.push(Effect.RecordOrphaned {
-                            service_id,
-                            incarnation: done.incarnation,
-                            reason: OrphanReason.SignalUnverifiable,
-                        })
+                        next.services[idx].superseded_spawns[sup_idx].signal_effect_id = .None
                     },
                 }
             } else if !(svc.state is InternalState.Stopping
@@ -1993,18 +2185,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                             )?
                         }
                     },
-                    SignalOutcome.UnverifiableOrphaned => {
-                        if svc.state is InternalState.Removed {
-                            orphan_removed_process(mut next, idx, OrphanReason.SignalUnverifiable, mut effects)
-                        } else {
-                            transition_to_orphaned(
-                                mut next,
-                                idx,
-                                OrphanReason.SignalUnverifiable,
-                                mut effects,
-                            )?
-                        }
-                    },
+                    SignalOutcome.UnverifiableOrphaned => undo_unsent_signal(mut next, idx, mut effects)?,
                 }
             }
         },
@@ -2058,22 +2239,8 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                             reason: OrphanReason.ProcessIdentityMismatch,
                         })
                     },
-                    InspectionOutcome.Unavailable => {
-                        let done = remove_superseded_at(mut next, idx, sup_idx)
-                        emit_quarantine_port(
-                            mut next,
-                            idx,
-                            done.incarnation,
-                            done.port,
-                            OrphanReason.InspectionUnavailableDuringStop,
-                            mut effects,
-                        )
-                        effects.push(Effect.RecordOrphaned {
-                            service_id,
-                            incarnation: done.incarnation,
-                            reason: OrphanReason.InspectionUnavailableDuringStop,
-                        })
-                    },
+                    // Proves nothing; the record and its port wait for a readable inspection.
+                    InspectionOutcome.Unavailable => (),
                     InspectionOutcome.Observed { process: obs } => {
                         if expected_proc_opt is .Some(expected_proc) {
                             if !ProcessEvidence.matches_identity(expected_proc, obs) {
@@ -2105,6 +2272,18 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                                     service_id,
                                     incarnation: done.incarnation,
                                     reason: OrphanReason.ProcessControlUnavailable,
+                                })
+                            } else if !svc.superseded_spawns[sup_idx].signaled
+                                && (svc.superseded_spawns[sup_idx].signal_effect_id is .None)
+                            {
+                                let sig_eff = alloc_effect_id(mut next)?
+                                next.services[idx].superseded_spawns[sup_idx].signal_effect_id = .Some(sig_eff)
+                                effects.push(Effect.SendSignal {
+                                    service_id,
+                                    incarnation,
+                                    effect_id: sig_eff,
+                                    signal: SignalKind.Terminate,
+                                    expected_process: expected_proc,
                                 })
                             }
                         }
@@ -2167,17 +2346,7 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                             mut effects,
                         )?
                     },
-                    InspectionOutcome.Unavailable => {
-                        // Fresh unavailable inspection revokes signal authorization, unpublishes
-                        // any route, quarantines the port, and orphans live processes without
-                        // ever marking `Sleeping` or emitting `SendSignal`.
-                        let reason = if svc.state is InternalState.Stopping {
-                            OrphanReason.InspectionUnavailableDuringStop
-                        } else {
-                            OrphanReason.InspectionUnavailable
-                        }
-                        revoke_or_orphan_on_inspection(mut next, idx, eff_id, reason, mut effects)?
-                    },
+                    InspectionOutcome.Unavailable => note_unreadable_root(mut next, idx, mut effects)?,
                     InspectionOutcome.Observed { process: observed_proc } => {
                         match svc.process {
                             .Some(expected_proc) => {
@@ -2198,6 +2367,8 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                                         OrphanReason.ProcessControlUnavailable,
                                         mut effects,
                                     )?
+                                } else {
+                                    note_verified_root(mut next, idx, mut effects)?
                                 }
                             },
                             .None => {
@@ -2260,30 +2431,9 @@ pub fn step(state: State, event: Event) -> StepOutput fails { StepError } {
                     .None => false,
                 }
                 if !listener.authorizes_route_publish(proc, incarnation, port) || !endpoint_ok {
-                    // Route ownership lost: unpublish immediately (`ready: false`) and never
-                    // signal a foreign owner PID.
-                    if next.services[idx].drain_effect_id is .Some(deff) {
-                        next.services[idx].drain_effect_id = .None
-                        effects.push(Effect.CancelDrainTimer {
-                            service_id,
-                            incarnation,
-                            effect_id: deff,
-                        })
-                    }
-                    fail_active_leases_on_loss(
-                        mut next,
-                        idx,
-                        503u16,
-                        RejectCode.ListenerForeignOwner,
-                        mut effects,
-                    )?
-                    enter_stopping_from_live(
-                        mut next,
-                        idx,
-                        StopTarget.Fail,
-                        OrphanReason.ListenerHijackedUnverifiableProcess,
-                        mut effects,
-                    )?
+                    // Our process is still verified, so losing the listener is not a reason to
+                    // stop it. A foreign listener is never signaled.
+                    enter_listener_lost(mut next, idx, mut effects)?
                 }
             }
         },
