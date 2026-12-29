@@ -131,6 +131,7 @@ When the proxy forwards traffic to an upstream preview server, it strips all inb
 - Over HTTP and HTTPS the control API answers on `bdev.localhost` only. Every request must send `X-Bdev-Control-Token` with the token from `<state_home>/control.token`, except `GET` and `HEAD` of `/v1/health` and `/v1/contract`. A missing, repeated or wrong token gets `403 INVALID_CONTROL_TOKEN`.
 - Every method except `GET` and `HEAD` must also send the exact `Origin` of the control listener. A `GET` or `HEAD` may leave `Origin` out, but one that is sent must match. Anything else gets `403 INVALID_ORIGIN`.
 - `GET /v1/control/token` answers over the Unix socket only.
+- `POST /v1/services/run` and `POST /v1/services/start` answer when the launch has ended, so after the app's startup limit at the latest. A start uses the limit that the last run saved. Give the client enough time. If it gives up, the daemon still finishes the launch. Every other control request over HTTP gets `503 BUSY` after 60 seconds.
 
 ## Local TLS commands
 

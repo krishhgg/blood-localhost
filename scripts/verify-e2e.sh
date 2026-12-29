@@ -29,8 +29,13 @@ ADOPT_STATE_DIR="${SCRATCH_DIR}/adopt-restart-state"
 DAEMON_FALLBACK_SOCKET_DIR=""
 LIVE_PROXY_FALLBACK_SOCKET_DIR=""
 ADOPT_FALLBACK_SOCKET_DIR=""
+SLOW_START_PID=""
 
 cleanup_scratch() {
+  if [[ -n "${SLOW_START_PID}" ]]; then
+    kill "${SLOW_START_PID}" 2>/dev/null || true
+    wait "${SLOW_START_PID}" 2>/dev/null || true
+  fi
   if [[ -n "${BDEV_BIN:-}" && -x "${BDEV_BIN}" && -d "${DAEMON_STATE_DIR}" ]]; then
     "${BDEV_BIN}" daemon stop --state-dir "${DAEMON_STATE_DIR}" >/dev/null 2>&1 || true
   fi
@@ -1386,6 +1391,10 @@ record_scenario "drive-12-live-proxy-tls-diag-cli" "bdev tls init/renew/trust/un
   "37-tls-before-init.stderr.json" "38-tls-init.json" "39-tls-renew.json" "40-tls-trust-1.json" "41-tls-status.json" "42-live-daemon-start.json" "42-live-discovery.json" "43-live-run-v4.json" "44-live-run-v6.json" "45-curl-https-strict.json" "46-live-proxy-matrix.txt" "47-live-logs.json" "48-live-inspect.json" "49-tls-untrust-1.json" "49-node-after-untrust.txt" "49-curl-positive-control.json" "50-live-stop.json" "51-live-start.json" "53-live-remove.json" "54-live-daemon-stop.json"
 
 # These scripts also print to the terminal, because a failed case is named only in their output.
+# This one waits for over a minute, so it runs next to the others.
+python3 "${REPO_ROOT}/scripts/verify-slow-start.py" "${BDEV_BIN}" >"${EVIDENCE_DIR}/49-slow-start.txt" 2>&1 &
+SLOW_START_PID=$!
+
 PORT_REPO="${SCRATCH_DIR}/repos/port-main"
 init_repo "${PORT_REPO}" main
 python3 "${REPO_ROOT}/scripts/verify-linked-ports.py" "${BDEV_BIN}" "${LIVE_PROXY_STATE_DIR}" "${PORT_REPO}" \
@@ -1580,6 +1589,14 @@ PY
 
 record_scenario "drive-13-live-adopted-restart-proxy" "SIGKILL daemon #1 leaving supervised child alive -> start daemon #2 -> automatic adoption verification -> live proxy 200 OK from exact surviving PID and process_run_id -> zero orphans" 0 "passed" \
   "55-adopt-daemon1-start.json" "56-adopt-run.json" "57-adopt-daemon2-start.json" "58-adopt-daemon2-status.json" "59-adopt-proxy-response.json" "59-adopt-https-response.json" "60-adopt-daemon2-stop.json"
+
+slow_start_rc=0
+wait "${SLOW_START_PID}" || slow_start_rc=$?
+SLOW_START_PID=""
+cat "${EVIDENCE_DIR}/49-slow-start.txt"
+[[ "${slow_start_rc}" -eq 0 ]] || { echo "error: a slow start did not get its answer" >&2; exit 1; }
+record_scenario "drive-12-slow-start" "Starts that take over a minute within their saved limit, by command line and HTTP" 0 "passed" \
+  "49-slow-start.txt"
 
 python3 - "${EVIDENCE_DIR}" "${RUN_ID}" "${SCENARIOS_LOG}" <<'PY'
 import json, pathlib, sys
