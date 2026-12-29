@@ -13,9 +13,9 @@ import { pwt } from './adapters/pwt.mjs'
 import { describeMachine } from './machine.mjs'
 import { startMonitor } from './monitor.mjs'
 import { killTagged } from './processes.mjs'
-import { measureAll, RULES } from './rules.mjs'
+import { measureAll, RULES, TRIAL } from './rules.mjs'
 import { FIXTURES, runScenario } from './scenario.mjs'
-import { describeCode, failedRuns, historyOf, readForResume, reasonsNotToResume } from './session.mjs'
+import { describeCode, failedRuns, historyOf, resumeFile } from './session.mjs'
 
 const ADAPTERS = { direct, portless, pwt }
 
@@ -61,9 +61,7 @@ for (const name of ['rounds', ...Object.keys(STEPS)]) {
   if (name === 'rounds') rules.valid_runs = whole(name)
   else options[name] = whole(name)
 }
-// A trial shows that everything works. It starts on a busy machine too, never cuts a run short and
-// counts every run.
-if (values.trial) Object.assign(rules, { start_others_cpu: 1, start_memory_mb: 0, burst_others_cpu: 1, run_memory_mb: 0 })
+if (values.trial) Object.assign(rules, TRIAL)
 
 const { uncommitted, ...code } = describeCode(fixture)
 if (uncommitted && !values.trial) throw new Error('commit the rules and the code first, so that the results can name them')
@@ -103,9 +101,7 @@ const file = values.resume ?? values.out
 const emit = (record) => appendFileSync(file, `${JSON.stringify({ ...record, rules_commit: code.rules_commit })}\n`)
 let history = []
 if (values.resume) {
-  const { records, cut } = readForResume(file)
-  const reasons = reasonsNotToResume(records, session)
-  if (reasons.length) throw new Error(`cannot continue ${file}: ${reasons.join('; ')}`)
+  const { records, cut } = resumeFile(file, session)
   history = historyOf(records)
   Object.assign(session, { id: records[0].id, started: records[0].started })
   // Only if the bench was killed outright. Nobody else has this ID.

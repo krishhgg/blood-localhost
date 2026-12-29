@@ -38,7 +38,7 @@ This compares all tools with 1 and 8 worktrees on `vite-app`. On a quiet machine
 | `--busy-file` | | a file that exists only while a run is measured, so that others can hold back heavy work |
 | `--trial` | | allows `--rounds`, `--warm`, `--edits` and `--idle-seconds`, starts on a busy machine and counts every run |
 
-A trial shows that everything works. Its summary says that it is not a result. The exit code is 1 if a valid run failed or the measurement is incomplete. Ctrl-C stops the servers first.
+A trial shows that everything works. Its summary says that it is not a result. The exit code is 1 if a valid run failed or the measurement is incomplete, and in a trial also if an invalid run failed. Ctrl-C stops the servers first.
 
 ## The rules
 

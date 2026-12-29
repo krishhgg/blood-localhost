@@ -29,6 +29,12 @@ export const RULES = {
   max_gap_seconds: 3, // without a reading nobody knows what the machine did
 }
 
+// A trial shows that everything works. It starts on a busy machine too, never cuts a run short and
+// counts every run. The limits are finite, because the raw file is JSON.
+export const TRIAL = {
+  start_others_cpu: 1, start_memory_mb: 0, burst_others_cpu: 1, run_memory_mb: 0, run_swapped_mb: Number.MAX_SAFE_INTEGER,
+}
+
 const mean = (values) => values.reduce((sum, value) => sum + value, 0) / values.length
 const percent = (share) => `${Math.round(share * 100)}%`
 

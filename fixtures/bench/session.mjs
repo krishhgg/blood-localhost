@@ -65,11 +65,14 @@ export const historyOf = (records) =>
 // repeat invalid runs, so there it counts all of them.
 export const failedRuns = (runs, trial) => runs.filter(({ valid, status }) => (valid || trial) && status !== 'passed')
 
-// A crash can leave half a line at the end. Returns the records before it and how much was cut off.
-export function readForResume(file) {
+// Returns the records of the file and how much was cut off: a crash can leave half a line at the end.
+// A file that this session cannot continue is not touched. It may be another file, or in use.
+export function resumeFile(file, session) {
   const bytes = readFileSync(file)
   const whole = bytes.lastIndexOf('\n') + 1
-  if (whole < bytes.length) truncateSync(file, whole)
   const records = bytes.subarray(0, whole).toString().split('\n').filter(Boolean).map((line) => JSON.parse(line))
+  const reasons = reasonsNotToResume(records, session)
+  if (reasons.length) throw new Error(`cannot continue ${file}: ${reasons.join('; ')}`)
+  if (whole < bytes.length) truncateSync(file, whole)
   return { records, cut: bytes.length - whole }
 }

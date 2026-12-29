@@ -13,9 +13,9 @@ import { direct } from './adapters/direct.mjs'
 import { inTurn } from './commands.mjs'
 import { ownTicks, startMonitor } from './monitor.mjs'
 import { killTagged, taggedProcesses } from './processes.mjs'
-import { chanceOfSplit, measureAll, reasonsInvalid, reasonsToStop, reasonsToWait, RULES, shuffler, spread } from './rules.mjs'
+import { chanceOfSplit, measureAll, reasonsInvalid, reasonsToStop, reasonsToWait, RULES, shuffler, spread, TRIAL } from './rules.mjs'
 import { runScenario } from './scenario.mjs'
-import { failedRuns, historyOf, readForResume, reasonsNotToResume } from './session.mjs'
+import { failedRuns, historyOf, reasonsNotToResume, resumeFile } from './session.mjs'
 import { median, p95 } from './stats.mjs'
 import { summarize } from './summary.mjs'
 
@@ -207,13 +207,53 @@ test('half a line from a crash is cut off, and nothing else', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'bench-test-'))
   try {
     const file = join(dir, 'raw.jsonl')
-    await writeFile(file, '{"a":1}\n{"b":"ü"}\n{"c":')
-    assert.deepEqual(readForResume(file), { records: [{ a: 1 }, { b: 'ü' }], cut: 5 })
-    assert.equal(await readFile(file, 'utf8'), '{"a":1}\n{"b":"ü"}\n')
-    assert.equal(readForResume(file).cut, 0)
+    const session = { type: 'session', pid: 0, trial: true, machine: { cores: 4 } }
+    const whole = `${JSON.stringify(session)}\n{"b":"ü"}\n`
+    await writeFile(file, `${whole}{"c":`)
+    assert.deepEqual(resumeFile(file, session), { records: [session, { b: 'ü' }], cut: 5 })
+    assert.equal(await readFile(file, 'utf8'), whole)
+    assert.equal(resumeFile(file, session).cut, 0)
   } finally {
     await rm(dir, { recursive: true })
   }
+})
+
+test('a file that cannot be continued stays as it is, to the byte', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'bench-test-'))
+  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'run.mjs'], { stdio: 'ignore' })
+  try {
+    await once(other, 'spawn')
+    const file = join(dir, 'raw.jsonl')
+    const session = JSON.stringify({ type: 'session', pid: other.pid, trial: true })
+    const channel = process.env.BENCH_CHANNEL ? ['--channel', process.env.BENCH_CHANNEL] : []
+    for (const [text, reason] of [
+      ['{"a":1}\n{"b":2}', /does not begin with a session/],
+      ['{"only":"line"}', /does not begin with a session/],
+      [`${session}\n{"type":"sam`, /it is still running/],
+      [`${session}\n{"type":"end","complete":true}\n{"ha`, /the measurement is complete/],
+    ]) {
+      await writeFile(file, text)
+      const child = spawn(process.execPath, ['run.mjs', '--trial', ...channel, '--resume', file], {
+        cwd: import.meta.dirname, stdio: ['ignore', 'ignore', 'pipe'],
+      })
+      let errors = ''
+      child.stderr.on('data', (chunk) => (errors += chunk))
+      assert.equal((await once(child, 'close'))[0], 1, errors)
+      assert.match(errors, reason)
+      assert.equal(await readFile(file, 'utf8'), text)
+    }
+  } finally {
+    other.kill()
+    await rm(dir, { recursive: true })
+  }
+})
+
+test('nothing on the machine cuts a trial short, and its limits survive the raw file', () => {
+  const trial = { ...RULES, ...TRIAL }
+  const worst = Array(12).fill({ ...QUIET, others_cpu: 1, memory_available_mb: 0, swapped_mb: 50_000 })
+  assert.deepEqual([reasonsToStop(worst, trial), reasonsToWait(worst, trial)], [[], []])
+  assert.equal(reasonsToStop(worst).length, 3)
+  assert.deepEqual(JSON.parse(JSON.stringify(trial)), trial)
 })
 
 test('a tool that lost clearly more runs than the others is named', () => {
