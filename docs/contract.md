@@ -63,6 +63,7 @@ All durable 64-bit counters and cursors (`event_cursor`, `log_cursor`) use canon
 Valid `state` values are `"stopped"`, `"starting"`, `"ready"`, `"draining"`, `"sleeping"`, `"failed"`, `"orphaned"`, and `"removed"`.
 
 - `ready` is `true` only when `state == "ready"`.
+- `bdev run --json` and `bdev start --json` print the service on stdout even when the app did not become ready. The exit code is then `1`, stderr is empty, and `failure` gives the reason. An `error` object on stderr means that there is no service to show.
 - `"stopped"`, `"starting"`, `"draining"`, `"sleeping"`, `"failed"`, `"orphaned"`, and `"removed"` must always set `ready: false`.
 - A running service that fails a later check returns to `"starting"` with a `failure` that gives the reason. It keeps its process, port and launch record, and becomes `"ready"` again when its checks pass. Open streams stay open, unless the process stays unverifiable for at least eight checks in a row over at least 10 seconds. Events are `service.not_ready` and then `service.ready`. A start whose process cannot be verified by its deadline is answered with `503 SERVICE_IDENTITY_UNREADABLE`. The service stays `"starting"` and still becomes `"ready"` when its checks pass.
 - Stopping a service saves the decision first, then signals the process and waits for it to exit. `POST /v1/services/stop`, a start and a removal can be answered with one of these while that runs:

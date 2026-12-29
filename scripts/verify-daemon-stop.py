@@ -14,7 +14,7 @@ import time
 from urllib.parse import urlsplit
 
 APP = """
-import http.server, os, signal, sys, threading, time
+import http.server, os, signal, socketserver, sys, threading, time
 mode, home = sys.argv[1], sys.argv[2]
 def write(name, text):
     with open(os.path.join(home, name + ".part"), "w") as out:
@@ -37,6 +37,8 @@ if mode == "wrapper" and os.fork():
         time.sleep(.02)
     os._exit(0)
 write("server", str(os.getpid()))
+# HTTPServer looks up its own name between bind and listen. That can outlast the readiness deadline.
+http.server.HTTPServer.server_bind = socketserver.TCPServer.server_bind
 server = http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), App)
 if mode == "hides":
     def hide():
@@ -87,7 +89,7 @@ class Fixture:
 
     def json(self, *args, command=()):
         proc = self.run(*args, "--json", command=command)
-        assert proc.returncode == 0 and not proc.stderr, proc.stderr
+        assert proc.returncode == 0 and not proc.stderr, proc
         return json.loads(proc.stdout)
 
     def app(self, mode, name="app"):

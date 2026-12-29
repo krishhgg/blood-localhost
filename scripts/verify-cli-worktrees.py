@@ -28,7 +28,7 @@ def verify(binary, root):
             assert result.returncode != 0, result.stdout
             assert json.loads(result.stderr or result.stdout)["error"]["code"] == error, result
             return
-        assert result.returncode == 0 and not result.stderr, result.stderr
+        assert result.returncode == 0 and not result.stderr, result
         return json.loads(result.stdout)
 
     def files():
@@ -53,7 +53,7 @@ def verify(binary, root):
 
     git("init", "-q", "-b", "main", main)
     (main / "app.py").write_text("""
-import http.server, json, os
+import http.server, json, os, socketserver
 from pathlib import Path
 
 marker = Path.cwd().name
@@ -66,6 +66,8 @@ class App(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+# HTTPServer looks up its own name between bind and listen. That can outlast the readiness deadline.
+http.server.HTTPServer.server_bind = socketserver.TCPServer.server_bind
 http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_forever()
 """)
     git("-C", main, "add", "app.py")

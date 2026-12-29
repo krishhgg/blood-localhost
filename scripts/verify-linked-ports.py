@@ -18,6 +18,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import socketserver
 
 port = int(os.environ["PORT"])
 
@@ -29,6 +30,8 @@ class App(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+# HTTPServer looks up its own name between bind and listen. That can outlast the readiness deadline.
+http.server.HTTPServer.server_bind = socketserver.TCPServer.server_bind
 http.server.HTTPServer(("127.0.0.1", port), App).serve_forever()
 """)
     (repo / "branch").write_text("main")
@@ -43,7 +46,7 @@ http.server.HTTPServer(("127.0.0.1", port), App).serve_forever()
             [binary, *args, "--state-dir", state_dir, "--json", *command],
             capture_output=True, text=True, timeout=35,
         )
-        assert result.returncode == 0 and not result.stderr, result.stderr
+        assert result.returncode == 0 and not result.stderr, result
         return json.loads(result.stdout)
 
     def request(service):

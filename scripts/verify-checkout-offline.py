@@ -15,7 +15,7 @@ import time
 from urllib.parse import urlsplit
 
 APP = """
-import http.server, os
+import http.server, os, socketserver
 from pathlib import Path
 class App(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -24,6 +24,8 @@ class App(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b"original")
     def log_message(self, *args):
         pass
+# HTTPServer looks up its own name between bind and listen. That can outlast the readiness deadline.
+http.server.HTTPServer.server_bind = socketserver.TCPServer.server_bind
 http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_forever()
 """
 
@@ -60,7 +62,7 @@ class Fixture:
     def json(self, *args, command=()):
         proc = subprocess.run([self.binary, *map(str, args), "--state-dir", str(self.state), "--json", *map(str, command)],
                               text=True, capture_output=True, timeout=60)
-        assert proc.returncode == 0 and not proc.stderr, proc.stderr
+        assert proc.returncode == 0 and not proc.stderr, proc
         return json.loads(proc.stdout)
 
     def error(self, *args):

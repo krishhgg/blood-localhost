@@ -20,14 +20,14 @@ def verify(binary, state, repo):
     def cli(*args, command=()):
         proc = subprocess.run([binary, *args, "--state-dir", state, "--json", *command],
                               text=True, capture_output=True, timeout=30)
-        assert proc.returncode == 0 and not proc.stderr, proc.stderr
+        assert proc.returncode == 0 and not proc.stderr, proc
         return json.loads(proc.stdout)
 
     hits = repo.parent / "upstream-hits"
     hits.touch()
     (repo / "marker").write_text("main")
     (repo / "app.py").write_text("""
-import http.server, json, os, sys
+import http.server, json, os, socketserver, sys
 from pathlib import Path
 root = Path.cwd()
 def record_pid(path):
@@ -54,6 +54,9 @@ class App(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
     do_POST = do_GET
+
+# HTTPServer looks up its own name between bind and listen. That can outlast the readiness deadline.
+http.server.HTTPServer.server_bind = socketserver.TCPServer.server_bind
 
 if (root / "shared-port").exists():
     # Each child opens its own socket. The replacement listens before the old one exits.
