@@ -34,7 +34,7 @@ Each process answers `/healthz` and `/__bdev_marker`. The web marker also lists 
 | `DATABASE_URL` | Unset, which means SQLite |
 | `SQLITE_PATH` | `.fixture-data/messaging-<marker>.sqlite` |
 | `REDIS_URL` | None. The app does not start without it. |
-| `FIXTURE_RUN` | `<marker>`. The mark that `reset` looks for. |
+| `FIXTURE_RUN` | `<marker>`. The mark that the API, the worker and `reset` all check. |
 | `REDIS_NAMESPACE` | `messaging:<marker>` |
 | `QUEUE_NAME` | `<namespace>:jobs`. Has to start with `<namespace>:`. |
 | `DELETE_MODE` | `deleteMode` in `fixture.config.json` |

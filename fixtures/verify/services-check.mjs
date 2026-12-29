@@ -315,6 +315,60 @@ test('api and worker refuse a namespace that someone else marks first', async ()
   }
 })
 
+// Runs the worker to the end at the worst moment of an API start, and the other way round. `moment` is
+// a Redis command. All checks come before NX, so by then the second process still expects empty data.
+async function startDuring(moment, program, env, otherEnv = {}) {
+  const other = program === 'api' ? 'worker' : 'api'
+  let result
+  const proxy = await redisProxy(async (chunk) => {
+    if (!chunk.includes(`\r\n${moment}\r\n`)) return
+    result ??= await runProgram(other, { ...env, ...otherEnv })
+  })
+  try {
+    const { started, output } = await runProgram(program, { ...env, REDIS_URL: proxy.url })
+    assert.ok(result?.started, `the ${other} did not start first: ${result?.output}`)
+    return { started, output }
+  } finally {
+    proxy.close()
+  }
+}
+
+test('api and worker started by hand at the same moment on empty data both run', async () => {
+  const failed = []
+  for (const kind of ['sqlite', 'postgres']) {
+    for (const program of ['api', 'worker']) {
+      for (const moment of ['SCAN', 'NX']) {
+        const name = `${keep}_twins_${kind}_${program}_${moment.toLowerCase()}`
+        const env = { REDIS_NAMESPACE: name, SQLITE_PATH: sqliteFile(name) }
+        if (kind === 'postgres') {
+          env.DATABASE_URL = databaseUrl(name)
+          await withPostgres(postgresUrl, (client) => client.query(`create database ${name}`))
+        }
+        try {
+          const { started, output } = await startDuring(moment, program, env)
+          if (!started) failed.push(`${name}: ${/Error: .*|error: .*/.exec(output)?.[0]}`)
+        } finally {
+          if (kind === 'postgres') {
+            await withPostgres(postgresUrl, (client) => client.query(`drop database if exists ${name} with (force)`))
+          }
+        }
+      }
+    }
+  }
+  assert.deepEqual(failed, [])
+})
+
+test('api and worker refuse a database that someone else fills first', async () => {
+  for (const program of ['api', 'worker']) {
+    const name = `${keep}_filled_${program}`
+    const env = { REDIS_NAMESPACE: name, SQLITE_PATH: sqliteFile(name) }
+    const someoneElse = { FIXTURE_RUN: 'someone-else', REDIS_NAMESPACE: `${name}_other` }
+    const { started, output } = await startDuring('NX', program, env, someoneElse)
+    assert.equal(started, false, output)
+    assert.match(output, new RegExp(`sqlite:${name}\\b.* did not create`))
+  }
+})
+
 test('a run refuses a namespace that already holds keys, and does not delete them', async () => {
   const services = messagingServices({ redisUrl, run: `${keep}-used` })
   await withRedis(redisUrl, (client) => client.set(`${keep}-used:main:jobs`, 'keep me'))
