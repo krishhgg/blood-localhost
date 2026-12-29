@@ -1,6 +1,7 @@
-/// Looks at registered checkouts that no request asked about: all of them once at daemon start, and
-/// later those of launches that wait to become ready. A folder can sit on a mount that never
-/// answers, so no check holds the runtime mutex and each device keeps at most one worker busy.
+/// Looks at registered checkouts: all of them once at daemon start, later those of launches that wait
+/// to become ready, and all of them again for each `list` and the requests like it. A folder can sit
+/// on a mount that never answers, so nothing here holds the runtime mutex, each device keeps at most
+/// one worker busy, and so do all revisions together.
 namespace bdev.daemon
 
 /// The path a test barrier uses to hold the check of one service.
@@ -16,7 +17,37 @@ priv struct CheckoutAnswer { entry: bdev.identity.WorktreeRecord, observed: bdev
 
 /// Checkouts on the same devices, checked one after another. `devices` are the one of the folder
 /// and the one of its Git directory.
-priv struct CheckoutGroup { devices: Vec<str>, entries: Vec<bdev.identity.WorktreeRecord> }
+priv struct CheckoutGroup {
+    devices: Vec<str>, entries: Vec<bdev.identity.WorktreeRecord>,
+    /// Services that need a check, and those that a request wants to show. A service can be both.
+    checks: Vec<str> = [], looks: Vec<str> = [],
+    /// Set if this group only reads the revisions of `entries`, which were seen like this.
+    read: Vec<bdev.identity.RouteCheckout> = [],
+}
+
+/// Takes the place of a device while revisions are read, so slow repositories keep one worker.
+priv const REVISIONS: str = "revisions"
+/// How long a request waits for the next checkout before it answers with what it has.
+priv const LOOK_LIMIT_NS: u64 = 2_000_000_000u64
+/// How long it waits in all. The commands give up after ten seconds.
+priv const LOOKS_LIMIT_NS: u64 = 6_000_000_000u64
+
+/// What a request may show of one checkout. It changes neither a route nor anything saved.
+priv struct CheckoutLook {
+    /// The registration that was looked at. After any change to it, this look counts for nothing.
+    entry: bdev.identity.WorktreeRecord,
+    observed: bdev.identity.RouteCheckout,
+    /// When the look began.
+    at_ns: u64,
+    /// The latest revision that was read.
+    revision: bdev.contract.RevisionSnapshot,
+    /// When the last reading began, and what it found.
+    read_ns: u64 = 0u64,
+    read: Option<bdev.identity.SeenCheckout> = .None,
+}
+
+/// A request that waits for looks. It shares those that began after it arrived, and no older ones.
+priv struct LookWait { asked_ns: u64, until_ns: u64, left: u64, asked: Vec<str> = [], wake: bool = false }
 
 /// Sees a removal or a move twice before it believes it.
 priv fn observe_route_checkout(entry: bdev.identity.WorktreeRecord) -> bdev.identity.RouteCheckout needs {
@@ -50,7 +81,8 @@ priv fn next_checkout_group(mut rt: RuntimeState) -> Option<CheckoutGroup> {
     let entries: Vec<bdev.identity.WorktreeRecord> = []
     for i in 0u64..rt.store.state.entries.len() {
         let entry = rt.store.state.entries[i]
-        if entry.state == bdev.contract.LifecycleState.Removed || !rt.checkout_wanted.contains(entry.service_id) { continue }
+        if entry.state == bdev.contract.LifecycleState.Removed
+            || !(rt.checkout_wanted.contains(entry.service_id) || rt.looks_wanted.contains(entry.service_id)) { continue }
         let devices: Vec<str> = ["${entry.root_id.dev}"]
         if entry.git_dir_id.dev != entry.root_id.dev { devices.push("${entry.git_dir_id.dev}") }
         // One device that hangs must not hold more than one worker, whatever it is paired with.
@@ -59,17 +91,42 @@ priv fn next_checkout_group(mut rt: RuntimeState) -> Option<CheckoutGroup> {
         picked = devices
         entries.push(entry.clone())
     }
-    if picked.is_empty() { return .None }
-    .Some(CheckoutGroup { devices: picked, entries })
+    if picked.is_empty() { return next_revisions(rt) }
+    let checks: Vec<str> = []
+    let looks: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let service_id = entries[i].service_id
+        if rt.checkout_wanted.contains(service_id) { checks.push(service_id.clone()) }
+        if rt.looks_wanted.contains(service_id) { looks.push(service_id.clone()) }
+    }
+    .Some(CheckoutGroup { devices: picked, entries, checks, looks })
+}
+
+priv fn next_revisions(rt: RuntimeState) -> Option<CheckoutGroup> {
+    if rt.checkout_devices.contains(REVISIONS) { return .None }
+    let entries: Vec<bdev.identity.WorktreeRecord> = []
+    let read: Vec<bdev.identity.RouteCheckout> = []
+    for i in 0u64..rt.looks.len() {
+        if !rt.revisions_wanted.contains(rt.looks[i].entry.service_id) { continue }
+        entries.push(rt.looks[i].entry.clone())
+        read.push(rt.looks[i].observed.clone())
+    }
+    if entries.is_empty() { return .None }
+    .Some(CheckoutGroup { devices: [REVISIONS], entries, read })
 }
 
 /// Called after a worker accepted `group`.
 priv fn checkout_group_accepted(mut rt: RuntimeState, group: CheckoutGroup) {
     for d in 0u64..group.devices.len() { rt.checkout_devices.push(group.devices[d].clone()) }
-    for i in 0u64..group.entries.len() {
-        remove_group(mut rt.checkout_wanted, group.entries[i].service_id)
-        rt.checkout_running.push(group.entries[i].service_id.clone())
+    if !group.read.is_empty() {
+        rt.revisions_wanted = []
+        return
     }
+    for i in 0u64..group.checks.len() {
+        remove_group(mut rt.checkout_wanted, group.checks[i])
+        rt.checkout_running.push(group.checks[i].clone())
+    }
+    for i in 0u64..group.looks.len() { remove_group(mut rt.looks_wanted, group.looks[i]) }
 }
 
 priv fn release_checkout_devices(mut rt: RuntimeState, group: CheckoutGroup) {
@@ -98,6 +155,121 @@ priv fn apply_checkout_check(
     }
     for i in 0u64..jobs.len() { rt.queued_stops.push(jobs[i].clone()) }
     if observed is bdev.identity.RouteCheckout.Moved { .. } { want_checkout_check(mut rt, entry.service_id) }
+}
+
+priv fn look_at(rt: RuntimeState, service_id: str) -> Option<u64> {
+    for i in 0u64..rt.looks.len() { if rt.looks[i].entry.service_id == service_id { return .Some(i) } }
+    .None
+}
+
+priv fn want_look(mut rt: RuntimeState, service_id: str) {
+    if !rt.looks_wanted.contains(service_id) { rt.looks_wanted.push(service_id.clone()) }
+}
+
+/// Keeps what a request may show, and asks for the revision if there is one to read.
+priv fn note_look(
+    mut rt: RuntimeState, entry: bdev.identity.WorktreeRecord, observed: bdev.identity.RouteCheckout, at_ns: u64,
+) {
+    let look = CheckoutLook { entry: entry.clone(), observed: observed.clone(), at_ns, revision: entry.last_revision.clone() }
+    if look_at(rt, entry.service_id) is .Some(at) {
+        let last = rt.looks[at].clone()
+        // What was read belongs to one registered checkout, so a changed registration starts over.
+        if registration_unchanged(rt, last.entry) {
+            look.revision = last.revision
+            look.read_ns = last.read_ns
+            look.read = last.read
+        }
+        let kept: Vec<CheckoutLook> = []
+        for i in 0u64..rt.looks.len() { if i != at { kept.push(rt.looks[i].clone()) } }
+        rt.looks = kept
+    }
+    if is_service_removed_in_store(rt.store, entry.service_id) { return }
+    if !registration_unchanged(rt, entry) {
+        want_look(mut rt, entry.service_id)
+        return
+    }
+    let there = observed is bdev.identity.RouteCheckout.Live | bdev.identity.RouteCheckout.Moved { .. }
+    rt.looks.push(look)
+    if there && !rt.revisions_wanted.contains(entry.service_id) { rt.revisions_wanted.push(entry.service_id.clone()) }
+}
+
+priv fn note_revision(
+    mut rt: RuntimeState, entry: bdev.identity.WorktreeRecord, seen: bdev.identity.SeenCheckout, read_ns: u64,
+) {
+    let .Some(at) = look_at(rt, entry.service_id) else { return }
+    if rt.looks[at].entry != entry { return }
+    if seen.observed is bdev.identity.RouteCheckout.Live | bdev.identity.RouteCheckout.Moved { .. } {
+        rt.looks[at].revision = seen.revision.clone()
+    }
+    rt.looks[at].read_ns = read_ns
+    rt.looks[at].read = .Some(seen.clone())
+}
+
+/// What a request that arrived at `asked_ns` may show of `entry`. The second value says whether
+/// waiting longer could still improve it.
+priv fn seen_since(
+    rt: RuntimeState, entry: bdev.identity.WorktreeRecord, asked_ns: u64,
+) -> (Option<bdev.identity.SeenCheckout>, bool) {
+    let .Some(at) = look_at(rt, entry.service_id) else { return (.None, true) }
+    let look = rt.looks[at]
+    if look.at_ns < asked_ns || !registration_unchanged(rt, look.entry) { return (.None, true) }
+    if look.read_ns >= asked_ns && look.read is .Some(seen) { return (.Some(seen.clone()), false) }
+    let there = look.observed is bdev.identity.RouteCheckout.Live | bdev.identity.RouteCheckout.Moved { .. }
+    (.Some(bdev.identity.SeenCheckout { observed: look.observed.clone(), revision: look.revision.clone() }), there)
+}
+
+priv fn seen_checkouts(rt: RuntimeState, asked_ns: u64) -> Map<str, bdev.identity.SeenCheckout> {
+    let seen: Map<str, bdev.identity.SeenCheckout> = Map.new()
+    for i in 0u64..rt.store.state.entries.len() {
+        let entry = rt.store.state.entries[i]
+        let (known, _) = seen_since(rt, entry, asked_ns)
+        if known is .Some(one) { seen.insert(entry.service_id.clone(), one.clone()) }
+    }
+    seen
+}
+
+/// The requests whose answer shows checkouts.
+priv fn shows_checkouts(path: str) -> bool {
+    path == "/v1/state" || path == "/v1/diagnostics" || path == "/v1/services/inspect" || path == "/v1/services/logs"
+        || path == "/v1/events"
+}
+
+priv fn begin_look_wait() -> LookWait needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    LookWait { asked_ns: now, until_ns: now + LOOK_LIMIT_NS, left: u64.MAX }
+}
+
+/// Whether the request can be answered now. If so, `looks_since` is set until its answer is made.
+priv fn looks_ready(mut rt: RuntimeState, mut wait: LookWait) -> bool needs { std.sys.Clock } {
+    wait.wake = false
+    if !rt.checks_in_background || rt.needs_store_recovery() { return true }
+    let left = 0u64
+    for i in 0u64..rt.store.state.entries.len() {
+        let entry = rt.store.state.entries[i].clone()
+        if entry.state == bdev.contract.LifecycleState.Removed { continue }
+        let (_, open) = seen_since(rt, entry, wait.asked_ns)
+        if !open { continue }
+        left += 1u64
+        if wait.asked.contains(entry.service_id) { continue }
+        wait.asked.push(entry.service_id.clone())
+        want_look(mut rt, entry.service_id)
+        wait.wake = true
+    }
+    let now = std.sys.Clock.now()
+    if left < wait.left { wait.until_ns = now + LOOK_LIMIT_NS }
+    wait.left = left
+    if left > 0u64 && now < wait.until_ns && now < wait.asked_ns + LOOKS_LIMIT_NS && !rt.shutdown_requested { return false }
+    rt.looks_since = .Some(wait.asked_ns)
+    true
+}
+
+/// Lets the workers go on. They answer within a millisecond unless a checkout is slow.
+priv fn pause_for_looks(
+    wait: LookWait, main_waker_opt: Option<std.sync.Shared<std.sys.Waker>>,
+) needs { std.sys.Clock } {
+    if wait.wake { wake_opt_waker(main_waker_opt) }
+    let waited = std.sys.Clock.now() - wait.asked_ns
+    std.sys.Clock.sleep(std.time.millis(if waited < 50_000_000u64 { 1i64 } else { 10i64 }))
 }
 
 priv fn forget_checkout_answer(mut rt: RuntimeState, service_id: str) {
@@ -178,9 +350,20 @@ priv fn run_checkout_worker(
             maybe_wait_on_control_test_barrier(test_barrier, ControlRequest {
                 method: "", path: "${CHECKOUT_BARRIER_PATH}${entry.service_id}", query: "hold=http", headers: [], body: "",
             }, bridge_closed)
+            let began = std.sys.Clock.now()
+            if !group.read.is_empty() {
+                let seen = bdev.identity.read_checkout(entry, group.read[i])
+                std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+                    note_revision(mut rt, entry, seen, began)
+                })
+                continue
+            }
             let observed = observe_route_checkout(entry)
             std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
-                provide { bdev.identity.Store.AlreadyLocked } { apply_checkout_check(mut rt, entry, observed) }
+                if group.checks.contains(entry.service_id) {
+                    provide { bdev.identity.Store.AlreadyLocked } { apply_checkout_check(mut rt, entry, observed) }
+                }
+                if group.looks.contains(entry.service_id) { note_look(mut rt, entry, observed, began) }
             })
         }
         std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {

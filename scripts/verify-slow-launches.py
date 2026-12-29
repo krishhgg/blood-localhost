@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Checks that slow starts and slow stops leave other previews, `bdev status`, `bdev stop` and `bdev daemon stop` alone,
-and that a client that gives up its HTTP start leaves no connection behind.
+that a checkout that takes seconds to look at holds up neither them nor `bdev list`, and that a client that gives up its HTTP
+start leaves no connection behind.
 
 Usage: verify-slow-launches.py <bdev>
 """
@@ -16,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-AT_ONCE = 6
+AT_ONCE, LARGE = 6, 250
 APP = """import http.server, os, pathlib, signal, sys, threading, time
 home, mode = pathlib.Path(sys.argv[1]), sys.argv[2]
 if mode == "holds":
@@ -177,6 +178,27 @@ def hang_up(at):
     at.wait(lambda: at.get(later["url"]) == 200, "the start went on", 20)
 
 
+def slow_checkout(at):
+    """Git needs seconds for the revision of one checkout, because it has to read gigabytes of files again."""
+    slow = json.loads(at.done(at.run("slow", "serves")))["preview_id"]
+    repo = at.root / "slow"
+    git = ["git", "-C", repo]
+    empty = subprocess.run([*git, "hash-object", "-w", "--stdin"], input="", text=True, capture_output=True, check=True).stdout.strip()
+    for i in range(LARGE):
+        with open(repo / f"large{i}", "wb") as large:
+            large.truncate(32 << 20)
+    subprocess.run([*git, "update-index", "--index-info"], text=True, check=True,
+                   input="".join(f"100644 {empty}\tlarge{i}\n" for i in range(LARGE)))
+    index = (repo / ".git" / "index").read_bytes()
+    asked = [at.cli(*args) for args in (("list",), ("list",), ("status",), ("logs", slow))]
+    at.undisturbed(4, "four requests that look at a slow checkout")
+    for job in asked:
+        answer = json.loads(at.done(job, 9))
+        # It is there, so nothing is wrong with it, however long its revision takes.
+        assert all(one["failure"] is None and one["ready"] for one in answer.get("services", [])), answer
+    assert (repo / ".git" / "index").read_bytes() == index, "the index was written"
+
+
 def held(port):
     """Whether the daemon still holds its end of the connection from `port`."""
     if sys.platform == "linux":
@@ -199,7 +221,7 @@ def checked(bdev, base, case):
 
 
 def main(bdev, base):
-    cases = [case for case in (starts, cancel, daemon_stop, stops, hang_up) if len(sys.argv) < 3 or case.__name__ in sys.argv[2:]]
+    cases = [case for case in (starts, cancel, daemon_stop, stops, hang_up, slow_checkout) if len(sys.argv) < 3 or case.__name__ in sys.argv[2:]]
     with ThreadPoolExecutor() as pool:
         return 0 if all(list(pool.map(lambda case: checked(bdev, base, case), cases))) else 1
 

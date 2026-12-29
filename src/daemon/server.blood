@@ -8,6 +8,8 @@ priv const TOKEN_SIGNAL: u64 = 3u64
 priv const TOKEN_CONN_BASE: u64 = 16u64
 priv const POLL_TICK_NS: u64 = 100_000_000u64
 priv const CONTROL_WORKERS_PER_KIND: u64 = 4u64
+/// Three devices at a time, and one more because reading revisions can keep one busy.
+priv const CHECKOUT_WORKERS: u64 = 4u64
 priv const STORE_RECOVERY_RETRY_NS: u64 = 100_000_000u64
 priv const SPAWN_FLAG_SETSID: i16 = if std.os.linux() { 128i16 } else { 1024i16 }
 priv const FCNTL_F_DUPFD: i32 = 0i32
@@ -45,6 +47,12 @@ pub struct RuntimeState {
     /// Devices that have a check running.
     priv checkout_devices: Vec<str> = [],
     priv checkout_answers: Vec<CheckoutAnswer> = [],
+    /// Services that a request wants to show, what was seen of each, and those whose revision comes next.
+    priv looks_wanted: Vec<str> = [],
+    priv looks: Vec<CheckoutLook> = [],
+    priv revisions_wanted: Vec<str> = [],
+    /// Set while a request that waited for looks is answered: when it arrived.
+    priv looks_since: Option<u64> = .None,
     /// Stops that ended without a confirmed exit. The records stay `Stopping`.
     priv unconfirmed_stops: Vec<StopJob> = [],
     priv next_stop_retry_ns: u64 = 0u64,
@@ -154,7 +162,10 @@ pub fn RuntimeState.live_checkouts(
     }
     let persisted = rt.store.snapshot()
     let projected = try {
-        bdev.identity.project_checkouts(persisted)?
+        match rt.looks_since {
+            .Some(asked_ns) => bdev.identity.project_seen_checkouts(persisted, seen_checkouts(rt, asked_ns))?,
+            .None => bdev.identity.project_checkouts(persisted)?,
+        }
     } catch {
         err => fail map_identity_error(err),
     }
@@ -2316,6 +2327,10 @@ priv fn run_server_with_barrier(
                     share_opt_waker(main_waker_opt), share_opt_barrier(test_barrier))
             })
             control_workers.push(fork {
+                run_control_worker(shared_rt.share(), queues.looks.share(), bridge_closed.share(), unix_reply_sink.share(),
+                    share_opt_waker(main_waker_opt), share_opt_barrier(test_barrier))
+            })
+            control_workers.push(fork {
                 run_control_worker(shared_rt.share(), queues.launches.share(), bridge_closed.share(), unix_reply_sink.share(),
                     share_opt_waker(main_waker_opt), share_opt_barrier(test_barrier))
             })
@@ -2338,17 +2353,12 @@ priv fn run_server_with_barrier(
         let stop_worker = fork {
             run_stop_worker(shared_rt.share(), stop_ch, share_opt_waker(main_waker_opt))
         }
-        let checkout_worker_0 = fork {
-            run_checkout_worker(shared_rt.share(), checkout_ch, bridge_closed.share(), share_opt_waker(main_waker_opt),
-                share_opt_barrier(test_barrier))
-        }
-        let checkout_worker_1 = fork {
-            run_checkout_worker(shared_rt.share(), checkout_ch, bridge_closed.share(), share_opt_waker(main_waker_opt),
-                share_opt_barrier(test_barrier))
-        }
-        let checkout_worker_2 = fork {
-            run_checkout_worker(shared_rt.share(), checkout_ch, bridge_closed.share(), share_opt_waker(main_waker_opt),
-                share_opt_barrier(test_barrier))
+        let checkout_workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0u64..CHECKOUT_WORKERS {
+            checkout_workers.push(fork {
+                run_checkout_worker(shared_rt.share(), checkout_ch, bridge_closed.share(), share_opt_waker(main_waker_opt),
+                    share_opt_barrier(test_barrier))
+            })
         }
 
         if ready_fd is .Some(rfd) {
@@ -2359,7 +2369,7 @@ priv fn run_server_with_barrier(
             // Answered here, so the daemon ends on request whatever keeps its workers busy.
             while queues.waiting_shutdown() is .Some(item) {
                 let over_http = !item.is_unix
-                if answer_control_item(shared_rt, move item, unix_reply_sink) && over_http {
+                if answer_control_item(shared_rt, move item, unix_reply_sink, main_waker_opt) && over_http {
                     shutdown_draining = true
                     let now = std.sys.Clock.now()
                     if shutdown_grace_until_ns == 0u64 { shutdown_grace_until_ns = now + 500_000_000u64 }
@@ -2370,6 +2380,7 @@ priv fn run_server_with_barrier(
             // Drain asynchronous Unix IPC control replies first so an in-flight shutdown
             // response is written to its client before checking loop exit conditions.
             let unix_triggered_shut = drain_unix_control_completions(
+                shared_rt,
                 unix_reply_sink,
                 mut poller,
                 mut conns,
@@ -2602,9 +2613,7 @@ priv fn run_server_with_barrier(
         stop_ch.close()
         let _ = std.tasks.Task.join(move stop_worker)
         checkout_ch.close()
-        let _ = std.tasks.Task.join(move checkout_worker_0)
-        let _ = std.tasks.Task.join(move checkout_worker_1)
-        let _ = std.tasks.Task.join(move checkout_worker_2)
+        std.Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move checkout_workers) { move worker => let _ = std.tasks.Task.join(move worker) }
     }
     std.sync.Channel.close_drain<CheckoutGroup>(move checkout_ch) { move _unread => () }
     std.sync.Channel.close_drain<StopWork>(move stop_ch) { move _unread => () }
@@ -4330,7 +4339,7 @@ priv fn run_control_worker(
             maybe_wait_on_control_test_barrier(test_barrier, req, bridge_closed)
         }
 
-        let _ = answer_control_item(shared_rt, move item, unix_reply_sink)
+        let _ = answer_control_item(shared_rt, move item, unix_reply_sink, main_waker_opt)
         wake_opt_waker(main_waker_opt)
     }
 
@@ -4348,6 +4357,7 @@ priv fn answer_control_item(
     shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
     move item: ControlWorkItem,
     unix_reply_sink: std.sync.Shared<std.sync.Mutex<Vec<UnixControlCompletion>>>,
+    main_waker_opt: Option<std.sync.Shared<std.sys.Waker>>,
 ) -> bool needs {
     std.sys.Fs,
     std.os.Libc,
@@ -4359,13 +4369,17 @@ priv fn answer_control_item(
     std.sys.ProcSys,
     bdev.runtime.OsProcSys,
 } {
-    let resp = execute_control_request_shared(shared_rt, item.req, item.transport)
+    let resp = execute_control_request_shared(shared_rt, item.req, item.transport, main_waker_opt)
     let ends = resp is ControlResponse.Json { triggers_shutdown: true, .. }
     if item.is_unix {
         let conn_token = item.unix_conn_token
         release_control_work_item(move item)
+        let backlog: Option<(str, u64)> = match resp {
+            ControlResponse.SseStream { since_cursor, .. } => .Some(build_sse_backlog_body_shared(shared_rt, since_cursor, main_waker_opt)),
+            ControlResponse.Json { .. } => .None,
+        }
         std.sync.Shared.with_mutex<Vec<UnixControlCompletion>, ()>(unix_reply_sink, |mut out: Vec<UnixControlCompletion>| {
-            out.push(UnixControlCompletion { conn_token, response: resp.clone() })
+            out.push(UnixControlCompletion { conn_token, response: resp.clone(), backlog: backlog.clone() })
         })
         return ends
     }
@@ -4377,7 +4391,7 @@ priv fn answer_control_item(
             body,
         },
         ControlResponse.SseStream { since_cursor, follow: _ } => {
-            let (sse_body, _) = build_sse_backlog_body_shared(shared_rt, since_cursor)
+            let (sse_body, _) = build_sse_backlog_body_shared(shared_rt, since_cursor, main_waker_opt)
             bdev.transport.LocalHttpResponse {
                 status: 200u16,
                 content_type: "text/event-stream; charset=utf-8",
@@ -4391,6 +4405,7 @@ priv fn answer_control_item(
 }
 
 priv fn drain_unix_control_completions(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
     unix_reply_sink: std.sync.Shared<std.sync.Mutex<Vec<UnixControlCompletion>>>,
     mut poller: std.sys.Poller,
     mut conns: Vec<ClientConn>,
@@ -4444,12 +4459,37 @@ priv fn drain_unix_control_completions(
                     close_and_remove_conn(mut poller, mut conns, c_idx)
                 }
             },
-            ControlResponse.SseStream { .. } => {
-                close_and_remove_conn(mut poller, mut conns, c_idx)
+            ControlResponse.SseStream { follow, .. } => {
+                let (body, cursor) = comp.backlog ?? ("", 0u64)
+                // Events since then went to the other streams while this one was not attached yet.
+                let missed = std.sync.Shared.with_mutex<RuntimeState, Vec<Event>>(
+                    shared_rt, |mut rt: RuntimeState| -> Vec<Event> { rt.events.events_since(cursor) },
+                )
+                for m in 0u64..missed.len() {
+                    body.push(missed[m].format_sse())
+                    cursor = missed[m].cursor
+                }
+                if start_sse_stream(mut poller, mut conns, c_idx, follow, body, cursor) {
+                    close_and_remove_conn(mut poller, mut conns, c_idx)
+                }
             },
         }
     }
     triggered_shutdown
+}
+
+/// Sends the start of an event stream. `true` if the connection has to go.
+priv fn start_sse_stream(
+    mut poller: std.sys.Poller, mut conns: Vec<ClientConn>, idx: u64, follow: bool, backlog: str, cursor: u64,
+) -> bool needs { std.os.Libc, std.sys.Poll } {
+    conns[idx].tx.clear()
+    conns[idx].tx.push_str(format_http1_sse_head(follow))
+    conns[idx].sse_cursor = cursor
+    conns[idx].tx.push_str(backlog)
+    conns[idx].tx_off = 0u64
+    conns[idx].mode = if follow { ClientConnMode.SseStreaming } else { ClientConnMode.WritingResponse }
+    conns[idx].close_after_tx = !follow
+    flush_client_tx(mut poller, mut conns, idx)
 }
 
 /// Shared control-API executor handling 3-phase non-blocking service lifecycle operations
@@ -4460,6 +4500,7 @@ pub fn execute_control_request_shared(
     shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
     req: ControlRequest,
     transport: ControlTransport,
+    main_waker_opt: Option<std.sync.Shared<std.sys.Waker>>,
 ) -> ControlResponse needs {
     std.sys.Fs,
     std.os.Libc,
@@ -4515,13 +4556,22 @@ pub fn execute_control_request_shared(
         return stop_request_shared(shared_rt, req)
     }
 
-    std.sync.Shared.with_mutex<RuntimeState, ControlResponse>(
-        shared_rt,
-        |mut rt: RuntimeState| -> ControlResponse {
-            let (resp, _ev) = dispatch_control_request_with_transport(mut rt, req, transport)
-            resp
-        },
-    )
+    // `/v1/events` waits when its first snapshot is made.
+    let looks = shows_checkouts(req.path) && req.path != "/v1/events"
+    let wait = begin_look_wait()
+    loop {
+        let answer = std.sync.Shared.with_mutex<RuntimeState, Option<ControlResponse>>(
+            shared_rt,
+            |mut rt: RuntimeState| -> Option<ControlResponse> {
+                if looks && !looks_ready(mut rt, mut wait) { return .None }
+                let (resp, _ev) = dispatch_control_request_with_transport(mut rt, req, transport)
+                rt.looks_since = .None
+                .Some(resp)
+            },
+        )
+        if answer is .Some(resp) { return resp }
+        pause_for_looks(wait, main_waker_opt)
+    }
 }
 
 priv fn encode_launch_snapshot_response(
@@ -4552,19 +4602,39 @@ priv fn encode_launch_snapshot_response(
 priv fn build_sse_backlog_body_shared(
     shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
     since_cursor: u64,
+    main_waker_opt: Option<std.sync.Shared<std.sys.Waker>>,
 ) -> (str, u64) needs {
     std.sys.Fs,
     std.os.Libc,
     std.sys.Clock,
     std.sys.Random,
 } {
-    std.sync.Shared.with_mutex<RuntimeState, (str, u64)>(shared_rt, |mut rt: RuntimeState| -> (str, u64) {
-        // The ring and its watermark must describe the same instant. A future
-        // Last-Event-ID remains a lower bound even if replay is empty.
-        let body = rt.initial_sse_response(since_cursor, false).strip_prefix(format_http1_sse_head(false)) ?? ""
-        let head = rt.events.last_cursor()
-        (body, if since_cursor > head { since_cursor } else { head })
-    })
+    let wait = begin_look_wait()
+    loop {
+        let made = std.sync.Shared.with_mutex<RuntimeState, Option<(str, u64)>>(shared_rt, |mut rt: RuntimeState| -> Option<(str, u64)> {
+            if starts_with_snapshot(rt, since_cursor) && !looks_ready(mut rt, mut wait) { return .None }
+            let backlog = sse_backlog_body(mut rt, since_cursor)
+            rt.looks_since = .None
+            .Some(backlog)
+        })
+        if made is .Some(backlog) { return backlog }
+        pause_for_looks(wait, main_waker_opt)
+    }
+}
+
+/// Without any event to replay, a new stream starts with the list of all previews.
+priv fn starts_with_snapshot(rt: RuntimeState, since_cursor: u64) -> bool {
+    since_cursor == 0u64 && rt.events.events_since(0u64).is_empty()
+}
+
+priv fn sse_backlog_body(mut rt: RuntimeState, since_cursor: u64) -> (str, u64) needs {
+    std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random,
+} {
+    // The ring and its watermark must describe the same instant. A future
+    // Last-Event-ID remains a lower bound even if replay is empty.
+    let body = rt.initial_sse_response(since_cursor, false).strip_prefix(format_http1_sse_head(false)) ?? ""
+    let head = rt.events.last_cursor()
+    (body, if since_cursor > head { since_cursor } else { head })
 }
 
 priv fn fanout_new_events_from_shared(
@@ -4771,7 +4841,11 @@ priv fn drive_client_conn(
             HttpRequestParse.Complete { req } => {
                 // SSE subscriptions are non-blocking in-memory reads that attach directly
                 // to the main event loop's fanout list.
-                if req.path == "/v1/events" {
+                let make_snapshot = req.path == "/v1/events" && std.sync.Shared.with_mutex<RuntimeState, bool>(
+                    shared_rt, |mut rt: RuntimeState| -> bool { rt.checks_in_background && starts_with_snapshot(rt, 0u64) },
+                )
+                // A first snapshot looks at every checkout, so a worker makes it.
+                if req.path == "/v1/events" && !make_snapshot {
                     if req.method != "GET" {
                         let resp = method_not_allowed_response("GET")
                         if resp is ControlResponse.Json { status, reason, body, .. } {
@@ -4812,15 +4886,10 @@ priv fn drive_client_conn(
                             _ => true,
                         },
                     }
-                    conns[idx].tx.clear()
-                    conns[idx].tx.push_str(format_http1_sse_head(follow))
-                    let (backlog_body, cursor) = build_sse_backlog_body_shared(shared_rt, since_cursor)
-                    conns[idx].sse_cursor = cursor
-                    conns[idx].tx.push_str(backlog_body)
-                    conns[idx].tx_off = 0u64
-                    conns[idx].mode = if follow { ClientConnMode.SseStreaming } else { ClientConnMode.WritingResponse }
-                    conns[idx].close_after_tx = !follow
-                    return flush_client_tx(mut poller, mut conns, idx)
+                    let (backlog_body, cursor) = std.sync.Shared.with_mutex<RuntimeState, (str, u64)>(
+                        shared_rt, |mut rt: RuntimeState| -> (str, u64) { sse_backlog_body(mut rt, since_cursor) },
+                    )
+                    return start_sse_stream(mut poller, mut conns, idx, follow, backlog_body, cursor)
                 }
 
                 // Dispatch all other Unix IPC control requests asynchronously to the

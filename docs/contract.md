@@ -55,7 +55,7 @@ All durable 64-bit counters and cursors (`event_cursor`, `log_cursor`) use canon
 - `branch` is `null` for detached HEAD and nullable for unborn or removed worktrees.
 - `head_sha` is `null` for an unborn branch (fresh `git init` with no commits) or removed worktree.
 - `detached` and `unborn` are mutually exclusive.
-- `observed_at` is an RFC 3339 UTC timestamp.
+- `observed_at` is an RFC 3339 UTC timestamp. It says when this branch, commit and `dirty` were read. If Git takes too long, the daemon answers with the last ones it read, so they can be older than the request. They always come from the registered checkout, never from another folder at its path.
 - Mutable branch metadata refreshes live when checking out or renaming branches while `project_id`, `worktree_id`, `preview_id`, and `host` remain unchanged.
 
 ### Lifecycle states and readiness invariants
@@ -95,6 +95,7 @@ Valid `state` values are `"stopped"`, `"starting"`, `"ready"`, `"draining"`, `"s
   - **Not certain (`503 WORKTREE_METADATA_UNAVAILABLE`).** A folder or its metadata cannot be read, the path is on another device (a disk may not be mounted), the parent folder is missing too, Git has the missing worktree marked as locked, or only `.git` is missing from a checkout that still has files. Nothing is saved, and the route works again once the folder is back. If the folder is gone for good, `bdev remove <preview_id>` ends the route. The message says so.
   - **Same checkout, new device number.** After a restart or a new mount, a folder can have another device number. If its file number and the registered ID file still match, bdev saves the new number and keeps the preview ID and URL. Without the ID file (a read-only Git folder) that cannot be proven and the route stays at `503` until `bdev remove`.
 - A daemon checks every registered checkout once when it starts. Until the check of a service is done, its route answers `503`. Checkouts on different devices are checked separately, up to three devices at a time, so one mount that hangs does not hold up the others.
+- The state, inspect, logs and diagnostics requests and the first snapshot of an event stream look at every checkout again, and other previews go on meanwhile. They answer when two seconds pass without news from another checkout, and after six seconds at the latest. A checkout whose folder could not be checked by then is shown with the failure `WORKTREE_METADATA_UNAVAILABLE` and the message "The checkout did not answer in time." That is only shown: its route, its app and the saved state stay as they are. If only Git is slow, there is no failure, and `revision` is the last one that was read. Looking never writes to the repository.
 
 ### Process, metrics, eviction, isolation, wait, and guards
 
@@ -136,7 +137,7 @@ When the proxy forwards traffic to an upstream preview server, it strips all inb
 - Over HTTP and HTTPS the answer to a `HEAD` has no body. Its `Content-Length` names the length of the body that was left out.
 - A host that cannot belong to a preview, such as `127.0.0.1`, gets `403 INVALID_CONTROL_HOST` for a path under `/v1/` and `404 ROUTE_NOT_FOUND` for any other.
 - `POST /v1/services/run` and `POST /v1/services/start` answer when the launch has ended, so after the app's startup limit at the latest. A start uses the limit that the last run saved. Give the client enough time. If it gives up, the daemon still finishes the launch. Every other control request over HTTP gets `503 BUSY` after 60 seconds.
-- Four starts or runs and four stops or removals can happen at the same time. Up to 64 more of each kind wait for their turn, and the next one gets `503 BUSY`. All other requests, and the checks that a preview needs, have workers of their own, so slow starts and stops do not delay them.
+- Four starts or runs and four stops or removals can happen at the same time. Up to 64 more of each kind wait for their turn, and the next one gets `503 BUSY`. The requests that show checkouts have four workers of their own as well. All other requests, and the checks that a preview needs, use none of these, so slow starts, stops and checkouts do not delay them.
 - A daemon stop needs no free worker. It is answered at once, also while starts and stops run.
 - If a client closes its HTTP connection, or only its sending side, before the answer, the daemon closes the connection. It still finishes the request.
 
