@@ -85,6 +85,7 @@ export async function runScenario({
   }
 
   try {
+    signal?.throwIfAborted()
     const branches = Array.from({ length: count }, (_, i) => `wt${i + 1}`)
     const { hotEditFile } = FIXTURES[options.fixture]
     workspace = await createWorkspace(join(import.meta.dirname, '..', options.fixture), { branches, hotEditFile, signal })
@@ -202,6 +203,8 @@ export async function runScenario({
     fileEvents.after = await fileEventDelay(workspace.root)
   } catch (caught) {
     error = signal?.aborted ? signal.reason : caught
+    // Ctrl-C must not hide that something else went wrong too, such as an npm that could not be ended.
+    if (phase === 'prepare' && caught !== error) problems.push({ phase, text: caught.message })
     status = 'failed'
     if (caught instanceof WrongBranchError) status = 'wrong-branch'
     if (caught instanceof NoLongerValid) status = 'cut-short'

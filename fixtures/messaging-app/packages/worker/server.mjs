@@ -55,7 +55,9 @@ async function run(raw) {
   const [{ status: stored, attempts } = {}] = await db.query('select status, attempts from jobs where id = $1', [job.id])
   const status = attempts >= job.attempt ? stored : await attempt(job)
   const done = redis.multi().lRem(processing, 1, raw)
-  if (status === 'retrying') done.lPush(queue, JSON.stringify({ ...job, attempt: job.attempt + 1 }))
+  // After a later attempt this is a late copy of the entry, and the retry is already queued.
+  const late = attempts > job.attempt
+  if (status === 'retrying' && !late) done.lPush(queue, JSON.stringify({ ...job, attempt: job.attempt + 1 }))
   await done.exec()
 }
 

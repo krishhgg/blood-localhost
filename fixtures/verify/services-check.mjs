@@ -325,11 +325,23 @@ async function startDuring(moment, program, env, otherEnv = {}) {
     result ??= await runProgram(other, { ...env, ...otherEnv })
   })
   try {
-    const { started, output } = await runProgram(program, { ...env, REDIS_URL: proxy.url })
+    const { code, started, output } = await runProgram(program, { ...env, REDIS_URL: proxy.url })
     assert.ok(result?.started, `the ${other} did not start first: ${result?.output}`)
-    return { started, output }
+    return { code, started, output }
   } finally {
     proxy.close()
+  }
+}
+
+// Settings for data that does not exist yet, except that a PostgreSQL database has to be there.
+async function withDatabase(kind, name, use) {
+  const env = { REDIS_NAMESPACE: name, SQLITE_PATH: sqliteFile(name) }
+  if (kind === 'sqlite') return use(env)
+  await withPostgres(postgresUrl, (client) => client.query(`create database ${name}`))
+  try {
+    await use({ ...env, DATABASE_URL: databaseUrl(name) })
+  } finally {
+    await withPostgres(postgresUrl, (client) => client.query(`drop database if exists ${name} with (force)`))
   }
 }
 
@@ -339,19 +351,10 @@ test('api and worker started by hand at the same moment on empty data both run',
     for (const program of ['api', 'worker']) {
       for (const moment of ['SCAN', 'NX']) {
         const name = `${keep}_twins_${kind}_${program}_${moment.toLowerCase()}`
-        const env = { REDIS_NAMESPACE: name, SQLITE_PATH: sqliteFile(name) }
-        if (kind === 'postgres') {
-          env.DATABASE_URL = databaseUrl(name)
-          await withPostgres(postgresUrl, (client) => client.query(`create database ${name}`))
-        }
-        try {
+        await withDatabase(kind, name, async (env) => {
           const { started, output } = await startDuring(moment, program, env)
           if (!started) failed.push(`${name}: ${/Error: .*|error: .*/.exec(output)?.[0]}`)
-        } finally {
-          if (kind === 'postgres') {
-            await withPostgres(postgresUrl, (client) => client.query(`drop database if exists ${name} with (force)`))
-          }
-        }
+        })
       }
     }
   }
@@ -359,13 +362,16 @@ test('api and worker started by hand at the same moment on empty data both run',
 })
 
 test('api and worker refuse a database that someone else fills first', async () => {
-  for (const program of ['api', 'worker']) {
-    const name = `${keep}_filled_${program}`
-    const env = { REDIS_NAMESPACE: name, SQLITE_PATH: sqliteFile(name) }
-    const someoneElse = { FIXTURE_RUN: 'someone-else', REDIS_NAMESPACE: `${name}_other` }
-    const { started, output } = await startDuring('NX', program, env, someoneElse)
-    assert.equal(started, false, output)
-    assert.match(output, new RegExp(`sqlite:${name}\\b.* did not create`))
+  for (const kind of ['sqlite', 'postgres']) {
+    for (const program of ['api', 'worker']) {
+      const name = `${keep}_filled_${kind}_${program}`
+      await withDatabase(kind, name, async (env) => {
+        const someoneElse = { FIXTURE_RUN: 'someone-else', REDIS_NAMESPACE: `${name}_other` }
+        const { code, started, output } = await startDuring('NX', program, env, someoneElse)
+        assert.deepEqual([code, started], [1, false], output)
+        assert.match(output, new RegExp(`${kind}:${name}\\b.* did not create`))
+      })
+    }
   }
 })
 
@@ -482,8 +488,13 @@ test('a run whose Redis is unreachable fails quickly and leaves no database or f
     assert.deepEqual(left, [])
   }))
 
-for (const [moment, ready] of [['the setup', /^/], ['the checks', /^ok   GET \/__bdev_marker/m]]) {
-  test(`Ctrl-C during ${moment} removes everything`, () =>
+for (const [signal, exit, moment, ready] of [
+  ['SIGINT', 130, 'the setup', /^/],
+  ['SIGINT', 130, 'the checks', /^ok   GET \/__bdev_marker/m],
+  ['SIGTERM', 143, 'the setup', /^/],
+  ['SIGTERM', 143, 'the checks', /^ok   GET \/__bdev_marker/m],
+]) {
+  test(`${signal} during ${moment} removes everything`, () =>
     unchanged(async () => {
       const tmp = await mkdtemp(join(tmpdir(), 'bdev-fixture-run-'))
       const args = ['verify.mjs', 'messaging-app', '--redis-url', redisUrl, '--postgres-url', postgresUrl]
@@ -498,9 +509,9 @@ for (const [moment, ready] of [['the setup', /^/], ['the checks', /^ok   GET \/_
         for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => (output += chunk))
         const closed = once(child, 'close')
         await waitFor(moment, async () => ready.test(output) && (await readdir(tmp)).length)
-        child.kill('SIGINT')
+        child.kill(signal)
         const [code] = await closed
-        assert.equal(code, 130, output)
+        assert.equal(code, exit, output)
         assert.doesNotMatch(output, /NOT REMOVED/)
         assert.deepEqual(await readdir(tmp), [])
         // Every server of a run has the folder in its command line or was started by one that has.
@@ -554,7 +565,13 @@ test('Ctrl-C ends an installation that would take minutes', async () => {
     assert.deepEqual(await readdir(tmp), [])
   } finally {
     child.kill('SIGKILL')
-    for (const { pid } of await stillRunning()) process.kill(pid, 'SIGKILL')
+    for (const { pid } of await stillRunning()) {
+      try {
+        process.kill(pid, 'SIGKILL')
+      } catch (error) {
+        if (error.code !== 'ESRCH') throw error // gone since the look
+      }
+    }
     registry.close()
     await rm(tmp, { recursive: true, force: true, maxRetries: 5 })
   }

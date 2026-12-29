@@ -176,11 +176,17 @@ async function stopServer(server) {
   }
 }
 
+async function waitForSetup() {
+  const [{ reason }] = await Promise.allSettled([settingUp])
+  // Otherwise the end of the run reports it.
+  if (interrupted && reason && reason !== interruption.signal.reason) console.error('the setup also failed:', reason)
+}
+
 // Runs once, whatever happened before, and one failure does not stop the rest.
 const cleanUp = () => (cleaning ??= removeEverything())
 async function removeEverything() {
   const notRemoved = [
-    ...(await runEach([['the setup step', () => Promise.allSettled([settingUp])]])),
+    ...(await runEach([['the setup step', waitForSetup]])),
     ...(await runEach([
       ['the browser', async () => browser?.close()],
       ...running.map((server) => [`process group ${server.pid}`, () => stopServer(server)]),
@@ -198,14 +204,16 @@ async function removeEverything() {
   return notRemoved
 }
 
-process.on('SIGINT', async () => {
-  if (interrupted) process.exit(130)
-  interrupted = true
-  interruption.abort(new Error('interrupted'))
-  console.error('Cleaning up. Press Ctrl-C again to exit without it.')
-  await cleanUp()
-  process.exit(130)
-})
+for (const [name, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+  process.on(name, async () => {
+    if (interrupted) process.exit(code)
+    interrupted = true
+    interruption.abort(new Error('interrupted'))
+    console.error('Cleaning up. Press Ctrl-C again to exit without it.')
+    await cleanUp()
+    process.exit(code)
+  })
+}
 
 try {
   workspace = await setUp(() =>
@@ -220,7 +228,7 @@ try {
     services = messagingServices({ redisUrl: options['redis-url'], postgresUrl: options['postgres-url'] })
     await setUp(() => services.create(workspace.worktrees))
   }
-  browser = await setUp(() => chromium.launch({ channel: options.channel, handleSIGINT: false }))
+  browser = await setUp(() => chromium.launch({ channel: options.channel, handleSIGINT: false, handleSIGTERM: false }))
   const apps = await Promise.all([start(workspace.worktrees[0], 'PORT'), start(workspace.worktrees[1], 'flag')])
 
   await check('GET /healthz returns 200 with PORT and with the port flag', () => apps.map(({ port }) => port))

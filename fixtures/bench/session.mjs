@@ -1,7 +1,9 @@
 // What identifies a measurement, so that a continued one is the same measurement.
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { readFileSync, truncateSync } from 'node:fs'
+import { once } from 'node:events'
+import { readFileSync, statSync, truncateSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
@@ -64,6 +66,20 @@ export const historyOf = (records) =>
 // Runs that make the bench end with an error. A measurement counts valid runs only. A trial does not
 // repeat invalid runs, so there it counts all of them.
 export const failedRuns = (runs, trial) => runs.filter(({ valid, status }) => (valid || trial) && status !== 'passed')
+
+// Lets one process at a time continue a file. Two that start together would both find it stopped. The
+// kernel frees the name when the process ends, however it ends, so nothing stale can be left.
+export async function claim(file) {
+  const { dev, ino } = statSync(file)
+  const server = createServer((socket) => socket.destroy()).listen(`\0blood-localhost-bench-${dev}-${ino}`)
+  try {
+    await once(server, 'listening')
+  } catch (error) {
+    if (error.code !== 'EADDRINUSE') throw error
+    throw new Error(`cannot continue ${file}: another bench is continuing it`)
+  }
+  return server.unref()
+}
 
 // Returns the records of the file and how much was cut off: a crash can leave half a line at the end.
 // A file that this session cannot continue is not touched. It may be another file, or in use.

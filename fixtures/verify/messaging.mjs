@@ -2,10 +2,13 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { connect } from 'node:net'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual, promisify } from 'node:util'
+import { createClient } from '@redis/client'
 import { childEnvironment } from './environment.mjs'
 import { waitFor } from './processes.mjs'
-import { keysIn, withRedis } from './services.mjs'
+import { keysIn, withPostgres, withRedis } from './services.mjs'
 import { git, replaceInFile } from './workspace.mjs'
 
 const run = promisify(execFile)
@@ -29,6 +32,18 @@ const jobsOf = ({ origin }) => getJson(`${origin}/api/jobs`)
 const usageOf = ({ services }) => getJson(`${services.modelStub.url}/v1/usage`)
 const deleteConversation = ({ origin }, id) => getJson(`${origin}/api/conversations/${id}`, { method: 'DELETE' })
 const withoutId = ({ id, ...job }) => job
+
+// Changes the only job of a stopped app.
+async function setJob({ dir, env }, marker, values) {
+  const text = 'update jobs set status = $1, attempts = $2, summary = null'
+  if (env.DATABASE_URL) return withPostgres(env.DATABASE_URL, (client) => client.query(text, values))
+  const db = new DatabaseSync(join(dir, '.fixture-data', `messaging-${marker}.sqlite`))
+  try {
+    db.prepare(text.replaceAll('$', '?')).run(...values)
+  } finally {
+    db.close()
+  }
+}
 
 // What the seed leaves for user 1 after conversation 42 is gone, at the published price.
 const COST = 34 * 3 + 3 * 15
@@ -58,6 +73,33 @@ export async function messagingChecks({ check, start, openPage, browser, worktre
   // A job is in one of the two lists until it is finished, and a retry moves it in one step.
   const idle = (app) =>
     waitFor('an empty queue', async () => isDeepStrictEqual(await queueLengths(app), { waiting: 0, taken: 0 }))
+
+  // Runs `body` and requires that exactly `expected` entries were put into the queue meanwhile. The
+  // worker skips a second entry for an attempt, so nothing else would show one. Redis reports every
+  // command of every client to MONITOR.
+  async function withPushes({ env }, expected, body) {
+    const queue = `${env.REDIS_NAMESPACE}:jobs`
+    const last = `${env.REDIS_NAMESPACE}:last-look`
+    const client = createClient({ url: redisUrl, socket: { connectTimeout: 5000, reconnectStrategy: false } })
+    client.on('error', () => {})
+    const tooLong = setTimeout(() => client.destroy(), 10_000)
+    const seen = []
+    try {
+      await client.connect()
+      await client.monitor((line) => seen.push(String(line)))
+      clearTimeout(tooLong)
+      const result = await body()
+      // Everything before this command has been reported once the command itself is.
+      await redis((other) => other.exists(last))
+      await waitFor('the report of Redis', () => seen.some((line) => line.includes(`"${last}"`)))
+      const pushes = seen.filter((line) => /"[lr]push"/i.test(line) && line.includes(`"${queue}"`))
+      assert.equal(pushes.length, expected, `entries put into the queue:\n${pushes.join('\n')}`)
+      return result
+    } finally {
+      clearTimeout(tooLong)
+      if (client.isOpen) client.destroy()
+    }
+  }
 
   async function assertOneJob(app, attempts) {
     await idle(app)
@@ -161,6 +203,9 @@ export async function messagingChecks({ check, start, openPage, browser, worktre
   // Opens conversation 42, deletes it, and reports what the sidebar shows before and after a refresh.
   async function deleteScenario(worktree, env, attempts = 1) {
     await reset(worktree)
+    return withPushes(worktree, attempts, () => deleteAndRefresh(worktree, env, attempts))
+  }
+  async function deleteAndRefresh(worktree, env, attempts) {
     const app = await start(worktree, 'PORT', { env })
     const context = await browser.newContext()
     const { page, failures } = await openPage(context, app, '/conversations/42')
@@ -257,7 +302,6 @@ export async function messagingChecks({ check, start, openPage, browser, worktre
     await deleteConversation(first, 42)
     // Redis hands the job to the stopped worker, which can do nothing with it.
     await waitFor('the worker to take the job', async () => (await queueLengths(first)).taken)
-    // Only visible here, because the worker skips a second entry for a finished job.
     assert.deepEqual(await queueLengths(first), { waiting: 0, taken: 1 }, 'one delete queued more than one entry')
     assert.equal((await usageOf(first)).calls, 0)
     await first.server.signal(pid, 'SIGKILL')
@@ -285,5 +329,28 @@ export async function messagingChecks({ check, start, openPage, browser, worktre
     assert.deepEqual(usage, { calls: 0, failed: 0, cost_microusd: 0 }, 'the model was called again')
     await stop(second)
     return usage
+  })
+
+  await check('a late entry of an earlier attempt does not queue the retry again', async () => {
+    await reset(main)
+    const first = await start(main, 'PORT')
+    await deleteConversation(first, 42)
+    await assertOneJob(first, 1)
+    const [{ id }] = await jobsOf(first)
+    await stop(first)
+    // As if two attempts had failed: the third is queued, and an entry of the first turns up again.
+    await setJob(main, markers[0].marker, ['retrying', 2])
+    const entry = (attempt) => JSON.stringify({ id, userId: 1, attempt })
+    await redis((client) => client.lPush(`${main.env.REDIS_NAMESPACE}:jobs`, entry(3)))
+    await redis((client) => client.lPush(`${main.env.REDIS_NAMESPACE}:jobs:processing`, entry(1)))
+    return withPushes(main, 0, async () => {
+      const second = await start(main, 'PORT')
+      await idle(second)
+      assert.deepEqual((await jobsOf(second)).map(withoutId), [finishedJob(3)])
+      const usage = await usageOf(second)
+      assert.deepEqual(usage, { calls: 1, failed: 0, cost_microusd: COST }, 'model calls or cost')
+      await stop(second)
+      return usage
+    })
   })
 }

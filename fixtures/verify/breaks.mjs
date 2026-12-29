@@ -60,8 +60,8 @@ const BREAKS = [
     'job queued twice',
     'messaging-app',
     [[API, '      await redis.lPush(queue,', "      await redis.lPush(queue, JSON.stringify({ id: jobId, userId: user.id, attempt: 1 }))\n      await redis.lPush(queue,"]],
-    KILLED_WORKER,
-    /one delete queued more than one entry/,
+    ONE_JOB,
+    /entries put into the queue/,
   ],
   [
     'two job rows',
@@ -144,6 +144,20 @@ const BREAKS = [
     [[WORKER, 'attempts >= job.attempt', 'false']],
     'a finished job that a killed worker left in Redis does not run again',
     /the model was called again/,
+  ],
+  [
+    'retry is queued twice',
+    'messaging-app',
+    [[WORKER, 'done.lPush(queue, ', "done.lPush(queue, JSON.stringify({ ...job, attempt: job.attempt + 1 })).lPush(queue, "]],
+    'correct fix, committed on a branch: gone, and still gone after a refresh',
+    /entries put into the queue/,
+  ],
+  [
+    'late entry queues the retry again',
+    'messaging-app',
+    [[WORKER, 'attempts > job.attempt', 'false']],
+    'a late entry of an earlier attempt does not queue the retry again',
+    /entries put into the queue/,
   ],
 ]
 
