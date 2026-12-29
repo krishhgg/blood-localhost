@@ -1,4 +1,5 @@
-// When a run counts. These limits were fixed before the first real measurement. README.md says why.
+// When a run counts. These limits were fixed before the first real measurement. README.md
+// says why, and what changed after it.
 // Nothing here looks at how fast or how small a tool was, only at what the rest of the machine did.
 import { median } from './stats.mjs'
 
@@ -26,6 +27,7 @@ export const RULES = {
   run_memory_mb: 12 * 1024, // in every reading
   run_swapped_mb: 25, // read from and written to swap by the whole machine
   file_event_ms: 5, // how long the system takes to report a changed file, before and after the steps
+  network_changed_requests: 0, // that Chromium dropped, because an interface appeared or disappeared
   max_gap_seconds: 3, // without a reading nobody knows what the machine did
 }
 
@@ -33,6 +35,7 @@ export const RULES = {
 // counts every run. The limits are finite, because the raw file is JSON.
 export const TRIAL = {
   start_others_cpu: 1, start_memory_mb: 0, burst_others_cpu: 1, run_memory_mb: 0, run_swapped_mb: Number.MAX_SAFE_INTEGER,
+  network_changed_requests: Number.MAX_SAFE_INTEGER,
 }
 
 const mean = (values) => values.reduce((sum, value) => sum + value, 0) / values.length
@@ -52,8 +55,12 @@ export function reasonsToWait(readings, rules = RULES) {
 }
 
 // What already makes a run invalid, whatever happens in the rest of it.
-export function reasonsToStop(readings, rules = RULES) {
+//   networkChanges: requests that Chromium dropped because the network of the machine changed
+export function reasonsToStop(readings, rules = RULES, networkChanges = 0) {
   const reasons = []
+  if (networkChanges > rules.network_changed_requests) {
+    reasons.push(`the network of the machine changed, and Chromium dropped ${networkChanges} request${networkChanges === 1 ? '' : 's'}`)
+  }
   let burst = 0
   for (let end = rules.burst_readings; end <= readings.length; end++) {
     burst = Math.max(burst, mean(readings.slice(end - rules.burst_readings, end).map(({ others_cpu }) => others_cpu)))
@@ -70,8 +77,8 @@ export function reasonsToStop(readings, rules = RULES) {
 
 // Everything that makes a finished run invalid. Empty means valid.
 //   from, to: when the run began and ended, on the same clock as `at`
-export function reasonsInvalid({ readings, from, to, fileEvents }, rules = RULES) {
-  const reasons = reasonsToStop(readings, rules)
+export function reasonsInvalid({ readings, from, to, fileEvents, networkChanges }, rules = RULES) {
+  const reasons = reasonsToStop(readings, rules, networkChanges)
   const times = [from, ...readings.map(({ at }) => at), to]
   const gap = Math.max(...times.slice(1).map((time, i) => time - times[i])) / 1000
   if (!readings.length || gap > rules.max_gap_seconds) reasons.push(`no reading for ${gap.toFixed(1)} seconds`)

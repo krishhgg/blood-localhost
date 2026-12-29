@@ -2,11 +2,13 @@
 // reports such a process, and record every signal instead of sending it.
 import assert from 'node:assert/strict'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { once } from 'node:events'
 import { access, chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { after, afterEach, before, beforeEach, mock, test } from 'node:test'
-import { startProcess, waitFor } from './processes.mjs'
+import { freePortBlock, startProcess, waitFor } from './processes.mjs'
 import { replaceInFile } from './workspace.mjs'
 
 const STRANGER = 4_000_000
@@ -221,4 +223,36 @@ test('a command that cannot be started is reported', async () => {
   await table(row(1, 0, 1, OLD))
   assert.deepEqual(await server.owned(), [])
   assert.deepEqual(signals, [])
+})
+
+test('ports in a row are free on both loopback addresses, also with the higher ones', async () => {
+  const first = await freePortBlock(3, 10_000)
+  const block = [0, 1, 2, 10_000, 10_001, 10_002].map((more) => first + more)
+  const listen = async (port, host) => {
+    const server = createServer().listen(port, host)
+    await once(server, 'listening')
+    return server
+  }
+  const servers = []
+  try {
+    for (const port of block) servers.push(await listen(port, '127.0.0.1'))
+  } finally {
+    await Promise.all(servers.map((server) => (server.close(), once(server, 'close'))))
+  }
+  // Only the taken port is offered, on one address after the other.
+  for (const host of ['127.0.0.1', '::1']) {
+    for (const taken of [first + 2, first + 10_002]) {
+      const server = await listen(taken, host).catch((error) => {
+        if (error.code !== 'EADDRNOTAVAIL' && error.code !== 'EAFNOSUPPORT') throw error // no IPv6 here
+      })
+      if (!server) continue
+      try {
+        await assert.rejects(freePortBlock(3, 10_000, () => first), /no 3 free ports/)
+      } finally {
+        server.close()
+        await once(server, 'close')
+      }
+    }
+  }
+  for (const offset of [2, undefined]) await assert.rejects(freePortBlock(3, offset), /at least 3 higher/)
 })

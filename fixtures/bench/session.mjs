@@ -59,6 +59,12 @@ export function reasonsNotToResume(records, session) {
   return reasons
 }
 
+// Which of the cells that a tool cannot do have no record yet. The summary needs all of them, and a
+// session can fail before they are written.
+export const unrecorded = (cells, records) =>
+  cells.filter(({ tool, worktrees, mode }) => !records.some((run) =>
+    run.type === 'run' && run.status === 'unsupported' && run.tool === tool && run.worktrees === worktrees && run.mode === mode))
+
 // The runs that count for the plan. One that was stopped from outside starts again.
 export const historyOf = (records) =>
   records.filter(({ type, status }) => type === 'run' && !['unsupported', 'not-measured'].includes(status))

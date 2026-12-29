@@ -58,6 +58,38 @@ export function entriesPushed(line, database, list) {
   return /^[lr]pushx?$/i.test(name) && key === list ? entries.length : 0
 }
 
+// Runs `body` and requires that exactly `expected` entries were put into the queue meanwhile. The
+// worker skips a second entry for an attempt, so nothing else would show one. Redis reports every
+// command of every client to MONITOR.
+export async function withPushes(redisUrl, namespace, expected, body) {
+  const queue = `${namespace}:jobs`
+  const last = `${namespace}:last-look`
+  const client = createClient({ url: redisUrl, socket: { connectTimeout: 5000, reconnectStrategy: false } })
+  let lost
+  client.on('error', (error) => (lost ??= error))
+  const tooLong = setTimeout(() => client.destroy(), 10_000)
+  const seen = []
+  try {
+    await client.connect()
+    await client.monitor((line) => seen.push(String(line)))
+    clearTimeout(tooLong)
+    const result = await body()
+    // Everything before this command has been reported once the command itself is.
+    await withRedis(redisUrl, (other) => other.exists(last))
+    const reported = () => seen.some((line) => line.includes(`"${last}"`))
+    await waitFor('the report of Redis', () => reported() || !client.isReady)
+    if (!reported()) throw new Error('lost the connection that watches the queue', { cause: lost })
+    const database = client.options.database ?? 0
+    const pushes = seen.filter((line) => entriesPushed(line, database, queue))
+    const entries = pushes.reduce((sum, line) => sum + entriesPushed(line, database, queue), 0)
+    assert.equal(entries, expected, `entries put into the queue:\n${pushes.join('\n')}`)
+    return result
+  } finally {
+    clearTimeout(tooLong)
+    if (client.isOpen) client.destroy()
+  }
+}
+
 // What the seed leaves for user 1 after conversation 42 is gone, at the published price.
 const COST = 34 * 3 + 3 * 15
 const finishedJob = (attempts) => ({
@@ -86,35 +118,6 @@ export async function messagingChecks({ check, start, openPage, browser, worktre
   // A job is in one of the two lists until it is finished, and a retry moves it in one step.
   const idle = (app) =>
     waitFor('an empty queue', async () => isDeepStrictEqual(await queueLengths(app), { waiting: 0, taken: 0 }))
-
-  // Runs `body` and requires that exactly `expected` entries were put into the queue meanwhile. The
-  // worker skips a second entry for an attempt, so nothing else would show one. Redis reports every
-  // command of every client to MONITOR.
-  async function withPushes({ env }, expected, body) {
-    const queue = `${env.REDIS_NAMESPACE}:jobs`
-    const last = `${env.REDIS_NAMESPACE}:last-look`
-    const client = createClient({ url: redisUrl, socket: { connectTimeout: 5000, reconnectStrategy: false } })
-    client.on('error', () => {})
-    const tooLong = setTimeout(() => client.destroy(), 10_000)
-    const seen = []
-    try {
-      await client.connect()
-      await client.monitor((line) => seen.push(String(line)))
-      clearTimeout(tooLong)
-      const result = await body()
-      // Everything before this command has been reported once the command itself is.
-      await redis((other) => other.exists(last))
-      await waitFor('the report of Redis', () => seen.some((line) => line.includes(`"${last}"`)))
-      const database = client.options.database ?? 0
-      const pushes = seen.filter((line) => entriesPushed(line, database, queue))
-      const entries = pushes.reduce((sum, line) => sum + entriesPushed(line, database, queue), 0)
-      assert.equal(entries, expected, `entries put into the queue:\n${pushes.join('\n')}`)
-      return result
-    } finally {
-      clearTimeout(tooLong)
-      if (client.isOpen) client.destroy()
-    }
-  }
 
   async function assertOneJob(app, attempts) {
     await idle(app)
@@ -218,7 +221,7 @@ export async function messagingChecks({ check, start, openPage, browser, worktre
   // Opens conversation 42, deletes it, and reports what the sidebar shows before and after a refresh.
   async function deleteScenario(worktree, env, attempts = 1) {
     await reset(worktree)
-    return withPushes(worktree, attempts, () => deleteAndRefresh(worktree, env, attempts))
+    return withPushes(redisUrl, worktree.env.REDIS_NAMESPACE, attempts, () => deleteAndRefresh(worktree, env, attempts))
   }
   async function deleteAndRefresh(worktree, env, attempts) {
     const app = await start(worktree, 'PORT', { env })
@@ -358,7 +361,7 @@ export async function messagingChecks({ check, start, openPage, browser, worktre
     const entry = (attempt) => JSON.stringify({ id, userId: 1, attempt })
     await redis((client) => client.lPush(`${main.env.REDIS_NAMESPACE}:jobs`, entry(3)))
     await redis((client) => client.lPush(`${main.env.REDIS_NAMESPACE}:jobs:processing`, entry(1)))
-    return withPushes(main, 0, async () => {
+    return withPushes(redisUrl, main.env.REDIS_NAMESPACE, 0, async () => {
       const second = await start(main, 'PORT')
       await idle(second)
       assert.deepEqual((await jobsOf(second)).map(withoutId), [finishedJob(3)])

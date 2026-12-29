@@ -23,17 +23,17 @@ export const portless = {
       throw error
     }
     return {
-      async start({ dir, branch }) {
+      // A linked worktree gets its branch as a subdomain.
+      url: async ({ branch }) => `http://${branch}.bench.localhost:${port}`,
+      async start({ dir }) {
         apps.push(startProcess(bin('portless'), ['run', '--name', 'bench', ...command], { cwd: dir, env }))
-        // A linked worktree gets its branch as a subdomain.
-        return `http://${branch}.bench.localhost:${port}`
       },
-      async teardown() {
+      async teardown(failed) {
+        await Promise.all(apps.map((app) => app.terminate().catch(failed)))
         await inTurn([
-          () => Promise.all(apps.map((app) => app.terminate())),
           () => run(bin('portless'), ['proxy', 'stop'], { env }),
           () => rm(state, { recursive: true, force: true }),
-        ])
+        ], failed)
       },
     }
   },

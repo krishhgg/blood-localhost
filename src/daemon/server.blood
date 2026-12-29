@@ -32,8 +32,8 @@ pub struct RuntimeState {
     priv admissions: Vec<Admission> = [],
     priv admission_groups: Vec<str> = [],
     priv accepted_listeners: Vec<AcceptedListener> = [],
-    /// Services whose launch someone is stopping without holding the runtime mutex.
-    priv retiring: Vec<str> = [],
+    /// The stops that someone is working on without holding the runtime mutex, at most one for each service.
+    priv retiring: Vec<StopJob> = [],
     priv queued_stops: Vec<StopJob> = [],
     /// Set while the stop worker runs.
     priv stops_in_background: bool = false,
@@ -78,7 +78,7 @@ pub struct RuntimeState {
     pub next_store_recovery_ns: u64 = 0u64,
     pub store_recovery_attempts: u64 = 0u64,
     pub pending_port_releases: Vec<PendingPortRelease> = [],
-    pub failed_starts: Vec<bdev.identity.PersistedLaunchRecord> = [],
+    priv failed_starts: Vec<FailedStart> = [],
     /// Process runs whose open streams both proxies must end.
     priv revoked_runs: Vec<str> = [],
     pub next_inspection_ns: u64 = 0u64,
@@ -934,7 +934,7 @@ priv fn reconcile_pending_port_releases_with_store(
         let p = pending[i].clone()
         let sid = bdev.kernel.ServiceId { value: p.numeric_service_id }
         let inc = bdev.kernel.Incarnation { value: p.incarnation }
-        if rt.store.find_launch_record(p.service_id) is .Some(rec) && rec.incarnation == p.incarnation {
+        if rt.store.find_launch(p.service_id, p.incarnation) is .Some(rec) {
             if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned
                 || rec.attempt != p.attempt || rec.port != p.port || rec.numeric_service_id != p.numeric_service_id {
                 // A newer attempt or a terminal quarantine supersedes this old cleanup.
@@ -993,6 +993,8 @@ pub fn reconcile_live_launches_against_store_with_store(
     bdev.runtime.OsProcSys,
     bdev.identity.Store,
 } fails { Error } {
+    // A confirmed exit comes first. Its PID may already belong to another process.
+    reconcile_pending_port_releases_with_store(mut rt)?
     let snap = rt.store.snapshot()
     let to_reconcile: Vec<bdev.identity.PersistedLaunchRecord> = []
     for i in 0u64..snap.launch_records.len() {
@@ -1008,7 +1010,7 @@ pub fn reconcile_live_launches_against_store_with_store(
 
     for i in 0u64..to_reconcile.len() {
         let rec = to_reconcile[i].clone()
-        if rt.retiring.contains(rec.service_id) { continue }
+        if running_stop(rt, rec.service_id).is_some() { continue }
         let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
         let inc = bdev.kernel.Incarnation { value: rec.incarnation }
         let latest = rt.store.generation_for(rec.service_id)
@@ -1023,6 +1025,17 @@ pub fn reconcile_live_launches_against_store_with_store(
 
         if is_orphaned {
             retain_orphan_quarantine(mut rt.supervisor, mut rt.ports, sid, inc, rec.attempt, rec.port)
+            if unconfirmed_stop_of(rt, rec) is .Some(saved) { forget_unconfirmed_stop(mut rt, saved.handle) }
+            continue
+        }
+        // Given up before, but that could not be saved.
+        if unconfirmed_stop_of(rt, rec) is .Some(lost) && lost.handle.orphaned {
+            retain_orphan_quarantine(mut rt.supervisor, mut rt.ports, sid, inc, rec.attempt, rec.port)
+            rt.store.persist_launch_phase_with_store(
+                rec.service_id, rec.incarnation, bdev.identity.PersistedLaunchPhase.Orphaned,
+                latest, .Some(rec.port), to_persisted_descendants(lost.handle.known_descendants), lost.failure,
+            )?
+            forget_unconfirmed_stop(mut rt, lost.handle)
             continue
         }
 
@@ -1040,20 +1053,32 @@ pub fn reconcile_live_launches_against_store_with_store(
             | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
         }
 
+        let earlier = unconfirmed_stop_of(rt, rec)
+        let failure: Option<bdev.contract.FailureDetail> = if earlier is .Some(e) { e.failure.clone() } else { .None }
+        if earlier is .Some(e) && !is_removed { target_final = e.final_state }
         if handle_opt is .Some(handle) {
             if handle.orphaned || !matches_launch_record(rec, handle) {
                 end_streams_of(mut rt, sid, inc)
                 retain_orphan_quarantine(mut rt.supervisor, mut rt.ports, sid, inc, rec.attempt, rec.port)
                 rt.store.persist_launch_phase_with_store(
                     rec.service_id, rec.incarnation, bdev.identity.PersistedLaunchPhase.Orphaned,
-                    latest, .Some(rec.port), rec.known_descendants, .None,
+                    latest, .Some(rec.port), rec.known_descendants, orphan_reason("the running launch is not the saved one"),
                 )?
+                forget_unconfirmed_stop(mut rt, handle)
                 continue
             }
             // The stop worker tries these again at its own pace. Every request comes through here,
             // and claiming the launch would refuse the very stop that the request asks for.
             if rt.stops_in_background && rec.phase is bdev.identity.PersistedLaunchPhase.Stopping { continue }
-            let job = claim_stop_with_store(mut rt, rec, handle, next_gen, target_final, .None)?
+            let job = claim_stop_with_store(mut rt, rec, handle, next_gen, target_final, failure)?
+            queue_stop_with_store(mut rt, job)?
+            continue
+        }
+
+        // Taken in earlier, without a place in the supervisor. Its job has the count of the checks.
+        if earlier is .Some(stop) {
+            if rt.stops_in_background && rec.phase is bdev.identity.PersistedLaunchPhase.Stopping { continue }
+            let job = claim_stop_with_store(mut rt, rec, stop.handle, next_gen, target_final, failure)?
             queue_stop_with_store(mut rt, job)?
             continue
         }
@@ -1061,48 +1086,14 @@ pub fn reconcile_live_launches_against_store_with_store(
         let persisted_handle = to_runtime_persisted_handle(rec)
         match bdev.runtime.adopt_persisted_launch(persisted_handle) {
             bdev.runtime.AdoptOutcome.Adopted { handle, .. } => {
-                if rec.port > 0u16 {
-                    let _ = rt.ports.adopt_port(sid, inc, rec.port)
-                }
+                hold_recorded_launch(mut rt, rec, handle)
                 let job = claim_stop_with_store(mut rt, rec, handle, next_gen, target_final, .None)?
                 queue_stop_with_store(mut rt, job)?
             },
             bdev.runtime.AdoptOutcome.AlreadyExited => {
-                record_pending_port_release(mut rt, PendingPortRelease {
-                    service_id: rec.service_id.clone(),
-                    numeric_service_id: rec.numeric_service_id,
-                    incarnation: rec.incarnation,
-                    attempt: rec.attempt,
-                    generation: next_gen,
-                    port: rec.port,
-                    final_state: target_final,
-                })
-                rt.store.clear_launch_record_with_store(
-                    rec.service_id,
-                    rec.incarnation,
-                    target_final,
-                    next_gen,
-                    .None,
-                )?
-                release_exited_port(mut rt.ports, sid, inc, rec.port)?
-                clear_pending_port_release(mut rt, rec.service_id, rec.incarnation, rec.port)
+                clear_exited_launch_with_store(mut rt, rec, target_final, next_gen)?
             },
-            bdev.runtime.AdoptOutcome.Orphaned { .. } => {
-                end_streams_of(mut rt, sid, inc)
-                if rec.port > 0u16 {
-                    rt.ports.quarantine(sid, inc, rec.port)
-                }
-                let qport: Option<u16> = if rec.port > 0u16 { .Some(rec.port) } else { .None }
-                rt.store.persist_launch_phase_with_store(
-                    rec.service_id,
-                    rec.incarnation,
-                    bdev.identity.PersistedLaunchPhase.Orphaned,
-                    next_gen,
-                    qport,
-                    rec.known_descendants,
-                    .None,
-                )?
-            },
+            bdev.runtime.AdoptOutcome.Orphaned { reason } => { orphan_lost_launch_with_store(mut rt, rec, next_gen, reason)? },
         }
     }
 
@@ -1125,24 +1116,24 @@ pub fn reconcile_live_launches_against_store_with_store(
         }
         if !has_matching_record {
             let claim = "unrecorded ${h.service_id.value}/${h.incarnation.value}"
-            if rt.retiring.contains(claim) { continue }
-            rt.retiring.push(claim.clone())
-            rt.supervisor.end_publication(h.service_id, h.incarnation)
-            queue_stop_with_store(mut rt, StopJob {
+            if running_stop(rt, claim).is_some() { continue }
+            let job = StopJob {
                 claim, service: .None, handle: h.clone(), config: rt.sup_cfg.clone(),
                 final_state: bdev.contract.LifecycleState.Stopped,
-            })?
+            }
+            rt.retiring.push(job.clone())
+            rt.supervisor.end_publication(h.service_id, h.incarnation)
+            queue_stop_with_store(mut rt, job)?
         }
     }
 
-    reconcile_pending_port_releases_with_store(mut rt)?
     // A fresh startup worker exits on a failed phase commit. After durable replay
     // clean up only the exact attempt it owned. Adopted probes have their own retry.
     let failed = rt.failed_starts.clone()
     for i in 0u64..failed.len() {
-        let prior = failed[i]
-        let .Some(rec) = rt.store.find_launch_record(prior.service_id) else { continue }
-        if rt.retiring.contains(rec.service_id) { continue }
+        let prior = failed[i].record
+        let .Some(rec) = rt.store.find_launch(prior.service_id, prior.incarnation) else { continue }
+        if running_stop(rt, rec.service_id).is_some() { continue }
         if !(rec.phase is bdev.identity.PersistedLaunchPhase.Starting | bdev.identity.PersistedLaunchPhase.Running) {
             continue
         }
@@ -1152,7 +1143,7 @@ pub fn reconcile_live_launches_against_store_with_store(
             if matches_launch_record(prior, h) && matches_launch_record(rec, h)
                 && !h.orphaned && !h.confirmed_exited && !h.ready_published {
                 let job = claim_stop_with_store(mut rt, rec, h, rt.store.generation_for(rec.service_id) + 1u64,
-                    bdev.contract.LifecycleState.Stopped, .None)?
+                    bdev.contract.LifecycleState.Stopped, failed[i].failure)?
                 queue_stop_with_store(mut rt, job)?
                 break
             }
@@ -1315,11 +1306,7 @@ priv fn overlay_live_service_snapshot(
     }
 
     // Overlay authoritative live/persisted launch state (NEVER marking ready unless verified live!).
-    for i in 0u64..persisted.launch_records.len() {
-        let rec = persisted.launch_records[i]
-        if rec.service_id != snap.service_id {
-            continue
-        }
+    if bdev.identity.leading_launch(persisted, snap.service_id) is .Some(rec) {
         if rec.generation > snap.generation {
             snap.generation = rec.generation
         }
@@ -1391,7 +1378,6 @@ priv fn overlay_live_service_snapshot(
                 }
             },
         }
-        break
     }
 
     snap
@@ -1795,6 +1781,9 @@ pub fn Server.bind_with_store(
 
     // Acquire exclusive daemon.lock FIRST before touching store, socket, proxies, or discovery.json!
     let lock = Lock.acquire(verified.path, "dmn_pending", sock_spec.socket_path)?
+    // Only the daemon changes this for its process. If it fails, a launch that cannot be identified
+    // is orphaned instead of stopped.
+    let _ = bdev.runtime.keep_exited_children()
 
     let store_res: Result<(StateStore, StoreLoadSummary), Error> = try {
         Result.Ok(StateStore.open_with_store(verified.path)?)
@@ -2161,6 +2150,7 @@ pub fn Server.bind_with_store(
         shutdown_requested: false,
         recovery_report,
     }
+    keep_unheld_stops(mut runtime)
 
     let stop_flag = std.sync.Shared.new_atomic<bool>(false)
     let ctrl_flag = stop_flag.share()
