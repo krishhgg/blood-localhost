@@ -202,7 +202,10 @@ def verify(binary, root):
         finally:
             for pid, was in started.items():
                 if was is not None and identity(pid) == was:
-                    os.kill(pid, 9)
+                    try:
+                        os.kill(pid, 9)
+                    except ProcessLookupError:
+                        pass
 
 
 if __name__ == "__main__":
