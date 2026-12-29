@@ -23,12 +23,12 @@ This suite uses Blood's first-party `pkg/verify` package (`test_deps` only, `Blo
   - `src/kernel/formal_tests.blood` (`@tag("formal")`)
   - `scripts/ci/verify-formal-inventory.sh`
   - `scripts/ci/check-formal-mutants.py`
-- Sync commit (`src/kernel/` last verified true to the formal models): `33e7b8a1152282828545abf287c5ade34bd35c71`
+- Sync commit (`src/kernel/` last verified true to the formal models): `3a67e98a90bf0301d24e3f1feea888c64460def0`
 
 Before trusting a change to `src/kernel/`, check whether production kernel code moved past the sync commit:
 
 ```sh
-git diff 33e7b8a1152282828545abf287c5ade34bd35c71..HEAD -- src/kernel/types.blood src/kernel/effects.blood src/kernel/eviction.blood src/kernel/decisions.blood src/kernel/reducer.blood
+git diff 3a67e98a90bf0301d24e3f1feea888c64460def0..HEAD -- src/kernel/types.blood src/kernel/effects.blood src/kernel/eviction.blood src/kernel/decisions.blood src/kernel/reducer.blood
 ```
 
 If that diff is non-empty, inspect every changed transition, update the models or production code until they agree, run the full formal gate, and advance `Sync commit` only after confirming model-to-code fidelity. For broader drift recovery across changes that did not recheck this skill, use `/maintain-formal-verification-skill`.
