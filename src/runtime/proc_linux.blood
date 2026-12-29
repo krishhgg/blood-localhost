@@ -38,6 +38,7 @@ priv struct LinuxStatFields {
     state_byte: u8,
     utime_ticks: u64,
     stime_ticks: u64,
+    threads: u64,
     start_ticks: u64,
     rss_pages: u64,
 }
@@ -232,6 +233,7 @@ priv fn parse_linux_proc_stat(text: str, expected_pid: u32) -> Option<LinuxStatF
     let pgid_i64 = parse_ascii_i64_strict(fields[2u64])?
     let utime = parse_ascii_u64_strict(fields[11u64])?
     let stime = parse_ascii_u64_strict(fields[12u64])?
+    let threads = parse_ascii_u64_strict(fields[17u64])?
     let starttime = parse_ascii_u64_strict(fields[19u64])?
     let rss_i64 = parse_ascii_i64_strict(fields[21u64])?
 
@@ -245,6 +247,7 @@ priv fn parse_linux_proc_stat(text: str, expected_pid: u32) -> Option<LinuxStatF
         state_byte,
         utime_ticks: utime,
         stime_ticks: stime,
+        threads,
         start_ticks: starttime,
         rss_pages: rss_i64.to_u64(),
     })
@@ -504,18 +507,49 @@ priv fn linux_read_btime_and_clk() -> Option<(i64, u64)> needs { std.sys.Fs, OsP
     .Some((btime, clk))
 }
 
-priv fn linux_read_stat_file(pid: u32) -> (ProcFileRead, Option<LinuxStatFields>) needs { std.sys.Fs } {
-    let path = "/proc/${pid}/stat"
+/// Whether `/proc/<pid>/stat` describes a process that was reaped while the file was being read.
+/// Linux then has no parent, group or session left to report and prints `0 -1 -1` after the state.
+/// A live process always has a group, also as seen from another PID namespace (`0`).
+priv fn linux_stat_is_reaped(text: str) -> bool {
+    let close: Option<u64> = .None
+    for i in 0u64..text.len() { if text.byte(i) == ')' { close = .Some(i) } }
+    let .Some(end) = close else { return false }
+    let fields = split_ascii_ws(text[end + 1u64..text.len()])
+    fields.len() >= 4u64 && (fields[0u64] == "Z" || fields[0u64] == "X")
+        && fields[1u64] == "0" && fields[2u64] == "-1" && fields[3u64] == "-1"
+}
+
+/// Reads once more if the process was reaped during the first read. Linux frees the PID before the
+/// group disappears, so the second read finds no process, or the one that has the PID now. Its
+/// answer is final: nothing is taken for gone because of the first text.
+priv fn linux_settled_stat(read: () -> (ProcFileRead, str) from { read }) -> (ProcFileRead, str) {
+    let (status, text) = read()
+    if status is ProcFileRead.Ok && linux_stat_is_reaped(text) { read() } else { (status, text) }
+}
+
+priv fn linux_read_stat_text(pid: u32) -> (ProcFileRead, str) needs { std.sys.Fs } {
     let buf = std.bytes.Bytes.new()
-    let status = read_proc_file_bounded(path, LINUX_MAX_PROC_SMALL_BYTES, mut buf)
+    let status = read_proc_file_bounded("/proc/${pid}/stat", LINUX_MAX_PROC_SMALL_BYTES, mut buf)
+    if !(status is ProcFileRead.Ok) { return (status, "") }
+    let text = try { buf.to_str()? } catch { std.Malformed {} => return (ProcFileRead.TruncatedOrError, "") }
+    (ProcFileRead.Ok, text.clone())
+}
+
+priv fn linux_read_stat_file(pid: u32) -> (ProcFileRead, Option<LinuxStatFields>) needs { std.sys.Fs } {
+    let (status, text) = linux_settled_stat { => linux_read_stat_text(pid) }
     if !(status is ProcFileRead.Ok) {
         return (status, .None)
     }
-    let text = try { buf.to_str()? } catch { std.Malformed {} => return (ProcFileRead.TruncatedOrError, .None) }
     match parse_linux_proc_stat(text, pid) {
         .Some(sf) => (ProcFileRead.Ok, .Some(sf)),
         .None => (ProcFileRead.TruncatedOrError, .None),
     }
+}
+
+/// Linux shows the state of the main thread as that of the process. A process whose main thread ended
+/// looks like a zombie then, but it runs until its last thread has ended.
+priv fn linux_has_ended(sf: LinuxStatFields) -> bool {
+    (sf.state_byte == 'Z' || sf.state_byte == 'X') && sf.threads <= 1u64
 }
 
 priv fn linux_read_basic_proc(pid: u32) -> BasicProcRead needs { std.sys.Fs, OsProcSys } {
@@ -542,7 +576,7 @@ priv fn linux_read_basic_proc(pid: u32) -> BasicProcRead needs { std.sys.Fs, OsP
             pgid: sf.pgid,
             start_unix,
             start_usec,
-            is_zombie: sf.state_byte == 'Z' || sf.state_byte == 'X',
+            is_zombie: linux_has_ended(sf),
         },
     }
 }
@@ -674,7 +708,7 @@ priv fn linux_enumerate_basic_procs() -> ProcEnumSnapshot needs { std.sys.Fs, Os
                     pgid: sf.pgid,
                     start_unix,
                     start_usec,
-                    is_zombie: sf.state_byte == 'Z' || sf.state_byte == 'X',
+                    is_zombie: linux_has_ended(sf),
                 })
             },
             .None => unreadable_pids.push(pid),
@@ -1088,10 +1122,10 @@ priv fn linux_inspect_listener_on_port(
 
 /// Linux signal delivery via `pidfd_open` + immediate 5-tuple identity revalidation +
 /// `pidfd_send_signal`, falling back to revalidated `kill` ONLY if the kernel returns `ENOSYS`.
-priv fn linux_send_authorized_signal(
+priv fn linux_signal_attempt(
     expected: bdev.kernel.ProcessEvidence,
     signal: bdev.kernel.SignalKind,
-) -> bdev.kernel.SignalOutcome needs { std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys } {
+) -> Option<bdev.kernel.SignalOutcome> needs { std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys } {
     if std.os.target() is .Linux {
         let open_res: Result<i64, i32> = try {
             Result.Ok(OsProcSys.linux_pidfd_open(LINUX_SYS_PIDFD_OPEN, expected.pid.to_i64(), 0u64)?)
@@ -1100,14 +1134,14 @@ priv fn linux_send_authorized_signal(
         }
         let pidfd_raw = match open_res {
             .Ok(fd) if fd >= 0i64 && fd <= 0x7fff_ffffi64 => fd.to_i32(),
-            .Ok(_) => return bdev.kernel.SignalOutcome.UnverifiableOrphaned,
+            .Ok(_) => return .Some(bdev.kernel.SignalOutcome.UnverifiableOrphaned),
             .Err(code) => {
                 if code == std.os.ESRCH {
-                    return bdev.kernel.SignalOutcome.AlreadyExited
+                    return .Some(bdev.kernel.SignalOutcome.AlreadyExited)
                 } else if code == std.os.ENOSYS {
-                    return posix_revalidated_kill(expected, signal)
+                    return posix_signal_attempt(expected, signal)
                 } else {
-                    return bdev.kernel.SignalOutcome.UnverifiableOrphaned
+                    return .Some(bdev.kernel.SignalOutcome.UnverifiableOrphaned)
                 }
             },
         }
@@ -1117,20 +1151,18 @@ priv fn linux_send_authorized_signal(
         // While `pidfd` pins the kernel `struct pid`, immediately revalidate full 5-tuple identity!
         match inspect_process(expected) {
             bdev.kernel.InspectionOutcome.ConfirmedExited { .. } => {
-                return bdev.kernel.SignalOutcome.AlreadyExited
+                return .Some(bdev.kernel.SignalOutcome.AlreadyExited)
             },
             bdev.kernel.InspectionOutcome.IdentityMismatch { .. } => {
-                return bdev.kernel.SignalOutcome.IdentityMismatchRefused
+                return .Some(bdev.kernel.SignalOutcome.IdentityMismatchRefused)
             },
-            bdev.kernel.InspectionOutcome.Unavailable => {
-                return bdev.kernel.SignalOutcome.UnverifiableOrphaned
-            },
+            bdev.kernel.InspectionOutcome.Unavailable => return .None,
             bdev.kernel.InspectionOutcome.Observed { process: obs } => {
                 if !bdev.kernel.ProcessEvidence.matches_identity(expected, obs) {
-                    return bdev.kernel.SignalOutcome.IdentityMismatchRefused
+                    return .Some(bdev.kernel.SignalOutcome.IdentityMismatchRefused)
                 }
                 if !bdev.kernel.ProcessEvidence.authorizes_signal(expected, obs) {
-                    return bdev.kernel.SignalOutcome.UnverifiableOrphaned
+                    return .Some(bdev.kernel.SignalOutcome.UnverifiableOrphaned)
                 }
             },
         }
@@ -1148,18 +1180,18 @@ priv fn linux_send_authorized_signal(
             std.os.Errno { code } => Result.Err(code),
         }
         match send_res {
-            .Ok(_) => bdev.kernel.SignalOutcome.Signaled,
+            .Ok(_) => .Some(bdev.kernel.SignalOutcome.Signaled),
             .Err(code) => {
                 if code == std.os.ESRCH {
-                    bdev.kernel.SignalOutcome.AlreadyExited
+                    .Some(bdev.kernel.SignalOutcome.AlreadyExited)
                 } else if code == std.os.ENOSYS {
-                    posix_revalidated_kill(expected, signal)
+                    posix_signal_attempt(expected, signal)
                 } else {
-                    bdev.kernel.SignalOutcome.UnverifiableOrphaned
+                    .Some(bdev.kernel.SignalOutcome.UnverifiableOrphaned)
                 }
             },
         }
     } else {
-        bdev.kernel.SignalOutcome.UnverifiableOrphaned
+        .Some(bdev.kernel.SignalOutcome.UnverifiableOrphaned)
     }
 }
