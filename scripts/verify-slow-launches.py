@@ -9,6 +9,7 @@ Usage: verify-slow-launches.py <bdev>
 import http.client
 import json
 import os
+import re
 import select
 import signal
 import socket
@@ -41,6 +42,17 @@ class App(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer.server_bind = __import__("socketserver").TCPServer.server_bind
 http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_forever()
 """
+
+
+def thread_seconds(pid):
+    """The CPU time of each thread of `pid`."""
+    tasks = Path(f"/proc/{pid}/task")
+    if tasks.exists():
+        return [sum(map(int, (task / "stat").read_text().rpartition(")")[2].split()[11:13])) / os.sysconf("SC_CLK_TCK")
+                for task in sorted(tasks.iterdir(), key=lambda task: int(task.name))]
+    rows = subprocess.run(["ps", "-M", "-p", str(pid)], text=True, capture_output=True, check=True).stdout.splitlines()[1:]
+    times = [re.findall(r"(\d+):(\d+\.\d+)", row)[:2] for row in rows]  # System and user time.
+    return [sum(int(minutes) * 60 + float(rest) for minutes, rest in one) for one in times]
 
 
 class Fixture:
@@ -153,6 +165,15 @@ class Fixture:
         before, began = cpu_seconds(pid), time.monotonic()
         time.sleep(seconds)
         return (cpu_seconds(pid) - before) / (time.monotonic() - began)
+
+    def threads_cpu(self, seconds):
+        """The same for each thread of the daemon, in a fixed order."""
+        pid = json.loads((self.state / "daemon.lock").read_text())["pid"]
+        before, began = thread_seconds(pid), time.monotonic()
+        time.sleep(seconds)
+        after, took = thread_seconds(pid), time.monotonic() - began
+        assert len(before) == len(after), "the daemon started or ended a thread"
+        return [(b - a) / took for a, b in zip(before, after)]
 
     def get(self, url, limit=5):
         conn = http.client.HTTPConnection("127.0.0.1", urlsplit(url).port, timeout=limit)
@@ -297,21 +318,27 @@ def overtaken(at):
 
 def crowd(at):
     """More starts and stops over the control socket than it has places. The surplus is refused, and a quick request and
-    `daemon stop` get their turn at once, all while the first four apps still take their time to end."""
+    `daemon stop` get their turn at once, all while the first four apps still take their time to end. Those that wait cost
+    no CPU time: no thread uses more than while four starts and four stops run and nobody waits."""
     apps = [json.loads(at.done(at.run(f"holds{i}", "holds")))["preview_id"] for i in range(WORKERS)]
-    at.slow_starts()
-    before = at.daemon_cpu(1.5)
-    waiting = [at.send("/v1/services/start", {"target": "none"}) for _ in range(80)]
+    for i in range(WORKERS):
+        at.run(f"slow{i}", "never")
+    at.running("up", "starts")
     began = time.monotonic()
-    waiting += [at.send("/v1/services/stop", {"target": app}) for app in apps]
+    waiting = [at.send("/v1/services/stop", {"target": app}) for app in apps]
     at.wait(lambda: len(list(at.root.glob("asked-*"))) == WORKERS, "the first four stops run", 3)
-    waiting += [at.send("/v1/services/stop", {"target": apps[i % WORKERS]}) for i in range(80 - WORKERS)]
+    before = at.threads_cpu(.8)
+    waiting += [at.send("/v1/services/start", {"target": "none"}) for _ in range(80)]
+    waiting += [at.send("/v1/services/stop", {"target": apps[i % WORKERS]}) for i in range(80)]
     quick_began = time.monotonic()
     quick = at.send("/v1/health")
     quick.settimeout(1)
     status = at.answer(quick)[0]
     quick_took = time.monotonic() - quick_began
-    used = at.daemon_cpu(.8)
+    # The daemon takes connections in turn, so with the last one refused all have arrived.
+    at.wait(lambda: select.select(waiting[-1:], [], [], 0)[0], "the last one is refused", 1)
+    used = at.threads_cpu(.8)
+    more = max(b - a for a, b in zip(before, used))
     refused, waiting = answered(waiting)
     stop = at.cli("daemon", "stop")
     at.wait(lambda: select.select(waiting, [], [], 0)[0], "whoever waits hears of the end", 3)
@@ -320,12 +347,13 @@ def crowd(at):
     accepted = time.monotonic() - began
     at.done(stop, 20)
     print(f"     160 more, {len(refused)} refused, health after {quick_took * 1000:.0f} ms, daemon stop accepted {accepted:.1f} s after "
-          f"the stops with {len(alive)} apps alive, {before * 100:.0f} %, then {used * 100:.0f} % of a core", flush=True)
+          f"the stops with {len(alive)} apps alive, {sum(before) * 100:.0f} % of a core before them and {sum(used) * 100:.0f} % with them, "
+          f"{more * 100:.0f} points more in one thread at most", flush=True)
     assert status == 200 and quick_took < .5, (status, quick_took)
-    # Four of each kind run and forty wait. Of the starts, six were there before.
-    assert len(refused) == 160 - 2 * 44 + AT_ONCE, len(refused)
+    # Four of each kind run already, and forty more of each may wait.
+    assert len(refused) == 160 - 2 * 40, len(refused)
     assert {(code, body["error"]["code"]) for code, body in refused} == {(503, "DAEMON_BUSY")}, refused[0]
-    assert len(alive) == WORKERS and used < before + .3, (alive, before, used)
+    assert len(alive) == WORKERS and more < .15, (alive, before, used)
     ended = []
     for conn in waiting:
         try:
