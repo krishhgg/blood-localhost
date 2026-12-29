@@ -155,6 +155,22 @@ priv fn close_server_ctrl_ch(move ch: std.sync.Channel<ServerControl>) {
     std.sync.Channel.close_drain<ServerControl>(move ch) { move c => c.release() }
 }
 
+/// Waits for the exit of a launch that this test spawned, reaping it as its parent.
+priv fn exits_within(spawned: bdev.runtime.SupervisedLaunch, timeout_ms: u64) -> bool needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.os.Libc, bdev.runtime.OsProcSys,
+} {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let wst = std.sys.SpawnStatus { value: 0i32 }
+    let root = spawned.root_process
+    loop {
+        let _ = try { std.sys.ProcSys.wait(root.pid.to_i32(), mut wst, std.sys.WNOHANG)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+        let _ = try { std.sys.ProcSys.wait(spawned.log_writer_process.pid.to_i32(), mut wst, std.sys.WNOHANG)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+        if bdev.runtime.is_process_identity_alive(root.pid, root.start_unix, root.start_usec) == .Some(false) { return true }
+        if std.sys.Clock.now() >= deadline { return false }
+        wait_ms_helper(10i64)
+    }
+}
+
 priv fn kill_verified_handle_quiet(
     mut handle: bdev.runtime.SupervisedLaunch,
 ) needs {
@@ -3328,15 +3344,7 @@ test "tombstoning a deleted checkout revokes readiness and stops live service, a
                             && st_after.services[0u64].readiness.is_none()
                             && st_after.services[0u64].process.is_none()
 
-                        // Reap test-spawned child zombie before checking live identity.
-                        let wst = std.sys.SpawnStatus { value: 0i32 }
-                        let _ = try { std.sys.ProcSys.wait(spawned1.root_process.pid.to_i32(), mut wst, std.sys.WNOHANG)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
-                        let _ = try { std.sys.ProcSys.wait(spawned1.log_writer_process.pid.to_i32(), mut wst, std.sys.WNOHANG)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
-                        proc1_stopped = bdev.runtime.is_process_identity_alive(
-                            spawned1.root_process.pid,
-                            spawned1.root_process.start_unix,
-                            spawned1.root_process.start_usec,
-                        ) == .Some(false)
+                        proc1_stopped = exits_within(spawned1, 2_000u64)
                         Result.Ok(true)
                     } catch {
                         err_val => Result.Err(err_val),
@@ -4066,14 +4074,7 @@ test "failed store reload enters store_sync_degraded mode blocking readiness and
                             && st_rec.services[0u64].process.is_none()
                             && !evs_rec.contains("event: service.ready")
 
-                        let wst = std.sys.SpawnStatus { value: 0i32 }
-                        let _ = try { std.sys.ProcSys.wait(spawned.root_process.pid.to_i32(), mut wst, std.sys.WNOHANG)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
-                        let _ = try { std.sys.ProcSys.wait(spawned.log_writer_process.pid.to_i32(), mut wst, std.sys.WNOHANG)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
-                        proc_stopped_after_recovery = bdev.runtime.is_process_identity_alive(
-                            spawned.root_process.pid,
-                            spawned.root_process.start_unix,
-                            spawned.root_process.start_usec,
-                        ) == .Some(false)
+                        proc_stopped_after_recovery = exits_within(spawned, 2_000u64)
                         Result.Ok(true)
                     } catch {
                         err_val => {
@@ -5731,7 +5732,7 @@ priv fn finish_after_missed_publication(
                 endpoint: bdev.kernel.LoopbackEndpoint.ipv4_loopback(launched.handle.port),
                 http_status: 200u16, probe_deadline_ns: deadline, startup_deadline_ns: deadline,
             })?
-            if done.is_none() { "look again" } else { "finished" }
+            if done is StartStep.LookAgain { "look again" } else { "finished" }
         } catch { err => err.message() }
     })
     let begun = std.sys.Clock.now()
@@ -6600,6 +6601,237 @@ test "an exit during a held inspection is what that inspection reports" {
     } {
         assert change_during_inspection("exit")?
             == "waited=false failed ready=false new_process=false code=SERVICE_EXITED failed=true orphaned=false not_ready=false"
+    }
+}
+
+/// Runs `change` against preview A, whose app holds its SIGTERM until it is released, and reports
+/// what sibling preview B and other requests for A get while the daemon waits for that exit.
+priv fn change_during_stop(change: str) -> str needs {
+    std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+    std.tasks.Tasks, PeerAuth, bdev.identity.Store,
+} fails { Error, std.sys.IoError, std.sys.Nonzero } {
+    let tmp = std.r#test.TempDir.with_prefix("bdev-stop-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    let state_dir = std.path.join(root, "state")
+    let main = std.path.join(root, "main")
+    let linked = std.path.join(root, "linked")
+    init_test_git_repo(main, "main")?
+    let _ = test_run_cmd(["git", "-C", main.clone(), "worktree", "add", "-q", "-b", "linked", linked.clone()])?
+    let writer_exe = prepare_segmenting_test_log_writer(root)?
+    let host_env = bdev.runtime.snapshot_host_environ()
+    let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+    defer close_server_ctrl_ch(move ctrl_ch)
+    let seen: Result<str, TestFail> = Result.Err(TestFail { msg: "daemon did not start" })
+    scope {
+        let srv_task = fork {
+            let (srv, ctrl) = Server.bind(ServerConfig {
+                state_dir: state_dir.clone(), enable_tls: false, install_signals: false,
+                inherited_env: host_env.clone(), log_writer: writer_exe.clone(),
+            })?
+            send_server_ctrl(ctrl_ch, move ctrl)
+            run_server_with_barrier(move srv, .None, .None)
+        }
+        let ctrl_opt = recv_server_ctrl(ctrl_ch)
+        match move ctrl_opt {
+            .None => (),
+            .Some(ctrl) => {
+                defer stop_and_release_server_ctrl(move ctrl)
+                seen = try { Result.Ok(hold_stop(root, state_dir, main, linked, ctrl.http_port(), change)?) } catch {
+                    tf => Result.Err(tf),
+                }
+            },
+        }
+        let _ = srv_task.join()?
+    }
+    let report = match seen { Result.Ok(text) => text, Result.Err(tf) => return tf.msg }
+    if change != "shutdown" { return report }
+    let left = try { bdev.identity.load_state(state_dir)?.state.launch_records.len() } catch { e => return "${report} records=${map_identity_error(e).message()}" }
+    "${report} records=${left} signals=${read_text_tf(std.path.join(root, "term")) ?? "unreadable"}"
+}
+
+/// The error code of a request, or the state it answered.
+priv fn answer_of(res: Result<bdev.contract.ServiceSnapshot, Error>) -> str {
+    match res {
+        Result.Ok(snap) => snap.state.wire_name(),
+        Result.Err(Error.Conflict { code, .. }) => code.clone(),
+        Result.Err(err) => err.message(),
+    }
+}
+
+priv fn send_change(client: Client, preview_id: str, change: str) -> str needs {
+    std.os.Libc, std.sys.Poll, std.sys.Clock, PeerAuth,
+} {
+    let target = preview_id.clone()
+    let res: Result<bdev.contract.ServiceSnapshot, Error> = try {
+        if change == "remove" { Result.Ok(client.remove_worktree(RemoveWorktreeRequest { target })?) }
+        else if change == "start" { Result.Ok(client.start_service(StartServiceRequest { target })?) }
+        else if change == "disconnect" {
+            let body = std.json.encode(StopServiceRequest { target })
+            let _ = send_unix_http_request(client.control_socket, "POST", "/v1/services/stop", [], body, 300u64)?
+            return "answered"
+        }
+        else { Result.Ok(client.stop_service(StopServiceRequest { target })?) }
+    } catch { err => Result.Err(err) }
+    if change == "disconnect" { return "gone" }
+    answer_of(res)
+}
+
+priv fn hold_stop(
+    root: str, state_dir: str, main: str, linked: str, http_port: u16, change: str,
+) -> str needs {
+    std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Net, bdev.runtime.OsProcSys, PeerAuth,
+    std.tasks.Tasks,
+} fails { TestFail } {
+    // Every SIGTERM adds one letter to `term`. The app exits once `done` exists.
+    let py = "import http.server,os,signal,socketserver,sys,time\ndef stop(*a):\n    with open(sys.argv[1],'a') as f: f.write('x')\n    while not os.path.exists(sys.argv[2]): time.sleep(.005)\n    os._exit(0)\nsignal.signal(signal.SIGTERM,stop)\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(b'GATED')\nwhile sys.argv[3] == 'late': time.sleep(.01)\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1',int(os.environ['PORT'])),H) as s: s.serve_forever()\n"
+    let term = std.path.join(root, "term")
+    let done = std.path.join(root, "done")
+    let other = std.path.join(root, "other")
+    let journal = std.path.join(state_dir, "journal.jsonl")
+    try {
+        let client = Client.discover_live(state_dir)?
+        let sibling = client.run_service(RunServiceRequest {
+            cwd: main.clone(), adapter: .Some("custom"),
+            command: ["python3", "-u", "-c", py.clone(), other.clone(), "/", "serve"],
+            ready_path: .Some("/"), ready_timeout_ms: .Some(8_000u64),
+        })?
+        let late = change == "timeout"
+        let run = RunServiceRequest {
+            cwd: linked.clone(), adapter: .Some("custom"),
+            command: ["python3", "-u", "-c", py.clone(), term.clone(), done.clone(), if late { "late" } else { "serve" }],
+            ready_path: .Some("/"), ready_timeout_ms: .Some(if late { 1_500u64 } else { 8_000u64 }),
+        }
+        let reg = if late { client.register_worktree(linked, "default")? } else { client.run_service(run)? }
+        let old_pid = if reg.process is .Some(p) { p.pid } else { 0u32 }
+        if change == "relocate" {
+            let _ = test_run_cmd(["git", "-C", main.clone(), "worktree", "move", linked.clone(), std.path.join(root, "moved")])?
+        }
+        if change == "unwritable" {
+            let _ = test_run_cmd(["chmod", "0400", journal.clone()])?
+            defer restore_file_mode_quiet(journal, "0600")
+            let answer = send_change(client, reg.preview_id, "stop")
+            let signalled = wait_file_present(term, 500u64)
+            let alive = try { test_run_cmd(["kill", "-0", "${old_pid}"])?.is_empty() } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => false }
+            std.sys.write_text(done, "exit")?
+            return "refused=${answer != "stopped" && answer != "SERVICE_STOP_PENDING"} signalled=${signalled} alive=${alive}"
+        }
+        let slot = std.sync.Shared.new_mutex<str>("")
+        defer std.sync.Shared.release_mutex<str>(move slot)
+        let during = ""
+        scope {
+            let request = fork {
+                let kind = if change == "relocate" { "start" } else if change == "shutdown" { "disconnect" } else { change }
+                let reply = if late {
+                    let res: Result<bdev.contract.ServiceSnapshot, Error> = try { Result.Ok(client.run_service(run)?) } catch { err => Result.Err(err) }
+                    answer_of(res)
+                } else { send_change(client, reg.preview_id, kind) }
+                std.sync.Shared.with_mutex<str, ()>(slot, |mut s: str| { s = reply.clone() })
+            }
+            let held = wait_file_present(term, 6_000u64)
+            let began = std.sys.Clock.now()
+            let got = try {
+                send_tcp_http_raw(http_port, "GET / HTTP/1.1\r\nHost: ${sibling.host}:${http_port}\r\nConnection: close\r\n\r\n")?
+            } catch { std.sys.IoError { .. } => "io_error" }
+            let quick = std.sys.Clock.now() - began < 1_000_000_000u64
+            during = "held=${held} sibling=${got.contains("GATED") && quick}"
+            if change != "shutdown" {
+                let stop = send_change(client, reg.preview_id, "stop")
+                let start = send_change(client, reg.preview_id, "start")
+                let remove = send_change(client, reg.preview_id, "remove")
+                during = "${during} stop=${stop} start=${start} remove=${remove}"
+            } else {
+                let asked: Result<bool, Error> = try { let _ = client.shutdown(ShutdownRequest {})?; Result.Ok(true) } catch { err => Result.Err(err) }
+                during = "${during} shutdown=${asked is Result.Ok(true)}"
+            }
+            // Longer than the client that goes away is willing to wait.
+            if change == "disconnect" { wait_ms_helper(400i64) }
+            let opened = try { std.sys.write_text(done, "exit")?; true } catch { std.sys.IoError { .. } => false }
+            let _ = request.join()
+            during = "${during} opened=${opened}"
+        }
+        let answer = std.sync.Shared.with_mutex<str, str>(slot, |mut s: str| -> str { s.clone() })
+        if change == "shutdown" { return during }
+        let text = "${during} answer=${answer}"
+        let want = if late { bdev.contract.LifecycleState.Failed } else if change == "remove" { bdev.contract.LifecycleState.Removed }
+            else if change == "relocate" { bdev.contract.LifecycleState.Ready } else { bdev.contract.LifecycleState.Stopped }
+        let after = wait_service_snapshot_matching(client, reg.preview_id, want, 3_000u64)
+        let state = if after is .Some(s) { s.state.wire_name() } else { "other" }
+        let fresh = after is .Some(s) && s.process is .Some(p) && p.pid != old_pid
+        "${text} state=${state} new_process=${fresh} signals=${std.sys.Fs.read_text(term)?}"
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } | std.Malformed { .. } => fail TestFail { msg: "fixture error" },
+        e => fail TestFail { msg: e.message() },
+    }
+}
+
+test "a stop waits without blocking sibling previews and answers a second request clearly" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+        std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        assert change_during_stop("stop")?
+            == "held=true sibling=true stop=SERVICE_STOP_PENDING start=SERVICE_STOP_PENDING remove=SERVICE_STOP_PENDING opened=true answer=stopped state=stopped new_process=false signals=x"
+    }
+}
+
+test "a removal waits without blocking sibling previews and answers a second request clearly" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+        std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        assert change_during_stop("remove")?
+            == "held=true sibling=true stop=SERVICE_STOP_PENDING start=SERVICE_STOP_PENDING remove=SERVICE_STOP_PENDING opened=true answer=removed state=removed new_process=false signals=x"
+    }
+}
+
+test "a start that timed out ends its app without blocking sibling previews" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+        std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        assert change_during_stop("timeout")?
+            == "held=true sibling=true stop=SERVICE_STOP_PENDING start=SERVICE_STOP_PENDING remove=SERVICE_STOP_PENDING opened=true answer=failed state=failed new_process=false signals=x"
+    }
+}
+
+test "a restart after a move ends the old app without blocking sibling previews" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+        std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        assert change_during_stop("relocate")?
+            == "held=true sibling=true stop=SERVICE_STOP_PENDING start=SERVICE_STOP_PENDING remove=SERVICE_STOP_PENDING opened=true answer=ready state=ready new_process=true signals=x"
+    }
+}
+
+test "a stop finishes after its client went away" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+        std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        assert change_during_stop("disconnect")?
+            == "held=true sibling=true stop=SERVICE_STOP_PENDING start=SERVICE_STOP_PENDING remove=SERVICE_STOP_PENDING opened=true answer=gone state=stopped new_process=false signals=x"
+    }
+}
+
+test "a daemon shutdown during a stop waits for it and signals the app once" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+        std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        assert change_during_stop("shutdown")?
+            == "held=true sibling=true shutdown=true opened=true records=0 signals=x"
+    }
+}
+
+test "a stop that cannot be saved signals nothing" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+        std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        assert change_during_stop("unwritable")?
+            == "refused=true signalled=false alive=true"
     }
 }
 

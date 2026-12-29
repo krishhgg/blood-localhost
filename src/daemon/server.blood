@@ -31,7 +31,14 @@ pub struct RuntimeState {
     priv admissions: Vec<Admission> = [],
     priv admission_groups: Vec<str> = [],
     priv accepted_listeners: Vec<AcceptedListener> = [],
+    /// Services whose launch someone is stopping without holding the runtime mutex.
     priv retiring: Vec<str> = [],
+    priv queued_stops: Vec<StopJob> = [],
+    /// Set while the stop worker runs.
+    priv stops_in_background: bool = false,
+    priv cleaning: bool = false,
+    priv next_cleanup_ns: u64 = 0u64,
+    priv cleanup_index: u64 = 0u64,
     pub store: StateStore,
     pub supervisor: bdev.runtime.ServiceSupervisor,
     pub ports: bdev.runtime.PortAllocator,
@@ -552,114 +559,9 @@ priv fn dispatch_control_request_inner(
         }
     }
 
-    if req.path == "/v1/worktrees/remove" {
-        if req.method != "POST" {
-            return (method_not_allowed_response("POST"), .None)
-        }
-        if !try_recover_store_sync_with_store(mut rt) {
-            return (error_json_response(store_sync_degraded_error(rt)), .None)
-        }
-        let parsed = try {
-            std.json.decode<RemoveWorktreeRequest>(req.body)?
-        } catch {
-            std.json.Bad { expected, .. } => {
-                return (error_json_response(Error.BadRequest {
-                    code: "INVALID_JSON",
-                    message: "Invalid remove request JSON (expected ${expected}).",
-                }), .None)
-            },
-        }
-        let res: Result<bdev.contract.ServiceSnapshot, Error> = try {
-            let current = resolve_live_target_with_store(mut rt, parsed.target)?
-            check_service_mutation_guard(
-                current,
-                parsed.expected_generation,
-                parsed.expected_process_identity,
-                parsed.expected_process_id,
-            )?
-            // Removal tombstones the checkout even when the launch must remain
-            // quarantined. Only a non-orphaned launch can enter Stopping.
-            if !rt.store.has_orphaned_launch(current.service_id) {
-                stop_live_service_if_running_with_store(mut rt, current.service_id, current.generation, bdev.contract.LifecycleState.Stopped)?
-            }
-            if rt.store.find_launch_record(current.service_id) is .Some(rem_rec)
-                && !(rem_rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned) {
-                fail Error.Conflict {
-                    code: "SERVICE_STOP_PENDING",
-                    message: "Service '${current.preview_id}' still has an active launch.",
-                    hint: .None,
-                }
-            }
-            let reason = parsed.reason ?? "Removed via blood-localhost control API."
-            let rm_res: Result<bdev.contract.ServiceSnapshot, Error> = try {
-                Result.Ok(bdev.identity.remove(rt.store.state_dir(), current.preview_id, reason)?)
-            } catch {
-                err => Result.Err(map_identity_error(err)),
-            }
-            let force_reconcile = rm_res is Result.Err(_)
-            let reload_res = sync_store_after_identity_op_with_store(mut rt, force_reconcile)
-            match rm_res {
-                Result.Ok(tombstoned) => {
-                    if reload_res is Result.Err(r_err) {
-                        fail r_err
-                    }
-                    Result.Ok(tombstoned)
-                },
-                Result.Err(err) => Result.Err(err),
-            }
-        } catch {
-            err => Result.Err(err),
-        }
-        return match res {
-            Result.Ok(snap) => {
-                let ev_opt = try_publish_daemon_event_with_store(mut rt, "worktree.removed", std.json.encode(snap))
-                (json_ok_response("${std.json.encode_pretty(snap)}\n", false), ev_opt)
-            },
-            Result.Err(err) => (error_json_response(err), .None),
-        }
-    }
-
-    if req.path == "/v1/services/stop" {
-        if req.method != "POST" {
-            return (method_not_allowed_response("POST"), .None)
-        }
-        if !try_recover_store_sync_with_store(mut rt) {
-            return (error_json_response(store_sync_degraded_error(rt)), .None)
-        }
-        let parsed = try {
-            std.json.decode<StopServiceRequest>(req.body)?
-        } catch {
-            std.json.Bad { expected, .. } => {
-                return (error_json_response(Error.BadRequest {
-                    code: "INVALID_JSON",
-                    message: "Invalid service stop request JSON (expected ${expected}).",
-                }), .None)
-            },
-        }
-        let res: Result<bdev.contract.ServiceSnapshot, Error> = try {
-            let current = resolve_live_target_with_store(mut rt, parsed.target)?
-            check_service_mutation_guard(
-                current,
-                parsed.expected_generation,
-                parsed.expected_process_identity,
-                parsed.expected_process_id,
-            )?
-            stop_live_service_if_running_with_store(mut rt, current.service_id, current.generation, bdev.contract.LifecycleState.Stopped)?
-            if rt.store.has_orphaned_launch(current.service_id) {
-                fail orphaned_service_error(current.service_id)
-            }
-            let updated = resolve_live_target_with_store(mut rt, current.preview_id)?
-            Result.Ok(updated)
-        } catch {
-            err => Result.Err(err),
-        }
-        return match res {
-            Result.Ok(snap) => {
-                let ev_opt = try_publish_daemon_event_with_store(mut rt, "service.stopped", std.json.encode(snap))
-                (json_ok_response("${std.json.encode_pretty(snap)}\n", false), ev_opt)
-            },
-            Result.Err(err) => (error_json_response(err), .None),
-        }
+    if req.path == "/v1/worktrees/remove" || req.path == "/v1/services/stop" {
+        if req.method != "POST" { return (method_not_allowed_response("POST"), .None) }
+        return stop_request_inline_with_store(mut rt, req)
     }
 
     if req.path == "/v1/daemon/shutdown" {
@@ -1075,8 +977,6 @@ pub fn reconcile_live_launches_against_store_with_store(
         let latest = rt.store.generation_for(rec.service_id)
         let next_gen = if rec.phase is bdev.identity.PersistedLaunchPhase.Stopping { latest } else { latest + 1u64 }
         let is_removed = is_service_removed_in_store(rt.store, rec.service_id)
-        let is_stopping = rec.phase is bdev.identity.PersistedLaunchPhase.Stopping
-            | bdev.identity.PersistedLaunchPhase.Draining
         let is_orphaned = rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned
         let target_final = if is_removed {
             bdev.contract.LifecycleState.Removed
@@ -1112,44 +1012,8 @@ pub fn reconcile_live_launches_against_store_with_store(
                 )?
                 continue
             }
-            if is_removed && !is_stopping {
-                persist_shutdown_phase_with_store(
-                    mut rt.store,
-                    rec.service_id,
-                    handle,
-                    bdev.identity.PersistedLaunchPhase.Stopping,
-                    next_gen,
-                )?
-            }
-            let shut_out = try {
-                rt.supervisor.stop_incarnation(sid, inc)?
-            } catch {
-                err => fail Error.SupervisorFailed {
-                    code: "RECONCILE_STOP_FAILED",
-                    message: "failed stopping reconciled launch '${rec.service_id}': ${err}",
-                },
-            }
-            let updated_handle: bdev.runtime.SupervisedLaunch = try {
-                rt.supervisor.get_launch(sid, inc)?
-            } catch {
-                bdev.runtime.SupervisorError.UnknownService { .. }
-                | bdev.runtime.SupervisorError.StaleIncarnation { .. }
-                | bdev.runtime.SupervisorError.SpawnFailed { .. }
-                | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
-                | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
-                | bdev.runtime.SupervisorError.PersistenceFailed { .. }
-                | bdev.runtime.SupervisorError.AdapterInvalid { .. }
-                | bdev.runtime.SupervisorError.ReadinessUnauthorized { .. }
-                | bdev.runtime.SupervisorError.RuntimeFailed { .. } => handle.clone(),
-            }
-            finalize_shutdown_for_runtime_with_store(
-                mut rt,
-                rec.service_id,
-                updated_handle,
-                shut_out,
-                next_gen,
-                target_final,
-            )?
+            let job = claim_stop_with_store(mut rt, rec, handle, next_gen, target_final, .None)?
+            queue_stop_with_store(mut rt, job)?
             continue
         }
 
@@ -1159,38 +1023,8 @@ pub fn reconcile_live_launches_against_store_with_store(
                 if rec.port > 0u16 {
                     let _ = rt.ports.adopt_port(sid, inc, rec.port)
                 }
-                if is_removed && !is_stopping {
-                    persist_shutdown_phase_with_store(
-                        mut rt.store,
-                        rec.service_id,
-                        handle,
-                        bdev.identity.PersistedLaunchPhase.Stopping,
-                        next_gen,
-                    )?
-                }
-                let shut = bdev.runtime.terminate_execution_tree(
-                    mut handle,
-                    rt.sup_cfg.graceful_shutdown_ms,
-                    rt.sup_cfg.kill_reap_timeout_ms,
-                    rt.sup_cfg.poll_interval_ms,
-                )
-                if shut is bdev.runtime.ShutdownOutcome.Orphaned { reason } {
-                    let qport: Option<u16> = if rec.port > 0u16 { .Some(rec.port) } else { .None }
-                    rt.supervisor.retain_unresolved_cleanup(bdev.runtime.CleanupRecord {
-                        handle: handle.clone(),
-                        quarantined_port: qport,
-                        reason: "reconciled service cleanup did not confirm exit: ${reason}",
-                        last_outcome: shut.clone(),
-                    })
-                }
-                finalize_shutdown_for_runtime_with_store(
-                    mut rt,
-                    rec.service_id,
-                    handle,
-                    shut,
-                    next_gen,
-                    target_final,
-                )?
+                let job = claim_stop_with_store(mut rt, rec, handle, next_gen, target_final, .None)?
+                queue_stop_with_store(mut rt, job)?
             },
             bdev.runtime.AdoptOutcome.AlreadyExited => {
                 record_pending_port_release(mut rt, PendingPortRelease {
@@ -1248,22 +1082,14 @@ pub fn reconcile_live_launches_against_store_with_store(
             false
         }
         if !has_matching_record {
-            let shut_res: Result<bdev.runtime.ShutdownOutcome, bdev.runtime.SupervisorError> = try {
-                Result.Ok(rt.supervisor.stop_incarnation(h.service_id, h.incarnation)?)
-            } catch {
-                err => Result.Err(err),
-            }
-            if shut_res is Result.Ok(
-                bdev.runtime.ShutdownOutcome.AlreadyExited { .. }
-                | bdev.runtime.ShutdownOutcome.GracefulExit { .. }
-                | bdev.runtime.ShutdownOutcome.KilledAfterGrace { .. }
-            ) {
-                release_exited_port(mut rt.ports, h.service_id, h.incarnation, h.port)?
-            } else if shut_res is Result.Ok(bdev.runtime.ShutdownOutcome.Orphaned { .. }) {
-                if h.port > 0u16 {
-                    rt.ports.quarantine(h.service_id, h.incarnation, h.port)
-                }
-            }
+            let claim = "unrecorded ${h.service_id.value}/${h.incarnation.value}"
+            if rt.retiring.contains(claim) { continue }
+            rt.retiring.push(claim.clone())
+            rt.supervisor.end_publication(h.service_id, h.incarnation)
+            queue_stop_with_store(mut rt, StopJob {
+                claim, service: .None, handle: h.clone(), config: rt.sup_cfg.clone(),
+                final_state: bdev.contract.LifecycleState.Stopped,
+            })?
         }
     }
 
@@ -1274,6 +1100,7 @@ pub fn reconcile_live_launches_against_store_with_store(
     for i in 0u64..failed.len() {
         let prior = failed[i]
         let .Some(rec) = rt.store.find_launch_record(prior.service_id) else { continue }
+        if rt.retiring.contains(rec.service_id) { continue }
         if !(rec.phase is bdev.identity.PersistedLaunchPhase.Starting | bdev.identity.PersistedLaunchPhase.Running) {
             continue
         }
@@ -1282,8 +1109,9 @@ pub fn reconcile_live_launches_against_store_with_store(
             let h = active[j]
             if matches_launch_record(prior, h) && matches_launch_record(rec, h)
                 && !h.orphaned && !h.confirmed_exited && !h.ready_published {
-                stop_live_service_if_running_with_store(mut rt, rec.service_id,
-                    rt.store.generation_for(rec.service_id), bdev.contract.LifecycleState.Stopped)?
+                let job = claim_stop_with_store(mut rt, rec, h, rt.store.generation_for(rec.service_id) + 1u64,
+                    bdev.contract.LifecycleState.Stopped, .None)?
+                queue_stop_with_store(mut rt, job)?
                 break
             }
         }
@@ -1385,99 +1213,6 @@ pub fn check_service_mutation_guard(
             },
         }
     }
-}
-
-priv fn stop_live_service_if_running_with_store(
-    mut rt: RuntimeState,
-    service_id: str,
-    generation: u64,
-    final_state: bdev.contract.LifecycleState,
-) needs {
-    std.sys.Fs,
-    std.os.Libc,
-    std.sys.Clock,
-    std.sys.Process,
-    std.sys.ProcSys,
-    bdev.runtime.OsProcSys,
-    bdev.identity.Store,
-} fails { Error } {
-    if rt.retiring.contains(service_id) {
-        fail Error.Busy { state_dir: rt.store.state_dir(), reason: "Checkout cleanup in progress." }
-    }
-    let rec_opt = rt.store.find_launch_record(service_id)
-    let .Some(rec) = rec_opt else { return }
-    if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned {
-        fail orphaned_service_error(service_id)
-    }
-
-    let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
-    let inc = bdev.kernel.Incarnation { value: rec.incarnation }
-    let handle_opt: Option<bdev.runtime.SupervisedLaunch> = try {
-        .Some(rt.supervisor.get_launch(sid, inc)?)
-    } catch {
-        bdev.runtime.SupervisorError.UnknownService { .. }
-        | bdev.runtime.SupervisorError.StaleIncarnation { .. }
-        | bdev.runtime.SupervisorError.SpawnFailed { .. }
-        | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
-        | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
-        | bdev.runtime.SupervisorError.PersistenceFailed { .. }
-        | bdev.runtime.SupervisorError.AdapterInvalid { .. }
-        | bdev.runtime.SupervisorError.ReadinessUnauthorized { .. }
-        | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
-    }
-    let .Some(handle) = handle_opt else { return }
-    if handle.orphaned || !matches_launch_record(rec, handle) {
-        fail orphaned_service_error(service_id)
-    }
-
-    let next_gen = generation + 1u64
-    let persist_res: Result<(), Error> = try {
-        persist_shutdown_phase_with_store(
-            mut rt.store,
-            service_id,
-            handle,
-            bdev.identity.PersistedLaunchPhase.Stopping,
-            next_gen,
-        )?
-        Result.Ok(())
-    } catch {
-        err => Result.Err(err),
-    }
-    if persist_res is Result.Err(err) {
-        rt.store_sync_degraded = true
-        schedule_store_recovery_backoff(mut rt)
-        fail err
-    }
-
-    let shut_out = try {
-        rt.supervisor.stop_incarnation(sid, inc)?
-    } catch {
-        err => fail Error.SupervisorFailed {
-            code: "STOP_FAILED",
-            message: "failed stopping service '${service_id}': ${err}",
-        },
-    }
-    let updated_handle: bdev.runtime.SupervisedLaunch = try {
-        rt.supervisor.get_launch(sid, inc)?
-    } catch {
-        bdev.runtime.SupervisorError.UnknownService { .. }
-        | bdev.runtime.SupervisorError.StaleIncarnation { .. }
-        | bdev.runtime.SupervisorError.SpawnFailed { .. }
-        | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
-        | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
-        | bdev.runtime.SupervisorError.PersistenceFailed { .. }
-        | bdev.runtime.SupervisorError.AdapterInvalid { .. }
-        | bdev.runtime.SupervisorError.ReadinessUnauthorized { .. }
-        | bdev.runtime.SupervisorError.RuntimeFailed { .. } => handle.clone(),
-    }
-    finalize_shutdown_for_runtime_with_store(
-        mut rt,
-        service_id,
-        updated_handle,
-        shut_out,
-        next_gen,
-        final_state,
-    )?
 }
 
 priv fn overlay_live_service_snapshot(
@@ -2489,6 +2224,8 @@ priv fn run_server_with_barrier(
     let http_start_ch = std.sync.Channel.new<ProxyWorkerBundle>(1u64)
     let https_start_ch = std.sync.Channel.new<ProxyWorkerBundle>(1u64)
     let inspection_ch = std.sync.Channel.new<ReadyInspection>(1u64)
+    let stop_ch = std.sync.Channel.new<StopWork>(1u64)
+    std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| { rt.stops_in_background = true })
     send_proxy_worker_bundle(
         http_start_ch,
         ProxyWorkerBundle {
@@ -2588,6 +2325,10 @@ priv fn run_server_with_barrier(
                 share_opt_waker(main_waker_opt),
                 share_opt_barrier(test_barrier),
             )
+        }
+
+        let stop_worker = fork {
+            run_stop_worker(shared_rt.share(), stop_ch, share_opt_waker(main_waker_opt))
         }
 
         if ready_fd is .Some(rfd) {
@@ -2757,8 +2498,8 @@ priv fn run_server_with_barrier(
                         rt.inspecting = inspection_ch.try_send(seen) is .Ok(_)
                     }
                     queue_lost_readiness(rt, mut adopted_tasks)
-                    if !rt.needs_store_recovery() && rt.supervisor.pending_cleanup_count() > 0u64 {
-                        let _ = rt.supervisor.reconcile_pending_cleanups()
+                    if next_stop_work(mut rt) is .Some(work) && stop_ch.try_send(work.clone()) is .Ok(_) {
+                        stop_work_accepted(mut rt, work)
                     }
                     std.mem.replace<Vec<str>>(mut rt.revoked_runs, [])
                 })
@@ -2840,7 +2581,10 @@ priv fn run_server_with_barrier(
         let _ = std.tasks.Task.join(move worker_3)
         inspection_ch.close()
         let _ = std.tasks.Task.join(move inspection_worker)
+        stop_ch.close()
+        let _ = std.tasks.Task.join(move stop_worker)
     }
+    std.sync.Channel.close_drain<StopWork>(move stop_ch) { move _unread => () }
     std.sync.Channel.close_drain<ReadyInspection>(move inspection_ch) { move _unread => () }
 
     // Graceful shutdown cleanup sequence (ordered!):
@@ -2866,6 +2610,10 @@ priv fn run_server_with_barrier(
     std.sys.Poll.close(mut poller) ?? ()
     // 3. Stop all live supervised child trees cleanly so ZERO orphan processes survive graceful daemon stop!
     std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+        // Every worker has ended, so stops that were claimed but not started are free again.
+        rt.stops_in_background = false
+        rt.queued_stops = []
+        rt.retiring = []
         if !try_recover_store_sync(mut rt) { return }
         stop_all_live_services_on_shutdown(mut rt)
         if rt.needs_store_recovery() { return }
@@ -4720,6 +4468,10 @@ pub fn execute_control_request_shared(
             Result.Ok((snap, became_ready)) => encode_launch_snapshot_response(shared_rt, snap, became_ready),
             Result.Err(err) => error_json_response(err),
         }
+    }
+
+    if req.method == "POST" && (req.path == "/v1/services/stop" || req.path == "/v1/worktrees/remove") {
+        return stop_request_shared(shared_rt, req)
     }
 
     std.sync.Shared.with_mutex<RuntimeState, ControlResponse>(

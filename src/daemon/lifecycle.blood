@@ -315,6 +315,19 @@ pub fn execute_start_service_shared(
     std.sys.ProcSys,
     bdev.runtime.OsProcSys,
 } {
+    let relocated = std.sync.Shared.with_mutex<RuntimeState, Result<Option<StopJob>, Error>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Result<Option<StopJob>, Error> {
+            try { Result.Ok(claim_relocated_launch(mut rt, req.target)?) } catch { err => Result.Err(err) }
+        },
+    )
+    match relocated {
+        Result.Ok(.Some(job)) => {
+            if run_stop_shared(shared_rt, job) is Result.Err(err) { return Result.Err(err) }
+        },
+        Result.Ok(.None) => (),
+        Result.Err(err) => return Result.Err(err),
+    }
     let phase1_res: Result<LaunchedForWait, Error> = std.sync.Shared.with_mutex<RuntimeState, Result<LaunchedForWait, Error>>(
         shared_rt,
         |mut rt: RuntimeState| -> Result<LaunchedForWait, Error> {
@@ -500,6 +513,23 @@ priv fn phase1_prepare_and_spawn_for_run(
     )?
 }
 
+/// An explicit restart of a relocated preview retires the process bound to the old absolute
+/// cwd before a new incarnation is reserved.
+priv fn claim_relocated_launch(mut rt: RuntimeState, target: str) -> Option<StopJob> needs {
+    std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} fails { Error } {
+    if rt.shutdown_requested { fail store_sync_degraded_error(rt) }
+    let current = resolve_live_target(mut rt, target)?
+    let .Some(prior) = rt.store.find_launch_record(current.service_id) else { return .None }
+    if current.state == bdev.contract.LifecycleState.Removed || launch_at_registered_cwd(rt.store.state, prior) {
+        return .None
+    }
+    provide { bdev.identity.Store.AlreadyLocked } {
+        begin_service_stop_with_store(mut rt, current.service_id, current.generation, bdev.contract.LifecycleState.Stopped)?
+    }
+}
+
 priv fn phase1_prepare_and_spawn_for_start(
     mut rt: RuntimeState,
     req: StartServiceRequest,
@@ -523,16 +553,6 @@ priv fn phase1_prepare_and_spawn_for_start(
             message: "Worktree '${current.preview_id}' has been removed.",
             hint: .None,
         }
-    }
-    // An explicit restart of a relocated preview retires the process bound
-    // to the old absolute cwd before reserving a new incarnation.
-    if rt.store.find_launch_record(current.service_id) is .Some(prior)
-        && !launch_at_registered_cwd(rt.store.state, prior) {
-        provide { bdev.identity.Store.AlreadyLocked } {
-            stop_live_service_if_running_with_store(mut rt, current.service_id, current.generation,
-                bdev.contract.LifecycleState.Stopped)?
-        }
-        current = resolve_live_target(mut rt, req.target)?
     }
     ensure_service_not_currently_live(rt, current.service_id, current.preview_id)?
 
@@ -676,12 +696,14 @@ priv fn spawn_prepared_phase1_locked(
         err => Result.Err(err),
     }
     if reg_res is Result.Err(err) {
-        let _ = bdev.runtime.terminate_execution_tree(
-            mut handle,
-            rt.sup_cfg.graceful_shutdown_ms,
-            rt.sup_cfg.kill_reap_timeout_ms,
-            rt.sup_cfg.poll_interval_ms,
-        )
+        provide { bdev.identity.Store.AlreadyLocked } {
+            if rt.store.find_launch_record(service_id) is .Some(rec) {
+                let detail = launch_failure("SUPERVISOR_REGISTER_FAILED", "spawn", "The launch could not be registered.")
+                let job = claim_stop_with_store(mut rt, rec, handle, rec.generation,
+                    bdev.contract.LifecycleState.Failed, .Some(detail))?
+                queue_stop_with_store(mut rt, job)?
+            }
+        }
         fail Error.SupervisorFailed {
             code: "SUPERVISOR_REGISTER_FAILED",
             message: "failed registering active launch: ${err}",
@@ -722,9 +744,9 @@ priv fn finish_launch_shared(
     let startup_deadline_ns = std.sys.Clock.now() + launched.spec.readiness.startup_timeout_ms * 1_000_000u64
     loop {
         let phase2_out = phase2_wait_for_readiness(shared_rt, launched, startup_deadline_ns)
-        let finished: Result<Option<(bdev.contract.ServiceSnapshot, bool)>, Error> = std.sync.Shared.with_mutex<RuntimeState, Result<Option<(bdev.contract.ServiceSnapshot, bool)>, Error>>(
+        let finished: Result<StartStep, Error> = std.sync.Shared.with_mutex<RuntimeState, Result<StartStep, Error>>(
             shared_rt,
-            |mut rt: RuntimeState| -> Result<Option<(bdev.contract.ServiceSnapshot, bool)>, Error> {
+            |mut rt: RuntimeState| -> Result<StartStep, Error> {
                 try {
                     Result.Ok(phase3_finalize_launch_locked(mut rt, launched, phase2_out)?)
                 } catch {
@@ -733,11 +755,34 @@ priv fn finish_launch_shared(
             },
         )
         match finished {
-            Result.Ok(.Some(done)) => return Result.Ok(done),
-            Result.Ok(.None) => std.sys.Clock.sleep(std.time.nanos(readiness_poll_ms(launched.spec) * 1_000_000u64)),
+            Result.Ok(StartStep.Done { snap, ready }) => return Result.Ok((snap, ready)),
+            Result.Ok(StartStep.GiveUp { job }) => return give_up_start(shared_rt, launched, job),
+            Result.Ok(StartStep.LookAgain) => std.sys.Clock.sleep(std.time.nanos(readiness_poll_ms(launched.spec) * 1_000_000u64)),
             Result.Err(err) => return Result.Err(err),
         }
     }
+}
+
+priv enum StartStep {
+    Done { snap: bdev.contract.ServiceSnapshot, ready: bool },
+    /// The last check before publication did not hold.
+    LookAgain,
+    /// The start failed while its app still runs.
+    GiveUp { job: StopJob },
+}
+
+priv fn give_up_start(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>, launched: LaunchedForWait, job: StopJob,
+) -> Result<(bdev.contract.ServiceSnapshot, bool), Error> needs {
+    std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    if run_stop_shared(shared_rt, job) is Result.Err(err) { return Result.Err(err) }
+    std.sync.Shared.with_mutex<RuntimeState, Result<(bdev.contract.ServiceSnapshot, bool), Error>>(
+        shared_rt, |mut rt: RuntimeState| -> Result<(bdev.contract.ServiceSnapshot, bool), Error> {
+            try { Result.Ok((resolve_live_target(mut rt, launched.preview_id)?, false)) } catch { err => Result.Err(err) }
+        },
+    )
 }
 
 priv fn readiness_poll_ms(spec: bdev.adapters.LaunchSpec) -> u64 {
@@ -912,12 +957,11 @@ priv fn can_complete_start(rt: RuntimeState, launched: LaunchedForWait) -> bool 
     false
 }
 
-/// `.None` means the last check before publication did not hold and the start must look again.
 priv fn phase3_finalize_launch_locked(
     mut rt: RuntimeState,
     launched: LaunchedForWait,
     outcome: WaitReadyPhaseOutcome,
-) -> Option<(bdev.contract.ServiceSnapshot, bool)> needs {
+) -> StartStep needs {
     std.sys.Fs,
     std.os.Libc,
     std.sys.Clock,
@@ -957,11 +1001,11 @@ priv fn phase3_finalize_launch_locked(
                 fail store_sync_degraded_error(rt)
             }
             let snap = resolve_live_target(mut rt, launched.preview_id)?
-            if !snap.ready { return .Some((snap, false)) }
+            if !snap.ready { return StartStep.Done { snap, ready: false } }
             let _ = try_publish_daemon_event(mut rt, "service.ready", std.json.encode(snap))
-            return .Some((snap, true))
+            return StartStep.Done { snap, ready: true }
         }
-        return .None
+        return StartStep.LookAgain
     }
     if outcome is WaitReadyPhaseOutcome.Unverified { handle } {
         h = handle.clone()
@@ -977,12 +1021,24 @@ priv fn phase3_finalize_launch_locked(
         h = handle.clone()
         failure = detail.clone()
     }
-    // Only the current launch under the runtime lock may signal. Uncertain ownership
-    // permanently revokes this authority and retains the port for reconciliation.
+    // Only the current launch may be claimed, and only its claimant signals it. Uncertain
+    // ownership permanently revokes this authority and retains the port for reconciliation.
     if !h.confirmed_exited && !h.orphaned && failure.code != "PROCESS_UNVERIFIABLE" {
-        let _ = bdev.runtime.terminate_execution_tree(
-            mut h, rt.sup_cfg.graceful_shutdown_ms, rt.sup_cfg.kill_reap_timeout_ms, rt.sup_cfg.poll_interval_ms,
-        )
+        let .Some(rec) = rt.store.find_launch_record(launched.service_id) else { fail store_sync_degraded_error(rt) }
+        let claimed: Result<StopJob, Error> = provide { bdev.identity.Store.AlreadyLocked } {
+            try {
+                Result.Ok(claim_stop_with_store(mut rt, rec, h, rec.generation,
+                    bdev.contract.LifecycleState.Failed, .Some(failure))?)
+            } catch { err => Result.Err(err) }
+        }
+        match claimed {
+            Result.Ok(job) => return StartStep.GiveUp { job },
+            Result.Err(err) => {
+                // Nothing was signalled. The launch is stopped once the store is writable again.
+                remember_failed_start(mut rt, launched.service_id, h)
+                fail err
+            },
+        }
     }
     if h.confirmed_exited {
         let _ = record_unexpected_exit(mut rt, launched.service_id, h, failure)
@@ -992,7 +1048,7 @@ priv fn phase3_finalize_launch_locked(
         }
     }
     let snap = resolve_live_target(mut rt, launched.preview_id)?
-    .Some((snap, false))
+    StartStep.Done { snap, ready: false }
 }
 
 /// Commit the phase before releasing the mutex. Even a complete but unsynced
@@ -1544,6 +1600,7 @@ priv fn ensure_service_not_currently_live(
     preview_id: str,
 ) fails { Error } {
     if rt.store.find_launch_record(service_id) is .Some(rec) {
+        if rt.retiring.contains(service_id) { fail stop_in_progress_error(service_id, rec.root_pid) }
         if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned {
             fail Error.Conflict {
                 code: "SERVICE_ORPHANED",
