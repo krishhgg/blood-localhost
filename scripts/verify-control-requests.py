@@ -381,25 +381,27 @@ def main(bdev, state):
                     pass
                 quiet("refused")
 
-        def end_after_more(scheme):
-            """A client sends a byte too many and ends in the same write, while its start still runs. It is let go at once."""
-            start = json.dumps({"cwd": str(repo("left")), "adapter": "custom", "ready_timeout_ms": 8_000,
-                                "command": [sys.executable, "-c", "import time; time.sleep(60)"]}).encode()
-            with Tls(ports["https_port"], HOST) as client:
-                client.write(head_of("POST", "/v1/services/run", origin(scheme), f"X-Bdev-Control-Token: {token}",
-                                     f"Content-Length: {len(start)}") + start)
-                client.step(0, False)
-                time.sleep(1)
-                client.write(b" ")
-                client.ssl.SSL_shutdown(client.tls)
-                client.step(0, False)
-                began = time.monotonic()
-                client.done = True  # An end of the connection is what we wait for.
-                client.conn.setblocking(True)
-                client.conn.settimeout(4)
-                while client.conn.recv(65536):
-                    pass
-                assert time.monotonic() - began < 2
+        def end_while_waiting(scheme):
+            """A client ends its side in the same write as its start, or a second later behind a byte too many. It is let go at
+            once, while the start still runs."""
+            for later in (False, True):
+                start = json.dumps({"cwd": str(repo(f"left-{later}")), "adapter": "custom", "ready_timeout_ms": 8_000,
+                                    "command": [sys.executable, "-c", "import time; time.sleep(60)"]}).encode()
+                with Tls(ports["https_port"], HOST) as client:
+                    client.write(head_of("POST", "/v1/services/run", origin(scheme), f"X-Bdev-Control-Token: {token}",
+                                         f"Content-Length: {len(start)}") + start)
+                    if later:
+                        client.step(0, False)
+                        time.sleep(1)
+                        client.write(b" ")
+                    client.ssl.SSL_shutdown(client.tls)
+                    client.step(0, False)
+                    began = time.monotonic()
+                    client.conn.setblocking(True)
+                    client.conn.settimeout(4)
+                    while client.conn.recv(65536):  # The end of the connection is what we wait for.
+                        pass
+                    assert time.monotonic() - began < 2, f"later: {later}"
 
         def key_updates_before_connect(_scheme):
             """The replies fill the connection before the request goes to an app that takes no connection. The client reads
@@ -448,7 +450,7 @@ def main(bdev, state):
                  for case in (refused_first, refused_during_upload, late_body, whole_body, head, other_host)]
         cases.append(("http", late_while_suspended))
         # The last ones measure the daemon, so they run alone.
-        alone = (end_after_more, key_update_with_data, key_updates, key_updates_after_refusal, key_updates_before_connect)
+        alone = (end_while_waiting, key_update_with_data, key_updates, key_updates_after_refusal, key_updates_before_connect)
         for together in (cases, *([("https", case)] for case in alone if "https" in schemes)):
             chosen = [one for one in together if len(sys.argv) < 3 or one[1].__name__ in sys.argv[2:]]
             with ThreadPoolExecutor(7) as pool:
