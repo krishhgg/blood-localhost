@@ -22,12 +22,13 @@ import time
 
 REAL = shutil.which("certutil")
 
-# Runs instead of certutil. It can fail one step, wait in it like a password question, or kill bdev just before
-# or after it.
+# Runs instead of certutil. It can fail one step, only claim to have done it, wait in it like a password question, or
+# kill bdev just before or after it.
 WRAPPER = """#!/bin/sh
 plan=$(cat "$HOME/plan" 2>/dev/null)
 case " $* " in *" ${plan#* } "*) step=${plan% *} ;; *) step= ;; esac
 [ "$step" = fail ] && { echo "certutil: planned failure" >&2; exit 255; }
+[ "$step" = skip ] && exit 0
 [ "$step" = before ] && kill -9 $PPID && exit 1
 [ "$step" = wait ] && touch "$HOME/asking" && while [ -e "$HOME/plan" ]; do sleep 0.05; done
 "$REAL_CERTUTIL" "$@"; code=$?
@@ -141,6 +142,10 @@ class Fixture:
     def certutil(self, *args):
         return subprocess.run([REAL, "-d", f"sql:{self.db}", *map(str, args)], check=True, text=True,
                               capture_output=True, env=self.env).stdout
+
+    def lines(self, name):
+        """The trust of every certificate with exactly this name."""
+        return [trust for shown, trust in re.findall(r"^(\S.*?) +(\S*,\S*,\S*) *$", self.certutil("-L"), re.M) if shown == name]
 
     def names(self):
         listed = self.certutil("-L")
@@ -442,6 +447,86 @@ def linux_nss_other_certificate(fx):
     fx.shows(False, False, "fingerprint")
     assert [fx.installed()] == fingerprints(fx.other("replacement").read_text())
     assert fx.refused("untrust")[0] == "STORE_CORRUPT" and fx.names()
+
+
+def linux_nss_name_twice(fx):
+    """Another CA has our name as well. `certutil -D` would delete the newer one, and that is not ours."""
+    fx.nss()
+    fx.tls("trust")
+    fx.certutil("-A", "-t", "C,,", "-n", fx.nick, "-i", fx.other("replacement"))
+    before = fx.certutil("-L"), fx.certutil("-L", "-a", "-n", fx.nick)
+    fx.shows(None, False, "2 certificates")
+    for command in ("untrust", "trust"):
+        code, message = fx.refused(command)
+        assert code == "TLS_TRUST_CONFLICT" and "2 certificates" in message, (command, code, message)
+        assert (fx.certutil("-L"), fx.certutil("-L", "-a", "-n", fx.nick)) == before, command
+    # The state still knows our certificate, so the command works once the other one has another name.
+    fx.certutil("-D", "-n", fx.nick)
+    assert fingerprints(fx.certutil("-L", "-a", "-n", fx.nick)).count(fx.fp) == 1
+    assert fx.tls("untrust")["action"] == "untrusted" and not fx.names()
+
+
+def linux_nss_name_of_another(fx):
+    """Another CA has our name, and ours is there under another one. `certutil -L -n` prints both for each name."""
+    for trust in ("C,,", ",,"):
+        fx.db.exists() and shutil.rmtree(fx.db)
+        fx.nss()
+        fx.tls("trust")
+        fx.certutil("-D", "-n", fx.nick)
+        fx.certutil("-A", "-t", trust, "-n", fx.nick, "-i", fx.other("replacement"))
+        fx.certutil("-A", "-t", ",,", "-n", "moved", "-i", fx.state / "tls/ca.pem")
+        both = sorted(fingerprints(fx.certutil("-L", "-a", "-n", fx.nick)))
+        assert fx.fp in both and len(both) == 3
+        if trust == ",,":
+            code, message = fx.refused("trust")
+            assert code == "TLS_TRUST_CONFLICT" and "another certificate" in message, (code, message)
+            assert fx.lines(fx.nick) == [trust], "another certificate is trusted now"
+        code, message = fx.refused("untrust")
+        assert code == "TLS_TRUST_CONFLICT" and "another certificate" in message, (code, message)
+        assert fx.lines(fx.nick) == [trust] and "C" not in fx.lines("moved")[0], fx.certutil("-L")
+        assert sorted(fingerprints(fx.certutil("-L", "-a", "-n", fx.nick))) == both, "a certificate was removed"
+        fx.certutil("-D", "-n", fx.nick)
+        fx.certutil("-D", "-n", "moved")
+        assert fx.tls("untrust")["action"] == "already_untrusted"
+
+
+def linux_nss_longer_name(fx):
+    """A name that only begins with ours is another name."""
+    fx.nss()
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-subj",
+                    "/CN=other", "-keyout", fx.home / "own.key", "-out", fx.home / "own.pem"], check=True, capture_output=True)
+    longer = f"{fx.nick} copy"
+    fx.certutil("-A", "-t", "C,,", "-n", longer, "-i", fx.home / "own.pem")
+    assert fx.tls("trust")["action"] == "trusted" and fx.lines(fx.nick) == ["C,,"]
+    fx.shows(True, True)
+    assert fx.tls("untrust")["action"] == "untrusted" and fx.lines(fx.nick) == [] and fx.lines(longer) == ["C,,"]
+
+
+def linux_nss_only_claimed(fx):
+    """certutil says that it worked, and nothing changed."""
+    fx.nss()
+    fx.plan("skip", "-A")
+    assert fx.refused("trust")[0] == "TLS_TRUST_FAILED"
+    fx.go_on()
+    fx.tls("trust")
+    fx.plan("skip", "-D")
+    assert fx.refused("untrust")[0] == "TLS_UNTRUST_FAILED" and fx.names()
+    fx.go_on()
+    assert fx.tls("untrust")["action"] == "untrusted" and not fx.names()
+
+
+def linux_nss_no_copy(fx):
+    """The certificate to remove is only in the database, and `untrust` was stopped after its first step."""
+    fx.nss()
+    fx.tls("trust")
+    fx.tls("init", "--rotate-ca")
+    for _ in range(2):
+        (fx.state / "tls/trusted-ca.pem").unlink(missing_ok=True)
+        fx.plan("after", "-A")
+        fx.killed("untrust")
+        fx.go_on()
+        assert fx.names() and "C" not in fx.lines(fx.nick)[0]
+    assert fx.tls("untrust")["action"] == "untrusted" and not fx.names()
 
 
 def linux_nss_failed_steps(fx):
@@ -763,8 +848,9 @@ def main():
     else:
         cases.append(linux_export_only)
         if REAL:
-            cases += [linux_certutil_missing, linux_nss, linux_nss_other_certificate, linux_nss_failed_steps,
-                      linux_nss_crash, linux_nss_broken, linux_nss_password, *asking]
+            cases += [linux_certutil_missing, linux_nss, linux_nss_other_certificate, linux_nss_name_twice,
+                      linux_nss_name_of_another, linux_nss_longer_name, linux_nss_only_claimed, linux_nss_no_copy,
+                      linux_nss_failed_steps, linux_nss_crash, linux_nss_broken, linux_nss_password, *asking]
         else:
             print("SKIP the NSS cases, because certutil is not on PATH", flush=True)
             if os.environ.get("CI") == "true":

@@ -601,7 +601,7 @@ pub fn tls_untrust(
     }
 
     if std.os.target() is .Linux {
-        let removed = linux_user_untrust_ca(target_fp, euid, rec)?
+        let removed = linux_user_untrust_ca(tls_dir, target_fp, euid, rec)?
         forget_trusted_ca(tls_dir, rec, euid, now_rfc)?
         let action = if removed { "untrusted" } else { "already_untrusted" }
         return build_tls_status_response(verified_home.path, tls_dir, euid, .None, action)?
@@ -1148,9 +1148,16 @@ priv fn restore_trusted_copy(tls_dir: str, keychain: str, fp: str) -> str needs 
     } catch {
         _ => fail Error.SupervisorFailed { code: "TLS_KEYCHAIN_UNAVAILABLE", message: "Failed reading the login keychain." },
     }
-    let .Some(pem) = certificate_in(out, fp)? else {
+    save_trusted_copy(tls_dir, out, fp)?
+}
+
+/// Saves our certificate, taken from a text that a trust store printed, as the copy that `trust` should have left.
+priv fn save_trusted_copy(tls_dir: str, printed: str, fp: str) -> str needs {
+    std.os.Libc, std.sys.Random, std.sys.Process,
+} fails { Error } {
+    let .Some(pem) = certificate_in(printed, fp)? else {
         fail Error.SupervisorFailed {
-            code: "TLS_UNTRUST_FAILED", message: "The certificate with SHA-256 ${fp} could not be read from the login keychain.",
+            code: "TLS_UNTRUST_FAILED", message: "The certificate with SHA-256 ${fp} could not be read from the trust store.",
         }
     }
     save_atomic_bytes_with_mode(tls_dir, TLS_TRUSTED_CA_FILE, std.bytes.of_str("${pem}\n").view_of(), TLS_MODE_FILE_0644)?
@@ -1230,24 +1237,97 @@ priv fn run_certutil(nss_dir: str, args: Vec<str>) -> str needs { std.sys.Proces
     }
 }
 
+/// A name in an NSS database.
+priv struct NssName { dir: str, nick: str }
+
+/// The trust flags of the one certificate with exactly this name. Fails if there are several, because `certutil` cannot
+/// tell them apart.
+priv fn nss_flags_of_name(at: NssName) -> Option<str> needs { std.sys.Process } fails { Error } {
+    let found: Vec<str> = []
+    for line in run_certutil(at.dir, ["-L"])?.lines() {
+        if !line.starts_with("${at.nick} ") { continue }
+        let flags = line[at.nick.len()..line.len()].trim()
+        // Otherwise it is a longer name that begins with ours.
+        if !flags.contains(" ") { found.push(flags.clone()) }
+    }
+    if found.len() > 1u64 {
+        fail Error.BadRequest {
+            code: "TLS_TRUST_CONFLICT",
+            message: "The NSS database '${at.dir}' has ${found.len()} certificates with the name '${at.nick}', and certutil cannot say which one it would change. So bdev changed nothing. Delete or rename the ones that are not from bdev.",
+        }
+    }
+    if found.len() == 1u64 { .Some(found[0u64].clone()) } else { .None }
+}
+
 /// The trust flags of our certificate, or `.None` if the database certainly does not have it.
 /// `certutil -L -n` fails the same way for a missing name and a broken database, so list all.
 priv fn nss_trust_flags(nss_dir: str, ca_fp: str) -> Option<str> needs { std.os.Libc, std.sys.Process } fails { Error } {
     if !tls_path_exists(std.path.join(nss_dir, NSS_DATABASE_FILE))? { return .None }
     let nick = nss_nickname(ca_fp)
-    let lines = run_certutil(nss_dir, ["-L"])?.lines()
-    for i in 0u64..lines.len() {
-        if !lines[i].starts_with("${nick} ") { continue }
-        let flags = lines[i][nick.len()..lines[i].len()].trim().clone()
-        let pem = run_certutil(nss_dir, ["-L", "-a", "-n", nick.clone()])?
-        // Prints every certificate with the same subject, so also the CA of another state folder.
-        if certificate_in(pem, ca_fp)?.is_some() { return .Some(flags) }
+    let .Some(flags) = nss_flags_of_name(NssName { dir: nss_dir.clone(), nick: nick.clone() })? else { return .None }
+    // Prints every certificate with the same subject, so also the CA of another state folder.
+    if certificate_in(run_certutil(nss_dir, ["-L", "-a", "-n", nick.clone()])?, ca_fp)?.is_none() {
         fail Error.StoreCorrupt {
             path: nss_dir.clone(), line: .None,
             reason: "the certificate named '${nick}' does not have the expected fingerprint",
         }
     }
-    .None
+    .Some(flags)
+}
+
+/// Gives our certificate these trust flags, and adds it if it is not there. `certutil -A` goes by the certificate in the
+/// file, while `-M` and `-D` go by a name that another certificate may have. So if our name shows the new flags
+/// afterwards, it is the name of our certificate, provided that it showed others before.
+priv fn nss_set_trust(at: NssName, file: str, flags: str) -> bool needs { std.sys.Process } fails { Error } {
+    let _ = run_certutil(at.dir, ["-A", "-t", flags.clone(), "-n", at.nick.clone(), "-i", file.clone()])?
+    nss_flags_of_name(at)? == .Some(flags.clone())
+}
+
+/// Removes our certificate once it is proved that the name is its own. Returns false if it was already gone.
+priv fn nss_remove(tls_dir: str, nss_dir: str, ca_fp: str, euid: u32) -> bool needs {
+    std.os.Libc, std.sys.Random, std.sys.Process,
+} fails { Error } {
+    let .Some(flags) = nss_trust_flags(nss_dir, ca_fp)? else { return false }
+    let nick = nss_nickname(ca_fp)
+    let at = NssName { dir: nss_dir.clone(), nick: nick.clone() }
+    let pem = run_certutil(nss_dir, ["-L", "-a", "-n", nick.clone()])?
+    // If the name prints only our certificate, it is ours. The others with the same subject are printed with it.
+    let alone = pem.split("-----END CERTIFICATE-----").len() <= 2u64
+    if !alone {
+        let file = trusted_certificate_file(tls_dir, ca_fp, euid)? ?? save_trusted_copy(tls_dir, pem, ca_fp)?
+        // Distrusted, which hardly anyone sets. If an earlier `untrust` ended here, it needs another mark.
+        let mark = if flags == "p,p,p" { "p,p," } else { "p,p,p" }
+        if !nss_set_trust(at, file, mark)? {
+            fail Error.BadRequest {
+                code: "TLS_TRUST_CONFLICT",
+                message: "In the NSS database '${nss_dir}' the name '${nick}' belongs to another certificate, so bdev removed nothing. The certificate of bdev (SHA-256 ${ca_fp}) is there under another name and is no longer trusted. Delete it there, or give both their right names.",
+            }
+        }
+        // If the removal fails, it is trusted as before.
+        let _ = nss_set_trust(at, file, flags)?
+    }
+    let _ = run_certutil(nss_dir, ["-D", "-n", nick.clone()])?
+    if nss_flags_of_name(at)?.is_some() || (!alone && nss_still_has(nss_dir, ca_fp)?) {
+        fail Error.SupervisorFailed {
+            code: "TLS_UNTRUST_FAILED",
+            message: "certutil reported no error, but the certificate '${nick}' is still in the NSS database '${nss_dir}'. Run 'bdev tls untrust' again.",
+        }
+    }
+    true
+}
+
+/// Whether the database has our certificate under any name.
+priv fn nss_still_has(nss_dir: str, ca_fp: str) -> bool needs { std.sys.Process } fails { Error } {
+    for line in run_certutil(nss_dir, ["-L"])?.lines() {
+        // The flags have two commas and stand after the last space. The heading above them has no name.
+        let row = line.trim().clone()
+        let at = row.rfind(" ") ?? 0u64
+        let flags = row[at..row.len()].clone()
+        if at == 0u64 || flags.split(",").len() != 3u64 { continue }
+        let name = row[0u64..at].trim().clone()
+        if certificate_in(run_certutil(nss_dir, ["-L", "-a", "-n", name])?, ca_fp)?.is_some() { return true }
+    }
+    false
 }
 
 /// The first of the three groups is for TLS. `C` marks a CA trusted for servers.
@@ -1283,10 +1363,18 @@ priv fn linux_user_trust_ca(
         // Saved first, so that `untrust` knows the target if anything stops in between.
         record_pending_trust(tls_dir, rec, "linux-user-nss", nss_dir)?
         let nick = nss_nickname(ca_fp)
-        if flags.is_some() {
-            let _ = run_certutil(nss_dir, ["-M", "-t", "C,,", "-n", nick])?
-        } else {
-            let _ = run_certutil(nss_dir, ["-A", "-t", "C,,", "-n", nick, "-i", ca_cert_path.clone()])?
+        if !nss_set_trust(NssName { dir: nss_dir.clone(), nick: nick.clone() }, ca_cert_path, "C,,")? {
+            fail if flags.is_some() {
+                Error.BadRequest {
+                    code: "TLS_TRUST_CONFLICT",
+                    message: "In the NSS database '${nss_dir}' the name '${nick}' belongs to another certificate, and the one of bdev is there under another name. bdev did not change the other one. Delete or rename it and run 'bdev tls trust' again.",
+                }
+            } else {
+                Error.SupervisorFailed {
+                    code: "TLS_TRUST_FAILED",
+                    message: "certutil reported no error, but '${nick}' is not in the NSS database '${nss_dir}' as a trusted certificate.",
+                }
+            }
         }
         return ("linux-user-nss", nss_dir, false)
     }
@@ -1338,19 +1426,18 @@ priv fn remove_exported_ca(folder: str, ca_fp: str, euid: u32, rec: TlsStateReco
 
 /// Returns false if the certificate was already gone.
 priv fn linux_user_untrust_ca(
+    tls_dir: str,
     ca_fp: str,
     euid: u32,
     rec: TlsStateRecord,
-) -> bool needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process } fails { Error } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Random, std.sys.Process } fails { Error } {
     let .Some(home) = std.sys.home_dir() else {
         fail Error.SupervisorFailed { code: "TLS_UNTRUST_FAILED", message: "Cannot resolve user home directory." }
     }
     if rec.trust_backend == .Some("linux-user-nss") {
         let nss_dir = std.path.join(std.path.join(home, ".pki"), "nssdb")
         require_trust_target(rec, "linux-user-nss", nss_dir)?
-        if nss_trust_flags(nss_dir, ca_fp)?.is_none() { return false }
-        let _ = run_certutil(nss_dir, ["-D", "-n", nss_nickname(ca_fp)])?
-        return true
+        return nss_remove(tls_dir, nss_dir, ca_fp, euid)?
     }
     remove_exported_ca(linux_user_ca_dir(home), ca_fp, euid, rec)?
 }

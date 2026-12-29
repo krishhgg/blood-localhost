@@ -72,6 +72,7 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 **Local HTTPS on Linux**
 
 - With an NSS certificate database, `bdev tls trust` and `untrust` need `certutil` (package `libnss3-tools` on Debian and Ubuntu). If the database has a password, run `trust` in a terminal, where `certutil` asks for it. Without a terminal it fails.
+- `bdev tls trust` and `untrust` change or delete a certificate in an NSS database only if exactly one there has the name that `bdev` uses and it is the one that `bdev` made. Otherwise they say so and leave the other certificate alone.
 - Without an NSS certificate database, `bdev tls trust` only copies the certificate to a folder. No browser trusts it from there.
 
 **Local HTTPS on macOS**
