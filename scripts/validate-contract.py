@@ -385,7 +385,7 @@ def validate_revision(rev: Any, label: str) -> list[str]:
 
 def validate_metrics(metrics: Any, label: str) -> list[str]:
     req = {
-        "rss_bytes",
+        "memory_bytes",
         "cpu_ns",
         "cpu_percent",
         "active_http",
@@ -397,7 +397,7 @@ def validate_metrics(metrics: Any, label: str) -> list[str]:
     errors = check_exact_keys(metrics, req, label)
     if not isinstance(metrics, dict):
         return errors
-    for k in ("rss_bytes", "cpu_ns", "active_http", "active_sse", "hmr_ws", "stateful_ws", "running_jobs"):
+    for k in ("memory_bytes", "cpu_ns", "active_http", "active_sse", "hmr_ws", "stateful_ws", "running_jobs"):
         v = metrics.get(k)
         if v is not None and not is_u64_int(v):
             errors.append(f"{label}.{k}: expected integer in 0..{U64_MAX} or null")

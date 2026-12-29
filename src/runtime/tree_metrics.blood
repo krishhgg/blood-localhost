@@ -1,0 +1,514 @@
+/// Memory and CPU time of whole launch trees, for all running apps from one scan.
+///
+/// A launch's tree is its verified root, every process that carries its launch marker, the
+/// processes known to be its own from an earlier look, and the living descendants of all of these.
+/// A value that is not certain is `.None`, never zero and never a partial sum.
+///
+/// Known limits: a process without a readable marker that is outside every app's process group, and
+/// whose parent ended before a scan saw it, cannot be linked to an app, so it is not counted. Nor is
+/// a new process that the scan cannot read, if neither its marker nor its parent can be read.
+namespace bdev.runtime
+
+/// CPU time comes in clock ticks of up to 10 ms, rounded once for each process.
+priv const CPU_ROUNDING_NS: u64 = 20_000_000u64
+/// A reading that was not renewed for this long says nothing about the app any more.
+priv const TREE_READING_MAX_AGE_NS: u64 = 20_000_000_000u64
+
+/// One launch to measure.
+pub struct TreeTarget {
+    pub service_id: bdev.kernel.ServiceId,
+    pub incarnation: bdev.kernel.Incarnation,
+    pub root: bdev.kernel.ProcessEvidence,
+    pub known: Vec<TrackedMemberIdentity>,
+}
+
+/// What one scan found out about one launch.
+pub struct TreeReading {
+    pub service_id: bdev.kernel.ServiceId,
+    pub incarnation: bdev.kernel.Incarnation,
+    priv launch_nonce: u64,
+    priv taken_ns: u64,
+    pub memory_bytes: Option<u64> = .None,
+    pub cpu_ns: Option<u64> = .None,
+    pub cpu_percent: Option<f64> = .None,
+}
+
+@derive(Copy, Eq)
+priv struct MemberCpu {
+    pid: u32,
+    ppid: u32,
+    start_unix: i64,
+    start_usec: u32,
+    own_ns: u64,
+    waited_ns: u64,
+}
+
+/// The CPU counters of one complete scan of one launch.
+priv struct CpuSample {
+    at_ns: u64,
+    /// The youngest process on the machine at that scan. A process that was missed is older.
+    youngest_unix: i64,
+    youngest_usec: u32,
+    members: Vec<MemberCpu>,
+}
+
+@derive(Copy, Eq)
+priv enum CpuStep {
+    Percent { value: f64 },
+    /// The two samples cannot be compared. Count from the newer one.
+    Restart,
+}
+
+priv struct LaunchHistory {
+    service_id: bdev.kernel.ServiceId,
+    incarnation: bdev.kernel.Incarnation,
+    launch_nonce: u64,
+    members: Vec<TrackedMemberIdentity>,
+    baseline: Option<CpuSample>,
+}
+
+/// What earlier scans saw. Belongs to the worker that measures.
+pub struct TreeHistory {
+    priv launches: Vec<LaunchHistory>,
+}
+
+pub fn TreeHistory.new() -> TreeHistory { TreeHistory { launches: [] } }
+
+/// The current reading of exactly this launch.
+pub fn reading_of_launch(
+    readings: Vec<TreeReading>, launch: SupervisedLaunch, now_ns: u64,
+) -> Option<TreeReading> {
+    find_reading(readings, launch.service_id, launch.incarnation, launch.root_process.launch_nonce, now_ns)
+}
+
+priv fn find_reading(
+    readings: Vec<TreeReading>, service_id: bdev.kernel.ServiceId, incarnation: bdev.kernel.Incarnation,
+    launch_nonce: u64, now_ns: u64,
+) -> Option<TreeReading> {
+    for i in 0u64..readings.len() {
+        let r = readings[i]
+        if r.service_id == service_id && r.incarnation == incarnation && r.launch_nonce == launch_nonce {
+            if now_ns > r.taken_ns && now_ns - r.taken_ns > TREE_READING_MAX_AGE_NS { return .None }
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn same_target(h: LaunchHistory, t: TreeTarget) -> bool {
+    h.service_id == t.service_id && h.incarnation == t.incarnation && h.launch_nonce == t.root.launch_nonce
+}
+
+priv fn find_member(members: Vec<MemberCpu>, pid: u32) -> Option<MemberCpu> {
+    for i in 0u64..members.len() { if members[i].pid == pid { return .Some(members[i]) } }
+    .None
+}
+
+priv fn find_same_member(members: Vec<MemberCpu>, m: MemberCpu) -> Option<MemberCpu> {
+    let found = find_member(members, m.pid)?
+    if found.start_unix == m.start_unix && found.start_usec == m.start_usec { .Some(found) } else { .None }
+}
+
+priv fn total_cpu(members: Vec<MemberCpu>) -> Option<u64> {
+    let sum = 0u64
+    try {
+        for i in 0u64..members.len() { sum = sum.checked_add(members[i].own_ns)?.checked_add(members[i].waited_ns)? }
+        .Some(sum)
+    } catch { std.Overflow {} => .None }
+}
+
+/// The nearest process above `ended` in the older sample that still runs.
+priv fn surviving_ancestor(old: CpuSample, new: CpuSample, ended: MemberCpu) -> Option<MemberCpu> {
+    let at = ended
+    for _ in 0u64..old.members.len() {
+        let above = find_member(old.members, at.ppid)?
+        // A younger process has the parent's PID, but is not the parent.
+        if !start_time_not_before(at.start_unix, at.start_usec, above.start_unix, above.start_usec) { return .None }
+        at = above
+        if find_same_member(new.members, at) is .Some(_) { return .Some(at) }
+    }
+    .None
+}
+
+/// Whether the time of every process that ended since `old` arrived in the nearest process above it
+/// that still runs.
+priv fn ended_time_arrived(old: CpuSample, new: CpuSample, slack: u64) -> bool fails { std.Overflow } {
+    // For each such process, what its `waited_ns` must have reached.
+    let expected: Vec<MemberCpu> = []
+    for i in 0u64..old.members.len() {
+        let m = old.members[i]
+        if find_same_member(new.members, m) is .Some(_) { continue }
+        let .Some(heir) = surviving_ancestor(old, new, m) else { return false }
+        let used = m.own_ns.checked_add(m.waited_ns)?
+        for j in 0u64..expected.len() {
+            if expected[j].pid == heir.pid {
+                expected[j].waited_ns = expected[j].waited_ns.checked_add(used)?
+                break
+            }
+        } else { expected.push(MemberCpu { waited_ns: heir.waited_ns.checked_add(used)?, ..heir }) }
+    }
+    for i in 0u64..expected.len() {
+        let .Some(now) = find_same_member(new.members, expected[i]) else { return false }
+        if now.waited_ns.checked_add(slack)? < expected[i].waited_ns { return false }
+    }
+    true
+}
+
+/// How far the ticks of `processes` can be off.
+priv fn cpu_rounding(processes: u64) -> u64 fails { std.Overflow } { CPU_ROUNDING_NS.checked_mul(processes.checked_add(1u64)?)? }
+
+priv fn ended_members(old: CpuSample, new: CpuSample) -> u64 {
+    let ended = 0u64
+    for i in 0u64..old.members.len() { if find_same_member(new.members, old.members[i]) is .None { ended += 1u64 } }
+    ended
+}
+
+/// CPU use between two complete samples of one launch. 100 is one full core.
+///
+/// The time of a process that ended moves into its parent's `waited_ns` when the parent collects it,
+/// so the total stays comparable. Until then the scan still shows it, with its time. If it is gone and
+/// its time did not arrive, the total is wrong by an unknown amount.
+priv fn cpu_between(old: CpuSample, new: CpuSample, cores: u64) -> CpuStep {
+    try { checked_cpu_between(old, new, cores)? } catch { std.Overflow {} => CpuStep.Restart }
+}
+
+priv fn checked_cpu_between(old: CpuSample, new: CpuSample, cores: u64) -> CpuStep fails { std.Overflow } {
+    if new.at_ns <= old.at_ns { return CpuStep.Restart }
+    let elapsed = new.at_ns - old.at_ns
+    for i in 0u64..new.members.len() {
+        let m = new.members[i]
+        if find_same_member(old.members, m) is .Some(before) {
+            // A counter never goes back.
+            if m.own_ns < before.own_ns || m.waited_ns < before.waited_ns { return CpuStep.Restart }
+        } else if start_time_not_before(old.youngest_unix, old.youngest_usec, m.start_unix, m.start_usec) {
+            // It may have run before the older sample, which did not see it.
+            return CpuStep.Restart
+        }
+    }
+    let slack = cpu_rounding(ended_members(old, new))?
+    if !ended_time_arrived(old, new, slack)? { return CpuStep.Restart }
+    let .Some(was) = total_cpu(old.members) else { return CpuStep.Restart }
+    let .Some(is_now) = total_cpu(new.members) else { return CpuStep.Restart }
+    if is_now.checked_add(slack)? < was { return CpuStep.Restart }
+    let used = if is_now > was { is_now - was } else { 0u64 }
+    let rounding = cpu_rounding(new.members.len() + old.members.len())?
+    if used / (if cores == 0u64 { 1u64 } else { cores }) > elapsed.checked_add(rounding)? { return CpuStep.Restart }
+    // Two decimals are more than the clock ticks can tell.
+    CpuStep.Percent { value: (used.to_f64() * 10_000.0 / elapsed.to_f64()).to_u64().to_f64() / 100.0 }
+}
+
+/// The CPU use up to `sample`, which becomes the start of the next interval.
+priv fn next_percent(mut past: LaunchHistory, move sample: CpuSample, cores: u64) -> Option<f64> {
+    let step = if past.baseline is .Some(old) { cpu_between(old, sample, cores) } else { CpuStep.Restart }
+    past.baseline = .Some(sample)
+    if step is CpuStep.Percent { value } { .Some(value) } else { .None }
+}
+
+/// Which target each process belongs to, and for which targets the answer is not certain.
+priv struct TreeClaims {
+    owner: Map<u32, u64>,
+    uncertain: Vec<bool>,
+}
+
+priv fn started_with(info: BasicProcInfo, root: bdev.kernel.ProcessEvidence) -> bool {
+    start_time_not_before(info.start_unix, info.start_usec, root.start_unix, root.start_usec)
+}
+
+/// The scan with each PID once. If a PID was reused during the scan, the younger process has it.
+priv fn one_per_pid(procs: Vec<BasicProcInfo>) -> Vec<BasicProcInfo> {
+    let at: Map<u32, u64> = Map.new<u32, u64>()
+    let out: Vec<BasicProcInfo> = []
+    for i in 0u64..procs.len() {
+        let p = procs[i]
+        if at.lookup(p.pid) is .Some(k) {
+            if start_time_not_before(p.start_unix, p.start_usec, out[k].start_unix, out[k].start_usec) { out[k] = p }
+        } else {
+            at.insert(p.pid, out.len())
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// A process that the scan could not read, with what else is known about it.
+@derive(Copy, Eq)
+priv struct UnreadableProc {
+    pid: u32,
+    nonce: Option<u64>,
+    origin: Option<ProcOrigin>,
+}
+
+/// The unreadable processes that belong to a target, each with that target. On macOS every process of
+/// another user is unreadable, so one that nothing links to an app says nothing about any app.
+///
+/// `known` holds what the launches remember, with start times. `remembered` holds the PIDs of it that
+/// may still run. It decides only where the start time cannot be read, and then for every such app.
+priv fn link_unreadable(
+    procs: Vec<UnreadableProc>, owner: Map<u32, u64>, by_nonce: Map<u64, u64>,
+    known: Map<TrackedMemberIdentity, u64>, remembered: Vec<(u32, u64)>,
+) -> Vec<(u32, u64)> {
+    let links: Vec<(u32, u64)> = []
+    let done: Map<u32, bool> = Map.new<u32, bool>()
+    let grew = true
+    while grew {
+        grew = false
+        for i in 0u64..procs.len() {
+            let p = procs[i]
+            if done.contains(p.pid) { continue }
+            let targets: Vec<u64> = []
+            if p.nonce is .Some(n) && by_nonce.lookup(n) is .Some(t) { targets.push(t) }
+            if targets.is_empty() && p.origin is .Some(o) {
+                if owner.lookup(o.ppid) is .Some(t) { targets.push(t) } else { targets = targets_of(links, o.ppid) }
+            }
+            if targets.is_empty() {
+                if p.origin is .Some(o) {
+                    let id = TrackedMemberIdentity { pid: p.pid, start_unix: o.start_unix, start_usec: o.start_usec }
+                    if known.lookup(id) is .Some(t) { targets.push(t) }
+                } else { targets = targets_of(remembered, p.pid) }
+            }
+            if targets.is_empty() { continue }
+            for k in 0u64..targets.len() { links.push((p.pid, targets[k])) }
+            done.insert(p.pid, true)
+            grew = true
+        }
+    }
+    links
+}
+
+priv fn targets_of(pairs: Vec<(u32, u64)>, pid: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0u64..pairs.len() {
+        let (p, t) = pairs[i]
+        if p == pid { out.push(t) }
+    }
+    out
+}
+
+/// Assigns every process to at most one launch. The marker decides first, so an app that was
+/// started from inside another app's tree is never counted twice.
+priv fn claim_processes(
+    snapshot: ProcEnumSnapshot, targets: Vec<TreeTarget>, history: TreeHistory,
+) -> TreeClaims needs { std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys } {
+    let claims = TreeClaims { owner: Map.new<u32, u64>(), uncertain: [] }
+    let by_nonce: Map<u64, u64> = Map.new<u64, u64>()
+    let by_group: Map<u32, u64> = Map.new<u32, u64>()
+    // By PID and start time: the launches also remember processes that ended long ago.
+    let known: Map<TrackedMemberIdentity, u64> = Map.new<TrackedMemberIdentity, u64>()
+    let remembered: Vec<(u32, u64)> = []
+    let by_pid: Map<u32, BasicProcInfo> = Map.new<u32, BasicProcInfo>()
+    for i in 0u64..snapshot.procs.len() { by_pid.insert(snapshot.procs[i].pid, snapshot.procs[i]) }
+    for t in 0u64..targets.len() {
+        let target = targets[t]
+        let unsure = false
+        match inspect_process(target.root) {
+            // It lives, so without it in the scan the sum would lack the root.
+            bdev.kernel.InspectionOutcome.Observed { .. } => {
+                if by_pid.lookup(target.root.pid) is .Some(p) && !p.is_zombie
+                    && p.start_unix == target.root.start_unix && p.start_usec == target.root.start_usec {
+                    claims.owner.insert(target.root.pid, t)
+                } else { unsure = true }
+            },
+            // Its children may live on. Without a living member the launch has no value.
+            bdev.kernel.InspectionOutcome.ConfirmedExited { .. } => (),
+            _ => { unsure = true },
+        }
+        claims.uncertain.push(unsure)
+        by_nonce.insert(target.root.launch_nonce, t)
+        by_group.insert(target.root.pgid, t)
+        for i in 0u64..target.known.len() { known.insert(target.known[i], t) }
+        let scanned = false
+        for h in 0u64..history.launches.len() {
+            if !same_target(history.launches[h], target) { continue }
+            scanned = !history.launches[h].members.is_empty()
+            for i in 0u64..history.launches[h].members.len() {
+                let m = history.launches[h].members[i]
+                known.insert(m, t)
+                remembered.push((m.pid, t))
+            }
+        }
+        if !scanned { for i in 0u64..target.known.len() { remembered.push((target.known[i].pid, t)) } }
+    }
+    let unlinked: Vec<(u32, u64)> = []
+    for i in 0u64..snapshot.procs.len() {
+        let p = snapshot.procs[i]
+        if p.pid == 0u32 || p.is_zombie || claims.owner.contains(p.pid) { continue }
+        let after_any_root = for t in 0u64..targets.len() {
+            if started_with(p, targets[t].root) { break true }
+        } else { false }
+        if !after_any_root { continue }
+        match os_read_candidate_launch_nonce(p.pid) {
+            NonceReadOutcome.Found { nonce } => {
+                if by_nonce.lookup(nonce) is .Some(t) && started_with(p, targets[t].root) {
+                    claims.owner.insert(p.pid, t)
+                    continue
+                }
+            },
+            // The group alone does not prove that a process is the app's, so it is not counted. But
+            // it probably is, so the app's value is not certain unless something else links it.
+            NonceReadOutcome.NotPresent | NonceReadOutcome.AmbiguousOrMalformed => {
+                if by_group.lookup(p.pgid) is .Some(t) && started_with(p, targets[t].root) {
+                    unlinked.push((p.pid, t))
+                }
+            },
+        }
+        let id = TrackedMemberIdentity { pid: p.pid, start_unix: p.start_unix, start_usec: p.start_usec }
+        if known.lookup(id) is .Some(t) { claims.owner.insert(p.pid, t) }
+    }
+    // A zombie belongs to its parent's tree: its CPU time is not in the parent's counter yet.
+    let grew = true
+    while grew {
+        grew = false
+        for i in 0u64..snapshot.procs.len() {
+            let p = snapshot.procs[i]
+            if p.pid == 0u32 || claims.owner.contains(p.pid) { continue }
+            let .Some(t) = claims.owner.lookup(p.ppid) else { continue }
+            // The parent's PID may have been reused during the scan. A child is never older.
+            let .Some(parent) = by_pid.lookup(p.ppid) else { continue }
+            if !start_time_not_before(p.start_unix, p.start_usec, parent.start_unix, parent.start_usec) { continue }
+            if !started_with(p, targets[t].root) { continue }
+            claims.owner.insert(p.pid, t)
+            grew = true
+        }
+    }
+    for i in 0u64..unlinked.len() {
+        let (pid, t) = unlinked[i]
+        if !claims.owner.contains(pid) && !pid_confirmed_exited_or_zombie(pid) { claims.uncertain[t] = true }
+    }
+    let unreadable: Vec<UnreadableProc> = []
+    for i in 0u64..snapshot.unreadable_pids.len() {
+        let pid = snapshot.unreadable_pids[i]
+        let nonce: Option<u64> = if os_read_candidate_launch_nonce(pid) is NonceReadOutcome.Found { nonce: n } { .Some(n) } else { .None }
+        unreadable.push(UnreadableProc { pid, nonce, origin: os_read_origin_of_unreadable(pid) })
+    }
+    let links = link_unreadable(unreadable, claims.owner, by_nonce, known, remembered)
+    for i in 0u64..links.len() {
+        let (pid, t) = links[i]
+        // An ended one still counts until it is collected: its CPU time cannot be read either.
+        if !pid_confirmed_exited_or_zombie(pid) || os_read_origin_of_unreadable(pid).is_some() { claims.uncertain[t] = true }
+    }
+    claims
+}
+
+/// A tree's members with every parent before its children. A child that ends while the tree is read
+/// is then missing, and never counted both by itself and in its parent.
+priv fn parents_first(procs: Vec<BasicProcInfo>, owner: Map<u32, u64>, target: u64) -> Vec<BasicProcInfo> {
+    let left: Vec<BasicProcInfo> = []
+    for i in 0u64..procs.len() {
+        if owner.lookup(procs[i].pid) == .Some(target) { left.push(procs[i]) }
+    }
+    let out: Vec<BasicProcInfo> = []
+    while !left.is_empty() {
+        let waiting: Map<u32, bool> = Map.new<u32, bool>()
+        for i in 0u64..left.len() { waiting.insert(left[i].pid, true) }
+        let rest: Vec<BasicProcInfo> = []
+        for i in 0u64..left.len() {
+            if waiting.contains(left[i].ppid) { rest.push(left[i]) } else { out.push(left[i]) }
+        }
+        // Parents cannot form a circle, unless a PID was reused during the scan.
+        if rest.len() == left.len() {
+            for i in 0u64..rest.len() { out.push(rest[i]) }
+            break
+        }
+        left = rest
+    }
+    out
+}
+
+priv struct TreeSums {
+    memory: Option<u64>,
+    cpu: Option<Vec<MemberCpu>>,
+    live: Vec<TrackedMemberIdentity>,
+}
+
+/// Reads every member. A process that has ended by now has no memory any more, but its CPU time is
+/// between two counters, so this scan has no CPU value.
+priv fn read_members(members: Vec<BasicProcInfo>) -> TreeSums needs { std.sys.Fs, std.sys.Process, OsProcSys } {
+    let memory: Option<u64> = .Some(0u64)
+    let cpu: Vec<MemberCpu> = []
+    let cpu_ok = true
+    let live: Vec<TrackedMemberIdentity> = []
+    for i in 0u64..members.len() {
+        let m = members[i]
+        let bytes: Option<u64> = if m.is_zombie { .None } else { os_read_proc_memory(m.pid) }
+        // Read last, so its start time also shows that the PID was not reused meanwhile.
+        let time = os_read_proc_cpu(m.pid)
+        let same = time is .Some(c) && c.start_unix == m.start_unix && c.start_usec == m.start_usec
+        if same && time is .Some(c) {
+            cpu.push(MemberCpu { pid: m.pid, ppid: m.ppid, start_unix: m.start_unix, start_usec: m.start_usec,
+                own_ns: c.own_ns, waited_ns: c.waited_ns })
+        } else {
+            cpu_ok = false
+        }
+        if m.is_zombie { continue }
+        let ended = if time is .Some(_) && !same { true } else { pid_confirmed_exited_or_zombie(m.pid) }
+        if ended { continue }
+        live.push(TrackedMemberIdentity { pid: m.pid, start_unix: m.start_unix, start_usec: m.start_usec })
+        // A running program always uses memory. Zero means that it is starting or ending.
+        memory = if memory is .Some(sum) && same && bytes is .Some(b) && b > 0u64 {
+            try { .Some(sum.checked_add(b)?) } catch { std.Overflow {} => .None }
+        } else { .None }
+    }
+    if live.is_empty() { return TreeSums { memory: .None, cpu: .None, live } }
+    TreeSums { memory, cpu: if cpu_ok { .Some(cpu) } else { .None }, live }
+}
+
+priv fn take_history(mut history: TreeHistory, target: TreeTarget) -> LaunchHistory {
+    for i in 0u64..history.launches.len() {
+        if same_target(history.launches[i], target) { return history.launches[i].clone() }
+    }
+    LaunchHistory { service_id: target.service_id, incarnation: target.incarnation,
+        launch_nonce: target.root.launch_nonce, members: [], baseline: .None }
+}
+
+/// Measures every target from one scan. Only reads, and never waits for a process.
+pub fn read_launch_trees(mut history: TreeHistory, targets: Vec<TreeTarget>) -> Vec<TreeReading> needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys,
+} {
+    if targets.is_empty() {
+        history.launches = []
+        return []
+    }
+    measure_trees(mut history, targets, os_enumerate_tree_procs())
+}
+
+priv fn measure_trees(
+    mut history: TreeHistory, targets: Vec<TreeTarget>, move snapshot: ProcEnumSnapshot,
+) -> Vec<TreeReading> needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys,
+} {
+    let out: Vec<TreeReading> = []
+    let kept: Vec<LaunchHistory> = []
+    snapshot.procs = one_per_pid(snapshot.procs)
+    let claims = claim_processes(snapshot, targets, history)
+    let youngest_unix = 0i64
+    let youngest_usec = 0u32
+    for i in 0u64..snapshot.procs.len() {
+        let p = snapshot.procs[i]
+        if start_time_not_before(p.start_unix, p.start_usec, youngest_unix, youngest_usec) {
+            youngest_unix = p.start_unix
+            youngest_usec = p.start_usec
+        }
+    }
+    let cores = std.os.cpu_count()
+    for t in 0u64..targets.len() {
+        let target = targets[t]
+        let past = take_history(mut history, target)
+        let now = std.sys.Clock.now()
+        let reading = TreeReading { service_id: target.service_id, incarnation: target.incarnation,
+            launch_nonce: target.root.launch_nonce, taken_ns: now }
+        if !snapshot.scan_incomplete && !claims.uncertain[t] {
+            let sums = read_members(parents_first(snapshot.procs, claims.owner, t))
+            reading.memory_bytes = sums.memory
+            past.members = sums.live
+            if sums.cpu is .Some(members) {
+                reading.cpu_ns = total_cpu(members)
+                let sample = CpuSample { at_ns: now, youngest_unix, youngest_usec, members }
+                reading.cpu_percent = next_percent(mut past, move sample, cores)
+            }
+        }
+        out.push(reading)
+        kept.push(past)
+    }
+    history.launches = kept
+    out
+}
