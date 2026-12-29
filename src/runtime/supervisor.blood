@@ -455,6 +455,8 @@ pub struct SupervisedLaunch {
     priv publications_ended: u64 = 0u64,
     priv verified_readiness: Option<VerifiedReadinessEvidence> = .None,
     priv nonce_gap: NonceGap = NonceGap {},
+    /// The process that kept the last stop from being confirmed, if it was not the root.
+    priv left_pid: u32 = 0u32,
     pub last_rss_bytes: Option<u64>,
     pub last_cpu_ns: Option<u64>,
 }
@@ -465,6 +467,11 @@ priv fn clear_handle_readiness(mut handle: SupervisedLaunch) {
     handle.published_endpoint = .None
     handle.readiness_checked_at = .None
     handle.verified_readiness = .None
+}
+
+/// The process to name when a stop was not confirmed.
+pub fn SupervisedLaunch.unstopped_pid(handle: SupervisedLaunch) -> u32 {
+    if handle.left_pid == 0u32 { handle.root_process.pid } else { handle.left_pid }
 }
 
 /// Compares two `SupervisedLaunch` handles by their complete authoritative launch identity:
@@ -1510,11 +1517,14 @@ priv fn inspect_execution_tree_impl(
             nonce_verified: has_nonce,
         }
         surviving.push(td)
+        if renewed_ownership && handle.nonce_gap.is_about(node.pid, node.start_unix, node.start_usec) {
+            handle.nonce_gap.end(std.sys.Clock.now())
+        }
         remember_descendant(mut handle.known_descendants, td, renewed_ownership)
     }
 
     if !root_alive && surviving.is_empty() && unproven_group_member(handle, all_procs) is .Some(member) {
-        note_gap_of(mut handle, member)
+        note_unverified_member(mut handle, member)
         clear_handle_readiness(mut handle)
         handle.confirmed_exited = false
         return TreeExitStatus.Unavailable
@@ -1539,8 +1549,9 @@ priv fn inspect_execution_tree_impl(
 
 /// A process that is left in the group of an exited root and may belong to the launch although it was
 /// never recorded. The launch has not certainly ended then, also when the process shows no nonce,
-/// because the app may have started it with a cleaned environment. A running process with the group's own number shows that the number was
-/// given out again after the group had ended. With several members, this is the one with the lowest PID.
+/// because the app may have started it with a cleaned environment. A running process with the group's
+/// own number shows that the number was given out again after the group had ended. With several
+/// members, this is the one whose checks are being counted, or else the one with the lowest PID.
 priv fn unproven_group_member(
     handle: SupervisedLaunch, procs: Vec<BasicProcInfo>,
 ) -> Option<BasicProcInfo> needs { std.sys.Fs, OsProcSys } {
@@ -1552,7 +1563,11 @@ priv fn unproven_group_member(
         let cand = procs[i]
         if cand.is_zombie || cand.pgid != root.pgid { continue }
         if cand.pid == root.pgid { return .None }
-        if cand.pid == handle.log_writer_process.pid || (first is .Some(f) && f.pid < cand.pid) { continue }
+        if cand.pid == handle.log_writer_process.pid
+            || matches_known_descendant_pid_start(handle.known_descendants, cand) { continue }
+        let counted = handle.nonce_gap.is_about(cand.pid, cand.start_unix, cand.start_usec)
+        if !counted && first is .Some(f) && (f.pid < cand.pid
+            || handle.nonce_gap.is_about(f.pid, f.start_unix, f.start_usec)) { continue }
         if identified && (!start_time_not_before(cand.start_unix, cand.start_usec, root.start_unix, root.start_usec)
             || carries_other_nonce(cand.pid, root.launch_nonce)) { continue }
         first = .Some(cand)
@@ -1560,9 +1575,10 @@ priv fn unproven_group_member(
     first
 }
 
-/// Collect the status of a direct root that an inspection found exited, without waiting.
-pub fn reap_exited_root(mut handle: SupervisedLaunch) needs { std.sys.ProcSys, std.sys.Clock } {
-    ensure_direct_root_reaped(mut handle, 0u64)
+/// Collect the status of a direct root that an inspection found exited, without waiting. False while
+/// the system still counts that child as running, and then it has not exited.
+pub fn reap_exited_root(mut handle: SupervisedLaunch) -> bool needs { std.sys.ProcSys, std.sys.Clock } {
+    !(wait_direct_root(mut handle, 0u64) is ChildWait.Running)
 }
 
 /// Collect a confirmed exit's wait status and let the detached writer finish its last segment.
@@ -1578,18 +1594,21 @@ pub fn collect_confirmed_exit(
 /// What a stop reports when it saw no exit. Only a confirmed different process or a confirmed loss
 /// of control is orphaned. A root that has readably carried no launch nonce for long enough counts
 /// as lost here and nowhere else, because only a stop needs an end. Everything else stays ours, for a
-/// later attempt.
+/// later attempt. The launch then remembers which process is left, so that the answer can name it.
 priv fn exit_not_confirmed(mut handle: SupervisedLaunch, reason: str) -> ShutdownOutcome needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, OsProcSys,
 } {
     clear_handle_readiness(mut handle)
+    handle.left_pid = 0u32
     // A root that was never identified is only ours while we hold it as an uncollected child.
     if handle.holds_unidentified_root() { return ShutdownOutcome.Unconfirmed { reason: reason.clone() } }
     let never_identified = handle.root_process.start_unix == 0i64 && !handle.root_process.control_capable
         && !handle.root_reaped
     let root = handle.root_process
-    if handle.orphaned || never_identified || descendant_left_control(handle)
-        || handle.nonce_gap.is_lasting(root.pid, root.start_unix, root.start_usec)
+    let (left_pid, left_control) = look_at_the_rest(handle)
+    handle.left_pid = left_pid
+    if handle.orphaned || never_identified || left_control
+        || (handle.nonce_gap.is_lasting(root.pid, root.start_unix, root.start_usec) && inspect_process_nonce(root).1)
         || launch_standing(handle, TreeExitStatus.Unavailable) is LaunchStanding.Lost {
         handle.orphaned = true
         return ShutdownOutcome.Orphaned { reason: reason.clone() }
@@ -1597,34 +1616,58 @@ priv fn exit_not_confirmed(mut handle: SupervisedLaunch, reason: str) -> Shutdow
     ShutdownOutcome.Unconfirmed { reason: reason.clone() }
 }
 
-/// A descendant that left its group is only ours through its launch nonce or a live ancestor.
-/// Once the root has exited, one that readably carries no such nonce cannot be verified again. The
-/// same goes for a process in the group that was never recorded, once its nonce was missing for long.
-priv fn descendant_left_control(handle: SupervisedLaunch) -> bool needs {
+/// What is left of a launch whose root has exited: a process to name, 0 for none, and whether the
+/// launch is out of our control. A descendant that left its group is only ours through its launch
+/// nonce or a live ancestor. One that readably carries no such nonce cannot be verified again. A
+/// process in the group that was never recorded is given up once it could not be verified for long,
+/// but not while it, or another process of the group, is verified at this moment.
+priv fn look_at_the_rest(handle: SupervisedLaunch) -> (u32, bool) needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, OsProcSys,
 } {
     // The exit of an adopted root is never collected, so it is looked up.
     if !handle.root_reaped
-        && !(inspect_process(handle.root_process) is bdev.kernel.InspectionOutcome.ConfirmedExited { .. }) { return false }
+        && !(inspect_process(handle.root_process) is bdev.kernel.InspectionOutcome.ConfirmedExited { .. }) { return (0u32, false) }
     let scan = os_enumerate_basic_procs()
-    if scan.scan_incomplete { return false }
-    if unproven_group_member(handle, scan.procs) is .Some(m)
-        && handle.nonce_gap.is_lasting(m.pid, m.start_unix, m.start_usec) { return true }
+    if scan.scan_incomplete { return (0u32, false) }
+    let left_pid = 0u32
+    if unproven_group_member(handle, scan.procs) is .Some(m) {
+        left_pid = m.pid
+        if handle.nonce_gap.is_lasting(m.pid, m.start_unix, m.start_usec) && !group_is_verified(handle, scan.procs) {
+            return (left_pid, true)
+        }
+    }
     for i in 0u64..scan.procs.len() {
         let cand = scan.procs[i]
+        if left_pid == 0u32 && !cand.is_zombie && matches_known_descendant_pid_start(handle.known_descendants, cand) {
+            left_pid = cand.pid
+        }
         if !left_its_group(handle, cand) { continue }
         match os_read_candidate_launch_nonce(cand.pid) {
-            NonceReadOutcome.Found { nonce } => { if nonce != handle.root_process.launch_nonce { return true } },
+            NonceReadOutcome.Found { nonce } => { if nonce != handle.root_process.launch_nonce { return (cand.pid, true) } },
             NonceReadOutcome.NotPresent => {
                 // An earlier daemon started an adopted launch, and little is known about what it did.
                 let gone = if handle.root_reaped { nonce_stays_absent(cand) }
                     else { handle.nonce_gap.is_lasting(cand.pid, cand.start_unix, cand.start_usec) }
-                if gone { return true }
+                if gone { return (cand.pid, true) }
             },
             NonceReadOutcome.AmbiguousOrMalformed => (),
         }
     }
+    (left_pid, false)
+}
+
+/// Whether a process of the group is certainly ours now, as a recorded descendant or by our nonce.
+priv fn group_is_verified(handle: SupervisedLaunch, procs: Vec<BasicProcInfo>) -> bool needs { std.sys.Fs, OsProcSys } {
+    for i in 0u64..procs.len() {
+        let cand = procs[i]
+        if cand.is_zombie || cand.pgid != handle.root_process.pgid { continue }
+        if matches_known_descendant(handle.known_descendants, cand) || shows_our_nonce(handle, cand.pid) { return true }
+    }
     false
+}
+
+priv fn shows_our_nonce(handle: SupervisedLaunch, pid: u32) -> bool needs { std.sys.Fs, OsProcSys } {
+    os_read_candidate_launch_nonce(pid) is NonceReadOutcome.Found { nonce } && nonce == handle.root_process.launch_nonce
 }
 
 priv fn left_its_group(handle: SupervisedLaunch, cand: BasicProcInfo) -> bool {
@@ -1646,7 +1689,17 @@ priv fn note_descendant_gap(mut handle: SupervisedLaunch, procs: Vec<BasicProcIn
     if first is .Some(left) { note_gap_of(mut handle, left) }
 }
 
-/// Counts one reading of a process of the launch after the root exited.
+/// Counts one look at a process of the group that was never recorded, after the root exited. Whatever
+/// it shows instead of our nonce, it could not be verified.
+priv fn note_unverified_member(mut handle: SupervisedLaunch, left: BasicProcInfo) needs {
+    std.sys.Fs, std.sys.Clock, OsProcSys,
+} {
+    let now = std.sys.Clock.now()
+    if shows_our_nonce(handle, left.pid) { handle.nonce_gap.end(now) }
+    else { handle.nonce_gap.note(left.pid, left.start_unix, left.start_usec, now) }
+}
+
+/// Counts one reading of a recorded descendant after the root exited.
 priv fn note_gap_of(mut handle: SupervisedLaunch, left: BasicProcInfo) needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, OsProcSys,
 } {
@@ -1668,6 +1721,22 @@ priv fn nonce_stays_absent(cand: BasicProcInfo) -> bool needs {
             || !(os_read_candidate_launch_nonce(cand.pid) is NonceReadOutcome.NotPresent) { return false }
     }
     true
+}
+
+/// One look can fall into the `exec` of a process, whose identity is unreadable then. Looks at the
+/// whole tree again while the budget lasts. A mismatch or revoked authority stays terminal.
+priv fn inspect_with_rechecks(mut handle: SupervisedLaunch, mut budget: RecheckBudget) -> TreeExitStatus needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys, OsProcSys,
+} {
+    let look_ns = std.sys.Clock.now()
+    let status = inspect_execution_tree(mut handle)
+    while status is TreeExitStatus.Unavailable && !handle.orphaned {
+        budget.spend_since(look_ns)
+        if budget.left_ns == 0u64 { break }
+        look_ns = pause_before_recheck(mut budget)
+        status = inspect_execution_tree(mut handle)
+    }
+    status
 }
 
 /// Gracefully shuts down the entire owned execution tree (`SIGTERM` -> bounded `grace_ms` ->
@@ -1709,17 +1778,7 @@ pub fn terminate_execution_tree(
         }
     }
 
-    let look_ns = std.sys.Clock.now()
-    let initial = inspect_execution_tree(mut handle)
-    // One look can fall into the `exec` of a process, whose identity is unreadable then. Look at the
-    // whole tree again while the budget lasts. A mismatch or revoked authority stays terminal.
-    while initial is TreeExitStatus.Unavailable && !handle.orphaned {
-        budget.spend_since(look_ns)
-        if budget.left_ns == 0u64 { break }
-        look_ns = std.sys.Clock.now()
-        std.sys.Clock.sleep(RECHECK_PAUSE)
-        initial = inspect_execution_tree(mut handle)
-    }
+    let initial = inspect_with_rechecks(mut handle, mut budget)
     // Observation can confirm natural exit but cannot restore revoked authority.
     // This also covers repeated stops and retained cleanup handles.
     if handle.orphaned && !(initial is TreeExitStatus.ConfirmedExited { .. }) {
@@ -4465,6 +4524,15 @@ priv fn RecheckBudget.spend_since(mut budget: RecheckBudget, start_ns: u64) need
     budget.left_ns = if spent >= budget.left_ns { 0u64 } else { budget.left_ns - spent }
 }
 
+/// Pauses and charges that at once, so that it counts also when the next look succeeds. Returns when
+/// that look begins.
+priv fn pause_before_recheck(mut budget: RecheckBudget) -> u64 needs { std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    std.sys.Clock.sleep(RECHECK_PAUSE)
+    budget.spend_since(from)
+    std.sys.Clock.now()
+}
+
 /// Signals one process of the launch. While it cannot be read, for example inside `exec`, nothing is
 /// sent and it is tried again until the budget is spent. A different start time, group or nonce is
 /// final at once.
@@ -4483,8 +4551,7 @@ priv fn signal_with_rechecks(
         if tried is .Some(outcome) { return outcome }
         budget.spend_since(look_ns)
         if budget.left_ns == 0u64 { return bdev.kernel.SignalOutcome.UnverifiableOrphaned }
-        look_ns = std.sys.Clock.now()
-        std.sys.Clock.sleep(RECHECK_PAUSE)
+        look_ns = pause_before_recheck(mut budget)
     }
 }
 
