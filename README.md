@@ -54,8 +54,9 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 - On macOS, an app that listens on `::ffff:127.0.0.1` is not accepted. Java programs that bind to `127.0.0.1` may listen in this form.
 - If a disk is unmounted and another disk without the checkout takes its place at the same path, the system can give it the same device number. `bdev` then treats the worktree as deleted, and its preview answers 410 from then on.
 
-**Diagnostics**
+**Logs and diagnostics**
 
+- `bdev logs` shows `?` for every byte that is not valid UTF-8. The original byte is only in the log files.
 - `bdev inspect` looks for hardcoded addresses only in the top folder of the checkout, and only in the first 128 KiB of a file.
 
 **Local HTTPS**
