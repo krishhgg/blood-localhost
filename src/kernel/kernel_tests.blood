@@ -2732,3 +2732,134 @@ test "kernel metrics count for a lost listener's app and not for an unreadable o
     let refused = step_ok(inspect(idle, InspectionOutcome.Unavailable).state, sample)
     assert refused.effects[0u64] is Effect.IgnoreStaleEvent { reason: StaleReason.UnexpectedState, .. }
 }
+
+priv fn reject_first(status: u16, code: RejectCode) -> Effect {
+    Effect.RejectRequest { request_id: RequestId { value: 1u64 }, status, code }
+}
+
+/// One launch on port 4801 whose process was out of our control when it was spawned, with one
+/// request waiting for it. Returns the state, the process and the id of the startup deadline.
+priv fn spawned_without_control() -> (State, ProcessEvidence, EffectId) needs { std.test.Asserts } {
+    let sid = ServiceId { value: 1u64 }
+    let inc = Incarnation { value: 1u64 }
+    let queued = page_at(
+        step_ok(registered("nr.bdev.localhost", true, false), Event.StartService { service_id: sid, now_tick: 1u64 }).state,
+        "nr.bdev.localhost",
+        1u64,
+        1u64,
+    ).state
+    let deadline = queued.services[0u64].startup_deadline_id ?? EffectId { value: 0u64 }
+    let reserve_eff = if queued.services[0u64].pending_op is .Some(op) { op.effect_id } else { EffectId { value: 0u64 } }
+    let reserved = step_ok(queued, Event.PortReserved {
+        service_id: sid, incarnation: inc, effect_id: reserve_eff, port: 4801u16, launch_nonce: 0x4801u64,
+    }).state
+    let spawn_eff = if reserved.services[0u64].pending_op is .Some(op) { op.effect_id } else { EffectId { value: 0u64 } }
+    let proc = sample_proc(9801u32, 0x4801u64, false)
+    let state = step_ok(reserved, Event.ProcessSpawned { service_id: sid, incarnation: inc, effect_id: spawn_eff, process: proc }).state
+    (state, proc, deadline)
+}
+
+test "kernel confirmed loss of control wins over a process that cannot be read" {
+    let sid = ServiceId { value: 1u64 }
+    let inc = Incarnation { value: 1u64 }
+    let reason = OrphanReason.ProcessControlUnavailable
+    let (start, proc, deadline) = spawned_without_control()
+    let cancel = Effect.CancelStartupTimer { service_id: sid, incarnation: inc, effect_id: deadline }
+    let quarantine = Effect.QuarantinePort { service_id: sid, incarnation: inc, port: 4801u16, reason }
+    let record = Effect.RecordOrphaned { service_id: sid, incarnation: inc, reason }
+    let controlled = ProcessEvidence { control_capable: true, ..proc }
+
+    // Any check gives the launch up, whether or not it could read the process. A later check that
+    // says it can be controlled does not take the loss back.
+    for out in [
+        probe_result(start, InspectionOutcome.Unavailable, ListenerOwnership.Unavailable, 2u64),
+        inspect(start, InspectionOutcome.Unavailable),
+        inspect(start, InspectionOutcome.Observed { process: controlled }),
+    ] {
+        assert out.effects == [cancel.clone(), quarantine.clone(), reject_first(503u16, RejectCode.ServiceOrphaned), record.clone()]
+        let svc = out.state.services[0u64]
+        assert svc.state == InternalState.Orphaned
+        assert svc.unreadable_checks == 0u64
+        assert svc.port_reservation is PortReservation.Quarantined { port: 4801u16, .. }
+        // Nothing afterwards holds it as unreadable, signals it, or frees its port.
+        assert step_ok(out.state, Event.StartupTimedOut { service_id: sid, incarnation: inc, effect_id: deadline }).effects == [
+            Effect.IgnoreStaleEvent { service_id: sid, incarnation: inc, effect_id: deadline, reason: StaleReason.UnexpectedState },
+        ]
+        assert inspect(out.state, InspectionOutcome.Unavailable).effects.is_empty()
+        let removed = step_ok(out.state, Event.RemoveWorktree { service_id: sid, expected_revision: svc.revision })
+        assert removed.effects == [Effect.PersistTombstone { service_id: sid, revision: removed.state.services[0u64].revision }]
+    }
+
+    // The same without any check in between.
+    let timed_out = step_ok(start, Event.StartupTimedOut { service_id: sid, incarnation: inc, effect_id: deadline })
+    assert timed_out.effects == [reject_first(503u16, RejectCode.StartupTimedOut), quarantine.clone(), record.clone()]
+    assert timed_out.state.services[0u64].state == InternalState.Orphaned
+    let stopped = step_ok(start, Event.StopService { service_id: sid })
+    assert stopped.effects == [reject_first(503u16, RejectCode.ServiceStopped), cancel.clone(), quarantine.clone(), record.clone()]
+    assert stopped.state.services[0u64].state == InternalState.Orphaned
+    let removed = step_ok(start, Event.RemoveWorktree { service_id: sid, expected_revision: start.services[0u64].revision })
+    assert removed.effects == [
+        cancel.clone(),
+        reject_first(410u16, RejectCode.WorktreeRemoved),
+        quarantine.clone(),
+        record.clone(),
+        Effect.PersistTombstone { service_id: sid, revision: removed.state.services[0u64].revision },
+    ]
+    assert inspect(removed.state, InspectionOutcome.Unavailable).effects.is_empty()
+}
+
+test "kernel abort timer of another launch or of a removed service changes nothing" {
+    let sid = ServiceId { value: 1u64 }
+    let inc = Incarnation { value: 1u64 }
+    let (open, _) = ready_with_stream(Config { unreadable_checks_before_abort: 1u64 })
+    let held = inspect(open, InspectionOutcome.Unavailable)
+    let timer_eff = match held.effects[0u64] { Effect.ArmUnreadableTimer { effect_id, .. } => effect_id, _ => EffectId { value: 0u64 } }
+    let other = Incarnation { value: 2u64 }
+    let foreign = step_ok(held.state, Event.UnreadableTimerExpired { service_id: sid, incarnation: other, effect_id: timer_eff })
+    assert foreign.effects == [Effect.IgnoreStaleEvent {
+        service_id: sid, incarnation: other, effect_id: timer_eff, reason: StaleReason.IncarnationMismatch,
+    }]
+    assert foreign.state.services[0u64].active_leases.len() == 1u64
+    assert foreign.state.services[0u64].unreadable_timer_id == .Some(timer_eff)
+
+    let removed = step_ok(held.state, Event.RemoveWorktree { service_id: sid, expected_revision: held.state.services[0u64].revision }).state
+    assert step_ok(removed, Event.UnreadableTimerExpired { service_id: sid, incarnation: inc, effect_id: timer_eff }).effects == [
+        Effect.IgnoreStaleEvent { service_id: sid, incarnation: inc, effect_id: timer_eff, reason: StaleReason.ServiceRemoved },
+    ]
+}
+
+test "kernel request waiting for the next launch is answered when the stop for sleep is called off" {
+    let sid = ServiceId { value: 1u64 }
+    let inc = Incarnation { value: 1u64 }
+    let (idle, _) = idle_ready(Config {})
+    let drain = step_ok(idle, Event.InitiateDrain { service_id: sid, expected_revision: idle.services[0u64].revision, now_tick: 0u64 })
+    let drain_eff = match drain.effects[0u64] { Effect.ArmDrainTimer { effect_id, .. } => effect_id, _ => EffectId { value: 0u64 } }
+    let stopping = step_ok(drain.state, Event.DrainTimerExpired { service_id: sid, incarnation: inc, effect_id: drain_eff, now_tick: 0u64 })
+    let sig_eff = match stopping.effects[0u64] { Effect.SendSignal { effect_id, .. } => effect_id, _ => EffectId { value: 0u64 } }
+    let waiting = page_at(stopping.state, "nr.bdev.localhost", 3u64, 102u64)
+    assert waiting.effects.is_empty()
+    assert waiting.state.services[0u64].waiters.len() == 1u64
+    let unsent = step_ok(waiting.state, Event.SignalResultObserved {
+        service_id: sid, incarnation: inc, effect_id: sig_eff, outcome: SignalOutcome.UnverifiableOrphaned,
+    })
+    assert unsent.effects == only_reject(RejectCode.ServiceNotReady, 3u64)
+    assert unsent.state.services[0u64].waiters.is_empty()
+    assert unsent.state.services[0u64].state == InternalState.RootUnreadable
+}
+
+test "kernel limit of zero unreadable checks works like a limit of one" {
+    let sid = ServiceId { value: 1u64 }
+    let inc = Incarnation { value: 1u64 }
+    assert !decide_unreadable_abort(0u64, 0u64, true)
+    assert decide_unreadable_abort(1u64, 0u64, true)
+    for limit in [0u64, 1u64] {
+        let (open, _) = ready_with_stream(Config { unreadable_checks_before_abort: limit })
+        let held = inspect(open, InspectionOutcome.Unavailable)
+        assert held.state.services[0u64].unreadable_checks == 1u64
+        let timer_eff = match held.effects[0u64] { Effect.ArmUnreadableTimer { effect_id, .. } => effect_id, _ => EffectId { value: 0u64 } }
+        assert step_ok(held.state, Event.UnreadableTimerExpired { service_id: sid, incarnation: inc, effect_id: timer_eff }).effects.len() == 1u64
+        // A removal still waits for a check that identifies the process.
+        let removed = step_ok(held.state, Event.RemoveWorktree { service_id: sid, expected_revision: held.state.services[0u64].revision })
+        for i: u64 in 0u64..removed.effects.len() { assert !(removed.effects[i] is Effect.SendSignal { .. }) }
+    }
+}
