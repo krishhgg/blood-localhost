@@ -51,16 +51,17 @@ while True:
     threading.Thread(target=serve, args=(listener.accept()[0],), daemon=True).start()
 """
 # Answers once it has the head and then stores the upload. `/slow` first pauses for longer than any limit for dropping.
-# A GET returns the hash of every upload that arrived whole.
+# A GET returns the hash of every upload that arrived whole, and how many connections are open besides its own.
 STORE = """
 const seen = {}
-require('http').createServer((req, res) => {
-  if (req.method === 'GET') return res.end(JSON.stringify(seen))
+const app = require('http').createServer((req, res) => {
+  if (req.method === 'GET') return app.getConnections((_, open) => res.end(JSON.stringify([seen, open - 1])))
   const hash = require('crypto').createHash('sha256')
   req.on('data', part => hash.update(part)).on('end', () => { seen[req.url] = hash.digest('hex') }).on('error', () => {})
   if (req.url.includes('slow')) { req.pause(); setTimeout(() => req.resume(), 2500) }
   res.writeHead(202, {'Content-Length': 2}); res.end('ok')
-}).listen(process.env.PORT, '127.0.0.1')
+})
+app.listen(process.env.PORT, '127.0.0.1')
 """
 # Writes its upload in parts and has the answer long before the last one.
 STREAM = """
@@ -134,13 +135,15 @@ def check_stored(cli, service, trust):
     while True:
         client = connect("direct")
         client.request("GET", "/")
-        stored = json.loads(client.getresponse().read())
-        if stored == sent or time.monotonic() > until:
+        stored, still_open = json.loads(client.getresponse().read())
+        client.close()
+        if (stored, still_open) == (sent, 0) or time.monotonic() > until:
             break
         time.sleep(0.1)
     wrong = sorted(path for path in sent if stored.get(path) != sent[path])
     assert not wrong, f"not stored whole: {wrong}"
-    print(f"PASS an app that answers first and then stores the upload got every byte of all {len(sent)} uploads")
+    assert still_open == 0, f"{still_open} connections to the app were left open"
+    print(f"PASS an app that answers first and then stores the upload got every byte of all {len(sent)} uploads, and no connection to it is left open")
 
 
 def main(bdev, home):
