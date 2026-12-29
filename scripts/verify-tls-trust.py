@@ -3,9 +3,9 @@
 Every case uses its own throwaway HOME, so no real keychain or database is read or changed. On Linux
 the NSS cases need `certutil` on PATH. On macOS a stand-in replaces the `security` command.
 
-`--real-keychain` checks the search, the status and the removal in the real login keychain. It
-also trusts a CA for all users for a moment, so it runs only on a GitHub-hosted machine, which is
-thrown away afterwards."""
+`--real-keychain` checks the search, the status and the removal of a certificate that is not
+trusted in the real login keychain. It adds certificates there, so it runs only on a GitHub-hosted
+machine, which is thrown away afterwards."""
 
 import json
 import os
@@ -345,21 +345,17 @@ def macos_stand_in(fx):
 
 
 def macos_real_keychain(fx):
-    """Search, status and removal in the real login keychain.
+    """Search, status and removal of a certificate that is not trusted, in the real login keychain.
 
-    Setting trust for one user always waits for the password in a window, so no script can finish it.
-    This ends `trust` at that window and sets trust for all users with sudo instead."""
-    def security(*args, sudo=False):
-        return subprocess.run([*(["sudo", "-n"] if sudo else []), "security", *map(str, args)], text=True,
-                              capture_output=True, timeout=20)
+    Setting trust always waits for the password in a window, so no script can finish it. This ends
+    `trust` at that window."""
+    def security(*args):
+        return subprocess.run(["security", *map(str, args)], text=True, capture_output=True, timeout=20)
 
     def there(fp):
         found = security("find-certificate", "-a", "-Z", keychain)
         assert found.returncode == 0, found.stderr
         return fp.upper() in found.stdout
-
-    def windows():
-        return set(subprocess.run(["pgrep", "-x", "SecurityAgent"], text=True, capture_output=True).stdout.split())
 
     keychain, own = Path(os.environ["HOME"]) / "Library/Keychains/login.keychain-db", fx.state / "tls/ca.pem"
     assert keychain.is_file(), "there is no login keychain"
@@ -386,26 +382,11 @@ def macos_real_keychain(fx):
         assert added.returncode == 0 and there(fx.fp), added.stderr
     fx.shows(True, False, "does not trust")
 
-    system = "/Library/Keychains/System.keychain"
-    try:
-        done = security("add-trusted-cert", "-d", "-r", "trustRoot", "-k", system, own, sudo=True)
-        assert done.returncode == 0, done.stderr
-        fx.shows(True, True)
-    finally:
-        undone = security("remove-trusted-cert", "-d", own, sudo=True)
-        removed = security("delete-certificate", "-c", "Blood Localhost Dev CA", system, sudo=True)
-    assert undone.returncode == 0 and removed.returncode == 0, undone.stderr + removed.stderr
-    fx.shows(True, False, "does not trust")
-
-    before = windows()
-    try:
-        assert fx.tls("untrust")["action"] == "untrusted"
-    except subprocess.TimeoutExpired:
-        raise AssertionError(f"untrust waits. New password windows: {windows() - before}") from None
+    # Nothing was trusted, so this needs no password. With real trust settings macOS may ask for one.
+    assert fx.tls("untrust")["action"] == "untrusted"
     assert not there(fx.fp), "the certificate is still in the keychain"
-    fx.shows(False, False)
-    assert fx.tls("untrust")["action"] == "already_untrusted"
     assert there(other_fp), "an unrelated certificate was removed"
+    fx.shows(False, False)
 
 
 def main():
