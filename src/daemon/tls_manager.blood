@@ -11,6 +11,8 @@
 /// - Trust & untrust support both real user-level OS backends (macOS login keychain / Linux
 ///   user NSS) AND a deterministic isolated trust-store directory (`--trust-store-dir` or
 ///   `BDEV_TLS_TRUST_STORE_DIR`) so tests and CI never mutate the developer/runner keychain.
+/// - `init`, `trust` and `untrust` hold one lock from their first read to their last write, so none
+///   of them acts on a state that another one is changing. `status` takes no lock.
 /// - `untrust` targets ONLY our exact tracked CA SHA-256 fingerprint and never removes
 ///   unrelated CA certificates.
 namespace bdev.daemon
@@ -25,6 +27,8 @@ pub const TLS_TRUSTED_CA_FILE: str = "trusted-ca.pem"
 pub const TLS_CA_KEY_FILE: str = "ca.key.pem"
 pub const TLS_LEAF_CERT_FILE: str = "leaf.pem"
 pub const TLS_LEAF_KEY_FILE: str = "leaf.key.pem"
+/// Held by `init`, `trust` and `untrust`. It stays when they end, because a new file would be a new lock.
+pub const TLS_LOCK_FILE: str = "tls.lock"
 pub const TLS_TRUST_STORE_ENV_VAR: str = "BDEV_TLS_TRUST_STORE_DIR"
 pub const TLS_TRUST_BUNDLE_FILE: str = "ca-bundle.pem"
 pub const TLS_LEAF_RENEWAL_WINDOW_SECS: i64 = 30i64 * 86400i64
@@ -148,6 +152,8 @@ pub fn tls_init(
     let tls_dir_path = std.path.join(verified_home.path, TLS_DIR_NAME)
     let verified_tls = ensure_verified_fallback_dir(tls_dir_path)?
     let euid = verified_tls.euid
+    let lock = lock_tls_folder(verified_tls.path, euid)?
+    defer std.os.close_quiet(move lock)
 
     let ca_cert_path = std.path.join(verified_tls.path, TLS_CA_CERT_FILE)
     let ca_key_path = std.path.join(verified_tls.path, TLS_CA_KEY_FILE)
@@ -257,6 +263,10 @@ pub fn tls_init(
                 dns_names.view_of(),
             )?
         } catch {
+            bdev.transport.TlsSetupError.CaKeyMismatch => fail Error.BadRequest {
+                code: "TLS_CA_KEY_MISMATCH",
+                message: "ca.key.pem is not the key of ca.pem, so a new certificate would not be trusted. Restore the right key, or run 'bdev tls init --rotate-ca' for a new CA.",
+            },
             err => fail Error.SupervisorFailed {
                 code: "TLS_RENEW_FAILED",
                 message: "failed renewing local TLS leaf certificate from existing CA: ${err}",
@@ -394,6 +404,8 @@ pub fn tls_trust(
     let tls_dir = std.path.join(verified_home.path, TLS_DIR_NAME)
     let euid = verified_home.euid
     verify_existing_private_tls_dir(tls_dir, euid)?
+    let lock = lock_tls_folder(tls_dir, euid)?
+    defer std.os.close_quiet(move lock)
 
     let state_path = std.path.join(tls_dir, TLS_STATE_FILE_NAME)
     let .Some(rec) = read_tls_state_optional(state_path, euid)? else {
@@ -416,6 +428,8 @@ pub fn tls_trust(
     // Saved before the state names its fingerprint and before a store is touched. A copy that no
     // saved fingerprint matches is ignored.
     save_atomic_bytes_with_mode(tls_dir, TLS_TRUSTED_CA_FILE, ca_pem.view_of(), TLS_MODE_FILE_0644)?
+    // The trust store gets this copy, so it is always the certificate that the state names.
+    let trusted_ca_path = std.path.join(tls_dir, TLS_TRUSTED_CA_FILE)
 
     let now_rfc = std.time.format_rfc3339(std.sys.Clock.wall())
     let isolated_opt = resolve_isolated_trust_dir(trust_store_dir_override)?
@@ -463,7 +477,7 @@ pub fn tls_trust(
     if std.os.target() is .MacOs {
         let keychain = resolve_macos_login_keychain()?
         require_trust_target(rec, "macos-login-keychain", keychain)?
-        let already = macos_keychain_has_sha256(keychain, ca_fp)? && macos_trusts_certificate(keychain, ca_cert_path)?
+        let already = macos_keychain_has_sha256(keychain, ca_fp)? && macos_trusts_certificate(keychain, trusted_ca_path)?
         if !already {
             record_pending_trust(tls_dir, rec, "macos-login-keychain", keychain)?
             let cmd = std.sys.argv_command([
@@ -473,7 +487,7 @@ pub fn tls_trust(
                 "trustRoot",
                 "-k",
                 keychain.clone(),
-                ca_cert_path.clone(),
+                trusted_ca_path.clone(),
             ])
             let run_res: Result<std.sys.Output, str> = try {
                 Result.Ok(std.sys.Process.run(cmd)?)
@@ -499,7 +513,7 @@ pub fn tls_trust(
     }
 
     if std.os.target() is .Linux {
-        let (backend, target, already) = linux_user_trust_ca(tls_dir, ca_cert_path, ca_pem.view_of(), ca_fp, euid, rec)?
+        let (backend, target, already) = linux_user_trust_ca(tls_dir, trusted_ca_path, ca_pem.view_of(), ca_fp, euid, rec)?
         let updated = TlsStateRecord {
             trusted: backend != "linux-user-ca-dir",
             trust_backend: .Some(backend),
@@ -537,6 +551,8 @@ pub fn tls_untrust(
     let tls_dir = std.path.join(verified_home.path, TLS_DIR_NAME)
     let euid = verified_home.euid
     verify_existing_private_tls_dir(tls_dir, euid)?
+    let lock = lock_tls_folder(tls_dir, euid)?
+    defer std.os.close_quiet(move lock)
 
     let state_path = std.path.join(tls_dir, TLS_STATE_FILE_NAME)
     let .Some(rec) = read_tls_state_optional(state_path, euid)? else {
@@ -1376,6 +1392,50 @@ priv fn verify_existing_private_tls_dir(dir: str, expected_uid: u32) needs { std
             }
         },
     }
+}
+
+/// Fails at once if another `init`, `trust` or `untrust` holds the lock.
+///
+/// The commands that bdev starts inherit it on purpose. If `trust` is killed, the password window of
+/// `security` stays open and can still install the certificate, so the lock ends with the last of both.
+priv fn lock_tls_folder(tls_dir: str, expected_uid: u32) -> std.os.Fd needs { std.os.Libc } fails { Error } {
+    let path = std.path.join(tls_dir, TLS_LOCK_FILE)
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd = try {
+        std.os.open(path, flags, TLS_MODE_FILE_0600)?
+    } catch {
+        std.os.Errno { code } if code == std.os.ELOOP => fail Error.InsecureLayout {
+            path, reason: "refusing symlink at the TLS lock file",
+        },
+        std.os.Errno { code } => fail Error.StoreIo { path, detail: "failed opening the TLS lock file (errno ${code})" },
+    }
+    errdefer std.os.close_quiet(move fd)
+    let raw_fd = fd.borrow().raw_fd()
+    let st = std.sys.zero_stat()
+    try {
+        let _ = std.os.Libc.fstat(raw_fd, mut st)?
+    } catch {
+        std.os.Errno { code } => fail Error.StoreIo { path, detail: "fstat failed on the TLS lock file (errno ${code})" },
+    }
+    let mode = std.sys.stat_mode(st)
+    if (mode & TLS_STAT_TYPE_MASK) != TLS_STAT_REG_TYPE || std.sys.stat_uid(st) != expected_uid
+        || (mode & TLS_STAT_PERM_MASK) != TLS_MODE_FILE_0600.to_u16()
+    {
+        fail Error.InsecureLayout { path, reason: "the TLS lock file must be a regular 0600 file of the current user" }
+    }
+    try {
+        std.os.flock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        let _ = std.os.Libc.fcntl(raw_fd, std.os.F_SETFD, 0i32)?
+    } catch {
+        // 35 is EAGAIN on macOS.
+        std.os.Errno { code } if code == std.os.EAGAIN || code == 35i32 => fail Error.Conflict {
+            code: "TLS_BUSY",
+            message: "Another 'bdev tls' command is running, and it may be waiting at a password window.",
+            hint: .Some("Finish or cancel the other command, then try again."),
+        },
+        std.os.Errno { code } => fail Error.StoreIo { path, detail: "failed locking the TLS folder (errno ${code})" },
+    }
+    move fd
 }
 
 priv fn is_regular_owned_file(path: str, expected_uid: u32, require_0600: bool) -> bool needs { std.os.Libc } {

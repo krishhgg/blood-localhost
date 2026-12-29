@@ -19,23 +19,27 @@ import time
 
 REAL = shutil.which("certutil")
 
-# Runs instead of certutil. It can fail one step, or kill bdev just before or after it.
+# Runs instead of certutil. It can fail one step, wait in it like a password question, or kill bdev just before
+# or after it.
 WRAPPER = """#!/bin/sh
 plan=$(cat "$HOME/plan" 2>/dev/null)
 case " $* " in *" ${plan#* } "*) step=${plan% *} ;; *) step= ;; esac
 [ "$step" = fail ] && { echo "certutil: planned failure" >&2; exit 255; }
 [ "$step" = before ] && kill -9 $PPID && exit 1
+[ "$step" = wait ] && touch "$HOME/asking" && while [ -e "$HOME/plan" ]; do sleep 0.05; done
 "$REAL_CERTUTIL" "$@"; code=$?
 [ "$step" = after ] && kill -9 $PPID
 exit $code
 """
 
 # Knows one certificate and, apart from it, its trust settings. `refuse` is a user who cancels.
-# Like macOS it goes by the certificate in the file it is given, and `kill` ends bdev at that step.
+# Like macOS it goes by the certificate in the file it is given, and `kill` ends bdev at that step. `plan` makes
+# it wait there like the password window, also after bdev has ended.
 SECURITY = """#!/bin/sh
 chain="$HOME/chain" step=$1
 for last; do :; done
 [ "$(cat "$HOME/kill" 2>/dev/null)" = "$step" ] && kill -9 $PPID && exit 1
+[ "$(cat "$HOME/plan" 2>/dev/null)" = "wait $step" ] && touch "$HOME/asking" && while [ -e "$HOME/plan" ]; do sleep 0.05; done
 refused() { [ -e "$HOME/refuse" ] && echo "cancelled by the user" >&2; }
 fp_of() { openssl x509 -in "$1" -noout -fingerprint -sha256 2>/dev/null | sed 's/.*=//; s/://g'; }
 trusts() { fp=$(fp_of "$1") && [ -n "$fp" ] && [ "$fp" = "$(cat "$chain.trusted" 2>/dev/null)" ]; }
@@ -65,7 +69,7 @@ class Fixture:
     def __init__(self, binary, home):
         self.binary, self.home, self.state = binary, home, home / "state"
         self.db, self.export = home / ".pki/nssdb", home / ".local/share/ca-certificates"
-        self.tools = home / "tools"
+        self.tools, self.begun = home / "tools", []
         self.tools.mkdir(parents=True)
         self.env = {"HOME": str(home), "PATH": f"{self.tools}:/usr/bin:/bin", "REAL_CERTUTIL": str(REAL),
                     **{key: os.environ[key] for key in ("LD_LIBRARY_PATH", "TMPDIR") if key in os.environ}}
@@ -144,6 +148,204 @@ class Fixture:
 
     def go_on(self):
         (self.home / "plan").unlink()
+
+    def begin(self, *args):
+        """Starts a command and leaves it running."""
+        proc = subprocess.Popen([self.binary, "tls", *args, "--state-dir", str(self.state), "--json"], env=self.env,
+                                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        self.begun.append(proc)
+        return proc
+
+    def end(self):
+        """Ends what a failed case left running, with the stand-ins it started."""
+        for proc in self.begun:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):  # macOS says the latter for a group of zombies.
+                pass
+            proc.wait()
+
+    @staticmethod
+    def ended(proc):
+        out, err = proc.communicate(timeout=30)
+        assert proc.returncode == 0, err
+        return json.loads(out)
+
+    def asked(self):
+        """Starts `trust` and returns once it waits for the user's answer."""
+        self.plan("wait", "add-trusted-cert" if sys.platform == "darwin" else "-A")
+        (self.home / "asking").unlink(missing_ok=True)
+        proc = self.begin("trust")
+        until(lambda: (self.home / "asking").exists() or proc.poll() is not None)
+        assert proc.poll() is None, proc.communicate()
+        return proc
+
+    def half_renewed(self):
+        """Starts `init --renew` and stops it after its first file, before it saves the state."""
+        leaf, saved = self.state / "tls/leaf.pem", self.state / "tls/tls-state.json"
+        for _ in range(20):
+            old, before = leaf.read_bytes(), saved.read_bytes()
+            proc = self.begin("init", "--renew")
+            while leaf.read_bytes() == old and proc.poll() is None:
+                pass
+            proc.send_signal(signal.SIGSTOP)
+            if leaf.read_bytes() != old and saved.read_bytes() == before:
+                return proc
+            proc.send_signal(signal.SIGCONT)
+            self.ended(proc)
+        raise AssertionError("`init --renew` was never caught halfway")
+
+    def busy(self, *args):
+        started = time.monotonic()
+        code, message = self.refused(*args)
+        assert code == "TLS_BUSY" and "password window" in message, (code, message)
+        assert time.monotonic() - started < 5
+
+    def matches(self):
+        """The certificates, both keys and the saved record belong together."""
+        tls = self.state / "tls"
+        state = json.loads((tls / "tls-state.json").read_text())
+
+        def openssl(*args):
+            return subprocess.run(["openssl", *map(str, args)], text=True, capture_output=True, check=True).stdout
+        for name in ("ca", "leaf"):
+            shown = openssl("x509", "-in", tls / f"{name}.pem", "-noout", "-fingerprint", "-sha256")
+            assert shown.split("=")[1].strip().replace(":", "").lower() == state[f"{name}_fingerprint_sha256"], name
+            assert openssl("x509", "-in", tls / f"{name}.pem", "-noout", "-pubkey") \
+                == openssl("pkey", "-in", tls / f"{name}.key.pem", "-pubout"), f"the key of {name}.pem is another one"
+        openssl("verify", "-CAfile", tls / "ca.pem", tls / "leaf.pem")
+        return state
+
+    def installed(self):
+        """The fingerprint of our certificate that the user's store trusts now."""
+        if sys.platform == "darwin":
+            trusted = self.home / "chain.trusted"
+            return trusted.read_text().strip().lower() if trusted.exists() else None
+        if not self.names():
+            return None
+        pem = self.certutil("-L", "-a", "-n", self.nick)
+        shown = subprocess.run(["openssl", "x509", "-noout", "-fingerprint", "-sha256"], input=pem, text=True,
+                               capture_output=True, check=True).stdout
+        return shown.split("=")[1].strip().replace(":", "").lower()
+
+
+def until(true, seconds=10):
+    end = time.monotonic() + seconds
+    while not true():
+        assert time.monotonic() < end, "waited too long"
+        time.sleep(0.02)
+
+
+def user_store(fx):
+    fx.stand_in() if sys.platform == "darwin" else fx.nss()
+
+
+def rotate_while_asked(fx):
+    """The certificate that is installed is the recorded one, whatever happens to ca.pem meanwhile."""
+    user_store(fx)
+    current, other = fx.state / "tls/ca.pem", fx.other("replacement").read_bytes()
+    proc = fx.asked()
+    try:
+        fx.shows(False, False)  # Answers while `trust` waits.
+        fx.busy("init", "--rotate-ca")
+        fx.busy("init", "--renew")
+        fx.busy("trust")
+        good = current.read_bytes()
+        current.write_bytes(other)
+    finally:
+        fx.go_on()
+    fx.ended(proc)
+    current.write_bytes(good)
+    state = fx.matches()
+    assert fx.installed() == state["trusted_ca_fingerprint"] == fx.fp and state["trusted"]
+    assert fx.tls("untrust")["action"] == "untrusted" and fx.installed() is None
+
+
+def trust_while_renewing(fx):
+    """A renewal never saves a record that forgets a certificate trusted meanwhile."""
+    user_store(fx)
+    proc = fx.half_renewed()
+    try:
+        fx.busy("trust")
+        assert fx.installed() is None
+    finally:
+        proc.send_signal(signal.SIGCONT)
+    fx.ended(proc)
+    assert fx.tls("trust")["trusted"] and fx.matches()["trusted_ca_fingerprint"] == fx.installed() == fx.fp
+    fx.tls("init", "--renew")
+    assert fx.matches()["trusted_ca_fingerprint"] == fx.fp
+    assert fx.tls("untrust")["action"] == "untrusted" and fx.installed() is None
+
+
+def untrust_while_asked(fx):
+    user_store(fx)
+    proc = fx.asked()
+    try:
+        fx.busy("untrust")
+    finally:
+        fx.go_on()
+    assert fx.ended(proc)["trusted"] and fx.installed() == fx.fp
+    assert fx.tls("untrust")["action"] == "untrusted" and fx.installed() is None
+
+
+def killed_while_asked(fx):
+    """The question outlives `trust` and can still install the certificate, so nothing else may change it."""
+    user_store(fx)
+    proc = fx.asked()
+    try:
+        proc.kill()
+        proc.wait()
+        fx.busy("untrust")
+        fx.busy("init", "--rotate-ca")
+        fx.shows(False, False)
+    finally:
+        fx.go_on()
+    until(lambda: fx.installed() == fx.fp)
+    until(lambda: fx.raw("init").returncode == 0)
+    fx.shows(True, True)
+    assert fx.tls("untrust")["action"] == "untrusted" and fx.installed() is None
+
+
+def renew_twice(fx):
+    proc = fx.half_renewed()
+    try:
+        fx.busy("init", "--renew")
+    finally:
+        proc.send_signal(signal.SIGCONT)
+    fx.ended(proc)
+    fx.matches()
+    assert fx.tls("init", "--renew")["action"] == "renewed_leaf"
+    fx.matches()
+
+
+def lock_file(fx):
+    lock = fx.state / "tls/tls.lock"
+    assert lock.stat().st_mode & 0o7777 == 0o600
+    first = lock.stat().st_ino
+    fx.tls("init", "--rotate-ca")
+    assert lock.stat().st_ino == first
+    lock.chmod(0o666)
+    assert fx.refused("init", "--renew")[0] == "INSECURE_STATE_LAYOUT"
+    lock.unlink()
+    lock.symlink_to(fx.home / "elsewhere")
+    assert fx.refused("init", "--renew")[0] == "INSECURE_STATE_LAYOUT" and not (fx.home / "elsewhere").exists()
+    lock.unlink()
+    # `status` neither needs the file nor makes it.
+    fx.tls("status")
+    assert not lock.exists()
+
+
+def foreign_ca_key(fx):
+    """A leaf signed with the key of another CA would be useless, so nothing is written."""
+    fx.other()
+    tls = fx.state / "tls"
+    shutil.copy(fx.home / "other/tls/ca.key.pem", tls / "ca.key.pem")
+    before = {path.name: path.read_bytes() for path in tls.iterdir()}
+    code, message = fx.refused("init", "--renew")
+    assert code == "TLS_CA_KEY_MISMATCH" and "--rotate-ca" in message, (code, message)
+    assert {path.name: path.read_bytes() for path in tls.iterdir()} == before
+    fx.tls("init", "--rotate-ca")
+    fx.matches()
 
 
 def linux_export_only(fx):
@@ -527,19 +729,20 @@ def macos_real_keychain(fx):
 
 
 def main():
-    cases = [isolated]
+    asking = [rotate_while_asked, trust_while_renewing, untrust_while_asked, killed_while_asked]
+    cases = [isolated, renew_twice, lock_file, foreign_ca_key]
     if sys.argv[2:] == ["--real-keychain"]:
         hosted = os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
         if sys.platform != "darwin" or not hosted:
             sys.exit("refused: --real-keychain runs only on a GitHub-hosted Mac")
         cases = [macos_real_keychain]
     elif sys.platform == "darwin":
-        cases += [macos_stand_in, macos_own_copy]
+        cases += [macos_stand_in, macos_own_copy, *asking]
     else:
         cases.append(linux_export_only)
         if REAL:
             cases += [linux_certutil_missing, linux_nss, linux_nss_other_certificate, linux_nss_failed_steps,
-                      linux_nss_crash, linux_nss_broken, linux_nss_password]
+                      linux_nss_crash, linux_nss_broken, linux_nss_password, *asking]
         else:
             print("SKIP the NSS cases, because certutil is not on PATH", flush=True)
             if os.environ.get("CI") == "true":
@@ -547,13 +750,16 @@ def main():
     failed = 0
     for case in cases:
         with tempfile.TemporaryDirectory(prefix="bdev-trust-", dir="/tmp") as home:
+            fx = Fixture(str(Path(sys.argv[1]).resolve()), Path(home).resolve())
             try:
-                case(Fixture(str(Path(sys.argv[1]).resolve()), Path(home).resolve()))
+                case(fx)
                 print("PASS", case.__name__, flush=True)
             except Exception as err:  # Report every case before failing.
                 failed += 1
                 print("FAIL", case.__name__, type(err).__name__, err, "line", err.__traceback__.tb_next.tb_lineno
                       if err.__traceback__.tb_next else "", flush=True)
+            finally:
+                fx.end()
     sys.exit(1 if failed else 0)
 
 

@@ -132,6 +132,12 @@ When the proxy forwards traffic to an upstream preview server, it strips all inb
 - Every method except `GET` and `HEAD` must also send the exact `Origin` of the control listener. A `GET` or `HEAD` may leave `Origin` out, but one that is sent must match. Anything else gets `403 INVALID_ORIGIN`.
 - `GET /v1/control/token` answers over the Unix socket only.
 
+## Local TLS commands
+
+`bdev tls init`, `trust` and `untrust` hold one exclusive lock per state directory, on `tls/tls.lock`, from their first read to their last write. They never wait for it: a second command fails with `TLS_BUSY` and changes nothing. The programs they start inherit the lock, so it also outlives a killed `trust` for as long as its password question can still install the certificate. The file is never deleted. `bdev tls status` and the daemon take no lock.
+
+`bdev tls init --renew` fails with `TLS_CA_KEY_MISMATCH` and changes nothing if `ca.key.pem` is not the key of `ca.pem`.
+
 ## Cross-project interoperability
 
 Blood Localhost aligns directly with Blood DevTools (`bdev.contract` `1.0.0` and `bdev.run-trace-linkage/1.0.0-rc1`) and Blood Time Machine so records join with zero translation layer:

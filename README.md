@@ -57,6 +57,12 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 
 - `bdev inspect` looks for hardcoded addresses only in the top folder of the checkout, and only in the first 128 KiB of a file.
 
+**Local HTTPS**
+
+- Only one of `bdev tls init`, `trust` and `untrust` can run at a time for a state directory. A second one fails at once with `TLS_BUSY`, also while the first one waits at a password window. `bdev tls status` always works.
+- If you end `bdev tls trust` while a password window is open, the program behind the window may live on. `TLS_BUSY` then stays until you answer or close that window, and an answer still installs the certificate. Run `bdev tls untrust` afterwards to remove it.
+- `bdev daemon start --tls` does not wait for a running `bdev tls` command. If it reads the certificates while they are being replaced, it can fail. Start it again.
+
 **Local HTTPS on Linux**
 
 - With an NSS certificate database, `bdev tls trust` and `untrust` need `certutil` (package `libnss3-tools` on Debian and Ubuntu). If the database has a password, run `trust` in a terminal, where `certutil` asks for it. Without a terminal it fails.
