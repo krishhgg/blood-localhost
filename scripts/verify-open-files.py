@@ -67,6 +67,10 @@ Server(("127.0.0.1", int(os.environ["PORT"])), App).serve_forever()
 """
 
 
+class Skipped(Exception):
+    """This system cannot build the case."""
+
+
 def cpu_seconds(pid):
     """The CPU time of the whole process."""
     stat = Path(f"/proc/{pid}/stat")
@@ -314,34 +318,39 @@ def full(bdev, base):
 
 
 def reused(bdev, base):
-    """Connections that wait for their next request make room, the one that has waited longest first."""
-    with Daemon(bdev, base, "reused", SMALL, SMALL) as d:
-        idle = []
-        for _ in range(PLACES):
-            conn, got = d.open(keep=True)
-            assert got == 200, got
-            idle.append(conn)
-        url = urlsplit(d.app["url"])
-        # The first one is used again, so the second has waited longest now.
-        idle[0].sendall(f"GET / HTTP/1.1\r\nHost: {url.netloc}\r\n\r\n".encode())
-        assert idle[0].recv(9) == b"HTTP/1.1 "
-        time.sleep(0.3)
-        while select.select([idle[0]], [], [], 0)[0]:
-            assert idle[0].recv(4096)
-        assert not any(ended(conn, 0) for conn in idle)
-        # A stream over a connection that was used before is no waiting connection.
-        idle[4].sendall(f"GET /stream HTTP/1.1\r\nHost: {url.netloc}\r\n\r\n".encode())
-        assert idle[4].recv(9) == b"HTTP/1.1 "
-        streams = [d.open("/stream") for _ in range(3)]
-        assert [got for _, got in streams] == [200] * 3, [got for _, got in streams]
-        gone = [i for i, conn in enumerate(idle) if i != 4 and ended(conn, 0.02)]
-        assert gone == [1, 2, 3], gone
-        assert "OPEN_FILES_SHORT" not in d.done("status", as_json=False)
-        # Streams are never closed for others.
-        streams += [d.open("/stream") for _ in range(PLACES)]
-        works = [conn for conn, got in streams if got == 200]
-        assert len(works) == PLACES - 1 and flows(works[0]) and flows(idle[4]), len(works)
-        return "1, 2 and 3 of 80 waiting connections made room for 3 streams"
+    """Connections that wait for their next request make room, the one that has waited longest first. Closing one that
+    uses TLS takes another way, and its place must be free at once too."""
+    def one(kind):
+        with Daemon(bdev, base, f"reused-{kind}", SMALL, SMALL) as d:
+            idle = []
+            for _ in range(PLACES):
+                conn, got = d.open(kind=kind, keep=True)
+                assert got == 200, (kind, got)
+                idle.append(d.conns[-1])
+            host = urlsplit(d.app["https_url" if kind == "https" else "url"]).netloc
+            # The first one is used again, so the second has waited longest now.
+            idle[0].sendall(f"GET / HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+            got = b""
+            while not got.endswith(b"\r\n\r\nok"):
+                more = idle[0].recv(4096)
+                assert more, (kind, got)
+                got += more
+            assert not any(ended(conn, 0) for conn in idle), kind
+            # A stream over a connection that was used before is no waiting connection.
+            idle[4].sendall(f"GET /stream HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+            assert idle[4].recv(9) == b"HTTP/1.1 ", kind
+            streams = [d.open("/stream", kind) for _ in range(3)]
+            assert [got for _, got in streams] == [200] * 3, (kind, [got for _, got in streams])
+            gone = [i for i, conn in enumerate(idle) if i != 4 and ended(conn, 0.02)]
+            assert gone == [1, 2, 3], (kind, gone)
+            assert "OPEN_FILES_SHORT" not in d.done("status", as_json=False), kind
+            # Streams are never closed for others.
+            streams += [d.open("/stream", kind) for _ in range(PLACES)]
+            works = [conn for conn, got in streams if got == 200]
+            assert len(works) == PLACES - 1 and flows(works[0]) and flows(idle[4]), (kind, len(works))
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(one, ("http", "https")))
+    return "1, 2 and 3 of 80 waiting connections made room for 3 streams, over HTTP and over HTTPS"
 
 
 def silent(bdev, base):
@@ -362,7 +371,7 @@ def silent(bdev, base):
 def failing(bdev, base):
     """Accepts fail while clients wait: nothing spins, and everything works again once files are free."""
     if not hasattr(resource, "prlimit"):
-        return "skipped: only Linux can take files away from a running daemon"
+        raise Skipped("only Linux can take files away from a running daemon")
     with Daemon(bdev, base, "failing", SMALL, SMALL) as d:
         before = resource.prlimit(d.pid, NOFILE, (3, SMALL))
         for name in ("url", "https_url"):
@@ -401,15 +410,22 @@ def main():
     top = resource.getrlimit(NOFILE)[1]
     resource.setrlimit(NOFILE, (8192 if top == resource.RLIM_INFINITY else min(8192, top), top))
     wanted = sys.argv[2:] or list(CASES)
-    failed = 0
+    passed = skipped = failed = 0
     with tempfile.TemporaryDirectory(prefix="bdev-files-") as base, ThreadPoolExecutor(4) as pool:
         jobs = [(name, pool.submit(CASES[name], bdev, str(Path(base).resolve()))) for name in wanted]
         for name, job in jobs:
             try:
-                print(f"ok      {name}: {job.result()}", flush=True)
+                print(f"PASS {name}: {job.result()}", flush=True)
+                passed += 1
+            except Skipped as why:
+                # Linux can build every case.
+                allowed = sys.platform == "darwin"
+                skipped, failed = skipped + allowed, failed + (not allowed)
+                print("SKIP" if allowed else "FAIL skipped", f"{name}: {why}", flush=True)
             except Exception as error:  # Every other case still counts.
                 failed += 1
-                print(f"FAILED  {name}: {type(error).__name__}: {str(error)[:400]}", flush=True)
+                print(f"FAIL {name}: {type(error).__name__}: {str(error)[:400]}", flush=True)
+        print(f"{passed} passed, {skipped} skipped, {failed} failed", flush=True)
     sys.exit(1 if failed else 0)
 
 
