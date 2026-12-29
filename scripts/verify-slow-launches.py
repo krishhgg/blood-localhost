@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Checks that slow starts and slow stops leave other previews, `bdev status`, `bdev stop` and `bdev daemon stop` alone,
-that a checkout that takes seconds to look at holds up neither them nor `bdev list`, and that a client that gives up its HTTP
-start leaves no connection behind.
+that a stop or removal wins over a start or run that is still waiting, that a crowd of clients locks nobody out, that
+a checkout that takes seconds to look at holds up neither them nor `bdev list`, and that a client that gives up its HTTP start leaves no connection behind.
 
 Usage: verify-slow-launches.py <bdev>
 """
 
 import http.client
 import json
+import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -17,11 +19,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-AT_ONCE, LARGE = 6, 250
+AT_ONCE, WORKERS, LARGE = 6, 4, 250
 APP = """import http.server, os, pathlib, signal, sys, threading, time
 home, mode = pathlib.Path(sys.argv[1]), sys.argv[2]
 if mode == "holds":
-    signal.signal(signal.SIGTERM, lambda *_: None)
+    signal.signal(signal.SIGTERM, lambda *_: (home / f"asked-{os.getpid()}").touch())
 if mode == "never":
     (home / f"up-{os.getpid()}").touch()
     time.sleep(600)
@@ -47,19 +49,27 @@ class Fixture:
         self.bdev, self.root = bdev, Path(base) / name
         self.state = self.root / "state"
         self.root.mkdir()
-        self.jobs = []
+        self.jobs, self.conns = [], []
 
     def __enter__(self):
         self.other = json.loads(self.done(self.run("other", "serves")))["url"]
         return self
 
     def __exit__(self, *_):
-        done = self.cli("daemon", "stop").wait(80)
+        for conn in self.conns:
+            conn.close()
+        try:
+            stopped = self.cli("daemon", "stop").wait(60) == 0
+        except subprocess.TimeoutExpired:
+            stopped = False
         for job in self.jobs:
             if job.poll() is None:
                 job.kill()
-            job.communicate()
-        if done:
+            try:
+                job.communicate(timeout=5)
+            except subprocess.TimeoutExpired:  # An app may have inherited the pipe.
+                stopped = False
+        if not stopped:
             # Every process of this fixture names its own folder on the command line.
             subprocess.run(["pkill", "-9", "-f", f"{self.root}/"], check=False)
 
@@ -75,16 +85,58 @@ class Fixture:
         assert job.returncode == 0, (job.args[1:3], job.returncode, " ".join(err.split())[-300:])
         return out
 
-    def run(self, name, mode, limit_ms=60_000):
+    def repo(self, name, branch="main"):
         repo = self.root / name
         if not repo.exists():
             repo.mkdir()
             (repo / "app.py").write_text(APP)
-            subprocess.run(["git", "init", "-q", "-b", "main", repo], check=True)
+            subprocess.run(["git", "init", "-q", "-b", branch, repo], check=True)
             subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q",
                             "--allow-empty", "-m", "x"], check=True)
+        return repo
+
+    def run(self, name, mode, limit_ms=60_000):
+        repo = self.repo(name)
         return self.cli("run", "--cwd", repo, "--adapter", "custom", "--ready-timeout-ms", limit_ms, "--state-dir",
                         self.state, "--json", "--", "python3", "app.py", f"{self.root}/", mode)
+
+    def send(self, path, body=None):
+        """Sends one request over the control socket and leaves its answer for `answer`."""
+        conn = socket.socket(socket.AF_UNIX)
+        self.conns.append(conn)
+        conn.settimeout(40)
+        conn.connect(json.loads((self.state / "discovery.json").read_text())["control_socket"])
+        text = "" if body is None else json.dumps(body)
+        conn.sendall(f"{'GET' if body is None else 'POST'} {path} HTTP/1.1\r\nHost: bdev.localhost\r\n"
+                     f"Content-Length: {len(text)}\r\nConnection: close\r\n\r\n{text}".encode())
+        return conn
+
+    def send_run(self, repo, mode="serves"):
+        return self.send("/v1/services/run", {"cwd": str(repo), "adapter": "custom", "ready_timeout_ms": 20_000,
+                                              "command": ["python3", "app.py", f"{self.root}/", mode]})
+
+    def arrived(self):
+        """The daemon has read all requests sent before. One thread reads them, in the order in which they came."""
+        assert self.answer(self.send("/v1/health"))[0] == 200
+
+    @staticmethod
+    def answer(conn):
+        data = b""
+        while more := conn.recv(65536):
+            data += more
+        head, _, body = data.partition(b"\r\n\r\n")
+        assert body, "closed without an answer"
+        return int(head.split()[1]), json.loads(body)
+
+    def services(self):
+        return self.answer(self.send("/v1/state"))[1]["services"]
+
+    def daemon_cpu(self, seconds):
+        """The share of one core that the daemon uses for the next `seconds`."""
+        pid = json.loads((self.state / "daemon.lock").read_text())["pid"]
+        before, began = cpu_seconds(pid), time.monotonic()
+        time.sleep(seconds)
+        return (cpu_seconds(pid) - before) / (time.monotonic() - began)
 
     def get(self, url, limit=5):
         conn = http.client.HTTPConnection("127.0.0.1", urlsplit(url).port, timeout=limit)
@@ -114,7 +166,14 @@ class Fixture:
     def slow_starts(self):
         for i in range(AT_ONCE):
             self.run(f"slow{i}", "never")
-        self.wait(lambda: len(list(self.root.glob("up-*"))) >= 4, "four starts are running")
+        self.running("up", "starts")
+
+    def running(self, mark, what):
+        """As many as there are workers, and no more than that."""
+        self.wait(lambda: len(list(self.root.glob(f"{mark}-*"))) >= WORKERS, f"four {what} are running")
+        time.sleep(.5)
+        seen = len(list(self.root.glob(f"{mark}-*")))
+        assert seen == WORKERS, f"{seen} {what} at once"
 
     def wait(self, ready, what, limit=15):
         until = time.monotonic() + limit
@@ -153,9 +212,103 @@ def stops(at):
     """More stops than places, each of an app that ignores the first signal."""
     apps = [json.loads(at.done(at.run(f"holds{i}", "holds")))["preview_id"] for i in range(AT_ONCE)]
     jobs = [at.cli("stop", app) for app in apps]
+    at.running("asked", "stops")
     at.undisturbed(4, "six stops")
     for job in jobs:
         at.done(job)
+
+
+def overtaken(at):
+    """A stop or removal that comes after a waiting start or run cancels it. A start that comes after a stop runs."""
+    names = ("started", "ran", "removed", "gone")
+    known = {name: json.loads(at.done(at.run(name, "serves"))) for name in names}
+    for one in known.values():
+        at.done(at.cli("stop", one["preview_id"]))
+    at.done(at.cli("remove", known["gone"]["preview_id"]))
+    fresh = at.repo("fresh", "only-here")
+    at.slow_starts()
+    time.sleep(1)  # The two other slow starts wait in front.
+    holders = [one for one in at.services() if one["state"] == "starting"]
+    assert len(holders) == WORKERS, len(holders)
+    first = {
+        "started": at.send("/v1/services/start", {"target": known["started"]["preview_id"]}),
+        "by branch": at.send("/v1/services/start", {"target": known["ran"]["worktree_id"]}),
+        "ran": at.send_run(at.root / "ran"),
+        "removed": at.send_run(at.root / "removed"),
+        "gone": at.send_run(at.root / "gone"),
+        "fresh": at.send_run(fresh),
+        "other": at.send_run(at.repo("left-alone")),
+    }
+    at.arrived()
+    said = {name: at.answer(at.send(f"/v1/{path}", {"target": target}))[0] for name, path, target in (
+        ("started", "services/stop", known["started"]["preview_id"]), ("ran", "services/stop", known["ran"]["host"]),
+        ("removed", "worktrees/remove", known["removed"]["preview_id"]),
+        # These two name nothing that is registered now.
+        ("gone", "worktrees/remove", known["gone"]["preview_id"]), ("fresh", "worktrees/remove", "only-here"))}
+    assert said == {"started": 200, "ran": 200, "removed": 200, "gone": 410, "fresh": 404}, said
+    again = at.send("/v1/services/start", {"target": known["started"]["preview_id"]})
+    at.arrived()
+    for one in holders:
+        assert at.answer(at.send("/v1/services/stop", {"target": one["preview_id"]}))[0] == 200
+    at.wait(lambda: len(list(at.root.glob("up-*"))) == AT_ONCE, "the last two slow starts run")
+    for one in at.services():
+        if one["state"] == "starting" and "/slow" in one["worktree_path"]:
+            at.answer(at.send("/v1/services/stop", {"target": one["preview_id"]}))
+    got = {name: at.answer(conn) for name, conn in first.items()}
+    got = {name: (status, body.get("error", {}).get("code", body.get("state"))) for name, (status, body) in got.items()}
+    print(f"     {got}", flush=True)
+    want = {name: (409, "LAUNCH_CANCELLED") for name in first} | {"other": (200, "ready")}
+    assert got == want, got
+    assert at.answer(again)[0] == 200, "the start after the stop did not run"
+    states = sorted((one["worktree_path"].rsplit("/", 1)[1], one["state"]) for one in at.services())
+    states = [one for one in states if not one[0].startswith("slow")]
+    assert states == [("gone", "removed"), ("left-alone", "ready"), ("other", "ready"), ("ran", "stopped"),
+                      ("removed", "removed"), ("started", "ready")], states
+
+
+def crowd(at):
+    """More starts and stops over the control socket than it has places. `daemon stop` still gets one."""
+    apps = [json.loads(at.done(at.run(f"holds{i}", "holds")))["preview_id"] for i in range(WORKERS)]
+    at.slow_starts()
+    before = at.daemon_cpu(1.5)
+    began, turned_away = time.monotonic(), 0
+    for i in range(80):
+        for path, target in (("start", "none"), ("stop", apps[i % WORKERS])):
+            while True:
+                try:
+                    at.send(f"/v1/services/{path}", {"target": target})
+                    break
+                except OSError:  # The queue of the socket is full. The daemon empties it, unless it has no places left.
+                    if time.monotonic() > began + 3:
+                        turned_away += 1
+                        break
+                    time.sleep(.01)
+    used = at.daemon_cpu(1.5)
+    began = time.monotonic()
+    at.done(at.cli("daemon", "stop"), 20)
+    took = time.monotonic() - began
+    print(f"     160 more, {turned_away} of them without a place: {before * 100:.0f} %, then {used * 100:.0f} % of a core, "
+          f"daemon stop {took:.1f} s", flush=True)
+    assert not turned_away and used < before + .3 and took < 9, (turned_away, before, used, took)
+
+
+def silent(at):
+    """Clients that say nothing take all places of the control socket. The next one waits, at no cost, and gets the first free one."""
+    path = json.loads((at.state / "discovery.json").read_text())["control_socket"]
+    for _ in range(130):
+        conn = socket.socket(socket.AF_UNIX)
+        at.conns.append(conn)
+        conn.connect(path)
+    late = at.send("/v1/health")
+    used = at.daemon_cpu(1.5)
+    began = time.monotonic()
+    for conn in at.conns[:-1]:
+        conn.close()
+    late.settimeout(5)
+    status = at.answer(late)[0]
+    took = time.monotonic() - began
+    print(f"     130 silent clients: {used * 100:.0f} % of a core, answer after {took * 1000:.0f} ms", flush=True)
+    assert used < .5 and status == 200 and took < 1, (used, status, took)
 
 
 def hang_up(at):
@@ -178,25 +331,60 @@ def hang_up(at):
     at.wait(lambda: at.get(later["url"]) == 200, "the start went on", 20)
 
 
-def slow_checkout(at):
-    """Git needs seconds for the revision of one checkout, because it has to read gigabytes of files again."""
-    slow = json.loads(at.done(at.run("slow", "serves")))["preview_id"]
-    repo = at.root / "slow"
-    git = ["git", "-C", repo]
+def large_checkout(at, name, files):
+    """A ready preview whose files Git has to read again for every revision. They take no room on the disk."""
+    made = json.loads(at.done(at.run(name, "serves")))
+    git = ["git", "-C", at.root / name]
     empty = subprocess.run([*git, "hash-object", "-w", "--stdin"], input="", text=True, capture_output=True, check=True).stdout.strip()
-    for i in range(LARGE):
-        with open(repo / f"large{i}", "wb") as large:
+    for i in range(files):
+        with open(at.root / name / f"large{i}", "wb") as large:
             large.truncate(32 << 20)
     subprocess.run([*git, "update-index", "--index-info"], text=True, check=True,
-                   input="".join(f"100644 {empty}\tlarge{i}\n" for i in range(LARGE)))
-    index = (repo / ".git" / "index").read_bytes()
+                   input="".join(f"100644 {empty}\tlarge{i}\n" for i in range(files)))
+    return made
+
+
+def slow_checkout(at):
+    """Git needs seconds for the revision of one checkout, because it has to read gigabytes of files again."""
+    slow = large_checkout(at, "slow", LARGE)["preview_id"]
+    index = at.root / "slow" / ".git" / "index"
+    before = index.read_bytes()
     asked = [at.cli(*args) for args in (("list",), ("list",), ("status",), ("logs", slow))]
     at.undisturbed(4, "four requests that look at a slow checkout")
     for job in asked:
         answer = json.loads(at.done(job, 9))
         # It is there, so nothing is wrong with it, however long its revision takes.
         assert all(one["failure"] is None and one["ready"] for one in answer.get("services", [])), answer
-    assert (repo / ".git" / "index").read_bytes() == index, "the index was written"
+    assert index.read_bytes() == before, "the index was written"
+
+
+def endless_checkout(at):
+    """Git needs minutes for one checkout. The daemon ends its apps and itself without waiting for that."""
+    app = large_checkout(at, "endless", 20 * LARGE)["process"]["pid"]
+    at.done(at.cli("list"), 9)
+    began = time.monotonic()
+    at.done(at.cli("daemon", "stop"), 20)
+    took = time.monotonic() - began
+    print(f"     daemon stop while Git reads: {took:.1f} s", flush=True)
+    assert took < 9, took
+    try:
+        os.kill(app, 0)
+    except ProcessLookupError:
+        at.done(at.cli("daemon", "start"), 15)
+        states = {one["state"] for one in at.services()}
+        assert states == {"stopped"}, states
+        return
+    raise AssertionError("the app is still there")
+
+
+def cpu_seconds(pid):
+    stat = Path(f"/proc/{pid}/stat")
+    if stat.exists():
+        return sum(map(int, stat.read_text().rpartition(")")[2].split()[11:13])) / os.sysconf("SC_CLK_TCK")
+    used = 0.0
+    for part in subprocess.run(["ps", "-o", "time=", "-p", str(pid)], text=True, capture_output=True).stdout.strip().split(":"):
+        used = used * 60 + float(part)
+    return used
 
 
 def held(port):
@@ -221,7 +409,7 @@ def checked(bdev, base, case):
 
 
 def main(bdev, base):
-    cases = [case for case in (starts, cancel, daemon_stop, stops, hang_up, slow_checkout) if len(sys.argv) < 3 or case.__name__ in sys.argv[2:]]
+    cases = [case for case in (starts, cancel, daemon_stop, stops, overtaken, crowd, silent, hang_up, slow_checkout, endless_checkout) if len(sys.argv) < 3 or case.__name__ in sys.argv[2:]]
     with ThreadPoolExecutor() as pool:
         return 0 if all(list(pool.map(lambda case: checked(bdev, base, case), cases))) else 1
 

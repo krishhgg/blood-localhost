@@ -42,12 +42,13 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 - `bdev stop` and `bdev remove` never signal an app that `bdev` cannot identify. They answer `503 SERVICE_STOP_UNCONFIRMED`, and the daemon goes on trying about every two seconds. Which end this has depends on the cause:
   - The app's environment can be read but no longer holds the launch nonce, because the app replaced or cleared it. On macOS this is also what one of the system's own programs shows, such as `/bin/sh`. After at least eight such checks in a row over at least 10 seconds, a stop answers `409 SERVICE_ORPHANED` and `bdev remove` works. The app may still run, so its port stays reserved. End the process yourself. Without a stop nothing is given up, and the app is used again once it can be identified.
   - The app's environment cannot be read at all, for example on Linux when a process made itself non-dumpable. Then `bdev remove` works only after the process has ended.
+  - The app itself has exited, but a process that `bdev` never recorded is left in its process group and cannot be identified. The message names that process. After the same eight checks over 10 seconds, a stop answers `409 SERVICE_ORPHANED` and `bdev remove` works. The port stays reserved. End the process yourself.
 - `bdev daemon stop` never signals an app that it cannot identify. The daemon ends, the command fails with `DAEMON_STOP_INCOMPLETE` and names the process. End it yourself.
 - If `daemon.lock` is deleted from the state directory while the daemon runs, `bdev daemon stop` answers `DAEMON_NOT_RUNNING` although the daemon is still there. End the daemon process yourself.
 
 **Serving previews**
 
-- At most four starts or runs, and four stops or removals, happen at the same time. Further ones wait until one ends. Other previews keep answering.
+- At most four starts or runs, and four stops or removals, happen at the same time. Up to 25 more of each kind wait until one ends. A stop or removal cancels a start of the same preview that still waits. Other previews keep answering.
 - Each request opens a new connection to the app, even when the browser reuses its own.
 - If a disk hangs without an error, or Git needs long to look at a very large checkout, `bdev register`, `resolve`, `run`, `start`, `stop` and `remove` can block all previews until it answers. `bdev list`, `status`, `inspect` and `logs` answer after a few seconds, and other previews go on meanwhile.
 - Control requests over HTTP and HTTPS cannot use chunked transfer encoding. Their body can be at most 1 MiB and must arrive within 10 seconds.
