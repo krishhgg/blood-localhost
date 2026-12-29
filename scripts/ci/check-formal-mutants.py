@@ -102,12 +102,12 @@ SHORT_FORMS = {
 }
 
 
-def refine_helper(params: str, returns: str, model: str, state: str, tag: str, sut: str) -> str:
+def refine_helper(name: str, params: str, returns: str, model: str, built: str, state: str, tag: str, sut: str) -> str:
     """The exact text of a helper that builds a model's space and refines the kernel against it."""
     prefix, act = tag.capitalize(), returns
     return (
-        f"priv fn {tag}_refine({params}) -> verify.Proof<{act}> needs {{ std.test.Asserts }} {{ "
-        f"let sp = verify.spec<{model.split(' ')[0]}, {prefix}Abs, {act}>({model}) "
+        f"priv fn {name}({params}) -> verify.Proof<{act}> needs {{ std.test.Asserts }} {{ "
+        f"let sp = verify.spec<{model}, {prefix}Abs, {act}>({built}) "
         f'let graph = sp.explore(.{{ name: "{SPACE_NAMES[tag]}", deadlock: true }}) '
         f"let sut = {prefix}Sut.new({sut}) "
         "sp.try_refine_out( graph, mut sut, .{ name: name.clone(), max_stutter: 0u64 }, "
@@ -116,13 +116,27 @@ def refine_helper(params: str, returns: str, model: str, state: str, tag: str, s
     )
 
 
-SPACE_NAMES = {"dec": "formal_decisions", "nr": "formal_not_ready"}
+def dec_wrapper(head: str, restartable: str, as_worker: str) -> str:
+    """The exact text of a helper that only chooses the starting case for `dec_refine_case`."""
+    return (
+        f"priv fn {head}) -> verify.Proof<DecAct> needs {{ std.test.Asserts }} {{ "
+        f"dec_refine_case(name, mutant, DecisionModel {{ {restartable}, registered_as_worker: {as_worker} }})"
+    )
+
+
+SPACE_NAMES = {"dec": "formal_decisions", "nr": "formal_not_ready", "mem": "formal_memory_budget"}
 # A looser stutter bound or output check in a helper would weaken every test that calls it.
-HELPERS = {
-    "dec_refine": refine_helper(
-        "name: str, mutant: DecMutant, restartable: bool", "DecAct", "DecisionModel { restartable }", "DecSnap", "dec", "mutant, restartable"
+REFINE_HELPERS = {
+    "dec_refine_case": refine_helper(
+        "dec_refine_case", "name: str, mutant: DecMutant, case: DecisionModel", "DecAct", "DecisionModel", "case", "DecSnap", "dec", "mutant, case"
     ),
-    "nr_refine": refine_helper("name: str, mutant: NrMutant", "NrAct", "NotReadyModel {}", "State", "nr", "mutant"),
+    "nr_refine": refine_helper("nr_refine", "name: str, mutant: NrMutant", "NrAct", "NotReadyModel", "NotReadyModel {}", "State", "nr", "mutant"),
+    "mem_refine": refine_helper("mem_refine", "name: str, mutant: MemMutant", "MemAct", "MemoryModel", "MemoryModel {}", "State", "mem", "mutant"),
+}
+HELPERS = {
+    **REFINE_HELPERS,
+    "dec_refine": dec_wrapper("dec_refine(name: str, mutant: DecMutant, restartable: bool", "restartable", "true"),
+    "dec_refine_not_registered": dec_wrapper("dec_refine_not_registered(name: str, mutant: DecMutant", "restartable: true", "false"),
 }
 
 
@@ -211,7 +225,7 @@ def check(source: str) -> None:
 
     for name, expected in HELPERS.items():
         if helper_text(source, name) != expected:
-            raise Drift(f'helper "{name}" no longer refines with exact steps and the exact output check')
+            raise Drift(f'helper "{name}" no longer refines the pinned case with exact steps and the exact output check')
 
     for number, row in enumerate(MUTANTS, 1):
         title = f"formal_mutant_{number:02d}: {row[0]}"
@@ -260,12 +274,14 @@ def decoys(source: str) -> "list[tuple[str, str, str]]":
 
     loosened = [
         (f"{what} in {name}", in_helper(name, old, new), f'helper "{name}" no longer refines')
-        for name in HELPERS
+        for name in REFINE_HELPERS
         for what, old, new in (
             ("a larger stutter bound", r"max_stutter: 0u64", "max_stutter: 9u64"),
             ("no output check", r"check_\w+\([^)]*\)", "true"),
         )
     ]
+    name = "dec_refine_not_registered"
+    loosened.append(("another starting case in " + name, in_helper(name, r"false", "true"), f'helper "{name}" no longer refines'))
     raw_copy = f'\npriv const COPY: str = r#"{test}"#\n'
     return loosened + [
         ("an empty test", replaced(empty(f'"{title}"')), "no longer runs exactly"),
