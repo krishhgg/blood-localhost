@@ -101,6 +101,38 @@ pub fn prepare_and_persist_launch_intent(
     std.sys.Clock,
     std.sys.Net,
 } fails { Error } {
+    prepare_and_persist_launch_intent_with_min_incarnation(
+        mut store,
+        mut alloc,
+        service_id,
+        generation,
+        1u64,
+        spec,
+        log_dir,
+        now_tick,
+        fault,
+    )?
+}
+
+/// Same as `prepare_and_persist_launch_intent`, enforcing `incarnation >= min_incarnation`
+/// so restarts of stopped/failed services advance strictly past prior in-memory incarnations.
+pub fn prepare_and_persist_launch_intent_with_min_incarnation(
+    mut store: StateStore,
+    mut alloc: bdev.runtime.PortAllocator,
+    service_id: str,
+    generation: u64,
+    min_incarnation: u64,
+    spec: bdev.adapters.LaunchSpec,
+    log_dir: str,
+    now_tick: u64,
+    fault: LaunchCrashFault,
+) -> PreparedLaunchBundle needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Net,
+} fails { Error } {
     if fault is LaunchCrashFault.BeforeIntentPersist {
         fail Error.SupervisorFailed {
             code: "SIMULATED_CRASH_BEFORE_INTENT",
@@ -113,7 +145,12 @@ pub fn prepare_and_persist_launch_intent(
         fail orphaned_service_error(service_id)
     }
     let numeric_id = store.allocate_numeric_service_id(service_id)
-    let incarnation_val = store.next_incarnation_for(service_id)
+    let store_next_inc = store.next_incarnation_for(service_id)
+    let incarnation_val = if min_incarnation > store_next_inc {
+        min_incarnation
+    } else {
+        store_next_inc
+    }
     let sid = bdev.kernel.ServiceId { value: numeric_id }
     let inc = bdev.kernel.Incarnation { value: incarnation_val }
 
@@ -237,6 +274,9 @@ pub fn prepare_and_persist_launch_intent(
 /// spawns the detached log writer (with pre-persisted `writer_nonce`) and app child (with
 /// pre-persisted `app_nonce`), then immediately persists `RecordLaunchStarted` (+ `fsync`)
 /// clearing the matching intent.
+///
+/// When the root could not be identified but is still our child, the launch is recorded as `Stopping`
+/// and returned. `SupervisedLaunch.holds_unidentified_root` tells, and the caller has to stop it.
 pub fn spawn_and_record_launch(
     mut store: StateStore,
     mut alloc: bdev.runtime.PortAllocator,
@@ -247,6 +287,38 @@ pub fn spawn_and_record_launch(
 ) -> bdev.runtime.SupervisedLaunch needs {
     std.sys.Fs,
     std.sys.Env,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.os.Libc,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} fails { Error } {
+    let inherited = bdev.runtime.snapshot_host_environ()
+    spawn_and_record_launch_with_env(
+        mut store,
+        mut alloc,
+        prep,
+        spec,
+        sup_cfg,
+        inherited,
+        fault,
+    )?
+}
+
+/// Same as `spawn_and_record_launch`, accepting a pre-captured `inherited_env` snapshot so
+/// resident daemon workers never need to access non-shareable `std.sys.Env`.
+pub fn spawn_and_record_launch_with_env(
+    mut store: StateStore,
+    mut alloc: bdev.runtime.PortAllocator,
+    prep: PreparedLaunchBundle,
+    spec: bdev.adapters.LaunchSpec,
+    sup_cfg: bdev.runtime.SupervisorConfig,
+    inherited_env: Vec<str>,
+    fault: LaunchCrashFault,
+) -> bdev.runtime.SupervisedLaunch needs {
+    std.sys.Fs,
     std.sys.Process,
     std.sys.Random,
     std.sys.Clock,
@@ -278,12 +350,13 @@ pub fn spawn_and_record_launch(
     }
 
     let spawn_res: Result<bdev.runtime.SupervisedLaunch, bdev.runtime.SupervisorError> = try {
-        Result.Ok(bdev.runtime.spawn_prepared_launch_with_options(
+        Result.Ok(bdev.runtime.spawn_prepared_launch_with_env(
             prep.prepared,
             eff_spec,
             prep.intent.log_dir,
             sup_cfg,
             bdev.runtime.LaunchOptions { writer_nonce: .Some(prep.writer_nonce) },
+            inherited_env,
         )?)
     } catch {
         err => Result.Err(err),
@@ -294,6 +367,17 @@ pub fn spawn_and_record_launch(
             match err {
                 bdev.runtime.SupervisorError.IdentityCaptureFailed { unresolved_cleanup: .Some(rec), .. }
                 | bdev.runtime.SupervisorError.LogWriterSpawnFailed { unresolved_cleanup: .Some(rec), .. } => {
+                    if rec.handle.holds_unidentified_root() {
+                        // Its app may run, and only this daemon can prove that it is ours. Hand it
+                        // to the caller, who stops it without holding up other requests.
+                        store.persist_launch_started(launch_record_from_handle(
+                            prep.intent.service_id, prep.intent.generation, prep.intent.cwd,
+                            intent_readiness_contract(prep.intent), rec.handle,
+                            bdev.identity.PersistedLaunchPhase.Stopping, .None,
+                        ))?
+                        let _ = alloc.mark_bound(rec.handle.service_id, rec.handle.incarnation, rec.handle.port)
+                        return rec.handle.clone()
+                    }
                     bdev.runtime.quarantine_cleanup_port(mut alloc, rec)
                     let orphan_rec = launch_record_from_handle(
                         prep.intent.service_id,
@@ -401,6 +485,8 @@ pub fn finalize_shutdown_in_store_with_store(
             )?
             release_exited_port(mut alloc, handle.service_id, handle.incarnation, handle.port)?
         },
+        // The record stays `Stopping`, so the stop is tried again, also by a later daemon.
+        bdev.runtime.ShutdownOutcome.Unconfirmed { .. } => (),
         bdev.runtime.ShutdownOutcome.Orphaned { .. } => {
             if handle.port > 0u16 {
                 alloc.quarantine(handle.service_id, handle.incarnation, handle.port)
@@ -562,6 +648,17 @@ pub fn recover_state(
                                 service_id: rec.service_id.clone(),
                                 incarnation: rec.incarnation,
                                 port: rec.port,
+                            })
+                        },
+                        bdev.runtime.ShutdownOutcome.Unconfirmed { reason } => {
+                            // Still ours: keep the launch, the port and the durable `Stopping`.
+                            store.persist_launch_phase(rec.service_id, rec.incarnation,
+                                bdev.identity.PersistedLaunchPhase.Stopping, rec.generation, rec.quarantined_port,
+                                to_persisted_descendants(handle.known_descendants))?
+                            let _ = register_recovered_launch(mut store, mut sup, mut alloc, rec, move handle)?
+                            actions.push(RecoveryAction.RecordShutdownRetained {
+                                service_id: rec.service_id.clone(), incarnation: rec.incarnation,
+                                port: rec.port, reason: reason.clone(),
                             })
                         },
                         bdev.runtime.ShutdownOutcome.Orphaned { reason } => {
@@ -845,6 +942,19 @@ pub fn recover_state(
                                             service_id: intent.service_id.clone(),
                                             incarnation: intent.incarnation,
                                             port: intent.port,
+                                        })
+                                    },
+                                    bdev.runtime.ShutdownOutcome.Unconfirmed { reason } => {
+                                        let held = launch_record_from_handle(
+                                            intent.service_id, intent.generation, intent.cwd,
+                                            intent_readiness_contract(intent), recovered_handle,
+                                            bdev.identity.PersistedLaunchPhase.Stopping, .None,
+                                        )
+                                        store.persist_launch_started(held)?
+                                        let _ = register_recovered_launch(mut store, mut sup, mut alloc, held, move recovered_handle)?
+                                        actions.push(RecoveryAction.RecordShutdownRetained {
+                                            service_id: intent.service_id.clone(), incarnation: intent.incarnation,
+                                            port: intent.port, reason: reason.clone(),
                                         })
                                     },
                                     bdev.runtime.ShutdownOutcome.Orphaned { reason } => {

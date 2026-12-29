@@ -28,6 +28,28 @@ pub struct PendingPortRelease {
 /// Reusable in-memory daemon runtime state (shared between Unix control socket and
 /// loopback HTTP control APIs).
 pub struct RuntimeState {
+    priv admissions: Vec<Admission> = [],
+    priv admission_groups: Vec<str> = [],
+    priv accepted_listeners: Vec<AcceptedListener> = [],
+    /// Services whose launch someone is stopping without holding the runtime mutex.
+    priv retiring: Vec<str> = [],
+    priv queued_stops: Vec<StopJob> = [],
+    /// Set while the stop worker runs.
+    priv stops_in_background: bool = false,
+    /// Set while the checkout workers run.
+    priv checks_in_background: bool = false,
+    /// Services whose checkout still has to be checked, and those that a worker is checking.
+    priv checkout_wanted: Vec<str> = [],
+    priv checkout_running: Vec<str> = [],
+    /// Devices that have a check running.
+    priv checkout_devices: Vec<str> = [],
+    priv checkout_answers: Vec<CheckoutAnswer> = [],
+    /// Stops that ended without a confirmed exit. The records stay `Stopping`.
+    priv unconfirmed_stops: Vec<StopJob> = [],
+    priv next_stop_retry_ns: u64 = 0u64,
+    priv cleaning: bool = false,
+    priv next_cleanup_ns: u64 = 0u64,
+    priv cleanup_index: u64 = 0u64,
     pub store: StateStore,
     pub supervisor: bdev.runtime.ServiceSupervisor,
     pub ports: bdev.runtime.PortAllocator,
@@ -39,14 +61,27 @@ pub struct RuntimeState {
     pub start_usec: u32,
     pub control_socket: str,
     pub ui_url: str,
+    pub http_port: u16 = 0u16,
+    pub https_port: Option<u16> = .None,
+    pub control_token: str = "",
+    pub control_token_path: str = "",
+    pub telemetry: ProxyTelemetryStore = ProxyTelemetryStore.new(),
+    pub inherited_env: Vec<str> = [],
+    pub last_log_dirs: Map<str, str> = Map.new<str, str>(),
+    pub last_incarnations: Map<str, u64> = Map.new<str, u64>(),
     pub ready: bool,
     pub shutdown_requested: bool,
     pub store_sync_degraded: bool = false,
     pub next_store_recovery_ns: u64 = 0u64,
     pub store_recovery_attempts: u64 = 0u64,
     pub pending_port_releases: Vec<PendingPortRelease> = [],
+    pub failed_starts: Vec<bdev.identity.PersistedLaunchRecord> = [],
+    /// Process runs whose open streams both proxies must end.
+    priv revoked_runs: Vec<str> = [],
     pub next_inspection_ns: u64 = 0u64,
     pub inspection_index: u64 = 0u64,
+    /// An inspection of a published launch is running. There is never more than one.
+    priv inspecting: bool = false,
     pub recovery_report: RecoveryReport,
 }
 
@@ -58,7 +93,7 @@ pub fn RuntimeState.is_store_fenced(rt: RuntimeState) -> bool {
 
 /// Returns `true` whenever the daemon needs scheduled store recovery or pending port release.
 pub fn RuntimeState.needs_store_recovery(rt: RuntimeState) -> bool {
-    rt.is_store_fenced() || !rt.pending_port_releases.is_empty()
+    rt.is_store_fenced() || !rt.pending_port_releases.is_empty() || !rt.failed_starts.is_empty()
 }
 
 pub fn RuntimeState.health(rt: RuntimeState) -> HealthResponse needs { std.sys.Clock } {
@@ -68,6 +103,7 @@ pub fn RuntimeState.health(rt: RuntimeState) -> HealthResponse needs { std.sys.C
     } else {
         0u64
     }
+    let http_port_opt: Option<u16> = if rt.http_port > 0u16 { .Some(rt.http_port) } else { .None }
     HealthResponse {
         schema: bdev.contract.SCHEMA_VERSION,
         daemon_id: rt.store.daemon_id(),
@@ -80,8 +116,11 @@ pub fn RuntimeState.health(rt: RuntimeState) -> HealthResponse needs { std.sys.C
         state_dir: rt.store.state_dir(),
         control_socket: rt.control_socket.clone(),
         ui_url: rt.ui_url.clone(),
+        http_port: http_port_opt,
+        https_port: rt.https_port,
+        tls_enabled: rt.https_port.is_some(),
         event_cursor: "${rt.store.event_cursor()}",
-        capabilities: capabilities(),
+        capabilities: capabilities_for(proxy_mode_from_ports(rt.http_port, rt.https_port)),
     }
 }
 
@@ -95,22 +134,43 @@ pub fn RuntimeState.live_service_list(
     std.sys.Clock,
     std.sys.Random,
 } fails { Error } {
+    rt.live_checkouts()?.list
+}
+
+/// The live service list, and the previews whose checkout could not be verified.
+pub fn RuntimeState.live_checkouts(
+    mut rt: RuntimeState,
+) -> bdev.identity.ProjectedCheckouts needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
     // State and initial SSE snapshots share one read-only projection. Only maintenance
     // and mutation paths may repair, sync or otherwise change durable state.
     if rt.needs_store_recovery() {
         fail store_sync_degraded_error(rt)
     }
     let persisted = rt.store.snapshot()
-    let base_list = try {
-        bdev.identity.project_list(persisted)?
+    let projected = try {
+        bdev.identity.project_checkouts(persisted)?
     } catch {
         err => fail map_identity_error(err),
     }
+    let base_list = projected.list
     let live_launches = rt.supervisor.launches_snapshot()
     let services: Vec<bdev.contract.ServiceSnapshot> = []
 
     for i in 0u64..base_list.services.len() {
-        let snap = overlay_live_service_snapshot(base_list.services[i], persisted, live_launches)
+        let log_cur = latest_service_log_cursor(rt, base_list.services[i].service_id)
+        let snap = overlay_live_service_snapshot(
+            base_list.services[i],
+            persisted,
+            live_launches,
+            rt.http_port,
+            rt.https_port,
+            log_cur,
+        )
         try {
             bdev.contract.validate_snapshot(snap)?
         } catch {
@@ -123,11 +183,14 @@ pub fn RuntimeState.live_service_list(
         services.push(snap)
     }
 
-    bdev.contract.ServiceList {
-        schema: bdev.contract.SCHEMA_VERSION,
-        daemon_id: rt.store.daemon_id(),
-        event_cursor: "${persisted.event_cursor}",
-        services,
+    bdev.identity.ProjectedCheckouts {
+        list: bdev.contract.ServiceList {
+            schema: bdev.contract.SCHEMA_VERSION,
+            daemon_id: rt.store.daemon_id(),
+            event_cursor: "${persisted.event_cursor}",
+            services,
+        },
+        unverified: projected.unverified,
     }
 }
 
@@ -163,6 +226,199 @@ pub fn dispatch_control_request_with_store(
     bdev.runtime.OsProcSys,
     bdev.identity.Store,
 } {
+    dispatch_control_request_inner(mut rt, req, ControlTransport.UnixSocket)
+}
+
+pub fn dispatch_control_request_with_transport(
+    mut rt: RuntimeState,
+    req: ControlRequest,
+    transport: ControlTransport,
+) -> (ControlResponse, Option<Event>) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    if transport is ControlTransport.UnixSocket { return dispatch_control_request(mut rt, req) }
+    provide { bdev.identity.Store.AlreadyLocked } {
+        dispatch_control_request_inner(mut rt, req, transport)
+    }
+}
+
+priv fn dispatch_control_request_inner(
+    mut rt: RuntimeState,
+    req: ControlRequest,
+    transport: ControlTransport,
+) -> (ControlResponse, Option<Event>) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+    bdev.identity.Store,
+} {
+    if req.path == "/v1/control/token" {
+        if req.method != "GET" {
+            return (method_not_allowed_response("GET"), .None)
+        }
+        if transport is ControlTransport.LoopbackHttp { .. } {
+            return (error_json_response(Error.HttpRejected {
+                status: 403u16,
+                code: "FORBIDDEN_OVER_HTTP",
+                message: "The daemon control token is readable only over the peer-UID-authenticated Unix socket or 0600 control.token file.",
+                hint: .None,
+            }), .None)
+        }
+        let resp = ControlTokenResponse {
+            schema: bdev.contract.SCHEMA_VERSION,
+            token: rt.control_token.clone(),
+            token_file: rt.control_token_path.clone(),
+        }
+        return (json_ok_response("${std.json.encode_pretty(resp)}\n", false), .None)
+    }
+
+    if req.path == "/v1/diagnostics" {
+        if req.method != "GET" {
+            return (method_not_allowed_response("GET"), .None)
+        }
+        let diag_res: Result<DiagnosticsResponse, Error> = try {
+            Result.Ok(collect_diagnostics_locked(mut rt, req.query_param("target"))?)
+        } catch {
+            err => Result.Err(err),
+        }
+        return match diag_res {
+            Result.Ok(doc) => {
+                let encoded = "${std.json.encode_pretty(doc)}\n"
+                if contains_private_nonce_material(encoded, rt) {
+                    (error_json_response(Error.ContractViolation {
+                        field: "diagnostics",
+                        message: "blocked diagnostics response attempting to expose private secret material",
+                    }), .None)
+                } else {
+                    (json_ok_response(encoded, false), .None)
+                }
+            },
+            Result.Err(err) => (error_json_response(err), .None),
+        }
+    }
+
+    if req.path == "/v1/services/inspect" {
+        if req.method != "POST" && req.method != "GET" {
+            return (method_not_allowed_response("POST"), .None)
+        }
+        let target: str = if req.method == "GET" {
+            match req.query_param("target") {
+                .Some(t) if !t.trim().is_empty() => t,
+                _ => return (error_json_response(Error.BadRequest {
+                    code: "MISSING_TARGET",
+                    message: "Missing required 'target' query parameter.",
+                }), .None),
+            }
+        } else {
+            let parsed = try {
+                std.json.decode<InspectServiceRequest>(req.body)?
+            } catch {
+                std.json.Bad { expected, .. } => {
+                    return (error_json_response(Error.BadRequest {
+                        code: "INVALID_JSON",
+                        message: "Invalid inspect request JSON (expected ${expected}).",
+                    }), .None)
+                },
+            }
+            parsed.target
+        }
+        let insp_res: Result<InspectServiceResponse, Error> = try {
+            Result.Ok(inspect_service_locked(mut rt, target)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        return match insp_res {
+            Result.Ok(doc) => {
+                let encoded = "${std.json.encode_pretty(doc)}\n"
+                if contains_private_nonce_material(encoded, rt) {
+                    (error_json_response(Error.ContractViolation {
+                        field: "inspect",
+                        message: "blocked inspect response attempting to expose private secret material",
+                    }), .None)
+                } else {
+                    (json_ok_response(encoded, false), .None)
+                }
+            },
+            Result.Err(err) => (error_json_response(err), .None),
+        }
+    }
+
+    if req.path == "/v1/services/logs" {
+        if req.method != "POST" && req.method != "GET" {
+            return (method_not_allowed_response("POST"), .None)
+        }
+        let parsed: ServiceLogsRequest = if req.method == "GET" {
+            let .Some(target) = req.query_param("target") else {
+                return (error_json_response(Error.BadRequest {
+                    code: "MISSING_TARGET",
+                    message: "Missing required 'target' query parameter.",
+                }), .None)
+            }
+            let limit_opt: Option<u64> = match req.query_param("limit") {
+                .Some(raw_lim) => {
+                    let parsed_lim: Option<u64> = try {
+                        .Some(std.num.parse_u64(raw_lim)?)
+                    } catch {
+                        std.Malformed { .. } | std.Overflow {} => .None,
+                    }
+                    let .Some(v) = parsed_lim else {
+                        return (error_json_response(Error.BadRequest {
+                            code: "INVALID_LOG_LIMIT",
+                            message: "Invalid log limit '${raw_lim}'.",
+                        }), .None)
+                    }
+                    .Some(v)
+                },
+                .None => .None,
+            }
+            ServiceLogsRequest {
+                target,
+                cursor: req.query_param("cursor"),
+                limit: limit_opt,
+            }
+        } else {
+            try {
+                std.json.decode<ServiceLogsRequest>(req.body)?
+            } catch {
+                std.json.Bad { expected, .. } => {
+                    return (error_json_response(Error.BadRequest {
+                        code: "INVALID_JSON",
+                        message: "Invalid logs request JSON (expected ${expected}).",
+                    }), .None)
+                },
+            }
+        }
+        let logs_res: Result<ServiceLogsResponse, Error> = try {
+            Result.Ok(read_service_logs_locked(mut rt, parsed)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        return match logs_res {
+            Result.Ok(doc) => {
+                let encoded = "${std.json.encode_pretty(doc)}\n"
+                if contains_private_nonce_material(encoded, rt) {
+                    (error_json_response(Error.ContractViolation {
+                        field: "logs",
+                        message: "blocked logs response attempting to expose private secret material",
+                    }), .None)
+                } else {
+                    (json_ok_response(encoded, false), .None)
+                }
+            },
+            Result.Err(err) => (error_json_response(err), .None),
+        }
+    }
+
     if req.path == "/v1/health" {
         if req.method != "GET" {
             return (method_not_allowed_response("GET"), .None)
@@ -285,7 +541,7 @@ pub fn dispatch_control_request_with_store(
         }
         return match reg_res {
             Result.Ok(snap_base) => {
-                let snap = overlay_live_service_snapshot(snap_base, rt.store.snapshot(), rt.supervisor.launches_snapshot())
+                let snap = overlay_live_service_snapshot(snap_base, rt.store.snapshot(), rt.supervisor.launches_snapshot(), rt.http_port, rt.https_port, latest_service_log_cursor(rt, snap_base.service_id))
                 let encoded = "${std.json.encode_pretty(snap)}\n"
                 let ev_opt = try_publish_daemon_event_with_store(mut rt, "worktree.registered", std.json.encode(snap))
                 (json_ok_response(encoded, false), ev_opt)
@@ -323,121 +579,16 @@ pub fn dispatch_control_request_with_store(
         }
         return match res {
             Result.Ok(snap_base) => {
-                let snap = overlay_live_service_snapshot(snap_base, rt.store.snapshot(), rt.supervisor.launches_snapshot())
+                let snap = overlay_live_service_snapshot(snap_base, rt.store.snapshot(), rt.supervisor.launches_snapshot(), rt.http_port, rt.https_port, latest_service_log_cursor(rt, snap_base.service_id))
                 (json_ok_response("${std.json.encode_pretty(snap)}\n", false), .None)
             },
             Result.Err(err) => (error_json_response(err), .None),
         }
     }
 
-    if req.path == "/v1/worktrees/remove" {
-        if req.method != "POST" {
-            return (method_not_allowed_response("POST"), .None)
-        }
-        if !try_recover_store_sync_with_store(mut rt) {
-            return (error_json_response(store_sync_degraded_error(rt)), .None)
-        }
-        let parsed = try {
-            std.json.decode<RemoveWorktreeRequest>(req.body)?
-        } catch {
-            std.json.Bad { expected, .. } => {
-                return (error_json_response(Error.BadRequest {
-                    code: "INVALID_JSON",
-                    message: "Invalid remove request JSON (expected ${expected}).",
-                }), .None)
-            },
-        }
-        let res: Result<bdev.contract.ServiceSnapshot, Error> = try {
-            let current = resolve_live_target_with_store(mut rt, parsed.target)?
-            check_service_mutation_guard(
-                current,
-                parsed.expected_generation,
-                parsed.expected_process_identity,
-                parsed.expected_process_id,
-            )?
-            // Removal tombstones the checkout even when the launch must remain
-            // quarantined. Only a non-orphaned launch can enter Stopping.
-            if !rt.store.has_orphaned_launch(current.service_id) {
-                stop_live_service_if_running_with_store(mut rt, current, bdev.contract.LifecycleState.Stopped)?
-            }
-            if rt.store.find_launch_record(current.service_id) is .Some(rem_rec)
-                && !(rem_rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned) {
-                fail Error.Conflict {
-                    code: "SERVICE_STOP_PENDING",
-                    message: "Service '${current.preview_id}' still has an active launch.",
-                    hint: .None,
-                }
-            }
-            let reason = parsed.reason ?? "Removed via blood-localhost control API."
-            let rm_res: Result<bdev.contract.ServiceSnapshot, Error> = try {
-                Result.Ok(bdev.identity.remove(rt.store.state_dir(), current.preview_id, reason)?)
-            } catch {
-                err => Result.Err(map_identity_error(err)),
-            }
-            let force_reconcile = rm_res is Result.Err(_)
-            let reload_res = sync_store_after_identity_op_with_store(mut rt, force_reconcile)
-            match rm_res {
-                Result.Ok(tombstoned) => {
-                    if reload_res is Result.Err(r_err) {
-                        fail r_err
-                    }
-                    Result.Ok(tombstoned)
-                },
-                Result.Err(err) => Result.Err(err),
-            }
-        } catch {
-            err => Result.Err(err),
-        }
-        return match res {
-            Result.Ok(snap) => {
-                let ev_opt = try_publish_daemon_event_with_store(mut rt, "worktree.removed", std.json.encode(snap))
-                (json_ok_response("${std.json.encode_pretty(snap)}\n", false), ev_opt)
-            },
-            Result.Err(err) => (error_json_response(err), .None),
-        }
-    }
-
-    if req.path == "/v1/services/stop" {
-        if req.method != "POST" {
-            return (method_not_allowed_response("POST"), .None)
-        }
-        if !try_recover_store_sync_with_store(mut rt) {
-            return (error_json_response(store_sync_degraded_error(rt)), .None)
-        }
-        let parsed = try {
-            std.json.decode<StopServiceRequest>(req.body)?
-        } catch {
-            std.json.Bad { expected, .. } => {
-                return (error_json_response(Error.BadRequest {
-                    code: "INVALID_JSON",
-                    message: "Invalid service stop request JSON (expected ${expected}).",
-                }), .None)
-            },
-        }
-        let res: Result<bdev.contract.ServiceSnapshot, Error> = try {
-            let current = resolve_live_target_with_store(mut rt, parsed.target)?
-            check_service_mutation_guard(
-                current,
-                parsed.expected_generation,
-                parsed.expected_process_identity,
-                parsed.expected_process_id,
-            )?
-            stop_live_service_if_running_with_store(mut rt, current, bdev.contract.LifecycleState.Stopped)?
-            if rt.store.has_orphaned_launch(current.service_id) {
-                fail orphaned_service_error(current.service_id)
-            }
-            let updated = resolve_live_target_with_store(mut rt, current.preview_id)?
-            Result.Ok(updated)
-        } catch {
-            err => Result.Err(err),
-        }
-        return match res {
-            Result.Ok(snap) => {
-                let ev_opt = try_publish_daemon_event_with_store(mut rt, "service.stopped", std.json.encode(snap))
-                (json_ok_response("${std.json.encode_pretty(snap)}\n", false), ev_opt)
-            },
-            Result.Err(err) => (error_json_response(err), .None),
-        }
+    if req.path == "/v1/worktrees/remove" || req.path == "/v1/services/stop" {
+        if req.method != "POST" { return (method_not_allowed_response("POST"), .None) }
+        return stop_request_inline_with_store(mut rt, req)
     }
 
     if req.path == "/v1/daemon/shutdown" {
@@ -521,6 +672,9 @@ pub fn publish_daemon_event_with_store(
 ) -> Event needs { bdev.identity.Store } fails { Error } {
     if rt.is_store_fenced() {
         fail store_sync_degraded_error(rt)
+    }
+    if contains_private_nonce_material(data_json, rt) {
+        fail Error.ContractViolation { field: "event", message: "Blocked private event data." }
     }
     if rt.events.last_cursor() > rt.store.event_cursor() || rt.store.event_cursor() == std.u64.MAX {
         fail Error.StoreIo { path: rt.store.state_dir(), detail: "cannot advance durable event cursor" }
@@ -668,6 +822,7 @@ priv fn try_publish_daemon_event_with_store(
         | Error.IdentityFailed { .. }
         | Error.Conflict { .. }
         | Error.SupervisorFailed { .. }
+        | Error.HttpRejected { .. }
         | Error.BadRequest { .. } => {
             if rt.store.needs_reconcile() && rt.next_store_recovery_ns == 0u64 {
                 schedule_store_recovery_backoff(mut rt)
@@ -843,13 +998,12 @@ pub fn reconcile_live_launches_against_store_with_store(
 
     for i in 0u64..to_reconcile.len() {
         let rec = to_reconcile[i].clone()
+        if rt.retiring.contains(rec.service_id) { continue }
         let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
         let inc = bdev.kernel.Incarnation { value: rec.incarnation }
         let latest = rt.store.generation_for(rec.service_id)
         let next_gen = if rec.phase is bdev.identity.PersistedLaunchPhase.Stopping { latest } else { latest + 1u64 }
         let is_removed = is_service_removed_in_store(rt.store, rec.service_id)
-        let is_stopping = rec.phase is bdev.identity.PersistedLaunchPhase.Stopping
-            | bdev.identity.PersistedLaunchPhase.Draining
         let is_orphaned = rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned
         let target_final = if is_removed {
             bdev.contract.LifecycleState.Removed
@@ -878,6 +1032,7 @@ pub fn reconcile_live_launches_against_store_with_store(
 
         if handle_opt is .Some(handle) {
             if handle.orphaned || !matches_launch_record(rec, handle) {
+                end_streams_of(mut rt, sid, inc)
                 retain_orphan_quarantine(mut rt.supervisor, mut rt.ports, sid, inc, rec.attempt, rec.port)
                 rt.store.persist_launch_phase_with_store(
                     rec.service_id, rec.incarnation, bdev.identity.PersistedLaunchPhase.Orphaned,
@@ -885,44 +1040,11 @@ pub fn reconcile_live_launches_against_store_with_store(
                 )?
                 continue
             }
-            if is_removed && !is_stopping {
-                persist_shutdown_phase_with_store(
-                    mut rt.store,
-                    rec.service_id,
-                    handle,
-                    bdev.identity.PersistedLaunchPhase.Stopping,
-                    next_gen,
-                )?
-            }
-            let shut_out = try {
-                rt.supervisor.stop_incarnation(sid, inc)?
-            } catch {
-                err => fail Error.SupervisorFailed {
-                    code: "RECONCILE_STOP_FAILED",
-                    message: "failed stopping reconciled launch '${rec.service_id}': ${err}",
-                },
-            }
-            let updated_handle: bdev.runtime.SupervisedLaunch = try {
-                rt.supervisor.get_launch(sid, inc)?
-            } catch {
-                bdev.runtime.SupervisorError.UnknownService { .. }
-                | bdev.runtime.SupervisorError.StaleIncarnation { .. }
-                | bdev.runtime.SupervisorError.SpawnFailed { .. }
-                | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
-                | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
-                | bdev.runtime.SupervisorError.PersistenceFailed { .. }
-                | bdev.runtime.SupervisorError.AdapterInvalid { .. }
-                | bdev.runtime.SupervisorError.ReadinessUnauthorized { .. }
-                | bdev.runtime.SupervisorError.RuntimeFailed { .. } => handle.clone(),
-            }
-            finalize_shutdown_for_runtime_with_store(
-                mut rt,
-                rec.service_id,
-                updated_handle,
-                shut_out,
-                next_gen,
-                target_final,
-            )?
+            // The stop worker tries these again at its own pace. Every request comes through here,
+            // and claiming the launch would refuse the very stop that the request asks for.
+            if rt.stops_in_background && rec.phase is bdev.identity.PersistedLaunchPhase.Stopping { continue }
+            let job = claim_stop_with_store(mut rt, rec, handle, next_gen, target_final, .None)?
+            queue_stop_with_store(mut rt, job)?
             continue
         }
 
@@ -932,38 +1054,8 @@ pub fn reconcile_live_launches_against_store_with_store(
                 if rec.port > 0u16 {
                     let _ = rt.ports.adopt_port(sid, inc, rec.port)
                 }
-                if is_removed && !is_stopping {
-                    persist_shutdown_phase_with_store(
-                        mut rt.store,
-                        rec.service_id,
-                        handle,
-                        bdev.identity.PersistedLaunchPhase.Stopping,
-                        next_gen,
-                    )?
-                }
-                let shut = bdev.runtime.terminate_execution_tree(
-                    mut handle,
-                    rt.sup_cfg.graceful_shutdown_ms,
-                    rt.sup_cfg.kill_reap_timeout_ms,
-                    rt.sup_cfg.poll_interval_ms,
-                )
-                if shut is bdev.runtime.ShutdownOutcome.Orphaned { reason } {
-                    let qport: Option<u16> = if rec.port > 0u16 { .Some(rec.port) } else { .None }
-                    rt.supervisor.retain_unresolved_cleanup(bdev.runtime.CleanupRecord {
-                        handle: handle.clone(),
-                        quarantined_port: qport,
-                        reason: "reconciled service cleanup did not confirm exit: ${reason}",
-                        last_outcome: shut.clone(),
-                    })
-                }
-                finalize_shutdown_for_runtime_with_store(
-                    mut rt,
-                    rec.service_id,
-                    handle,
-                    shut,
-                    next_gen,
-                    target_final,
-                )?
+                let job = claim_stop_with_store(mut rt, rec, handle, next_gen, target_final, .None)?
+                queue_stop_with_store(mut rt, job)?
             },
             bdev.runtime.AdoptOutcome.AlreadyExited => {
                 record_pending_port_release(mut rt, PendingPortRelease {
@@ -986,6 +1078,7 @@ pub fn reconcile_live_launches_against_store_with_store(
                 clear_pending_port_release(mut rt, rec.service_id, rec.incarnation, rec.port)
             },
             bdev.runtime.AdoptOutcome.Orphaned { .. } => {
+                end_streams_of(mut rt, sid, inc)
                 if rec.port > 0u16 {
                     rt.ports.quarantine(sid, inc, rec.port)
                 }
@@ -1021,26 +1114,59 @@ pub fn reconcile_live_launches_against_store_with_store(
             false
         }
         if !has_matching_record {
-            let shut_res: Result<bdev.runtime.ShutdownOutcome, bdev.runtime.SupervisorError> = try {
-                Result.Ok(rt.supervisor.stop_incarnation(h.service_id, h.incarnation)?)
-            } catch {
-                err => Result.Err(err),
-            }
-            if shut_res is Result.Ok(
-                bdev.runtime.ShutdownOutcome.AlreadyExited { .. }
-                | bdev.runtime.ShutdownOutcome.GracefulExit { .. }
-                | bdev.runtime.ShutdownOutcome.KilledAfterGrace { .. }
-            ) {
-                release_exited_port(mut rt.ports, h.service_id, h.incarnation, h.port)?
-            } else if shut_res is Result.Ok(bdev.runtime.ShutdownOutcome.Orphaned { .. }) {
-                if h.port > 0u16 {
-                    rt.ports.quarantine(h.service_id, h.incarnation, h.port)
-                }
-            }
+            let claim = "unrecorded ${h.service_id.value}/${h.incarnation.value}"
+            if rt.retiring.contains(claim) { continue }
+            rt.retiring.push(claim.clone())
+            rt.supervisor.end_publication(h.service_id, h.incarnation)
+            queue_stop_with_store(mut rt, StopJob {
+                claim, service: .None, handle: h.clone(), config: rt.sup_cfg.clone(),
+                final_state: bdev.contract.LifecycleState.Stopped,
+            })?
         }
     }
 
     reconcile_pending_port_releases_with_store(mut rt)?
+    // A fresh startup worker exits on a failed phase commit. After durable replay
+    // clean up only the exact attempt it owned. Adopted probes have their own retry.
+    let failed = rt.failed_starts.clone()
+    for i in 0u64..failed.len() {
+        let prior = failed[i]
+        let .Some(rec) = rt.store.find_launch_record(prior.service_id) else { continue }
+        if rt.retiring.contains(rec.service_id) { continue }
+        if !(rec.phase is bdev.identity.PersistedLaunchPhase.Starting | bdev.identity.PersistedLaunchPhase.Running) {
+            continue
+        }
+        let active = rt.supervisor.launches_snapshot()
+        for j in 0u64..active.len() {
+            let h = active[j]
+            if matches_launch_record(prior, h) && matches_launch_record(rec, h)
+                && !h.orphaned && !h.confirmed_exited && !h.ready_published {
+                let job = claim_stop_with_store(mut rt, rec, h, rt.store.generation_for(rec.service_id) + 1u64,
+                    bdev.contract.LifecycleState.Stopped, .None)?
+                queue_stop_with_store(mut rt, job)?
+                break
+            }
+        }
+    }
+    rt.failed_starts.clear()
+}
+
+priv fn resolve_live_target(
+    mut rt: RuntimeState,
+    target: str,
+) -> bdev.contract.ServiceSnapshot needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} fails { Error } {
+    provide { bdev.identity.Store.AlreadyLocked } {
+        if !try_recover_store_sync_with_store(mut rt) { fail store_sync_degraded_error(rt) }
+        resolve_live_target_with_store(mut rt, target)?
+    }
 }
 
 priv fn resolve_live_target_with_store(
@@ -1068,13 +1194,13 @@ priv fn resolve_live_target_with_store(
             if reload_res is Result.Err(r_err) {
                 fail r_err
             }
-            overlay_live_service_snapshot(snap, rt.store.snapshot(), rt.supervisor.launches_snapshot())
+            overlay_live_service_snapshot(snap, rt.store.snapshot(), rt.supervisor.launches_snapshot(), rt.http_port, rt.https_port, latest_service_log_cursor(rt, snap.service_id))
         },
         Result.Err(err) => fail err,
     }
 }
 
-priv fn check_service_mutation_guard(
+pub fn check_service_mutation_guard(
     snap: bdev.contract.ServiceSnapshot,
     expected_generation: Option<u64>,
     expected_process_identity: Option<bdev.contract.ProcessIdentity>,
@@ -1121,101 +1247,20 @@ priv fn check_service_mutation_guard(
     }
 }
 
-priv fn stop_live_service_if_running_with_store(
-    mut rt: RuntimeState,
-    snap: bdev.contract.ServiceSnapshot,
-    final_state: bdev.contract.LifecycleState,
-) needs {
-    std.sys.Fs,
-    std.os.Libc,
-    std.sys.Clock,
-    std.sys.Process,
-    std.sys.ProcSys,
-    bdev.runtime.OsProcSys,
-    bdev.identity.Store,
-} fails { Error } {
-    let rec_opt = rt.store.find_launch_record(snap.service_id)
-    let .Some(rec) = rec_opt else { return }
-    if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned {
-        fail orphaned_service_error(snap.service_id)
-    }
-
-    let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
-    let inc = bdev.kernel.Incarnation { value: rec.incarnation }
-    let handle_opt: Option<bdev.runtime.SupervisedLaunch> = try {
-        .Some(rt.supervisor.get_launch(sid, inc)?)
-    } catch {
-        bdev.runtime.SupervisorError.UnknownService { .. }
-        | bdev.runtime.SupervisorError.StaleIncarnation { .. }
-        | bdev.runtime.SupervisorError.SpawnFailed { .. }
-        | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
-        | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
-        | bdev.runtime.SupervisorError.PersistenceFailed { .. }
-        | bdev.runtime.SupervisorError.AdapterInvalid { .. }
-        | bdev.runtime.SupervisorError.ReadinessUnauthorized { .. }
-        | bdev.runtime.SupervisorError.RuntimeFailed { .. } => .None,
-    }
-    let .Some(handle) = handle_opt else { return }
-    if handle.orphaned || !matches_launch_record(rec, handle) {
-        fail orphaned_service_error(snap.service_id)
-    }
-
-    let next_gen = snap.generation + 1u64
-    let persist_res: Result<(), Error> = try {
-        persist_shutdown_phase_with_store(
-            mut rt.store,
-            snap.service_id,
-            handle,
-            bdev.identity.PersistedLaunchPhase.Stopping,
-            next_gen,
-        )?
-        Result.Ok(())
-    } catch {
-        err => Result.Err(err),
-    }
-    if persist_res is Result.Err(err) {
-        rt.store_sync_degraded = true
-        schedule_store_recovery_backoff(mut rt)
-        fail err
-    }
-
-    let shut_out = try {
-        rt.supervisor.stop_incarnation(sid, inc)?
-    } catch {
-        err => fail Error.SupervisorFailed {
-            code: "STOP_FAILED",
-            message: "failed stopping service '${snap.preview_id}': ${err}",
-        },
-    }
-    let updated_handle: bdev.runtime.SupervisedLaunch = try {
-        rt.supervisor.get_launch(sid, inc)?
-    } catch {
-        bdev.runtime.SupervisorError.UnknownService { .. }
-        | bdev.runtime.SupervisorError.StaleIncarnation { .. }
-        | bdev.runtime.SupervisorError.SpawnFailed { .. }
-        | bdev.runtime.SupervisorError.LogWriterSpawnFailed { .. }
-        | bdev.runtime.SupervisorError.IdentityCaptureFailed { .. }
-        | bdev.runtime.SupervisorError.PersistenceFailed { .. }
-        | bdev.runtime.SupervisorError.AdapterInvalid { .. }
-        | bdev.runtime.SupervisorError.ReadinessUnauthorized { .. }
-        | bdev.runtime.SupervisorError.RuntimeFailed { .. } => handle.clone(),
-    }
-    finalize_shutdown_for_runtime_with_store(
-        mut rt,
-        snap.service_id,
-        updated_handle,
-        shut_out,
-        next_gen,
-        final_state,
-    )?
-}
-
 priv fn overlay_live_service_snapshot(
     base: bdev.contract.ServiceSnapshot,
     persisted: bdev.identity.PersistedState,
     launches: Vec<bdev.runtime.SupervisedLaunch>,
+    http_port: u16,
+    https_port: Option<u16>,
+    log_cursor: str,
 ) -> bdev.contract.ServiceSnapshot needs { std.sys.Clock } {
     let snap = base.clone()
+    snap.url = format_preview_http_url(snap.host, http_port)
+    snap.https_url = format_preview_https_url(snap.host, https_port)
+    if !log_cursor.is_empty() {
+        snap.log_cursor = log_cursor.clone()
+    }
     if snap.state == bdev.contract.LifecycleState.Removed {
         return snap
     }
@@ -1277,9 +1322,13 @@ priv fn overlay_live_service_snapshot(
                         cpu_ns: handle.last_cpu_ns,
                         ..snap.metrics
                     }
-                    if handle.ready_published && !handle.orphaned && matches_launch_record(rec, handle) && !(rec.phase is bdev.identity.PersistedLaunchPhase.Draining | bdev.identity.PersistedLaunchPhase.Stopping | bdev.identity.PersistedLaunchPhase.Orphaned) {
+                    // The read-only view may already show a moved checkout while
+                    // both the durable spec and the launch still name the old root.
+                    if launch_is_published(rec, handle) && snap.failure.is_none()
+                        && launch_at_checkout_cwd(persisted, rec, snap.worktree_path) {
                         snap.state = bdev.contract.LifecycleState.Ready
                         snap.ready = true
+                        snap.failure = .None
                         let verified_at = handle.readiness_checked_at ?? std.time.format_rfc3339(std.sys.Clock.wall())
                         snap.readiness = .Some(bdev.contract.ReadinessStatus {
                             process_verified: true,
@@ -1295,6 +1344,9 @@ priv fn overlay_live_service_snapshot(
                             bdev.identity.PersistedLaunchPhase.Starting | bdev.identity.PersistedLaunchPhase.Running => bdev.contract.LifecycleState.Starting,
                             bdev.identity.PersistedLaunchPhase.Draining | bdev.identity.PersistedLaunchPhase.Stopping => bdev.contract.LifecycleState.Draining,
                             bdev.identity.PersistedLaunchPhase.Orphaned => bdev.contract.LifecycleState.Orphaned,
+                        }
+                        if snap.state == bdev.contract.LifecycleState.Starting && handle.readiness_loss is .Some(loss) {
+                            snap.failure = .Some(launch_failure(loss.code(), "runtime", loss.message(rec.root_pid)))
                         }
                     }
                 }
@@ -1384,6 +1436,7 @@ priv fn payload_contains_u64_nonce(payload: str, val: u64) -> bool {
 }
 
 priv fn contains_private_nonce_material(payload: str, rt: RuntimeState) -> bool {
+    if !rt.control_token.is_empty() && payload.contains(rt.control_token) { return true }
     if json_cursor_has_forbidden_key(std.json.Cursor.new(payload)) {
         return true
     }
@@ -1482,6 +1535,9 @@ pub linear struct ServerControl {
     priv daemon_id: str,
     priv state_dir: str,
     priv control_socket: str,
+    priv http_port: u16,
+    priv https_port: Option<u16>,
+    priv control_token: str,
     priv stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     priv waker: std.sys.Waker,
 }
@@ -1489,6 +1545,9 @@ pub linear struct ServerControl {
 pub fn ServerControl.daemon_id(ctrl: ServerControl) -> str { ctrl.daemon_id.clone() }
 pub fn ServerControl.state_dir(ctrl: ServerControl) -> str { ctrl.state_dir.clone() }
 pub fn ServerControl.control_socket(ctrl: ServerControl) -> str { ctrl.control_socket.clone() }
+pub fn ServerControl.http_port(ctrl: ServerControl) -> u16 { ctrl.http_port }
+pub fn ServerControl.https_port(ctrl: ServerControl) -> Option<u16> { ctrl.https_port }
+pub fn ServerControl.control_token(ctrl: ServerControl) -> str { ctrl.control_token.clone() }
 
 pub fn ServerControl.stop(ctrl: ServerControl) {
     std.sync.Shared.with<std.sync.Atomic<bool>, ()>(ctrl.stop_flag, |f: std.sync.Atomic<bool>| {
@@ -1498,7 +1557,16 @@ pub fn ServerControl.stop(ctrl: ServerControl) {
 }
 
 pub fn ServerControl.release(move ctrl: ServerControl) {
-    let ServerControl { daemon_id: _, state_dir: _, control_socket: _, stop_flag, waker } = move ctrl
+    let ServerControl {
+        daemon_id: _,
+        state_dir: _,
+        control_socket: _,
+        http_port: _,
+        https_port: _,
+        control_token: _,
+        stop_flag,
+        waker,
+    } = move ctrl
     std.sys.Waker.release(move waker)
     std.sync.Shared.release_atomic<bool>(move stop_flag)
 }
@@ -1529,6 +1597,13 @@ priv enum AdoptedProbePhase {
     },
 }
 
+priv const LOST_READINESS_FIRST_RETRY_NS: u64 = 250_000_000u64
+priv const LOST_READINESS_MAX_RETRY_NS: u64 = 2_000_000_000u64
+/// New requests are refused at the first unreadable check. Streams that are already open end
+/// only after this many in a row over this long, so a short unreadable spell does not cut them.
+priv const REVOKE_STREAMS_AFTER_CHECKS: u64 = 8u64
+priv const REVOKE_STREAMS_AFTER_NS: u64 = 10_000_000_000u64
+
 priv struct AdoptedRevalidation {
     service_id: str,
     numeric_service_id: u64,
@@ -1543,17 +1618,31 @@ priv struct AdoptedRevalidation {
     next_attempt_ns: u64,
     attempt_deadline_ns: u64,
     ever_verified_owner: bool,
+    /// What stopped the latest attempt. Reported once the launch counts as not ready.
+    blocked: bdev.runtime.ReadinessLoss = bdev.runtime.ReadinessLoss.ListenerMissing,
+    /// The launch was ready before, so a confirmed loss is not a failed start.
+    was_ready: bool = false,
+    /// Set once clients were told the launch is not ready. After a daemon restart the last
+    /// event they saw may still say it is.
+    announced: bool = false,
+    /// Unreadable identity checks in a row, and when the first of them happened.
+    unreadable_checks: u64 = 0u64,
+    unreadable_since_ns: u64 = 0u64,
+    /// Attempts in a row that only waited for the check of the checkout.
+    checkout_waits: u64 = 0u64,
     phase: AdoptedProbePhase,
 }
 
 @derive(Copy, std.Eq)
 priv enum ClientConnMode {
     ReadingRequest,
+    AwaitingWorker,
     WritingResponse,
     SseStreaming,
 }
 
 priv struct ClientConn {
+    sse_cursor: u64 = 0u64,
     token: u64,
     raw_fd: i32,
     mode: ClientConnMode,
@@ -1568,7 +1657,13 @@ priv struct ClientConn {
 pub struct ServerConfig {
     pub state_dir: str,
     pub ui_url: str = DEFAULT_UI_URL,
+    pub enable_proxy: bool = true,
+    pub http_port: u16 = 0u16,
+    pub ephemeral_http: bool = false,
+    pub https_port: Option<u16> = .None,
+    pub enable_tls: bool = false,
     pub install_signals: bool = true,
+    pub inherited_env: Vec<str> = [],
     pub log_writer: bdev.runtime.LogWriterExecutable = bdev.runtime.LogWriterExecutable {
         program: "/bin/false",
         prefix_args: [],
@@ -1576,13 +1671,18 @@ pub struct ServerConfig {
 }
 
 /// Bound resident Blood Localhost daemon holding exclusive `Lock`, durable `StateStore`,
-/// recovered supervisor state, peer-UID-verified `ctl.sock`, and published `discovery.json`.
+/// recovered supervisor state, dual-stack HTTP/HTTPS proxies, session CSRF token,
+/// peer-UID-verified `ctl.sock`, and published `discovery.json`.
 pub linear struct Server {
     priv lock: Lock,
     priv sock_spec: ControlSocketSpec,
     priv listener: std.os.Fd,
     priv poller: std.sys.Poller,
     priv signals: Option<std.sys.SignalWatcher>,
+    priv http_proxy: Option<bdev.transport.BoundProxy>,
+    priv http_proxy_ctrl: Option<bdev.transport.ProxyControl>,
+    priv https_proxy: Option<bdev.transport.BoundProxy>,
+    priv https_proxy_ctrl: Option<bdev.transport.ProxyControl>,
     priv stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     priv runtime: RuntimeState,
 }
@@ -1593,6 +1693,26 @@ pub fn Server.state_dir(srv: Server) -> str { srv.lock.state_dir() }
 pub fn Server.lock_raw_fd(srv: Server) -> i32 { srv.lock.raw_fd() }
 pub fn Server.recovery_report(srv: Server) -> RecoveryReport { srv.runtime.recovery_report.clone() }
 pub fn Server.is_fallback_socket(srv: Server) -> bool { srv.sock_spec.is_fallback }
+pub fn Server.http_port(srv: Server) -> u16 { srv.runtime.http_port }
+pub fn Server.https_port(srv: Server) -> Option<u16> { srv.runtime.https_port }
+pub fn Server.control_token(srv: Server) -> str { srv.runtime.control_token.clone() }
+
+priv fn close_opt_proxy(move opt: Option<bdev.transport.BoundProxy>) needs { std.sys.Net, std.sys.Poll } {
+    match move opt {
+        .Some(p) => p.close(),
+        .None => (),
+    }
+}
+
+priv fn stop_and_release_opt_proxy_ctrl(move opt: Option<bdev.transport.ProxyControl>) {
+    match move opt {
+        .Some(c) => {
+            c.stop()
+            c.release()
+        },
+        .None => (),
+    }
+}
 
 /// Executes the strict ordered daemon startup sequence:
 /// 1. Verify state home (`0700`, real dir, owned by `geteuid()`, not group/world writable).
@@ -1601,8 +1721,9 @@ pub fn Server.is_fallback_socket(srv: Server) -> bool { srv.sock_spec.is_fallbac
 /// 4. Open & replay `StateStore` (`state.json` + `journal.jsonl`, failing closed on interior corruption).
 /// 5. Update `daemon.lock` with the real stable `daemon_id`.
 /// 6. Run 6-boundary crash recovery (`recover_state`).
-/// 7. Bind `0600` Unix control socket (`ctl.sock`) safely replacing stale sockets ONLY now.
-/// 8. Atomically publish pointer-only `0600` `discovery.json`.
+/// 7. Mint 256-bit CSPRNG `control.token` (`0600`) and bind dual-stack HTTP (+ optional HTTPS) proxies.
+/// 8. Bind `0600` Unix control socket (`ctl.sock`) safely replacing stale sockets ONLY now.
+/// 9. Atomically publish pointer-only `0600` `discovery.json` (never containing `control.token`).
 pub fn Server.bind(
     config: ServerConfig,
 ) -> (Server, ServerControl) needs {
@@ -1613,6 +1734,7 @@ pub fn Server.bind(
     std.sys.Random,
     std.sys.Process,
     std.sys.ProcSys,
+    std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
     bdev.runtime.OsProcSys,
@@ -1632,6 +1754,7 @@ pub fn Server.bind_with_store(
     std.sys.Random,
     std.sys.Process,
     std.sys.ProcSys,
+    std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
     bdev.runtime.OsProcSys,
@@ -1640,7 +1763,7 @@ pub fn Server.bind_with_store(
     let verified = ensure_verified_state_dir(config.state_dir)?
     let sock_spec = resolve_control_socket_spec(verified)
 
-    // Acquire exclusive daemon.lock FIRST before touching store, socket, or discovery.json!
+    // Acquire exclusive daemon.lock FIRST before touching store, socket, proxies, or discovery.json!
     let lock = Lock.acquire(verified.path, "dmn_pending", sock_spec.socket_path)?
 
     let store_res: Result<(StateStore, StoreLoadSummary), Error> = try {
@@ -1655,6 +1778,20 @@ pub fn Server.bind_with_store(
             fail err
         },
     }
+
+    let saved_ports = if config.enable_proxy {
+        try { load_proxy_ports(verified.path, lock.euid())? } catch {
+            err => {
+                lock.release()
+                fail err
+            },
+        }
+    } else {
+        ProxyPorts { http: 0u16, https: .None }
+    }
+    let req_http_port = if config.http_port > 0u16 || config.ephemeral_http {
+        config.http_port
+    } else { saved_ports.http }
 
     let meta_res: Result<(), Error> = try {
         lock.update_metadata(store.daemon_id(), sock_spec.socket_path)?
@@ -1684,6 +1821,123 @@ pub fn Server.bind_with_store(
         },
     }
 
+    // Mint high-entropy (>=256-bit) per-daemon CSRF control token (fail-closed on CSPRNG error).
+    let token_res: Result<(str, str), Error> = try {
+        let tok = mint_control_token()?
+        let tok_path = write_control_token_file(verified.path, tok)?
+        Result.Ok((tok, tok_path))
+    } catch {
+        err => Result.Err(err),
+    }
+    let (control_token, control_token_path) = match token_res {
+        Result.Ok(pair) => pair,
+        Result.Err(err) => {
+            lock.release()
+            fail err
+        },
+    }
+
+    // Bind dual-stack HTTP proxy and optional dual-stack HTTPS proxy (NEVER mutating OS trust!).
+    let (http_proxy, http_proxy_ctrl, bound_http_port): (
+        Option<bdev.transport.BoundProxy>,
+        Option<bdev.transport.ProxyControl>,
+        u16,
+    ) = if config.enable_proxy {
+        let http_bind_res: Result<(bdev.transport.BoundProxy, bdev.transport.ProxyControl), std.sys.IoError> = try {
+            let no_tls: Option<tls.TlsServer> = .None
+            Result.Ok(bdev.transport.BoundProxy.bind(
+                bdev.transport.ProxyConfig {
+                    bind_port: req_http_port,
+                    bind_ipv6: true,
+                },
+                move no_tls,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match move http_bind_res {
+            Result.Ok((hp, hc)) => {
+                let p = hp.port()
+                (.Some(move hp), .Some(move hc), p)
+            },
+            Result.Err(_) => {
+                let uid = lock.euid()
+                remove_control_token_file_quiet(verified.path, uid)
+                lock.release()
+                fail Error.SupervisorFailed {
+                    code: "PROXY_BIND_FAILED",
+                    message: "failed binding dual-stack HTTP loopback proxy on port ${req_http_port}. Free the port or choose --http-port explicitly.",
+                }
+            },
+        }
+    } else {
+        (.None, .None, 0u16)
+    }
+
+    let (https_proxy, https_proxy_ctrl, bound_https_port): (
+        Option<bdev.transport.BoundProxy>,
+        Option<bdev.transport.ProxyControl>,
+        Option<u16>,
+    ) = if config.enable_proxy && (config.enable_tls || config.https_port.is_some()) {
+        let tls_load_res: Result<(tls.TlsServer, TlsStateRecord), Error> = try {
+            Result.Ok(load_tls_server_for_daemon(verified.path)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let tls_srv = match move tls_load_res {
+            Result.Ok((srv, _)) => move srv,
+            Result.Err(err) => {
+                let uid = lock.euid()
+                close_opt_proxy(move http_proxy)
+                stop_and_release_opt_proxy_ctrl(move http_proxy_ctrl)
+                remove_control_token_file_quiet(verified.path, uid)
+                lock.release()
+                fail err
+            },
+        }
+        let req_https_port = config.https_port ?? (saved_ports.https ?? 0u16)
+        let https_bind_res: Result<(bdev.transport.BoundProxy, bdev.transport.ProxyControl), std.sys.IoError> = try {
+            Result.Ok(bdev.transport.BoundProxy.bind(
+                bdev.transport.ProxyConfig {
+                    bind_port: req_https_port,
+                    bind_ipv6: true,
+                },
+                .Some(move tls_srv),
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match move https_bind_res {
+            Result.Ok((sp, sc)) => {
+                let p = sp.port()
+                (.Some(move sp), .Some(move sc), .Some(p))
+            },
+            Result.Err(_) => {
+                let uid = lock.euid()
+                close_opt_proxy(move http_proxy)
+                stop_and_release_opt_proxy_ctrl(move http_proxy_ctrl)
+                remove_control_token_file_quiet(verified.path, uid)
+                lock.release()
+                fail Error.SupervisorFailed {
+                    code: "TLS_PROXY_BIND_FAILED",
+                    message: "failed binding dual-stack HTTPS loopback proxy on port ${req_https_port}. Free the port or choose --https-port explicitly.",
+                }
+            },
+        }
+    } else {
+        (.None, .None, .None)
+    }
+
+    let effective_ui_url = match bound_https_port {
+        .Some(sp) if sp > 0u16 => format_control_ui_url(true, sp),
+        _ => if bound_http_port > 0u16 {
+            format_control_ui_url(false, bound_http_port)
+        } else {
+            config.ui_url.clone()
+        },
+    }
+    let effective_caps = capabilities_for(proxy_mode_from_ports(bound_http_port, bound_https_port))
+
     let listener_res: Result<std.os.Fd, Error> = try {
         Result.Ok(bind_control_socket(lock, sock_spec)?)
     } catch {
@@ -1692,6 +1946,12 @@ pub fn Server.bind_with_store(
     let listener = match move listener_res {
         Result.Ok(fd) => move fd,
         Result.Err(err) => {
+            let uid = lock.euid()
+            close_opt_proxy(move https_proxy)
+            stop_and_release_opt_proxy_ctrl(move https_proxy_ctrl)
+            close_opt_proxy(move http_proxy)
+            stop_and_release_opt_proxy_ctrl(move http_proxy_ctrl)
+            remove_control_token_file_quiet(verified.path, uid)
             lock.release()
             fail err
         },
@@ -1701,9 +1961,12 @@ pub fn Server.bind_with_store(
         let doc = build_discovery_document(
             store.daemon_id(),
             sock_spec.socket_path,
-            config.ui_url,
-            capabilities(),
+            effective_ui_url,
+            effective_caps,
         )?
+        if config.enable_proxy {
+            persist_proxy_ports(verified.path, saved_ports, bound_http_port, bound_https_port)?
+        }
         write_discovery_document(verified.path, doc)?
         Result.Ok(())
     } catch {
@@ -1714,6 +1977,11 @@ pub fn Server.bind_with_store(
         std.os.close_quiet(move listener)
         unlink_control_socket_quiet(sock_spec.socket_path, uid)
         remove_fallback_socket_dir_quiet(sock_spec, uid)
+        close_opt_proxy(move https_proxy)
+        stop_and_release_opt_proxy_ctrl(move https_proxy_ctrl)
+        close_opt_proxy(move http_proxy)
+        stop_and_release_opt_proxy_ctrl(move http_proxy_ctrl)
+        remove_control_token_file_quiet(verified.path, uid)
         lock.release()
         fail err
     }
@@ -1731,6 +1999,11 @@ pub fn Server.bind_with_store(
             std.os.close_quiet(move listener)
             unlink_control_socket_quiet(sock_spec.socket_path, uid)
             remove_fallback_socket_dir_quiet(sock_spec, uid)
+            close_opt_proxy(move https_proxy)
+            stop_and_release_opt_proxy_ctrl(move https_proxy_ctrl)
+            close_opt_proxy(move http_proxy)
+            stop_and_release_opt_proxy_ctrl(move http_proxy_ctrl)
+            remove_control_token_file_quiet(verified.path, uid)
             lock.release()
             fail Error.IpcError {
                 socket_path: sock_spec.socket_path,
@@ -1757,6 +2030,11 @@ pub fn Server.bind_with_store(
         std.os.close_quiet(move listener)
         unlink_control_socket_quiet(sock_spec.socket_path, uid)
         remove_fallback_socket_dir_quiet(sock_spec, uid)
+        close_opt_proxy(move https_proxy)
+        stop_and_release_opt_proxy_ctrl(move https_proxy_ctrl)
+        close_opt_proxy(move http_proxy)
+        stop_and_release_opt_proxy_ctrl(move http_proxy_ctrl)
+        remove_control_token_file_quiet(verified.path, uid)
         lock.release()
         fail Error.IpcError {
             socket_path: sock_spec.socket_path,
@@ -1778,6 +2056,11 @@ pub fn Server.bind_with_store(
             std.os.close_quiet(move listener)
             unlink_control_socket_quiet(sock_spec.socket_path, uid)
             remove_fallback_socket_dir_quiet(sock_spec, uid)
+            close_opt_proxy(move https_proxy)
+            stop_and_release_opt_proxy_ctrl(move https_proxy_ctrl)
+            close_opt_proxy(move http_proxy)
+            stop_and_release_opt_proxy_ctrl(move http_proxy_ctrl)
+            remove_control_token_file_quiet(verified.path, uid)
             lock.release()
             fail Error.IpcError {
                 socket_path: sock_spec.socket_path,
@@ -1835,7 +2118,15 @@ pub fn Server.bind_with_store(
         start_unix: lock_rec.start_unix,
         start_usec: lock_rec.start_usec,
         control_socket: sock_spec.socket_path.clone(),
-        ui_url: config.ui_url.clone(),
+        ui_url: effective_ui_url,
+        http_port: bound_http_port,
+        https_port: bound_https_port,
+        control_token: control_token.clone(),
+        control_token_path,
+        telemetry: ProxyTelemetryStore.new(),
+        inherited_env: config.inherited_env.clone(),
+        last_log_dirs: Map.new<str, str>(),
+        last_incarnations: Map.new<str, u64>(),
         ready: true,
         shutdown_requested: false,
         recovery_report,
@@ -1847,6 +2138,9 @@ pub fn Server.bind_with_store(
         daemon_id: runtime.store.daemon_id(),
         state_dir: lock.state_dir(),
         control_socket: sock_spec.socket_path.clone(),
+        http_port: bound_http_port,
+        https_port: bound_https_port,
+        control_token,
         stop_flag: move ctrl_flag,
         waker: move waker,
     }
@@ -1856,15 +2150,21 @@ pub fn Server.bind_with_store(
         listener: move listener,
         poller: move poller,
         signals: move signals,
+        http_proxy: move http_proxy,
+        http_proxy_ctrl: move http_proxy_ctrl,
+        https_proxy: move https_proxy,
+        https_proxy_ctrl: move https_proxy_ctrl,
         stop_flag: move stop_flag,
         runtime,
     }
     (move srv, move ctrl)
 }
 
-/// Runs the resident daemon event loop until graceful shutdown (`POST /v1/daemon/shutdown`,
-/// `SIGINT`/`SIGTERM`, or `ServerControl.stop()`), then removes `discovery.json`, unlinks
-/// `ctl.sock`, compacts `state.json`, and releases `daemon.lock`.
+/// Runs the resident daemon event loop alongside dual-stack HTTP (+ optional HTTPS)
+/// `BoundProxy` workers and a bounded pool of asynchronous control workers inside structured
+/// `scope` until graceful shutdown, then cleanly stops proxies and live services, removes
+/// `control.token` & `discovery.json`, unlinks `ctl.sock`, compacts `state.json`, and
+/// releases `daemon.lock`.
 pub fn Server.run(
     move srv: Server,
     ready_fd: Option<i32>,
@@ -1874,11 +2174,34 @@ pub fn Server.run(
     std.os.Libc,
     std.sys.Clock,
     std.sys.Random,
+    std.sys.Net,
     std.sys.Process,
     std.sys.ProcSys,
-    std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
+    std.tasks.Tasks,
+    bdev.runtime.OsProcSys,
+    PeerAuth,
+} {
+    run_server_with_barrier(move srv, ready_fd, .None)
+}
+
+priv fn run_server_with_barrier(
+    move srv: Server,
+    ready_fd: Option<i32>,
+    move test_barrier: Option<ControlTestBarrier>,
+) needs {
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.tasks.Tasks,
     bdev.runtime.OsProcSys,
     PeerAuth,
 } {
@@ -1888,206 +2211,442 @@ pub fn Server.run(
         listener,
         poller,
         signals,
+        http_proxy,
+        http_proxy_ctrl,
+        https_proxy,
+        https_proxy_ctrl,
         stop_flag,
         runtime,
     } = move srv
 
-    if ready_fd is .Some(rfd) {
-        signal_daemon_ready_fd(rfd, "READY\n")
-    }
-
     let my_euid = lock.euid()
-    let conns: Vec<ClientConn> = []
+    let init_fanned_cursor = runtime.events.last_cursor()
+    let http_port = runtime.http_port
+    let https_port_opt = runtime.https_port
+    let control_token = runtime.control_token.clone()
     let adopted_tasks = build_initial_adopted_revalidations(
         runtime.store,
         runtime.recovery_report,
         std.sys.Clock.now(),
     )
+    let shared_rt = std.sync.Shared.new_mutex<RuntimeState>(move runtime)
+    let bridge_closed = std.sync.Shared.new_atomic<bool>(false)
+    let http_shutdown_triggered = std.sync.Shared.new_atomic<bool>(false)
+    let work_ch = std.sync.Shared.new<std.sync.Channel<ControlWorkItem>>(
+        std.sync.Channel.new<ControlWorkItem>(CONTROL_BRIDGE_MAX_PENDING),
+    )
+    let unix_reply_sink = std.sync.Shared.new_mutex<Vec<UnixControlCompletion>>([])
+    let main_waker_opt: Option<std.sync.Shared<std.sys.Waker>> = try {
+        let w = poller.waker(std.sys.Token { raw: TOKEN_WAKE })?
+        .Some(std.sync.Shared.new<std.sys.Waker>(move w))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+
+    let conns: Vec<ClientConn> = []
     let next_token: u64 = TOKEN_CONN_BASE
     let ready_events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64u64)
     let shutdown_draining = false
+    let shutdown_grace_until_ns: u64 = 0u64
+    let http_shutdown_grace_until_ns: u64 = 0u64
+    let last_fanned_cursor: u64 = init_fanned_cursor
 
-    loop {
-        if is_stop_flag_set(stop_flag) {
-            runtime.shutdown_requested = true
-            shutdown_draining = true
-        }
-        if shutdown_draining && !has_pending_shutdown_write(conns) {
-            break
-        }
+    // Each proxy gets its own list, so ending streams never waits for the runtime mutex.
+    let http_revoked = std.sync.Shared.new_mutex<Vec<str>>([])
+    let https_revoked = std.sync.Shared.new_mutex<Vec<str>>([])
+    let (http_proxy, http_waker) = with_shared_waker(move http_proxy)
+    let (https_proxy, https_waker) = with_shared_waker(move https_proxy)
+    let http_start_ch = std.sync.Channel.new<ProxyWorkerBundle>(1u64)
+    let https_start_ch = std.sync.Channel.new<ProxyWorkerBundle>(1u64)
+    let inspection_ch = std.sync.Channel.new<ReadyInspection>(1u64)
+    let stop_ch = std.sync.Channel.new<StopWork>(1u64)
+    std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+        rt.stops_in_background = true
+        begin_checkout_checks(mut rt)
+    })
+    let checkout_ch = std.sync.Channel.new<CheckoutGroup>(1u64)
+    send_proxy_worker_bundle(
+        http_start_ch,
+        ProxyWorkerBundle {
+            proxy_opt: move http_proxy,
+            revoked_runs: http_revoked.share(),
+            bound_port: http_port,
+            is_tls: false,
+            control_token: control_token.clone(),
+        },
+    )
+    send_proxy_worker_bundle(
+        https_start_ch,
+        ProxyWorkerBundle {
+            proxy_opt: move https_proxy,
+            revoked_runs: https_revoked.share(),
+            bound_port: https_port_opt ?? 0u16,
+            is_tls: true,
+            control_token,
+        },
+    )
 
-        // Run due store recovery on its bounded monotonic schedule before driving probes or polling.
-        if !shutdown_draining && runtime.needs_store_recovery() {
-            if std.sys.Clock.now() >= runtime.next_store_recovery_ns {
-                let _ = try_recover_store_sync(mut runtime)
+    scope {
+        let http_task = fork {
+            let bundle_opt = recv_proxy_worker_bundle(http_start_ch)
+            if move bundle_opt is .Some(bundle) {
+                run_optional_proxy_worker(
+                    move bundle,
+                    shared_rt.share(),
+                    shared_rt.share(),
+                    work_ch.share(),
+                    bridge_closed.share(),
+                )
             }
         }
-
-        // Drive non-blocking adopted-launch revalidation before polling so newly adopted
-        // launches begin bounded ownership + HTTP readiness checks promptly without stalling IPC.
-        if !shutdown_draining && !adopted_tasks.is_empty() {
-            advance_adopted_revalidations(
-                mut runtime,
-                mut poller,
-                mut conns,
-                mut adopted_tasks,
-                mut next_token,
+        let https_task = fork {
+            let bundle_opt = recv_proxy_worker_bundle(https_start_ch)
+            if move bundle_opt is .Some(bundle) {
+                run_optional_proxy_worker(
+                    move bundle,
+                    shared_rt.share(),
+                    shared_rt.share(),
+                    work_ch.share(),
+                    bridge_closed.share(),
+                )
+            }
+        }
+        let worker_0 = fork {
+            run_control_worker(
+                shared_rt.share(),
+                work_ch.share(),
+                bridge_closed.share(),
+                http_shutdown_triggered.share(),
+                unix_reply_sink.share(),
+                share_opt_waker(main_waker_opt),
+                share_opt_barrier(test_barrier),
+            )
+        }
+        let worker_1 = fork {
+            run_control_worker(
+                shared_rt.share(),
+                work_ch.share(),
+                bridge_closed.share(),
+                http_shutdown_triggered.share(),
+                unix_reply_sink.share(),
+                share_opt_waker(main_waker_opt),
+                share_opt_barrier(test_barrier),
+            )
+        }
+        let worker_2 = fork {
+            run_control_worker(
+                shared_rt.share(),
+                work_ch.share(),
+                bridge_closed.share(),
+                http_shutdown_triggered.share(),
+                unix_reply_sink.share(),
+                share_opt_waker(main_waker_opt),
+                share_opt_barrier(test_barrier),
+            )
+        }
+        let worker_3 = fork {
+            run_control_worker(
+                shared_rt.share(),
+                work_ch.share(),
+                bridge_closed.share(),
+                http_shutdown_triggered.share(),
+                unix_reply_sink.share(),
+                share_opt_waker(main_waker_opt),
+                share_opt_barrier(test_barrier),
             )
         }
 
-        ready_events.clear()
-        let wait_ns = compute_daemon_poll_wait_ns(
-            shutdown_draining,
-            runtime.needs_store_recovery(),
-            runtime.next_store_recovery_ns,
-            adopted_tasks,
-            std.sys.Clock.now(),
-        )
-        let _ = try {
-            std.sys.Poll.wait(mut poller, mut ready_events, .Some(wait_ns))?
-        } catch {
-            std.sys.IoError { .. } => 0u64,
+        let inspection_worker = fork {
+            run_inspection_worker(
+                shared_rt.share(),
+                inspection_ch,
+                bridge_closed.share(),
+                share_opt_waker(main_waker_opt),
+                share_opt_barrier(test_barrier),
+            )
         }
 
-        for ev_i in 0u64..ready_events.len() {
-            let tok = ready_events[ev_i].token.raw
-            if tok == TOKEN_WAKE {
-                continue
-            }
-            if tok == TOKEN_SIGNAL {
-                if signals is .Some(ref_sig) {
-                    let sig_opt: Option<std.sys.Signal> = try {
-                        std.sys.Signals.try_recv(ref_sig)?
-                    } catch {
-                        std.sys.IoError { .. } => .None,
-                    }
-                    if sig_opt.is_some() {
-                        runtime.shutdown_requested = true
-                        shutdown_draining = true
-                    }
+        let stop_worker = fork {
+            run_stop_worker(shared_rt.share(), stop_ch, share_opt_waker(main_waker_opt))
+        }
+        let checkout_worker_0 = fork {
+            run_checkout_worker(shared_rt.share(), checkout_ch, bridge_closed.share(), share_opt_waker(main_waker_opt),
+                share_opt_barrier(test_barrier))
+        }
+        let checkout_worker_1 = fork {
+            run_checkout_worker(shared_rt.share(), checkout_ch, bridge_closed.share(), share_opt_waker(main_waker_opt),
+                share_opt_barrier(test_barrier))
+        }
+        let checkout_worker_2 = fork {
+            run_checkout_worker(shared_rt.share(), checkout_ch, bridge_closed.share(), share_opt_waker(main_waker_opt),
+                share_opt_barrier(test_barrier))
+        }
+
+        if ready_fd is .Some(rfd) {
+            signal_daemon_ready_fd(rfd, "READY\n")
+        }
+
+        loop {
+            // Drain asynchronous Unix IPC control replies first so an in-flight shutdown
+            // response is written to its client before checking loop exit conditions.
+            let unix_triggered_shut = drain_unix_control_completions(
+                unix_reply_sink,
+                mut poller,
+                mut conns,
+            )
+            if unix_triggered_shut {
+                shutdown_draining = true
+                if shutdown_grace_until_ns == 0u64 {
+                    shutdown_grace_until_ns = std.sys.Clock.now() + 500_000_000u64
                 }
-                continue
-            }
-            if tok == TOKEN_LISTENER {
-                if !shutdown_draining {
-                    accept_pending_clients(
-                        listener,
-                        mut poller,
-                        mut conns,
-                        mut next_token,
-                        my_euid,
-                    )
-                }
-                continue
             }
 
-            // Drive non-blocking adopted-launch HTTP readiness probe sockets if matched.
+            let http_shut_flag = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(
+                http_shutdown_triggered,
+                |f: std.sync.Atomic<bool>| -> bool { f.load(std.sync.Ordering.Acquire) },
+            )
+            if http_shut_flag {
+                shutdown_draining = true
+                let now = std.sys.Clock.now()
+                if shutdown_grace_until_ns == 0u64 {
+                    shutdown_grace_until_ns = now + 500_000_000u64
+                }
+                if http_shutdown_grace_until_ns == 0u64 {
+                    http_shutdown_grace_until_ns = now + 120_000_000u64
+                }
+            }
+
+            if is_stop_flag_set(stop_flag) {
+                std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+                    rt.shutdown_requested = true
+                })
+                shutdown_draining = true
+                if shutdown_grace_until_ns == 0u64 {
+                    shutdown_grace_until_ns = std.sys.Clock.now() + 500_000_000u64
+                }
+            }
+
+            // Fan out any newly pushed SSE events produced by workers or revalidations.
+            fanout_new_events_from_shared(shared_rt, mut poller, mut conns, mut last_fanned_cursor)
+
+            if shutdown_draining && !has_pending_shutdown_write(conns) {
+                let now = std.sys.Clock.now()
+                let workers_clear = !has_awaiting_worker_conn(conns)
+                    || (shutdown_grace_until_ns > 0u64 && now >= shutdown_grace_until_ns)
+                let http_grace_clear = http_shutdown_grace_until_ns == 0u64 || now >= http_shutdown_grace_until_ns
+                if workers_clear && http_grace_clear {
+                    break
+                }
+            }
+
             if !shutdown_draining {
-                let a_idx_opt = find_adopted_index_by_token(adopted_tasks, tok)
-                if a_idx_opt is .Some(a_idx) {
-                    drive_adopted_probe_event(
-                        mut runtime,
-                        mut poller,
-                        mut conns,
-                        mut adopted_tasks,
-                        a_idx,
-                        ready_events[ev_i],
-                    )
+                std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+                    if rt.needs_store_recovery() && std.sys.Clock.now() >= rt.next_store_recovery_ns {
+                        let _ = try_recover_store_sync(mut rt)
+                    }
+                })
+            }
+
+            // Drive non-blocking adopted-launch revalidation before polling so newly adopted
+            // launches begin bounded ownership + HTTP readiness checks promptly and publish their
+            // verified LoopbackEndpoint to the live proxy once verified!
+            if !shutdown_draining && !adopted_tasks.is_empty() {
+                std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+                    advance_adopted_revalidations(mut rt, mut poller, mut conns, mut adopted_tasks, mut next_token)
+                })
+            }
+
+            ready_events.clear()
+            let wait_ns = std.sync.Shared.with_mutex<RuntimeState, u64>(shared_rt, |mut rt: RuntimeState| -> u64 {
+                compute_daemon_poll_wait_ns(shutdown_draining, rt.needs_store_recovery(), rt.next_store_recovery_ns, adopted_tasks, std.sys.Clock.now())
+            })
+            let _ = try {
+                std.sys.Poll.wait(mut poller, mut ready_events, .Some(wait_ns))?
+            } catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+
+            for ev_i in 0u64..ready_events.len() {
+                let tok = ready_events[ev_i].token.raw
+                if tok == TOKEN_WAKE {
                     continue
                 }
-            }
-
-            // Drive client connection readable/writable events.
-            let c_idx_opt = find_conn_index(conns, tok)
-            if c_idx_opt is .Some(c_idx) {
-                let ev_ready = ready_events[ev_i]
-                let remove_conn = drive_client_conn(
-                    mut runtime,
-                    mut poller,
-                    mut conns,
-                    c_idx,
-                    ev_ready,
-                )
-                if runtime.shutdown_requested {
-                    shutdown_draining = true
+                if tok == TOKEN_SIGNAL {
+                    if signals is .Some(ref_sig) {
+                        let sig_opt: Option<std.sys.Signal> = try {
+                            std.sys.Signals.try_recv(ref_sig)?
+                        } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        if sig_opt.is_some() {
+                            std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+                                rt.shutdown_requested = true
+                            })
+                            shutdown_draining = true
+                            if shutdown_grace_until_ns == 0u64 {
+                                shutdown_grace_until_ns = std.sys.Clock.now() + 500_000_000u64
+                            }
+                        }
+                    }
+                    continue
                 }
-                if remove_conn {
-                    close_and_remove_conn(mut poller, mut conns, c_idx)
-                }
-            }
-        }
-
-        // Periodic maintenance tick when active: run bounded store recovery ONLY when due,
-        // reconcile pending cleanups, advance adopted revalidations, and ensure fallback socket exists.
-        if !shutdown_draining {
-            if runtime.needs_store_recovery() && std.sys.Clock.now() >= runtime.next_store_recovery_ns {
-                let _ = try_recover_store_sync(mut runtime)
-            }
-            if !adopted_tasks.is_empty() {
-                advance_adopted_revalidations(
-                    mut runtime,
-                    mut poller,
-                    mut conns,
-                    mut adopted_tasks,
-                    mut next_token,
-                )
-            }
-            if runtime.maintain_ready_launch() is .Some(ev) {
-                fanout_sse_event(mut poller, mut conns, ev)
-            }
-            if !runtime.needs_store_recovery() && runtime.supervisor.pending_cleanup_count() > 0u64 {
-                let _ = runtime.supervisor.reconcile_pending_cleanups()
-            }
-            if !control_socket_exists(sock_spec.socket_path) {
-                let rebind_res: Result<std.os.Fd, Error> = try {
-                    Result.Ok(bind_control_socket(lock, sock_spec)?)
-                } catch {
-                    err => Result.Err(err),
-                }
-                if move rebind_res is Result.Ok(new_listener) {
-                    std.sys.Poll.deregister(mut poller, listener.borrow().raw_fd()) ?? ()
-                    std.os.close_quiet(move listener)
-                    listener = move new_listener
-                    let _ = try {
-                        std.sys.Poll.register(
+                if tok == TOKEN_LISTENER {
+                    if !shutdown_draining {
+                        accept_pending_clients(
+                            listener,
                             mut poller,
-                            listener.borrow().raw_fd(),
-                            std.sys.Token { raw: TOKEN_LISTENER },
-                            std.sys.Interest.of(std.sys.InterestFlag.Readable),
-                        )?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false,
+                            mut conns,
+                            mut next_token,
+                            my_euid,
+                        )
                     }
-                    let _ = try {
-                        let doc = build_discovery_document(
-                            runtime.store.daemon_id(),
-                            sock_spec.socket_path,
-                            runtime.ui_url,
-                            capabilities(),
-                        )?
-                        write_discovery_document(lock.state_dir(), doc)?
-                        true
+                    continue
+                }
+
+                // Drive non-blocking adopted-launch HTTP readiness probe sockets if matched.
+                if !shutdown_draining {
+                    let a_idx_opt = find_adopted_index_by_token(adopted_tasks, tok)
+                    if a_idx_opt is .Some(a_idx) {
+                        std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+                            drive_adopted_probe_event(mut rt, mut poller, mut conns, mut adopted_tasks, a_idx, ready_events[ev_i])
+                        })
+                        continue
+                    }
+                }
+
+                // Drive Unix control socket client connection readable/writable events.
+                let c_idx_opt = find_conn_index(conns, tok)
+                if c_idx_opt is .Some(c_idx) {
+                    let ev_ready = ready_events[ev_i]
+                    let remove_conn = drive_client_conn(
+                        shared_rt,
+                        work_ch,
+                        shutdown_draining,
+                        mut poller,
+                        mut conns,
+                        c_idx,
+                        ev_ready,
+                    )
+                    if remove_conn {
+                        close_and_remove_conn(mut poller, mut conns, c_idx)
+                    }
+                }
+            }
+
+            // Periodic maintenance tick when active: advance adopted revalidations, reconcile
+            // pending cleanups, and ensure fallback socket exists.
+            if !shutdown_draining {
+                if !adopted_tasks.is_empty() {
+                    std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+                        advance_adopted_revalidations(mut rt, mut poller, mut conns, mut adopted_tasks, mut next_token)
+                    })
+                }
+                let revoked = std.sync.Shared.with_mutex<RuntimeState, Vec<str>>(shared_rt, |mut rt: RuntimeState| -> Vec<str> {
+                    if rt.needs_store_recovery() && std.sys.Clock.now() >= rt.next_store_recovery_ns {
+                        let _ = try_recover_store_sync(mut rt)
+                    }
+                    if next_ready_inspection(mut rt) is .Some(seen) {
+                        rt.inspecting = inspection_ch.try_send(seen) is .Ok(_)
+                    }
+                    queue_lost_readiness(rt, mut adopted_tasks)
+                    while next_checkout_group(mut rt) is .Some(group) {
+                        if !(checkout_ch.try_send(group.clone()) is .Ok(_)) { break }
+                        checkout_group_accepted(mut rt, group)
+                    }
+                    let next: Option<StopWork> = provide { bdev.identity.Store.AlreadyLocked } { next_stop_work(mut rt) }
+                    if next is .Some(work) && stop_ch.try_send(work.clone()) is .Ok(_) {
+                        stop_work_accepted(mut rt, work)
+                    }
+                    std.mem.replace<Vec<str>>(mut rt.revoked_runs, [])
+                })
+                revoke_streams(http_revoked, http_waker, revoked)
+                revoke_streams(https_revoked, https_waker, revoked)
+                if !control_socket_exists(sock_spec.socket_path) {
+                    let rebind_res: Result<std.os.Fd, Error> = try {
+                        Result.Ok(bind_control_socket(lock, sock_spec)?)
                     } catch {
-                        Error.ContractViolation { .. }
-                        | Error.InsecureLayout { .. }
-                        | Error.StoreIo { .. }
-                        | Error.InvalidStateDir { .. }
-                        | Error.AlreadyRunning { .. }
-                        | Error.NotRunning { .. }
-                        | Error.Busy { .. }
-                        | Error.PeerAuthRejected { .. }
-                        | Error.StoreCorrupt { .. }
-                        | Error.IpcError { .. }
-                        | Error.IdentityFailed { .. }
-                        | Error.Conflict { .. }
-                        | Error.SupervisorFailed { .. }
-                        | Error.BadRequest { .. } => false,
+                        err => Result.Err(err),
+                    }
+                    if move rebind_res is Result.Ok(new_listener) {
+                        std.sys.Poll.deregister(mut poller, listener.borrow().raw_fd()) ?? ()
+                        std.os.close_quiet(move listener)
+                        listener = move new_listener
+                        let _ = try {
+                            std.sys.Poll.register(
+                                mut poller,
+                                listener.borrow().raw_fd(),
+                                std.sys.Token { raw: TOKEN_LISTENER },
+                                std.sys.Interest.of(std.sys.InterestFlag.Readable),
+                            )?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        let (did, ui, hp, hsp): (str, str, u16, Option<u16>) = std.sync.Shared.with_mutex<RuntimeState, (str, str, u16, Option<u16>)>(
+                            shared_rt,
+                            |mut rt: RuntimeState| -> (str, str, u16, Option<u16>) {
+                                (rt.store.daemon_id(), rt.ui_url.clone(), rt.http_port, rt.https_port)
+                            },
+                        )
+                        let _ = try {
+                            let doc = build_discovery_document(
+                                did,
+                                sock_spec.socket_path,
+                                ui,
+                                capabilities_for(proxy_mode_from_ports(hp, hsp)),
+                            )?
+                            write_discovery_document(lock.state_dir(), doc)?
+                            true
+                        } catch {
+                            Error.ContractViolation { .. }
+                            | Error.InsecureLayout { .. }
+                            | Error.StoreIo { .. }
+                            | Error.InvalidStateDir { .. }
+                            | Error.AlreadyRunning { .. }
+                            | Error.NotRunning { .. }
+                            | Error.Busy { .. }
+                            | Error.PeerAuthRejected { .. }
+                            | Error.StoreCorrupt { .. }
+                            | Error.IpcError { .. }
+                            | Error.IdentityFailed { .. }
+                            | Error.Conflict { .. }
+                            | Error.SupervisorFailed { .. }
+                            | Error.BadRequest { .. }
+                            | Error.HttpRejected { .. } => false,
+                        }
                     }
                 }
             }
         }
+
+        // Ordered teardown:
+        // 1. Mark bridge closed and close work_ch so idle workers exit and new submits fail fast.
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(bridge_closed, |f: std.sync.Atomic<bool>| {
+            f.store(true, std.sync.Ordering.Release)
+        })
+        close_control_work_channel_and_reject_pending(work_ch)
+        // 2. Stop & join dual-stack HTTP/HTTPS proxies first so no new proxy work arrives.
+        stop_and_release_opt_proxy_ctrl(move http_proxy_ctrl)
+        stop_and_release_opt_proxy_ctrl(move https_proxy_ctrl)
+        let _ = std.tasks.Task.join(move http_task)
+        let _ = std.tasks.Task.join(move https_task)
+        // 3. Join all bounded control worker tasks before touching daemon store/runtime shutdown!
+        let _ = std.tasks.Task.join(move worker_0)
+        let _ = std.tasks.Task.join(move worker_1)
+        let _ = std.tasks.Task.join(move worker_2)
+        let _ = std.tasks.Task.join(move worker_3)
+        inspection_ch.close()
+        let _ = std.tasks.Task.join(move inspection_worker)
+        stop_ch.close()
+        let _ = std.tasks.Task.join(move stop_worker)
+        checkout_ch.close()
+        let _ = std.tasks.Task.join(move checkout_worker_0)
+        let _ = std.tasks.Task.join(move checkout_worker_1)
+        let _ = std.tasks.Task.join(move checkout_worker_2)
     }
+    std.sync.Channel.close_drain<CheckoutGroup>(move checkout_ch) { move _unread => () }
+    std.sync.Channel.close_drain<StopWork>(move stop_ch) { move _unread => () }
+    std.sync.Channel.close_drain<ReadyInspection>(move inspection_ch) { move _unread => () }
 
     // Graceful shutdown cleanup sequence (ordered!):
     // 1. Close all client/SSE and active adopted-revalidation probe descriptors.
@@ -2110,9 +2669,11 @@ pub fn Server.run(
     }
     std.sys.Poll.deregister(mut poller, listener.borrow().raw_fd()) ?? ()
     std.sys.Poll.close(mut poller) ?? ()
-    // 3. Compact durable state cleanly before shutdown (skip if store sync remains degraded).
-    if try_recover_store_sync(mut runtime) {
-        let _ = try { runtime.store.compact()?; true } catch {
+    // 3. Stop all live supervised child trees cleanly so ZERO orphan processes survive graceful daemon stop!
+    std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+        stop_all_live_services_on_shutdown(mut rt)
+        if rt.needs_store_recovery() { return }
+        let _ = try { rt.store.compact()?; true } catch {
             Error.StoreCorrupt { .. }
             | Error.StoreIo { .. }
             | Error.ContractViolation { .. }
@@ -2126,18 +2687,133 @@ pub fn Server.run(
             | Error.IdentityFailed { .. }
             | Error.Conflict { .. }
             | Error.SupervisorFailed { .. }
-            | Error.BadRequest { .. } => false,
+            | Error.BadRequest { .. }
+            | Error.HttpRejected { .. } => false,
         }
-    }
-    // 4. Remove discovery.json cleanly while still holding daemon.lock!
+    })
+    // 4. Remove control.token and discovery.json cleanly while still holding daemon.lock!
+    remove_control_token_file_quiet(lock.state_dir(), my_euid)
     remove_discovery_quiet(lock.state_dir())
     // 5. Close listening socket, unlink ctl.sock, and remove empty fallback dir while holding daemon.lock!
     std.os.close_quiet(move listener)
     unlink_control_socket_quiet(sock_spec.socket_path, my_euid)
     remove_fallback_socket_dir_quiet(sock_spec, my_euid)
-    // 6. Release exclusive daemon.lock and stop flag last!
+    // 6. Release exclusive daemon.lock, control workers/channels, shared runtime, and stop flag last!
+    close_proxy_worker_ch(move http_start_ch)
+    close_proxy_worker_ch(move https_start_ch)
+    release_opt_waker(move http_waker)
+    release_opt_waker(move https_waker)
+    std.sync.Shared.release_mutex<Vec<str>>(move http_revoked)
+    std.sync.Shared.release_mutex<Vec<str>>(move https_revoked)
     lock.release()
+    release_opt_barrier(move test_barrier)
+    release_opt_waker(move main_waker_opt)
+    std.sync.Shared.release_mutex<Vec<UnixControlCompletion>>(move unix_reply_sink)
+    release_shared_control_channel(move work_ch)
+    std.sync.Shared.release_atomic<bool>(move http_shutdown_triggered)
+    std.sync.Shared.release_atomic<bool>(move bridge_closed)
+    std.sync.Shared.release_mutex<RuntimeState>(move shared_rt)
     std.sync.Shared.release_atomic<bool>(move stop_flag)
+}
+
+priv fn adopted_revalidation_for(
+    rec: bdev.identity.PersistedLaunchRecord, now_ns: u64,
+) -> AdoptedRevalidation {
+    let raw_timeout = if rec.startup_timeout_ms == 0u64 {
+        ADOPTED_REVAL_DEFAULT_TIMEOUT_MS
+    } else if rec.startup_timeout_ms > ADOPTED_REVAL_MAX_TIMEOUT_MS {
+        ADOPTED_REVAL_MAX_TIMEOUT_MS
+    } else {
+        rec.startup_timeout_ms
+    }
+    let path = if rec.readiness_path.starts_with("/") {
+        rec.readiness_path.clone()
+    } else {
+        "/"
+    }
+    let min_st = if rec.readiness_min_status >= 100u16 && rec.readiness_min_status <= 599u16 {
+        rec.readiness_min_status
+    } else {
+        200u16
+    }
+    let max_st = if rec.readiness_max_status >= min_st && rec.readiness_max_status <= 599u16 {
+        rec.readiness_max_status
+    } else if min_st <= 399u16 {
+        399u16
+    } else {
+        min_st
+    }
+    let interval_ms = if rec.readiness_probe_interval_ms == 0u64 {
+        50u64
+    } else {
+        rec.readiness_probe_interval_ms
+    }
+    let probe_timeout_ms = if rec.readiness_probe_timeout_ms == 0u64 {
+        1_000u64
+    } else {
+        rec.readiness_probe_timeout_ms
+    }
+    let contract = bdev.adapters.HttpReadinessContract {
+        path,
+        min_status: min_st,
+        max_status: max_st,
+        startup_timeout_ms: raw_timeout,
+        probe_interval_ms: interval_ms,
+        probe_timeout_ms,
+        host_header: rec.readiness_host_header.clone(),
+    }
+    AdoptedRevalidation {
+        service_id: rec.service_id.clone(),
+        numeric_service_id: rec.numeric_service_id,
+        incarnation: rec.incarnation,
+        attempt: rec.attempt,
+        app_nonce_hex: rec.app_nonce_hex.clone(),
+        port: rec.port,
+        readiness: contract,
+        retry_interval_ns: interval_ms * 1_000_000u64,
+        attempt_timeout_ns: probe_timeout_ms * 1_000_000u64,
+        deadline_ns: now_ns + raw_timeout * 1_000_000u64,
+        next_attempt_ns: now_ns,
+        attempt_deadline_ns: 0u64,
+        ever_verified_owner: false,
+        phase: AdoptedProbePhase.WaitingRetry,
+    }
+}
+
+/// Keep checking every launch that was reported as not ready until it verifies again, exits
+/// or is confirmed lost. A fresh start has no reported reason until its own worker gives up.
+priv fn queue_lost_readiness(
+    rt: RuntimeState, mut tasks: Vec<AdoptedRevalidation>,
+) needs { std.sys.Clock } {
+    let launches = rt.supervisor.launches_snapshot()
+    for i in 0u64..launches.len() {
+        let h = launches[i]
+        if h.readiness_loss.is_none() || h.ready_published || h.orphaned || h.confirmed_exited { continue }
+        let queued = for q in 0u64..tasks.len() {
+            if tasks[q].numeric_service_id == h.service_id.value && tasks[q].incarnation == h.incarnation.value
+                && tasks[q].attempt == h.launch_attempt { break true }
+        } else { false }
+        if queued { continue }
+        let rec_opt: Option<bdev.identity.PersistedLaunchRecord> = for r in 0u64..rt.store.state.launch_records.len() {
+            if matches_launch_record(rt.store.state.launch_records[r], h) { break .Some(rt.store.state.launch_records[r].clone()) }
+        } else { .None }
+        let .Some(rec) = rec_opt else { continue }
+        if !(rec.phase is bdev.identity.PersistedLaunchPhase.Starting | bdev.identity.PersistedLaunchPhase.Running) { continue }
+        let task = adopted_revalidation_for(rec, std.sys.Clock.now())
+        // A start that could not be verified by its deadline has never been ready.
+        task.was_ready = rec.phase is bdev.identity.PersistedLaunchPhase.Running
+        task.announced = true
+        begin_open_ended_checks(mut task)
+        tasks.push(task)
+    }
+}
+
+/// There is no deadline after which a launch we still control is given up. Checks start
+/// quickly and slow down, because each one scans processes under the runtime lock.
+priv fn begin_open_ended_checks(mut task: AdoptedRevalidation) needs { std.sys.Clock } {
+    if task.retry_interval_ns < LOST_READINESS_FIRST_RETRY_NS { task.retry_interval_ns = LOST_READINESS_FIRST_RETRY_NS }
+    task.deadline_ns = u64.MAX
+    task.next_attempt_ns = std.sys.Clock.now() + task.retry_interval_ns
 }
 
 priv fn build_initial_adopted_revalidations(
@@ -2180,65 +2856,7 @@ priv fn build_initial_adopted_revalidations(
         {
             continue
         }
-        let raw_timeout = if rec.startup_timeout_ms == 0u64 {
-            ADOPTED_REVAL_DEFAULT_TIMEOUT_MS
-        } else if rec.startup_timeout_ms > ADOPTED_REVAL_MAX_TIMEOUT_MS {
-            ADOPTED_REVAL_MAX_TIMEOUT_MS
-        } else {
-            rec.startup_timeout_ms
-        }
-        let path = if rec.readiness_path.starts_with("/") {
-            rec.readiness_path.clone()
-        } else {
-            "/"
-        }
-        let min_st = if rec.readiness_min_status >= 100u16 && rec.readiness_min_status <= 599u16 {
-            rec.readiness_min_status
-        } else {
-            200u16
-        }
-        let max_st = if rec.readiness_max_status >= min_st && rec.readiness_max_status <= 599u16 {
-            rec.readiness_max_status
-        } else if min_st <= 399u16 {
-            399u16
-        } else {
-            min_st
-        }
-        let interval_ms = if rec.readiness_probe_interval_ms == 0u64 {
-            50u64
-        } else {
-            rec.readiness_probe_interval_ms
-        }
-        let probe_timeout_ms = if rec.readiness_probe_timeout_ms == 0u64 {
-            1_000u64
-        } else {
-            rec.readiness_probe_timeout_ms
-        }
-        let contract = bdev.adapters.HttpReadinessContract {
-            path,
-            min_status: min_st,
-            max_status: max_st,
-            startup_timeout_ms: raw_timeout,
-            probe_interval_ms: interval_ms,
-            probe_timeout_ms,
-            host_header: rec.readiness_host_header.clone(),
-        }
-        out.push(AdoptedRevalidation {
-            service_id: rec.service_id.clone(),
-            numeric_service_id: rec.numeric_service_id,
-            incarnation: rec.incarnation,
-            attempt: rec.attempt,
-            app_nonce_hex: rec.app_nonce_hex.clone(),
-            port: rec.port,
-            readiness: contract,
-            retry_interval_ns: interval_ms * 1_000_000u64,
-            attempt_timeout_ns: probe_timeout_ms * 1_000_000u64,
-            deadline_ns: now_ns + raw_timeout * 1_000_000u64,
-            next_attempt_ns: now_ns,
-            attempt_deadline_ns: 0u64,
-            ever_verified_owner: false,
-            phase: AdoptedProbePhase.WaitingRetry,
-        })
+        out.push(adopted_revalidation_for(rec, now_ns))
     }
     out
 }
@@ -2529,6 +3147,11 @@ priv fn record_unexpected_exit(
         format_reval_event_json(service_id, incarnation, generation, "failed", .None))
 }
 
+/// Asks the proxies to end every open stream of one launch. The server loop passes it on.
+priv fn end_streams_of(mut rt: RuntimeState, service_id: bdev.kernel.ServiceId, incarnation: bdev.kernel.Incarnation) {
+    rt.revoked_runs.push("prun_${service_id.value}_${incarnation.value}")
+}
+
 priv fn quarantine_launch_with_store(
     mut rt: RuntimeState, service_id: str, mut handle: bdev.runtime.SupervisedLaunch,
     detail: bdev.contract.FailureDetail,
@@ -2538,6 +3161,7 @@ priv fn quarantine_launch_with_store(
     handle.ready_published = false
     handle.published_endpoint = .None
     update_supervisor_launch_quiet(mut rt.supervisor, handle)
+    end_streams_of(mut rt, handle.service_id, handle.incarnation)
     retain_orphan_quarantine(mut rt.supervisor, mut rt.ports,
         handle.service_id, handle.incarnation, handle.launch_attempt, handle.port)
     let current = rt.store.generation_for(service_id)
@@ -2558,15 +3182,27 @@ priv fn quarantine_launch_with_store(
         format_reval_event_json(service_id, incarnation, generation, "orphaned", .Some(handle.root_process.pid)))
 }
 
-/// Inspect at most one launch per tick in round-robin order, independently of client
-/// traffic. Never signal a process or release a port on incomplete tree evidence.
-pub fn RuntimeState.maintain_ready_launch(
-    mut rt: RuntimeState,
-) -> Option<Event> needs {
-    std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.ProcSys, bdev.runtime.OsProcSys,
-} {
+/// One published launch as it was when its periodic inspection began.
+priv struct ReadyInspection {
+    rec: bdev.identity.PersistedLaunchRecord,
+    handle: bdev.runtime.SupervisedLaunch,
+}
+
+/// What an inspection saw. `handle` carries the descendants found on the way.
+priv struct ReadyFinding {
+    seen: ReadyInspection,
+    handle: bdev.runtime.SupervisedLaunch,
+    tree: bdev.runtime.TreeExitStatus,
+    standing: bdev.runtime.LaunchStanding,
+    /// Set while the root is ours. `.None` inside means the published listener still holds.
+    listener: Option<Option<bdev.runtime.ReadinessLoss>>,
+}
+
+/// Choose at most one published launch per tick in round-robin order, independently of client
+/// traffic. The inspection itself reads every process, so it runs without the runtime mutex.
+priv fn next_ready_inspection(mut rt: RuntimeState) -> Option<ReadyInspection> needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
-    if rt.needs_store_recovery() || rt.shutdown_requested || now < rt.next_inspection_ns {
+    if rt.inspecting || rt.needs_store_recovery() || rt.shutdown_requested || now < rt.next_inspection_ns {
         return .None
     }
     rt.next_inspection_ns = now + POLL_TICK_NS
@@ -2580,24 +3216,80 @@ pub fn RuntimeState.maintain_ready_launch(
     if !(rec.phase is bdev.identity.PersistedLaunchPhase.Starting | bdev.identity.PersistedLaunchPhase.Running) {
         return .None
     }
+    let .Some(handle) = active_launch(rt, rec) else { return .None }
+    if !handle.ready_published || handle.orphaned || handle.confirmed_exited || !matches_launch_record(rec, handle) {
+        return .None
+    }
+    .Some(ReadyInspection { rec, handle })
+}
+
+priv fn active_launch(
+    rt: RuntimeState, rec: bdev.identity.PersistedLaunchRecord,
+) -> Option<bdev.runtime.SupervisedLaunch> {
     let found: Result<bdev.runtime.SupervisedLaunch, bdev.runtime.SupervisorError> = try {
         Result.Ok(rt.supervisor.get_launch(bdev.kernel.ServiceId { value: rec.numeric_service_id },
             bdev.kernel.Incarnation { value: rec.incarnation })?)
     } catch { err => Result.Err(err) }
-    let Result.Ok(handle) = found else { return .None }
-    if !handle.ready_published || handle.orphaned || handle.confirmed_exited || !matches_launch_record(rec, handle) {
-        return .None
-    }
+    match found { Result.Ok(handle) => .Some(handle), Result.Err(_) => .None }
+}
+
+/// Only reads. The exit status of a direct child stays with the kernel, which also keeps its
+/// PID from being reused, so a finding that is dropped later leaves nothing behind.
+priv fn inspect_ready_launch(seen: ReadyInspection) -> ReadyFinding needs {
+    std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.ProcSys, bdev.runtime.OsProcSys,
+} {
+    let handle = seen.handle.clone()
+    handle.root_is_direct_child = false
     let tree = bdev.runtime.inspect_execution_tree(mut handle)
-    if tree is bdev.runtime.TreeExitStatus.Running { root_alive: true, .. } {
+    let standing = bdev.runtime.launch_standing(handle, tree)
+    let listener: Option<Option<bdev.runtime.ReadinessLoss>> = .None
+    if standing is bdev.runtime.LaunchStanding.Controlled {
         let ownership = bdev.runtime.inspect_listener_ownership_with_tracked(
             handle.root_process, handle.incarnation, handle.port, collect_tracked_member_identities(handle.known_descendants),
         )
-        if handle.published_endpoint is .Some(ep)
+        if seen.handle.published_endpoint is .Some(ep)
             && bdev.runtime.readiness_publish_endpoint_matches(
                 ep, ownership, handle.root_process, handle.incarnation, handle.port,
             ).is_some()
         {
+            listener = .Some(.None)
+        } else {
+            // Exit may have raced the listener check. Only a second complete tree
+            // inspection can distinguish exit from a lost listener or surviving child.
+            tree = bdev.runtime.inspect_execution_tree(mut handle)
+            standing = bdev.runtime.launch_standing(handle, tree)
+            listener = .Some(.Some(bdev.runtime.readiness_loss_for_ownership(ownership)))
+        }
+    }
+    handle.root_is_direct_child = seen.handle.root_is_direct_child
+    ReadyFinding { seen: seen.clone(), handle, tree, standing, listener }
+}
+
+/// Apply a finding only to the launch that was inspected, in the state it was in then. A stop,
+/// removal, restart or lost readiness since then wins, and the finding changes nothing. Never
+/// signal a process or release a port on incomplete tree evidence.
+priv fn apply_ready_finding(
+    mut rt: RuntimeState, finding: ReadyFinding,
+) -> Option<Event> needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.ProcSys } {
+    if rt.needs_store_recovery() || rt.shutdown_requested { return .None }
+    let .Some(rec) = rt.store.find_launch_record(finding.seen.rec.service_id) else { return .None }
+    let .Some(current) = active_launch(rt, rec) else { return .None }
+    if !same_launch_record(rec, finding.seen.rec) || !current.same_run(finding.seen.handle) { return .None }
+    let handle = finding.handle.clone()
+    handle.last_rss_bytes = current.last_rss_bytes
+    handle.last_cpu_ns = current.last_cpu_ns
+    if current.known_descendants != finding.seen.handle.known_descendants {
+        // The exit was judged without these descendants, so the next round has to confirm it.
+        if finding.standing is bdev.runtime.LaunchStanding.Exited { return .None }
+        handle.known_descendants = current.known_descendants.clone()
+    }
+    match finding.standing {
+        bdev.runtime.LaunchStanding.Controlled => {
+            if finding.listener is .Some(.Some(loss)) {
+                return withdraw_launch_readiness(mut rt, rec.service_id, mut handle, loss)
+            }
+            // Root and listener are ours. A partial view of the descendants changes nothing.
+            if !(finding.tree is bdev.runtime.TreeExitStatus.Running { .. }) { return .None }
             update_supervisor_launch_quiet(mut rt.supervisor, handle)
             let tracked = map_descendants_for_store(handle.known_descendants)
             if tracked != rec.known_descendants {
@@ -2611,20 +3303,79 @@ pub fn RuntimeState.maintain_ready_launch(
                     schedule_store_recovery_backoff(mut rt)
                 }
             }
-            return .None
-        }
-        // Exit may have raced the listener check. Only a second complete tree
-        // inspection can distinguish exit from a lost listener or surviving child.
-        tree = bdev.runtime.inspect_execution_tree(mut handle)
+            .None
+        },
+        bdev.runtime.LaunchStanding.Exited => {
+            bdev.runtime.reap_exited_root(mut handle)
+            record_unexpected_exit(mut rt, rec.service_id, handle,
+                launch_failure("SERVICE_EXITED", "runtime", "Service execution tree exited after readiness."))
+        },
+        bdev.runtime.LaunchStanding.Unreadable => {
+            withdraw_launch_readiness(mut rt, rec.service_id, mut handle, bdev.runtime.ReadinessLoss.IdentityUnreadable)
+        },
+        bdev.runtime.LaunchStanding.Lost | bdev.runtime.LaunchStanding.RootExited => {
+            bdev.runtime.reap_exited_root(mut handle)
+            provide { bdev.identity.Store.AlreadyLocked } {
+                quarantine_launch_with_store(mut rt, rec.service_id, mut handle, ownership_lost_failure())
+            }
+        },
     }
-    if tree is bdev.runtime.TreeExitStatus.ConfirmedExited { .. } {
-        return record_unexpected_exit(mut rt, rec.service_id, handle,
-            launch_failure("SERVICE_EXITED", "runtime", "Service execution tree exited after readiness."))
+}
+
+/// The path a test barrier uses to hold an inspection between its copy and its first read.
+priv const INSPECTION_BARRIER_PATH: str = "/inspection"
+
+/// Runs one inspection at a time. Neither the main loop, which accepts control clients, nor a
+/// holder of the runtime mutex ever waits for it.
+priv fn run_inspection_worker(
+    move shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    inspection_ch: std.sync.Channel<ReadyInspection>,
+    move bridge_closed: std.sync.Shared<std.sync.Atomic<bool>>,
+    move main_waker_opt: Option<std.sync.Shared<std.sys.Waker>>,
+    move test_barrier: Option<ControlTestBarrier>,
+) needs {
+    std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.ProcSys, bdev.runtime.OsProcSys,
+} {
+    loop {
+        let next: Option<ReadyInspection> = try { .Some(inspection_ch.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+        let .Some(seen) = next else { break }
+        maybe_wait_on_control_test_barrier(test_barrier,
+            ControlRequest { method: "", path: INSPECTION_BARRIER_PATH, query: "hold=http", headers: [], body: "" }, bridge_closed)
+        let finding = inspect_ready_launch(seen)
+        let changed = std.sync.Shared.with_mutex<RuntimeState, bool>(shared_rt, |mut rt: RuntimeState| -> bool {
+            rt.inspecting = false
+            apply_ready_finding(mut rt, finding).is_some()
+        })
+        if changed { wake_opt_waker(main_waker_opt) }
     }
-    provide { bdev.identity.Store.AlreadyLocked } {
-        quarantine_launch_with_store(mut rt, rec.service_id, mut handle,
-            launch_failure("SERVICE_OWNERSHIP_LOST", "runtime", "Service process or listener ownership could no longer be verified."))
-    }
+    release_opt_barrier(move test_barrier)
+    release_opt_waker(move main_waker_opt)
+    std.sync.Shared.release_atomic<bool>(move bridge_closed)
+    std.sync.Shared.release_mutex<RuntimeState>(move shared_rt)
+}
+
+priv fn ownership_lost_failure() -> bdev.contract.FailureDetail {
+    launch_failure("SERVICE_OWNERSHIP_LOST", "runtime", "Service process or listener ownership could no longer be verified.")
+}
+
+/// Report a launch we still control as not ready. Its record, port and the right to stop it
+/// stay. Nothing is persisted, because a restarted daemon verifies the launch from scratch.
+priv fn withdraw_launch_readiness(
+    mut rt: RuntimeState, service_id: str, mut handle: bdev.runtime.SupervisedLaunch, loss: bdev.runtime.ReadinessLoss,
+) -> Option<Event> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let changed = handle.ready_published || handle.readiness_loss != .Some(loss)
+    handle.withdraw_readiness(loss)
+    update_supervisor_launch_quiet(mut rt.supervisor, handle)
+    if !changed { return .None }
+    announce_not_ready(mut rt, service_id, handle)
+}
+
+priv fn announce_not_ready(
+    mut rt: RuntimeState, service_id: str, handle: bdev.runtime.SupervisedLaunch,
+) -> Option<Event> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    try_publish_daemon_event(mut rt, "service.not_ready",
+        format_reval_event_json(service_id, handle.incarnation.value, rt.store.generation_for(service_id),
+            "starting", .Some(handle.root_process.pid)))
 }
 
 priv fn finalize_adopted_exited(
@@ -2635,11 +3386,13 @@ priv fn finalize_adopted_exited(
     idx: u64,
     handle: bdev.runtime.SupervisedLaunch,
 ) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Poll } {
-    let detail = launch_failure("ADOPTED_PROCESS_EXITED", "revalidation",
-        "Adopted service process exited before passing readiness revalidation.")
-    if record_unexpected_exit(mut runtime, tasks[idx].service_id, handle, detail) is .Some(ev) {
-        fanout_sse_event(mut poller, mut conns, ev)
+    let detail = if tasks[idx].was_ready {
+        launch_failure("SERVICE_EXITED", "runtime", "Service execution tree exited after readiness.")
+    } else {
+        launch_failure("ADOPTED_PROCESS_EXITED", "revalidation",
+            "The service process exited before passing its readiness check.")
     }
+    let _ = record_unexpected_exit(mut runtime, tasks[idx].service_id, handle, detail)
     remove_adopted_task(mut poller, mut tasks, idx)
 }
 
@@ -2650,12 +3403,12 @@ priv fn finalize_adopted_orphaned(
     mut tasks: Vec<AdoptedRevalidation>,
     idx: u64,
     mut handle: bdev.runtime.SupervisedLaunch,
-    code: str,
-    message: str,
 ) needs { bdev.identity.Store, std.sys.Clock, std.sys.Poll, std.os.Libc } {
-    let ev_opt = quarantine_launch_with_store(mut runtime, tasks[idx].service_id, mut handle,
-        launch_failure(code, "revalidation", message))
-    if ev_opt is .Some(ev) { fanout_sse_event(mut poller, mut conns, ev) }
+    let detail = if tasks[idx].was_ready { ownership_lost_failure() } else {
+        launch_failure("ADOPTED_OWNERSHIP_FAILED", "revalidation",
+            "The service failed process ownership verification before it was ready.")
+    }
+    let _ = quarantine_launch_with_store(mut runtime, tasks[idx].service_id, mut handle, detail)
     remove_adopted_task(mut poller, mut tasks, idx)
 }
 
@@ -2699,40 +3452,38 @@ priv fn finalize_adopted_timeout_with_store(
 } {
     close_adopted_probe_fd(mut poller, mut tasks, idx)
     let tree = bdev.runtime.inspect_execution_tree(mut handle)
-    match tree {
-        bdev.runtime.TreeExitStatus.ConfirmedExited { .. } => {
+    match bdev.runtime.launch_standing(handle, tree) {
+        bdev.runtime.LaunchStanding.Exited => {
             finalize_adopted_exited(mut runtime, mut poller, mut conns, mut tasks, idx, handle)
         },
-        bdev.runtime.TreeExitStatus.IdentityMismatch { .. } => {
-            finalize_adopted_orphaned(
-                mut runtime,
-                mut poller,
-                mut conns,
-                mut tasks,
-                idx,
-                mut handle,
-                "ADOPTED_OWNERSHIP_FAILED",
-                "Adopted service failed process ownership verification during revalidation.",
-            )
+        bdev.runtime.LaunchStanding.Lost | bdev.runtime.LaunchStanding.RootExited => {
+            finalize_adopted_orphaned(mut runtime, mut poller, mut conns, mut tasks, idx, mut handle)
         },
-        bdev.runtime.TreeExitStatus.Running { .. } | bdev.runtime.TreeExitStatus.Unavailable => {
-            let (code, msg): (str, str) = if tasks[idx].ever_verified_owner {
-                ("ADOPTED_READINESS_TIMEOUT", "Adopted service did not pass bounded HTTP readiness revalidation before deadline.")
-            } else {
-                ("ADOPTED_OWNERSHIP_FAILED", "Adopted service did not establish verified loopback listener ownership before deadline.")
-            }
-            finalize_adopted_orphaned(
-                mut runtime,
-                mut poller,
-                mut conns,
-                mut tasks,
-                idx,
-                mut handle,
-                code,
-                msg,
-            )
+        // A slow or unreadable app is not a lost one. Say why it is not ready and keep checking.
+        bdev.runtime.LaunchStanding.Controlled => {
+            let _ = withdraw_launch_readiness(mut runtime, tasks[idx].service_id, mut handle, tasks[idx].blocked)
+            begin_open_ended_checks(mut tasks[idx])
+        },
+        bdev.runtime.LaunchStanding.Unreadable => {
+            let _ = withdraw_launch_readiness(mut runtime, tasks[idx].service_id, mut handle,
+                bdev.runtime.ReadinessLoss.IdentityUnreadable)
+            begin_open_ended_checks(mut tasks[idx])
         },
     }
+}
+
+/// Schedule the next attempt and, once the launch counts as not ready, report why.
+priv fn retry_blocked_adoption(
+    mut runtime: RuntimeState, mut tasks: Vec<AdoptedRevalidation>, idx: u64,
+    mut handle: bdev.runtime.SupervisedLaunch, loss: bdev.runtime.ReadinessLoss,
+) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    tasks[idx].blocked = loss
+    if handle.readiness_loss.is_some() {
+        let event = withdraw_launch_readiness(mut runtime, tasks[idx].service_id, mut handle, loss)
+        if event.is_none() && !tasks[idx].announced { let _ = announce_not_ready(mut runtime, tasks[idx].service_id, handle) }
+        tasks[idx].announced = true
+    }
+    tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
 }
 
 priv fn advance_adopted_revalidations(
@@ -2788,35 +3539,48 @@ priv fn advance_adopted_revalidations(
             continue
         }
 
+        if handle.readiness_loss.is_some() && tasks[idx].retry_interval_ns < LOST_READINESS_MAX_RETRY_NS {
+            let slower = tasks[idx].retry_interval_ns * 2u64
+            tasks[idx].retry_interval_ns = if slower < LOST_READINESS_MAX_RETRY_NS { slower } else { LOST_READINESS_MAX_RETRY_NS }
+        }
+
         // Step 1: Verify live process identity before probing loopback listener.
         let tree = bdev.runtime.inspect_execution_tree(mut handle)
-        match tree {
-            bdev.runtime.TreeExitStatus.ConfirmedExited { .. } => {
+        let standing = bdev.runtime.launch_standing(handle, tree)
+        match standing {
+            bdev.runtime.LaunchStanding.Exited => {
                 finalize_adopted_exited(mut runtime, mut poller, mut conns, mut tasks, idx, handle)
                 continue
             },
-            bdev.runtime.TreeExitStatus.IdentityMismatch { .. } => {
-                provide { bdev.identity.Store.AlreadyLocked } {
-                    finalize_adopted_orphaned(
-                        mut runtime,
-                        mut poller,
-                        mut conns,
-                        mut tasks,
-                        idx,
-                        mut handle,
-                        "ADOPTED_OWNERSHIP_FAILED",
-                        "Adopted service failed process identity verification during revalidation.",
-                    )
-                }
-                continue
-            },
-            bdev.runtime.TreeExitStatus.Running { root_alive: true, .. } => {
+            bdev.runtime.LaunchStanding.Controlled => {
+                tasks[idx].unreadable_checks = 0u64
                 update_supervisor_launch_quiet(mut runtime.supervisor, handle)
             },
-            bdev.runtime.TreeExitStatus.Running { root_alive: false, .. } | bdev.runtime.TreeExitStatus.Unavailable => {
+            bdev.runtime.LaunchStanding.Unreadable => {
+                if tasks[idx].unreadable_checks == 0u64 { tasks[idx].unreadable_since_ns = now }
+                tasks[idx].unreadable_checks += 1u64
+                if tasks[idx].unreadable_checks >= REVOKE_STREAMS_AFTER_CHECKS
+                    && now - tasks[idx].unreadable_since_ns >= REVOKE_STREAMS_AFTER_NS {
+                    end_streams_of(mut runtime, bdev.kernel.ServiceId { value: tasks[idx].numeric_service_id },
+                        bdev.kernel.Incarnation { value: tasks[idx].incarnation })
+                    // Start over, so that the proxies are asked at most once per span.
+                    tasks[idx].unreadable_checks = 0u64
+                }
+                retry_blocked_adoption(mut runtime, mut tasks, idx, mut handle, bdev.runtime.ReadinessLoss.IdentityUnreadable)
+                idx += 1u64
+                continue
+            },
+            bdev.runtime.LaunchStanding.RootExited if handle.readiness_loss.is_none() => {
+                // Within its startup deadline an adopted tree may still finish exiting.
                 update_supervisor_launch_quiet(mut runtime.supervisor, handle)
                 tasks[idx].next_attempt_ns = now + tasks[idx].retry_interval_ns
                 idx += 1u64
+                continue
+            },
+            bdev.runtime.LaunchStanding.Lost | bdev.runtime.LaunchStanding.RootExited => {
+                provide { bdev.identity.Store.AlreadyLocked } {
+                    finalize_adopted_orphaned(mut runtime, mut poller, mut conns, mut tasks, idx, mut handle)
+                }
                 continue
             },
         }
@@ -2830,7 +3594,7 @@ priv fn advance_adopted_revalidations(
             collect_tracked_member_identities(handle.known_descendants),
         )
         if !ownership.authorizes_route_publish(handle.root_process, handle.incarnation, handle.port) {
-            tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
+            retry_blocked_adoption(mut runtime, mut tasks, idx, mut handle, bdev.runtime.readiness_loss_for_ownership(ownership))
             idx += 1u64
             continue
         }
@@ -2845,12 +3609,20 @@ priv fn advance_adopted_revalidations(
             continue
         }
         tasks[idx].ever_verified_owner = true
+        // The first probe after a lost listener usually passes, so only a repeated
+        // failure is reported as one.
+        if tasks[idx].blocked is bdev.runtime.ReadinessLoss.ProbeFailing && handle.readiness_loss.is_some() {
+            let _ = withdraw_launch_readiness(mut runtime, tasks[idx].service_id, mut handle, tasks[idx].blocked)
+        }
+        tasks[idx].blocked = bdev.runtime.ReadinessLoss.ProbeFailing
 
         let probe_start_ns = std.sys.Clock.now()
         if probe_start_ns >= tasks[idx].deadline_ns {
             finalize_adopted_timeout(mut runtime, mut poller, mut conns, mut tasks, idx, mut handle)
             continue
         }
+
+        prepare_checkout_answer(mut runtime, tasks[idx].service_id, probe_start_ns)
 
         // Step 3: Open non-blocking loopback TCP socket for bounded HTTP readiness probe.
         let addr = match probed_ep.family {
@@ -3019,6 +3791,22 @@ priv fn drive_adopted_probe_sending(
         rx: std.bytes.Bytes.new(),
     }
     false
+}
+
+priv fn adopted_checkout(
+    mut runtime: RuntimeState, service_id: str,
+) -> AdoptedCheckout needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let .Some(rec) = runtime.store.find_launch_record(service_id) else { return AdoptedCheckout.Moved }
+    let entry = for i in 0u64..runtime.store.state.entries.len() {
+        if runtime.store.state.entries[i].service_id == service_id { break runtime.store.state.entries[i].clone() }
+    } else { return AdoptedCheckout.Moved }
+    if !launch_at_checkout_cwd(runtime.store.state, rec, entry.worktree_root) { return AdoptedCheckout.Moved }
+    if runtime.checks_in_background { return take_checkout_answer(mut runtime, entry) }
+    match bdev.identity.probe_route_checkout(entry) {
+        bdev.identity.RouteCheckout.Live => AdoptedCheckout.Live,
+        bdev.identity.RouteCheckout.Unavailable { .. } => AdoptedCheckout.Unavailable,
+        bdev.identity.RouteCheckout.Removed | bdev.identity.RouteCheckout.Moved { .. } => AdoptedCheckout.Moved,
+    }
 }
 
 priv fn drive_adopted_probe_event(
@@ -3191,6 +3979,27 @@ priv fn drive_adopted_probe_event(
             }
             let sid = bdev.kernel.ServiceId { value: tasks[idx].numeric_service_id }
             let inc = bdev.kernel.Incarnation { value: tasks[idx].incarnation }
+            // Resolve can relocate a checkout while the adopted probe is pending.
+            // Check the binding at completion, before publishing either the
+            // supervisor endpoint or the event for the current generation.
+            if st >= tasks[idx].readiness.min_status && st <= tasks[idx].readiness.max_status {
+                match adopted_checkout(mut runtime, tasks[idx].service_id) {
+                    AdoptedCheckout.Live => { tasks[idx].checkout_waits = 0u64 },
+                    AdoptedCheckout.Pending if tasks[idx].checkout_waits < CHECKOUT_SHORT_WAITS => {
+                        tasks[idx].checkout_waits += 1u64
+                        tasks[idx].next_attempt_ns = now_after + CHECKOUT_PENDING_RETRY_NS
+                        return
+                    },
+                    AdoptedCheckout.Pending | AdoptedCheckout.Unavailable => {
+                        tasks[idx].next_attempt_ns = now_after + tasks[idx].retry_interval_ns
+                        return
+                    },
+                    AdoptedCheckout.Moved => {
+                        remove_adopted_task(mut poller, mut tasks, idx)
+                        return
+                    },
+                }
+            }
             let verified_ep_opt: Option<bdev.kernel.LoopbackEndpoint> = try {
                 runtime.supervisor.complete_adopted_readiness_probe(
                     sid,
@@ -3214,7 +4023,14 @@ priv fn drive_adopted_probe_event(
             }
             match verified_ep_opt {
                 .Some(_) => {
-                    if try_publish_daemon_event(
+                    let committed = provide { bdev.identity.Store.AlreadyLocked } {
+                        commit_verified_launch_with_store(mut runtime, tasks[idx].service_id, fresh_handle, true)
+                    }
+                    if !committed {
+                        tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
+                        return
+                    }
+                    let _ = try_publish_daemon_event(
                         mut runtime,
                         "service.ready",
                         format_reval_event_json(
@@ -3224,9 +4040,7 @@ priv fn drive_adopted_probe_event(
                             "ready",
                             .Some(fresh_handle.root_process.pid),
                         ),
-                    ) is .Some(ev_ready) {
-                        fanout_sse_event(mut poller, mut conns, ev_ready)
-                    }
+                    )
                     remove_adopted_task(mut poller, mut tasks, idx)
                 },
                 .None => {
@@ -3249,6 +4063,564 @@ priv fn bytes_contain_lf(raw: [u8]) -> bool {
         }
     }
     false
+}
+
+pub fn RuntimeState.initial_sse_response(
+    mut rt: RuntimeState, since_cursor: u64, follow: bool,
+) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let wire = format_http1_sse_head(follow)
+    let backlog = rt.events.events_since(since_cursor)
+    if backlog.is_empty() && since_cursor == 0u64 {
+        let snapshot: Result<bdev.contract.ServiceList, Error> = try {
+            Result.Ok(rt.live_service_list()?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if snapshot is Result.Ok(list) {
+            let data = std.json.encode(list)
+            if !contains_private_nonce_material(data, rt) {
+                let ev = Event { cursor: rt.store.event_cursor(), event_type: "snapshot", data_json: data }
+                wire.push(ev.format_sse())
+            }
+        }
+    } else {
+        for i in 0u64..backlog.len() {
+            wire.push(backlog[i].format_sse())
+        }
+    }
+    wire
+}
+
+priv linear struct ProxyWorkerBundle {
+    pub proxy_opt: Option<bdev.transport.BoundProxy>,
+    pub revoked_runs: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    pub bound_port: u16,
+    pub is_tls: bool,
+    pub control_token: str,
+}
+
+priv fn close_proxy_worker_bundle(move bundle: ProxyWorkerBundle) needs { std.sys.Net, std.sys.Poll } {
+    let ProxyWorkerBundle { proxy_opt, revoked_runs, bound_port: _, is_tls: _, control_token: _ } = move bundle
+    std.sync.Shared.release_mutex<Vec<str>>(move revoked_runs)
+    close_opt_proxy(move proxy_opt)
+}
+
+priv fn close_proxy_worker_ch(move ch: std.sync.Channel<ProxyWorkerBundle>) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Channel.close_drain<ProxyWorkerBundle>(move ch) { move b =>
+        close_proxy_worker_bundle(move b)
+    }
+}
+
+priv fn send_proxy_worker_bundle(
+    ch: std.sync.Channel<ProxyWorkerBundle>,
+    move bundle: ProxyWorkerBundle,
+) needs { std.sys.Net, std.sys.Poll } {
+    match ch.try_send(move bundle) {
+        .Ok(_) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => close_proxy_worker_bundle(move item),
+    }
+}
+
+priv fn recv_proxy_worker_bundle(
+    ch: std.sync.Channel<ProxyWorkerBundle>,
+) -> Option<ProxyWorkerBundle> {
+    try {
+        .Some(ch.recv()?)
+    } catch {
+        std.sync.ChannelClosed {} => .None,
+    }
+}
+
+priv fn share_opt_waker(opt: Option<std.sync.Shared<std.sys.Waker>>) -> Option<std.sync.Shared<std.sys.Waker>> {
+    match opt {
+        .Some(w) => .Some(w.share()),
+        .None => .None,
+    }
+}
+
+priv fn release_opt_waker(move opt: Option<std.sync.Shared<std.sys.Waker>>) {
+    match move opt {
+        .Some(w) => release_shared_waker(move w),
+        .None => (),
+    }
+}
+
+priv fn wake_opt_waker(opt: Option<std.sync.Shared<std.sys.Waker>>) {
+    if opt is .Some(w) {
+        std.sync.Shared.with<std.sys.Waker, ()>(w, |wk: std.sys.Waker| {
+            wk.wake()
+        })
+    }
+}
+
+priv fn with_shared_waker(
+    move proxy: Option<bdev.transport.BoundProxy>,
+) -> (Option<bdev.transport.BoundProxy>, Option<std.sync.Shared<std.sys.Waker>>) {
+    match move proxy {
+        .Some(p) => {
+            let waker: Option<std.sync.Shared<std.sys.Waker>> = try {
+                let w = p.waker()?
+                .Some(std.sync.Shared.new<std.sys.Waker>(move w))
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            (.Some(move p), move waker)
+        },
+        .None => (.None, .None),
+    }
+}
+
+priv fn revoke_streams(
+    list: std.sync.Shared<std.sync.Mutex<Vec<str>>>, waker: Option<std.sync.Shared<std.sys.Waker>>, runs: Vec<str>,
+) {
+    if runs.is_empty() || waker.is_none() { return }
+    std.sync.Shared.with_mutex<Vec<str>, ()>(list, |mut waiting: Vec<str>| {
+        for i in 0u64..runs.len() { waiting.push(runs[i].clone()) }
+    })
+    wake_opt_waker(waker)
+}
+
+priv fn run_optional_proxy_worker(
+    move bundle: ProxyWorkerBundle,
+    move rt_resolver: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    move rt_obs: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    move work_ch: std.sync.Shared<std.sync.Channel<ControlWorkItem>>,
+    move bridge_closed: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let ProxyWorkerBundle { proxy_opt, revoked_runs, bound_port, is_tls, control_token } = move bundle
+    match move proxy_opt {
+        .Some(proxy) => {
+            let pw_res: Result<std.sys.Waker, std.sys.IoError> = try {
+                Result.Ok(proxy.waker()?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match move pw_res {
+                .Ok(pw) => {
+                    let shared_waker = std.sync.Shared.new<std.sys.Waker>(move pw)
+                    let resolver = RouteResolver {
+                        work_ch: work_ch.share(), proxy_waker: shared_waker.share(),
+                        revoked_runs: move revoked_runs,
+                        shared_rt: move rt_resolver,
+                        bound_port,
+                        is_tls,
+                    }
+                    let local_handler = LocalControlHandler {
+                        control_token,
+                        work_ch: move work_ch,
+                        bridge_closed: move bridge_closed,
+                        completion_sink: std.sync.Shared.new_mutex<Vec<bdev.transport.LocalHttpCompletion>>([]),
+                        proxy_waker: move shared_waker,
+                        bound_port,
+                        is_tls,
+                    }
+                    let observer = ProxyObserver {
+                        shared_rt: move rt_obs,
+                    }
+                    let _ = try {
+                        proxy.run_with_local<RouteResolver, LocalControlHandler, ProxyObserver>(
+                            mut resolver,
+                            mut local_handler,
+                            mut observer,
+                        )?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    resolver.release()
+                    local_handler.release()
+                    observer.release()
+                },
+                .Err(_) => {
+                    proxy.close()
+                    std.sync.Shared.release_mutex<Vec<str>>(move revoked_runs)
+                    std.sync.Shared.release_mutex<RuntimeState>(move rt_resolver)
+                    std.sync.Shared.release_mutex<RuntimeState>(move rt_obs)
+                    release_shared_control_channel(move work_ch)
+                    std.sync.Shared.release_atomic<bool>(move bridge_closed)
+                },
+            }
+        },
+        .None => {
+            std.sync.Shared.release_mutex<Vec<str>>(move revoked_runs)
+            std.sync.Shared.release_mutex<RuntimeState>(move rt_resolver)
+            std.sync.Shared.release_mutex<RuntimeState>(move rt_obs)
+            release_shared_control_channel(move work_ch)
+            std.sync.Shared.release_atomic<bool>(move bridge_closed)
+        },
+    }
+}
+
+priv fn close_control_work_channel_and_reject_pending(
+    work_ch: std.sync.Shared<std.sync.Channel<ControlWorkItem>>,
+) {
+    std.sync.Shared.with<std.sync.Channel<ControlWorkItem>, ()>(
+        work_ch,
+        |ch: std.sync.Channel<ControlWorkItem>| {
+            ch.close()
+            loop {
+                match ch.try_recv() {
+                    .Ok(item) => {
+                        deliver_http_control_completion(
+                            move item,
+                            bridge_error_local_response(Error.Busy {
+                                state_dir: "",
+                                reason: "daemon is shutting down",
+                            }),
+                        )
+                    },
+                    .Err(_) => break,
+                }
+            }
+        },
+    )
+}
+
+priv fn maybe_wait_on_control_test_barrier(
+    barrier_opt: Option<ControlTestBarrier>,
+    req: ControlRequest,
+    bridge_closed: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Clock } {
+    let .Some(b) = barrier_opt else { return }
+    if req.path != b.target_path {
+        return
+    }
+    let is_http_hold = req.query == "hold=http"
+    let is_https_hold = req.query == "hold=https"
+    if !is_http_hold && !is_https_hold {
+        return
+    }
+    if is_http_hold {
+        std.sync.Shared.with<std.sync.WaitFlag, ()>(b.http_entered, |wf: std.sync.WaitFlag| {
+            wf.notify_all()
+        })
+    } else {
+        std.sync.Shared.with<std.sync.WaitFlag, ()>(b.https_entered, |wf: std.sync.WaitFlag| {
+            wf.notify_all()
+        })
+    }
+    let deadline = std.sys.Clock.now() + b.timeout_ns
+    loop {
+        let closed = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(
+            bridge_closed,
+            |f: std.sync.Atomic<bool>| -> bool { f.load(std.sync.Ordering.Acquire) },
+        )
+        if closed || std.sys.Clock.now() >= deadline {
+            return
+        }
+        let woke = if is_http_hold {
+            std.sync.Shared.with<std.sync.WaitFlag, bool>(b.http_release, |wf: std.sync.WaitFlag| -> bool {
+                wf.wait_timeout(25_000_000u64)
+            })
+        } else {
+            std.sync.Shared.with<std.sync.WaitFlag, bool>(b.https_release, |wf: std.sync.WaitFlag| -> bool {
+                wf.wait_timeout(25_000_000u64)
+            })
+        }
+        if woke {
+            return
+        }
+    }
+}
+
+priv fn run_control_worker(
+    move shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    move work_ch: std.sync.Shared<std.sync.Channel<ControlWorkItem>>,
+    move bridge_closed: std.sync.Shared<std.sync.Atomic<bool>>,
+    move http_shutdown_triggered: std.sync.Shared<std.sync.Atomic<bool>>,
+    move unix_reply_sink: std.sync.Shared<std.sync.Mutex<Vec<UnixControlCompletion>>>,
+    move main_waker_opt: Option<std.sync.Shared<std.sys.Waker>>,
+    move test_barrier: Option<ControlTestBarrier>,
+) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    loop {
+        let next_opt: Option<ControlWorkItem> = std.sync.Shared.with<std.sync.Channel<ControlWorkItem>, Option<ControlWorkItem>>(
+            work_ch,
+            |ch: std.sync.Channel<ControlWorkItem>| -> Option<ControlWorkItem> {
+                try {
+                    .Some(ch.recv()?)
+                } catch {
+                    std.sync.ChannelClosed {} => .None,
+                }
+            },
+        )
+        let .Some(item) = move next_opt else { break }
+
+        if !item.admission_group.is_empty() {
+            run_admissions(shared_rt, item, test_barrier, bridge_closed)
+            release_control_work_item(move item)
+            continue
+        }
+        let is_unix = item.is_unix
+        let unix_tok = item.unix_conn_token
+        let req = item.req.clone()
+        let transport = item.transport
+
+        if test_barrier is .Some(b) && b.locked {
+            std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut _rt: RuntimeState| {
+                maybe_wait_on_control_test_barrier(test_barrier, req, bridge_closed)
+            })
+        } else {
+            maybe_wait_on_control_test_barrier(test_barrier, req, bridge_closed)
+        }
+
+        let resp = execute_control_request_shared(shared_rt, req, transport)
+        if is_unix {
+            release_control_work_item(move item)
+            std.sync.Shared.with_mutex<Vec<UnixControlCompletion>, ()>(
+                unix_reply_sink,
+                |mut out: Vec<UnixControlCompletion>| {
+                    out.push(UnixControlCompletion {
+                        conn_token: unix_tok,
+                        response: resp.clone(),
+                    })
+                },
+            )
+            wake_opt_waker(main_waker_opt)
+        } else {
+            let local_reply = match resp {
+                ControlResponse.Json { status, reason: _, body, triggers_shutdown } => {
+                    if triggers_shutdown {
+                        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(
+                            http_shutdown_triggered,
+                            |f: std.sync.Atomic<bool>| { f.store(true, std.sync.Ordering.Release) },
+                        )
+                    }
+                    bdev.transport.LocalHttpResponse {
+                        status,
+                        content_type: "application/json",
+                        extra_headers: [],
+                        body,
+                    }
+                },
+                ControlResponse.SseStream { since_cursor, follow: _ } => {
+                    let (sse_body, _) = build_sse_backlog_body_shared(shared_rt, since_cursor)
+                    bdev.transport.LocalHttpResponse {
+                        status: 200u16,
+                        content_type: "text/event-stream; charset=utf-8",
+                        extra_headers: [],
+                        body: sse_body,
+                    }
+                },
+            }
+            deliver_http_control_completion(move item, local_reply)
+            wake_opt_waker(main_waker_opt)
+        }
+    }
+
+    release_opt_barrier(move test_barrier)
+    release_opt_waker(move main_waker_opt)
+    std.sync.Shared.release_mutex<Vec<UnixControlCompletion>>(move unix_reply_sink)
+    std.sync.Shared.release_atomic<bool>(move http_shutdown_triggered)
+    std.sync.Shared.release_atomic<bool>(move bridge_closed)
+    release_shared_control_channel(move work_ch)
+    std.sync.Shared.release_mutex<RuntimeState>(move shared_rt)
+}
+
+priv fn drain_unix_control_completions(
+    unix_reply_sink: std.sync.Shared<std.sync.Mutex<Vec<UnixControlCompletion>>>,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ClientConn>,
+) -> bool needs { std.os.Libc, std.sys.Poll } {
+    let batch = std.sync.Shared.with_mutex<Vec<UnixControlCompletion>, Vec<UnixControlCompletion>>(
+        unix_reply_sink,
+        |mut q: Vec<UnixControlCompletion>| -> Vec<UnixControlCompletion> {
+            if q.is_empty() {
+                []
+            } else {
+                std.mem.replace<Vec<UnixControlCompletion>>(mut q, [])
+            }
+        },
+    )
+    let triggered_shutdown = false
+    for i in 0u64..batch.len() {
+        let comp = batch[i]
+        let .Some(c_idx) = find_conn_index(conns, comp.conn_token) else { continue }
+        if !(conns[c_idx].mode is ClientConnMode.AwaitingWorker) {
+            continue
+        }
+        let reg_ok = try {
+            std.sys.Poll.register(
+                mut poller,
+                conns[c_idx].raw_fd,
+                std.sys.Token { raw: conns[c_idx].token },
+                std.sys.Interest.of(std.sys.InterestFlag.Readable),
+            )?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !reg_ok {
+            close_and_remove_conn(mut poller, mut conns, c_idx)
+            continue
+        }
+        match comp.response {
+            ControlResponse.Json { status, reason, body, triggers_shutdown } => {
+                if triggers_shutdown {
+                    triggered_shutdown = true
+                }
+                let formatted = format_http1_json_response(status, reason, body)
+                conns[c_idx].tx.clear()
+                conns[c_idx].tx.push_str(formatted)
+                conns[c_idx].tx_off = 0u64
+                conns[c_idx].mode = ClientConnMode.WritingResponse
+                conns[c_idx].close_after_tx = true
+                conns[c_idx].triggers_shutdown = triggers_shutdown
+                let remove_now = flush_client_tx(mut poller, mut conns, c_idx)
+                if remove_now {
+                    close_and_remove_conn(mut poller, mut conns, c_idx)
+                }
+            },
+            ControlResponse.SseStream { .. } => {
+                close_and_remove_conn(mut poller, mut conns, c_idx)
+            },
+        }
+    }
+    triggered_shutdown
+}
+
+/// Shared control-API executor handling 3-phase non-blocking service lifecycle operations
+/// (`POST /v1/services/run`, `POST /v1/services/start`, `POST /v1/services/stop`, and
+/// `POST /v1/worktrees/remove` — running readiness and process-teardown waits OUTSIDE
+/// `Mutex<RuntimeState>`) alongside all quick single-writer control endpoints.
+pub fn execute_control_request_shared(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    req: ControlRequest,
+    transport: ControlTransport,
+) -> ControlResponse needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    if req.path == "/v1/services/run" {
+        if req.method != "POST" {
+            return method_not_allowed_response("POST")
+        }
+        let parsed = try {
+            std.json.decode<RunServiceRequest>(req.body)?
+        } catch {
+            std.json.Bad { expected, .. } => {
+                return error_json_response(Error.BadRequest {
+                    code: "INVALID_JSON",
+                    message: "Invalid service run request JSON (expected ${expected}).",
+                })
+            },
+        }
+        return match execute_run_service_shared(shared_rt, parsed) {
+            Result.Ok((snap, became_ready)) => encode_launch_snapshot_response(shared_rt, snap, became_ready),
+            Result.Err(err) => error_json_response(err),
+        }
+    }
+
+    if req.path == "/v1/services/start" {
+        if req.method != "POST" {
+            return method_not_allowed_response("POST")
+        }
+        let parsed = try {
+            std.json.decode<StartServiceRequest>(req.body)?
+        } catch {
+            std.json.Bad { expected, .. } => {
+                return error_json_response(Error.BadRequest {
+                    code: "INVALID_JSON",
+                    message: "Invalid service start request JSON (expected ${expected}).",
+                })
+            },
+        }
+        return match execute_start_service_shared(shared_rt, parsed) {
+            Result.Ok((snap, became_ready)) => encode_launch_snapshot_response(shared_rt, snap, became_ready),
+            Result.Err(err) => error_json_response(err),
+        }
+    }
+
+    if req.method == "POST" && (req.path == "/v1/services/stop" || req.path == "/v1/worktrees/remove") {
+        return stop_request_shared(shared_rt, req)
+    }
+
+    std.sync.Shared.with_mutex<RuntimeState, ControlResponse>(
+        shared_rt,
+        |mut rt: RuntimeState| -> ControlResponse {
+            let (resp, _ev) = dispatch_control_request_with_transport(mut rt, req, transport)
+            resp
+        },
+    )
+}
+
+priv fn encode_launch_snapshot_response(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    snap: bdev.contract.ServiceSnapshot,
+    became_ready: bool,
+) -> ControlResponse {
+    let encoded = "${std.json.encode_pretty(snap)}\n"
+    let leaked = std.sync.Shared.with_mutex<RuntimeState, bool>(
+        shared_rt,
+        |mut rt: RuntimeState| -> bool { contains_private_nonce_material(encoded, rt) },
+    )
+    if leaked {
+        return error_json_response(Error.ContractViolation {
+            field: "service",
+            message: "blocked launch response attempting to expose private secret material",
+        })
+    }
+    let status = if became_ready { 200u16 } else { 503u16 }
+    ControlResponse.Json {
+        status,
+        reason: http_status_reason(status),
+        body: encoded,
+        triggers_shutdown: false,
+    }
+}
+
+priv fn build_sse_backlog_body_shared(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    since_cursor: u64,
+) -> (str, u64) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    std.sync.Shared.with_mutex<RuntimeState, (str, u64)>(shared_rt, |mut rt: RuntimeState| -> (str, u64) {
+        // The ring and its watermark must describe the same instant. A future
+        // Last-Event-ID remains a lower bound even if replay is empty.
+        let body = rt.initial_sse_response(since_cursor, false).strip_prefix(format_http1_sse_head(false)) ?? ""
+        let head = rt.events.last_cursor()
+        (body, if since_cursor > head { since_cursor } else { head })
+    })
+}
+
+priv fn fanout_new_events_from_shared(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ClientConn>,
+    mut last_fanned_cursor: u64,
+) needs { std.os.Libc, std.sys.Poll } {
+    let cur_cursor = last_fanned_cursor
+    let pending = std.sync.Shared.with_mutex<RuntimeState, Vec<Event>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Vec<Event> { rt.events.events_since(cur_cursor) },
+    )
+    for i in 0u64..pending.len() {
+        let ev = pending[i]
+        if ev.cursor > last_fanned_cursor {
+            last_fanned_cursor = ev.cursor
+        }
+        fanout_sse_event(mut poller, mut conns, ev)
+    }
 }
 
 priv fn accept_pending_clients(
@@ -3305,7 +4677,8 @@ priv fn register_accepted_client(
         | Error.Conflict { .. }
         | Error.SupervisorFailed { .. }
         | Error.ContractViolation { .. }
-        | Error.BadRequest { .. } => false,
+        | Error.BadRequest { .. }
+        | Error.HttpRejected { .. } => false,
     }
     if !auth_ok {
         std.os.close_quiet(move client_fd)
@@ -3355,35 +4728,10 @@ priv fn register_accepted_client(
     })
 }
 
-/// Only previously committed ring entries are available while the store is fenced.
-pub fn RuntimeState.initial_sse_response(
-    mut rt: RuntimeState, since_cursor: u64, follow: bool,
-) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } {
-    let wire = format_http1_sse_head(follow)
-    let backlog = rt.events.events_since(since_cursor)
-    if backlog.is_empty() && since_cursor == 0u64 {
-        let snapshot: Result<bdev.contract.ServiceList, Error> = try {
-            Result.Ok(rt.live_service_list()?)
-        } catch {
-            err => Result.Err(err),
-        }
-        if snapshot is Result.Ok(list) {
-            let data = std.json.encode(list)
-            if !contains_private_nonce_material(data, rt) {
-                let ev = Event { cursor: rt.store.event_cursor(), event_type: "snapshot", data_json: data }
-                wire.push(ev.format_sse())
-            }
-        }
-    } else {
-        for i in 0u64..backlog.len() {
-            wire.push(backlog[i].format_sse())
-        }
-    }
-    wire
-}
-
 priv fn drive_client_conn(
-    mut runtime: RuntimeState,
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    work_ch: std.sync.Shared<std.sync.Channel<ControlWorkItem>>,
+    shutdown_draining: bool,
     mut poller: std.sys.Poller,
     mut conns: Vec<ClientConn>,
     idx: u64,
@@ -3393,13 +4741,14 @@ priv fn drive_client_conn(
     std.os.Libc,
     std.sys.Clock,
     std.sys.Random,
-    std.sys.Process,
-    std.sys.ProcSys,
     std.sys.Poll,
-    bdev.runtime.OsProcSys,
 } {
     let raw_fd = conns[idx].raw_fd
     let mode = conns[idx].mode
+
+    if mode is ClientConnMode.AwaitingWorker {
+        return ev.error || ev.hangup
+    }
 
     if mode is ClientConnMode.ReadingRequest {
         let scratch: Vec<u8> = Vec.filled<u8>(4_096u64, 0u8)
@@ -3456,30 +4805,108 @@ priv fn drive_client_conn(
                 return flush_client_tx(mut poller, mut conns, idx)
             },
             HttpRequestParse.Complete { req } => {
-                let (resp, maybe_event) = dispatch_control_request(mut runtime, req)
-                if maybe_event is .Some(published_ev) {
-                    fanout_sse_event(mut poller, mut conns, published_ev)
+                // SSE subscriptions are non-blocking in-memory reads that attach directly
+                // to the main event loop's fanout list.
+                if req.path == "/v1/events" {
+                    if req.method != "GET" {
+                        let resp = method_not_allowed_response("GET")
+                        if resp is ControlResponse.Json { status, reason, body, .. } {
+                            conns[idx].tx.clear()
+                            conns[idx].tx.push_str(format_http1_json_response(status, reason, body))
+                            conns[idx].tx_off = 0u64
+                            conns[idx].mode = ClientConnMode.WritingResponse
+                            conns[idx].close_after_tx = true
+                            return flush_client_tx(mut poller, mut conns, idx)
+                        }
+                        return true
+                    }
+                    let since_raw = req.header_value("last-event-id") ?? (req.query_param("since") ?? "0")
+                    let since_opt: Option<u64> = if since_raw.is_empty() {
+                        .Some(0u64)
+                    } else {
+                        bdev.runtime.parse_decimal_u64(since_raw)
+                    }
+                    let .Some(since_cursor) = since_opt else {
+                        let resp = error_json_response(Error.BadRequest {
+                            code: "INVALID_EVENT_CURSOR",
+                            message: "Event cursor '${since_raw}' must be a canonical DecimalU64.",
+                        })
+                        if resp is ControlResponse.Json { status, reason, body, .. } {
+                            conns[idx].tx.clear()
+                            conns[idx].tx.push_str(format_http1_json_response(status, reason, body))
+                            conns[idx].tx_off = 0u64
+                            conns[idx].mode = ClientConnMode.WritingResponse
+                            conns[idx].close_after_tx = true
+                            return flush_client_tx(mut poller, mut conns, idx)
+                        }
+                        return true
+                    }
+                    let follow = match req.query_param("follow") {
+                        .Some("false") | .Some("0") => false,
+                        _ => match req.query_param("once") {
+                            .Some("1") | .Some("true") => false,
+                            _ => true,
+                        },
+                    }
+                    conns[idx].tx.clear()
+                    conns[idx].tx.push_str(format_http1_sse_head(follow))
+                    let (backlog_body, cursor) = build_sse_backlog_body_shared(shared_rt, since_cursor)
+                    conns[idx].sse_cursor = cursor
+                    conns[idx].tx.push_str(backlog_body)
+                    conns[idx].tx_off = 0u64
+                    conns[idx].mode = if follow { ClientConnMode.SseStreaming } else { ClientConnMode.WritingResponse }
+                    conns[idx].close_after_tx = !follow
+                    return flush_client_tx(mut poller, mut conns, idx)
                 }
-                match resp {
-                    ControlResponse.Json { status, reason, body, triggers_shutdown } => {
-                        let formatted = format_http1_json_response(status, reason, body)
+
+                // Dispatch all other Unix IPC control requests asynchronously to the
+                // bounded daemon control worker pool so long lifecycle waits never stall
+                // the main event loop or sibling IPC clients.
+                let conn_tok = conns[idx].token
+                let queued = if shutdown_draining {
+                    false
+                } else {
+                    std.sync.Shared.with<std.sync.Channel<ControlWorkItem>, bool>(
+                        work_ch,
+                        |ch: std.sync.Channel<ControlWorkItem>| -> bool {
+                            let item = ControlWorkItem {
+                                is_unix: true,
+                                req: req.clone(),
+                                transport: ControlTransport.UnixSocket,
+                                unix_conn_token: conn_tok,
+                                http_conn_idx: 0u32,
+                                http_conn_gen: 0u32,
+                                http_sink: .None,
+                                proxy_waker: .None,
+                            }
+                            match ch.try_send(move item) {
+                                .Ok(_) => true,
+                                .Err(.Full { item: dropped }) | .Err(.Closed { item: dropped }) => {
+                                    release_control_work_item(move dropped)
+                                    false
+                                },
+                            }
+                        },
+                    )
+                }
+                if !queued {
+                    let busy = error_json_response(Error.Busy {
+                        state_dir: "",
+                        reason: "daemon control queue is full or shutting down",
+                    })
+                    if busy is ControlResponse.Json { status, reason, body, .. } {
                         conns[idx].tx.clear()
-                        conns[idx].tx.push_str(formatted)
+                        conns[idx].tx.push_str(format_http1_json_response(status, reason, body))
                         conns[idx].tx_off = 0u64
                         conns[idx].mode = ClientConnMode.WritingResponse
                         conns[idx].close_after_tx = true
-                        conns[idx].triggers_shutdown = triggers_shutdown
                         return flush_client_tx(mut poller, mut conns, idx)
-                    },
-                    ControlResponse.SseStream { since_cursor, follow } => {
-                        conns[idx].tx.clear()
-                        conns[idx].tx.push_str(runtime.initial_sse_response(since_cursor, follow))
-                        conns[idx].tx_off = 0u64
-                        conns[idx].mode = if follow { ClientConnMode.SseStreaming } else { ClientConnMode.WritingResponse }
-                        conns[idx].close_after_tx = !follow
-                        return flush_client_tx(mut poller, mut conns, idx)
-                    },
+                    }
+                    return true
                 }
+                conns[idx].mode = ClientConnMode.AwaitingWorker
+                std.sys.Poll.deregister(mut poller, raw_fd) ?? ()
+                return false
             },
         }
     }
@@ -3508,6 +4935,15 @@ priv fn drive_client_conn(
     flush_client_tx(mut poller, mut conns, idx)
 }
 
+/// Reserve each ID when queued, including during partial socket writes.
+/// The global cursor only advances the scan shared by all subscribers.
+priv fn queue_sse_frame(mut conn: ClientConn, cursor: u64, frame: str) -> bool {
+    if !(conn.mode is ClientConnMode.SseStreaming) || cursor <= conn.sse_cursor { return false }
+    conn.tx.push_str(frame)
+    conn.sse_cursor = cursor
+    true
+}
+
 priv fn fanout_sse_event(
     mut poller: std.sys.Poller,
     mut conns: Vec<ClientConn>,
@@ -3515,8 +4951,7 @@ priv fn fanout_sse_event(
 ) needs { std.os.Libc, std.sys.Poll } {
     let frame = ev.format_sse()
     for i in 0u64..conns.len() {
-        if conns[i].mode is ClientConnMode.SseStreaming {
-            conns[i].tx.push_str(frame)
+        if queue_sse_frame(mut conns[i], ev.cursor, frame) {
             let _ = flush_client_tx(mut poller, mut conns, i)
         }
     }
@@ -3586,6 +5021,15 @@ priv fn find_conn_index(conns: Vec<ClientConn>, tok: u64) -> Option<u64> {
 priv fn has_pending_shutdown_write(conns: Vec<ClientConn>) -> bool {
     for i in 0u64..conns.len() {
         if conns[i].triggers_shutdown && conns[i].tx_off < conns[i].tx.len() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_awaiting_worker_conn(conns: Vec<ClientConn>) -> bool {
+    for i in 0u64..conns.len() {
+        if conns[i].mode is ClientConnMode.AwaitingWorker {
             return true
         }
     }
@@ -3781,6 +5225,64 @@ pub fn Client.stop_service(
     decode_reply_or_error<bdev.contract.ServiceSnapshot>(client.control_socket, reply)?
 }
 
+pub fn Client.control_token(
+    client: Client,
+) -> ControlTokenResponse needs { std.os.Libc, std.sys.Poll, std.sys.Clock, PeerAuth } fails { Error } {
+    let reply = send_unix_http_request(client.control_socket, "GET", "/v1/control/token", [], "", 5_000u64)?
+    decode_reply_or_error<ControlTokenResponse>(client.control_socket, reply)?
+}
+
+pub fn Client.run_service(
+    client: Client,
+    req: RunServiceRequest,
+) -> bdev.contract.ServiceSnapshot needs { std.os.Libc, std.sys.Poll, std.sys.Clock, PeerAuth } fails { Error } {
+    let wait_budget = validated_run_timeout_ms(req.ready_timeout_ms)? + LAUNCH_REPLY_GRACE_MS
+    let body = std.json.encode(req)
+    let reply = send_unix_http_request(client.control_socket, "POST", "/v1/services/run", [], body, wait_budget)?
+    decode_launch_reply_or_error(client.control_socket, reply)?
+}
+
+pub fn Client.start_service(
+    client: Client,
+    req: StartServiceRequest,
+) -> bdev.contract.ServiceSnapshot needs { std.os.Libc, std.sys.Poll, std.sys.Clock, PeerAuth } fails { Error } {
+    let body = std.json.encode(req)
+    // Only the daemon knows the limit that the last run saved. It ends the start then and always answers,
+    // and the socket closes if the daemon ends, so the client needs no limit of its own.
+    let reply = send_unix_http_request(client.control_socket, "POST", "/v1/services/start", [], body, MAX_LAUNCH_WAIT_MS)?
+    decode_launch_reply_or_error(client.control_socket, reply)?
+}
+
+pub fn Client.inspect_service(
+    client: Client,
+    req: InspectServiceRequest,
+) -> InspectServiceResponse needs { std.os.Libc, std.sys.Poll, std.sys.Clock, PeerAuth } fails { Error } {
+    let body = std.json.encode(req)
+    let reply = send_unix_http_request(client.control_socket, "POST", "/v1/services/inspect", [], body, 10_000u64)?
+    decode_reply_or_error<InspectServiceResponse>(client.control_socket, reply)?
+}
+
+pub fn Client.service_logs(
+    client: Client,
+    req: ServiceLogsRequest,
+) -> ServiceLogsResponse needs { std.os.Libc, std.sys.Poll, std.sys.Clock, PeerAuth } fails { Error } {
+    let body = std.json.encode(req)
+    let reply = send_unix_http_request(client.control_socket, "POST", "/v1/services/logs", [], body, 10_000u64)?
+    decode_reply_or_error<ServiceLogsResponse>(client.control_socket, reply)?
+}
+
+pub fn Client.diagnostics(
+    client: Client,
+    target_opt: Option<str>,
+) -> DiagnosticsResponse needs { std.os.Libc, std.sys.Poll, std.sys.Clock, PeerAuth } fails { Error } {
+    let target = match target_opt {
+        .Some(t) if !t.is_empty() => "/v1/diagnostics?target=${t}",
+        _ => "/v1/diagnostics",
+    }
+    let reply = send_unix_http_request(client.control_socket, "GET", target, [], "", 10_000u64)?
+    decode_reply_or_error<DiagnosticsResponse>(client.control_socket, reply)?
+}
+
 pub fn Client.shutdown(
     client: Client,
     req: ShutdownRequest,
@@ -3801,6 +5303,23 @@ pub fn Client.events_once(
         fail decode_error_reply(client.control_socket, reply)
     }
     reply.body
+}
+
+priv fn decode_launch_reply_or_error(
+    socket_path: str,
+    reply: HttpReply,
+) -> bdev.contract.ServiceSnapshot fails { Error } {
+    if reply.status == 200u16 || reply.status == 503u16 {
+        let snap_opt: Option<bdev.contract.ServiceSnapshot> = try {
+            .Some(std.json.decode<bdev.contract.ServiceSnapshot>(reply.body)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if snap_opt is .Some(snap) {
+            return snap
+        }
+    }
+    fail decode_error_reply(socket_path, reply)
 }
 
 priv fn decode_reply_or_error<T: std.Json>(socket_path: str, reply: HttpReply) -> T fails { Error } {
@@ -3858,6 +5377,14 @@ priv fn decode_error_reply(socket_path: str, reply: HttpReply) -> Error {
             message: d.message,
         }
     }
+    if reply.status == 403u16 || reply.status == 404u16 || reply.status == 410u16 || reply.status == 503u16 {
+        return Error.HttpRejected {
+            status: reply.status,
+            code: d.code,
+            message: d.message,
+            hint: d.hint,
+        }
+    }
     Error.SupervisorFailed {
         code: d.code,
         message: d.message,
@@ -3867,6 +5394,16 @@ priv fn decode_error_reply(socket_path: str, reply: HttpReply) -> Error {
 // ---------------------------------------------------------------------------
 // Detached background daemon launcher (`bdev daemon start`)
 // ---------------------------------------------------------------------------
+
+/// Options controlling a detached background daemon launch.
+@derive(Copy, std.Eq)
+pub struct BackgroundDaemonOptions {
+    pub http_port: u16 = 0u16,
+    pub ephemeral_http: bool = false,
+    pub https_port: Option<u16> = .None,
+    pub enable_tls: bool = false,
+    pub timeout_ms: u64 = 8_000u64,
+}
 
 /// Spawns a detached resident daemon (`bdev daemon start --foreground --state-dir DIR --ready-fd 3`)
 /// in its own POSIX session (`setsid`) and waits boundedly for explicit `READY\n` handshake
@@ -3886,6 +5423,31 @@ pub fn start_background(
     bdev.runtime.OsProcSys,
     PeerAuth,
 } fails { Error } {
+    start_background_with_options(
+        bdev_binary,
+        state_dir,
+        BackgroundDaemonOptions { timeout_ms },
+    )?
+}
+
+/// Same as `start_background`, forwarding explicit `--http-port`, `--https-port`, and `--tls`
+/// options to the detached resident daemon.
+pub fn start_background_with_options(
+    bdev_binary: str,
+    state_dir: str,
+    options: BackgroundDaemonOptions,
+) -> HealthResponse needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Poll,
+    bdev.runtime.OsProcSys,
+    PeerAuth,
+} fails { Error } {
+    let timeout_ms = options.timeout_ms
     let verified = ensure_verified_state_dir(state_dir)?
     // Fail fast if a live resident daemon is already running!
     if probe_lock(verified.path)? is LockProbe.HeldByResident { record } {
@@ -3941,10 +5503,21 @@ pub fn start_background(
             "start",
             "--foreground",
             "--state-dir",
-            verified.canonical_path.clone(),
+            verified.path.clone(),
             "--ready-fd",
             "3",
         ]
+        if options.ephemeral_http || options.http_port > 0u16 {
+            argv.push("--http-port")
+            argv.push("${options.http_port}")
+        }
+        if options.enable_tls {
+            argv.push("--tls")
+        }
+        if options.https_port is .Some(sp) {
+            argv.push("--https-port")
+            argv.push("${sp}")
+        }
         let envp = collect_environ_for_daemon()
         let out_pid = std.sys.SpawnPid { value: 0i32 }
         let rc = try {
@@ -4170,7 +5743,8 @@ priv fn wait_for_daemon_ready_pipe(
             | Error.Conflict { .. }
             | Error.SupervisorFailed { .. }
             | Error.ContractViolation { .. }
-            | Error.BadRequest { .. } => LockProbe.NotHeld,
+            | Error.BadRequest { .. }
+            | Error.HttpRejected { .. } => LockProbe.NotHeld,
         }
         return match existing {
             LockProbe.HeldByResident { record } => Result.Err(Error.AlreadyRunning {
@@ -4220,7 +5794,8 @@ priv fn remove_discovery_quiet(state_dir: str) needs { std.os.Libc } {
         | Error.Conflict { .. }
         | Error.SupervisorFailed { .. }
         | Error.ContractViolation { .. }
-        | Error.BadRequest { .. } => false,
+        | Error.BadRequest { .. }
+        | Error.HttpRejected { .. } => false,
     }
 }
 

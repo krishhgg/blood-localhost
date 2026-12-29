@@ -184,7 +184,7 @@ async function verifyHttpsEcho({ host, port, servername, ca, expectedPreviewId, 
   assert(lowerEcho.includes("x-bdev-run-id: run-proof\r\n"));
   assert(lowerEcho.includes("x-bdev-process-run-id: proc-proof\r\n"));
   assert(lowerEcho.includes("x-bdev-generation: 1\r\n"));
-  assert(/x-bdev-request-id: req_[0-9a-f]{12}_[1-9][0-9]*\r\n/.test(lowerEcho), "missing OpaqueId x-bdev-request-id");
+  assert(/x-bdev-request-id: req_[0-9a-f]{24}_[1-9][0-9]*\r\n/.test(lowerEcho), "missing OpaqueId x-bdev-request-id");
   assert(/traceparent: 00-[0-9a-f]{32}-[0-9a-f]{16}-01\r\n/.test(lowerEcho), "missing valid W3C traceparent");
   assert(lowerEcho.includes("tracestate: bdev="), "missing W3C tracestate");
   assert(lowerEcho.includes("x-forwarded-proto: https\r\n"));

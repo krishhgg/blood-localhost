@@ -55,6 +55,7 @@ pub enum TlsSetupError {
     BadSan { name: str },
     EmptySanList,
     InvalidCaCert,
+    CaKeyMismatch,
     ServerConfig { err: tls.ServerConfigError },
     TrustStoreFailed,
 }
@@ -67,6 +68,286 @@ pub struct LocalTlsBundle {
     pub leaf_pem: Vec<u8>,
     pub leaf_key_pem: Vec<u8>,
     pub dns_names: Vec<str>,
+}
+
+/// Full persisted local P-256 CA + leaf material (including CA private key PEM for explicit
+/// leaf renewal without rotating the CA). Call `wipe_keys()` immediately after writing private
+/// keys to `0600` files.
+pub struct LocalTlsMaterial {
+    pub ca_der: Vec<u8>,
+    pub ca_pem: Vec<u8>,
+    pub ca_key_pem: Vec<u8>,
+    pub ca_serial: [u8; 16],
+    pub ca_not_before: std.time.Timestamp,
+    pub ca_not_after: std.time.Timestamp,
+    pub leaf_der: Vec<u8>,
+    pub leaf_pem: Vec<u8>,
+    pub leaf_key_pem: Vec<u8>,
+    pub leaf_serial: [u8; 16],
+    pub leaf_not_before: std.time.Timestamp,
+    pub leaf_not_after: std.time.Timestamp,
+    pub dns_names: Vec<str>,
+}
+
+pub fn LocalTlsMaterial.wipe_keys(mut m: LocalTlsMaterial) {
+    std.crypto.Wipe.wipe_in_place(mut m.ca_key_pem)
+    std.crypto.Wipe.wipe_in_place(mut m.leaf_key_pem)
+}
+
+/// Freshly renewed leaf material signed by an existing persistent CA (without rotating CA).
+pub struct RenewedLeafMaterial {
+    pub leaf_der: Vec<u8>,
+    pub leaf_pem: Vec<u8>,
+    pub leaf_key_pem: Vec<u8>,
+    pub leaf_serial: [u8; 16],
+    pub leaf_not_before: std.time.Timestamp,
+    pub leaf_not_after: std.time.Timestamp,
+    pub dns_names: Vec<str>,
+}
+
+pub fn RenewedLeafMaterial.wipe_keys(mut m: RenewedLeafMaterial) {
+    std.crypto.Wipe.wipe_in_place(mut m.leaf_key_pem)
+}
+
+/// Builds a `tls.TlsServer` directly from PEM-encoded leaf cert and private key bytes with
+/// ALPN `["http/1.1"]`. Callers should wipe `leaf_key_pem` immediately after this returns.
+pub fn build_tls_server_from_pem(
+    leaf_pem: [u8],
+    leaf_key_pem: [u8],
+    dns_names: [str],
+) -> tls.TlsServer fails { TlsSetupError } {
+    let names: Vec<str> = Vec.with_capacity<str>(dns_names.len)
+    for n in dns_names {
+        names.push(n.clone())
+    }
+    let identity: tls.ServerIdentity = try {
+        tls.ServerIdentity.from_pem(leaf_pem, leaf_key_pem, move names)?
+    } catch {
+        err => fail TlsSetupError.ServerConfig { err },
+    }
+    let identities: Vec<tls.ServerIdentity> = Vec.new_linear<tls.ServerIdentity>()
+    identities.push(move identity)
+    let alpn: Vec<str> = Vec.new<str>()
+    alpn.push("http/1.1")
+    let cfg = tls.ServerConfig {
+        identities,
+        fallback: .Some(0u64),
+        alpn,
+    }
+    try {
+        tls.TlsServer.from_config(move cfg)?
+    } catch {
+        err => fail TlsSetupError.ServerConfig { err },
+    }
+}
+
+/// Computes lowercase hex SHA-256 fingerprint over `data` (e.g. X.509 DER bytes).
+pub fn sha256_hex_lower(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    bytes_hex_lower(digest)
+}
+
+/// Encodes arbitrary bytes as lowercase hexadecimal.
+pub fn bytes_hex_lower(data: [u8]) -> str {
+    let hex: str = ""
+    std.enc.push_hex(mut hex, data, data.len)
+    hex
+}
+
+/// Decodes a single PEM block with `expected_label` (e.g. `"CERTIFICATE"` or `"PRIVATE KEY"`)
+/// into its raw DER bytes.
+pub fn decode_pem_block(pem: [u8], expected_label: str) -> Vec<u8> fails { TlsSetupError } {
+    let text = try {
+        std.text.from_utf8_slice(pem)?
+    } catch {
+        std.Malformed { .. } => fail TlsSetupError.InvalidCaCert,
+    }
+    let begin_marker = "-----BEGIN ${expected_label}-----"
+    let end_marker = "-----END ${expected_label}-----"
+    let start_pos = try {
+        text.find(begin_marker)?
+    } catch {
+        std.NotFound {} => fail TlsSetupError.InvalidCaCert,
+    }
+    let body_start = start_pos + begin_marker.len()
+    let end_pos = try {
+        text[body_start..text.len()].find(end_marker)?
+    } catch {
+        std.NotFound {} => fail TlsSetupError.InvalidCaCert,
+    }
+    // Material persisted and trusted by the daemon is exactly one PEM object.
+    let after = body_start + end_pos + end_marker.len()
+    if !text[0u64..start_pos].trim().is_empty() || !text[after..text.len()].trim().is_empty() {
+        fail TlsSetupError.InvalidCaCert
+    }
+    let raw_body = text[body_start..body_start + end_pos]
+    let stripped = std.bytes.Bytes.with_capacity(raw_body.len())
+    defer stripped.zeroize()
+    for i in 0u64..raw_body.len() {
+        let b = raw_body.byte(i)
+        if b != '\r' && b != '\n' && b != ' ' && b != '\t' {
+            stripped.push_byte(b)
+        }
+    }
+    let der = try {
+        std.enc.base64_decode_vec(stripped.view_of(), std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => fail TlsSetupError.InvalidCaCert,
+    }
+    if der.is_empty() {
+        fail TlsSetupError.InvalidCaCert
+    }
+    der
+}
+
+/// Mints a persistent local P-256 CA + multi-SAN leaf covering `dns_names`, returning both
+/// CA and leaf private keys in PKCS#8 PEM form. Call `wipe_keys()` after persisting `0600` files.
+pub fn mint_ca_and_leaf_material(
+    now: std.time.Timestamp,
+    ca_cn: str,
+    leaf_cn: str,
+    dns_names: [str],
+) -> LocalTlsMaterial needs { std.sys.Random } fails { TlsSetupError } {
+    let ca_key = generate_p256_scalar()?
+    defer std.mem.volatile_zero(mut ca_key)
+    let leaf_key = generate_p256_scalar()?
+    defer std.mem.volatile_zero(mut leaf_key)
+    let ca_serial = generate_positive_serial()?
+    let leaf_serial = generate_positive_serial()?
+
+    let ca_not_before = std.time.Timestamp { ns: now.ns - CERT_BACKDATE_SECS * NS_PER_SEC }
+    let ca_not_after = std.time.Timestamp { ns: now.ns + CA_VALIDITY_SECS * NS_PER_SEC }
+    let leaf_not_before = std.time.Timestamp { ns: now.ns - CERT_BACKDATE_SECS * NS_PER_SEC }
+    let leaf_not_after = std.time.Timestamp { ns: now.ns + LEAF_VALIDITY_SECS * NS_PER_SEC }
+
+    let ca_der = try {
+        tls.cert_ca_p256(tls.CertAuthority {
+            common_name: ca_cn.clone(),
+            key: ca_key,
+            serial: ca_serial,
+            validity: tls.CertValidity { not_before: ca_not_before, not_after: ca_not_after },
+        })?
+    } catch {
+        err => fail TlsSetupError.CertWrite { err },
+    }
+    let leaf_der = mint_leaf_p256_multi_san(
+        leaf_cn,
+        dns_names,
+        tls.CertValidity { not_before: leaf_not_before, not_after: leaf_not_after },
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        leaf_serial,
+    )?
+    let ca_pem = tls.cert_pem(ca_der.view_of())
+    let ca_key_pem = try {
+        tls.p256_pkcs8_pem(ca_key)?
+    } catch {
+        err => fail TlsSetupError.CertWrite { err },
+    }
+    let leaf_pem = tls.cert_pem(leaf_der.view_of())
+    let leaf_key_pem = try {
+        tls.p256_pkcs8_pem(leaf_key)?
+    } catch {
+        err => {
+            std.crypto.Wipe.wipe_in_place(mut ca_key_pem)
+            fail TlsSetupError.CertWrite { err }
+        },
+    }
+    let owned_names: Vec<str> = Vec.with_capacity<str>(dns_names.len)
+    for n in dns_names {
+        owned_names.push(ascii_lower_owned(n))
+    }
+    LocalTlsMaterial {
+        ca_der,
+        ca_pem,
+        ca_key_pem,
+        ca_serial,
+        ca_not_before,
+        ca_not_after,
+        leaf_der,
+        leaf_pem,
+        leaf_key_pem,
+        leaf_serial,
+        leaf_not_before,
+        leaf_not_after,
+        dns_names: owned_names,
+    }
+}
+
+/// Renews ONLY the multi-SAN server leaf certificate signed by the existing persistent CA
+/// (`ca_pem` + `ca_key_pem`) without rotating the CA key or certificate.
+pub fn renew_leaf_from_ca_pem(
+    ca_pem: [u8],
+    ca_key_pem: [u8],
+    now: std.time.Timestamp,
+    leaf_cn: str,
+    dns_names: [str],
+) -> RenewedLeafMaterial needs { std.sys.Random } fails { TlsSetupError } {
+    let ca_der = decode_pem_block(ca_pem, "CERTIFICATE")?
+    let ca_pkcs8 = decode_pem_block(ca_key_pem, "PRIVATE KEY")?
+    defer std.crypto.Wipe.wipe_in_place(mut ca_pkcs8)
+
+    if ca_pkcs8.len() != 138u64 {
+        fail TlsSetupError.CertWrite { err: tls.CertWriteError.BadKey }
+    }
+    let ca_key: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut ca_key)
+    for i in 0u64..32u64 {
+        ca_key[i] = ca_pkcs8[36u64 + i]
+    }
+    // Validate extracted scalar matches the PKCS#8 structure byte-for-byte.
+    let reencoded = try {
+        tls.p256_pkcs8(ca_key)?
+    } catch {
+        err => fail TlsSetupError.CertWrite { err },
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut reencoded)
+    if reencoded.len() != ca_pkcs8.len() || !std.crypto.ct_eq(reencoded.view_of(), ca_pkcs8.view_of()) {
+        fail TlsSetupError.CertWrite { err: tls.CertWriteError.BadKey }
+    }
+    let ca_spki = std.bytes.Bytes.new()
+    der_push_spki(mut ca_spki, p256_public_point(ca_key)?)
+    let has_key = false
+    for i in 0u64..ca_der.len() {
+        if ca_der.view_of()[i..ca_der.len()].starts_with(ca_spki.view_of()) { has_key = true }
+    }
+    if !has_key { fail TlsSetupError.CaKeyMismatch }
+
+    let leaf_key = generate_p256_scalar()?
+    defer std.mem.volatile_zero(mut leaf_key)
+    let leaf_serial = generate_positive_serial()?
+    let leaf_not_before = std.time.Timestamp { ns: now.ns - CERT_BACKDATE_SECS * NS_PER_SEC }
+    let leaf_not_after = std.time.Timestamp { ns: now.ns + LEAF_VALIDITY_SECS * NS_PER_SEC }
+
+    let leaf_der = mint_leaf_p256_multi_san(
+        leaf_cn,
+        dns_names,
+        tls.CertValidity { not_before: leaf_not_before, not_after: leaf_not_after },
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        leaf_serial,
+    )?
+    let leaf_pem = tls.cert_pem(leaf_der.view_of())
+    let leaf_key_pem = try {
+        tls.p256_pkcs8_pem(leaf_key)?
+    } catch {
+        err => fail TlsSetupError.CertWrite { err },
+    }
+    let owned_names: Vec<str> = Vec.with_capacity<str>(dns_names.len)
+    for n in dns_names {
+        owned_names.push(ascii_lower_owned(n))
+    }
+    RenewedLeafMaterial {
+        leaf_der,
+        leaf_pem,
+        leaf_key_pem,
+        leaf_serial,
+        leaf_not_before,
+        leaf_not_after,
+        dns_names: owned_names,
+    }
 }
 
 /// Wipes sensitive private key PEM bytes in-place.

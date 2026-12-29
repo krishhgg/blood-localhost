@@ -1,0 +1,673 @@
+/// Secret-free hardcoded-endpoint, origin, OAuth/callback, upstream redirect, and
+/// parent-domain `Set-Cookie` diagnostics engine (`GET /v1/diagnostics`, `bdev inspect`).
+///
+/// Security invariants:
+/// - Static inspection uses a strict POSITIVE filename allowlist (`vite.config.*`,
+///   `next.config.*`, `package.json`, `.env.example`, `.env.sample`, `.env.template`).
+/// - STRICTLY NEVER opens or reads `.env`, `.env.local`, `.env.*.local`, `.env.development`,
+///   `.env.production`, `.envrc`, private keys, or any non-allowlisted file.
+/// - Refuses symlinks (`O_NOFOLLOW`) and caps file reads at 128 KiB.
+/// - NEVER echoes arbitrary raw line values, query parameters, URL credentials, API keys,
+///   `launch_nonce`, `writer_nonce`, or `control.token` in any diagnostic field.
+namespace bdev.daemon
+
+priv const DIAG_MAX_FILE_BYTES: u64 = 131_072u64
+priv const DIAG_MAX_REDIRECTS_PER_SERVICE: u64 = 8u64
+priv const DIAG_STAT_TYPE_MASK: u16 = 61440u16
+priv const DIAG_STAT_REG_TYPE: u16 = 32768u16
+
+/// One actionable secret-free diagnostic emitted for a registered preview service.
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct DiagnosticItem {
+    pub code: str,
+    pub severity: str,
+    pub category: str,
+    pub message: str,
+    pub source: str,
+    pub suggestion: str,
+    pub service_id: Option<str> = .None,
+    pub preview_id: Option<str> = .None,
+}
+
+/// Response payload for `GET /v1/diagnostics`.
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct DiagnosticsResponse {
+    pub schema: str,
+    pub daemon_id: str,
+    pub event_cursor: str,
+    pub diagnostics: Vec<DiagnosticItem>,
+}
+
+/// Verified loopback upstream endpoint exposed by `bdev inspect` ONLY when `ready == true`.
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct VerifiedEndpointInfo {
+    pub family: str,
+    pub address: str,
+    pub port: u16,
+}
+
+/// Response payload for `POST /v1/services/inspect` and `bdev inspect <target> --json`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct InspectServiceResponse {
+    pub schema: str,
+    pub daemon_id: str,
+    pub event_cursor: str,
+    pub service: bdev.contract.ServiceSnapshot,
+    pub endpoint: Option<VerifiedEndpointInfo>,
+    pub diagnostics: Vec<DiagnosticItem>,
+}
+
+/// Runtime proxy telemetry observed per service (strictly sanitized — no query strings or secrets).
+@derive(std.Eq)
+pub struct ServiceProxyTelemetry {
+    pub service_id: str,
+    pub preview_id: str,
+    pub host: str,
+    pub escaped_redirects: Vec<str>,
+    pub stripped_parent_cookies: u64,
+}
+
+/// In-memory store of runtime proxy telemetry across services inside `RuntimeState`.
+@derive(std.Eq)
+pub struct ProxyTelemetryStore {
+    pub entries: Vec<ServiceProxyTelemetry>,
+}
+
+pub fn ProxyTelemetryStore.new() -> ProxyTelemetryStore {
+    ProxyTelemetryStore { entries: [] }
+}
+
+/// Records runtime proxy response telemetry (escaped loopback `Location` redirects and
+/// stripped parent-domain `Set-Cookie` counts) for `service_id`.
+pub fn ProxyTelemetryStore.record_response(
+    mut store: ProxyTelemetryStore,
+    service_id: str,
+    preview_id: str,
+    host: str,
+    status: u16,
+    location: Option<str>,
+    parent_cookie_stripped: u64,
+) {
+    if service_id.is_empty() {
+        return
+    }
+    let escaped_loc: Option<str> = if status >= 300u16 && status < 400u16 {
+        match location {
+            .Some(loc) => extract_escaped_loopback_redirect(loc),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    if escaped_loc.is_none() && parent_cookie_stripped == 0u64 {
+        return
+    }
+
+    let idx_opt: Option<u64> = for i in 0u64..store.entries.len() {
+        if store.entries[i].service_id == service_id {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+
+    let idx = match idx_opt {
+        .Some(i) => i,
+        .None => {
+            store.entries.push(ServiceProxyTelemetry {
+                service_id: service_id.clone(),
+                preview_id: preview_id.clone(),
+                host: host.clone(),
+                escaped_redirects: [],
+                stripped_parent_cookies: 0u64,
+            })
+            store.entries.len() - 1u64
+        },
+    }
+
+    store.entries[idx].stripped_parent_cookies += parent_cookie_stripped
+    if escaped_loc is .Some(sanitized) {
+        let already = for j in 0u64..store.entries[idx].escaped_redirects.len() {
+            if store.entries[idx].escaped_redirects[j] == sanitized {
+                break true
+            }
+        } else {
+            false
+        }
+        if !already && store.entries[idx].escaped_redirects.len() < DIAG_MAX_REDIRECTS_PER_SERVICE {
+            store.entries[idx].escaped_redirects.push(sanitized)
+        }
+    }
+}
+
+pub fn ProxyTelemetryStore.find(store: ProxyTelemetryStore, service_id: str) -> Option<ServiceProxyTelemetry> {
+    for i in 0u64..store.entries.len() {
+        if store.entries[i].service_id == service_id {
+            return .Some(store.entries[i].clone())
+        }
+    }
+    .None
+}
+
+/// Positive allowlist of non-secret worktree config/template filenames permitted for static scan.
+/// Strictly excludes `.env`, `.env.local`, `.env.*.local`, `.envrc`, keys, certs, and secrets.
+pub fn is_allowed_diagnostic_filename(name: str) -> bool {
+    name == "vite.config.ts"
+        || name == "vite.config.mts"
+        || name == "vite.config.cts"
+        || name == "vite.config.js"
+        || name == "vite.config.mjs"
+        || name == "vite.config.cjs"
+        || name == "next.config.ts"
+        || name == "next.config.mts"
+        || name == "next.config.js"
+        || name == "next.config.mjs"
+        || name == "next.config.cjs"
+        || name == "package.json"
+        || name == ".env.example"
+        || name == ".env.sample"
+        || name == ".env.template"
+}
+
+priv fn allowed_diagnostic_filenames() -> Vec<str> {
+    [
+        "vite.config.ts",
+        "vite.config.mts",
+        "vite.config.cts",
+        "vite.config.js",
+        "vite.config.mjs",
+        "vite.config.cjs",
+        "next.config.ts",
+        "next.config.mts",
+        "next.config.js",
+        "next.config.mjs",
+        "next.config.cjs",
+        "package.json",
+        ".env.example",
+        ".env.sample",
+        ".env.template",
+    ]
+}
+
+/// Collects secret-free static + runtime diagnostics for one registered `ServiceSnapshot`.
+pub fn collect_service_diagnostics(
+    snap: bdev.contract.ServiceSnapshot,
+    unverified: Vec<str>,
+    telemetry: ProxyTelemetryStore,
+    forbidden_secrets: Vec<str>,
+) -> Vec<DiagnosticItem> needs { std.os.Libc } {
+    let items: Vec<DiagnosticItem> = []
+    let preview_url = snap.https_url ?? snap.url.clone()
+
+    // 1. Static non-secret worktree config/template scan (skip tombstoned worktrees).
+    // Without a verified checkout the path may lead to files of another project.
+    if snap.state != bdev.contract.LifecycleState.Removed && !snap.worktree_path.is_empty()
+        && !vec_str_contains(unverified, snap.preview_id) {
+        let scan_ctx = DiagScanContext {
+            service_id: snap.service_id.clone(),
+            preview_id: snap.preview_id.clone(),
+            preview_host: snap.host.clone(),
+            preview_url: preview_url.clone(),
+        }
+        let files = allowed_diagnostic_filenames()
+        for f_idx in 0u64..files.len() {
+            let fname = files[f_idx]
+            if !is_allowed_diagnostic_filename(fname) {
+                continue
+            }
+            let full_path = std.path.join(snap.worktree_path, fname)
+            if read_safe_static_text(full_path) is .Some(content) {
+                scan_config_content_for_diagnostics(content, fname, scan_ctx, mut items)
+            }
+        }
+    }
+
+    // 2. Runtime observed proxy telemetry (escaped redirects + stripped parent-domain cookies).
+    if telemetry.find(snap.service_id) is .Some(tel) {
+        for r_idx in 0u64..tel.escaped_redirects.len() {
+            let loc = tel.escaped_redirects[r_idx]
+            items.push(DiagnosticItem {
+                code: "UPSTREAM_REDIRECT_ESCAPE",
+                severity: "warning",
+                category: "redirect",
+                message: "Upstream emitted a Location redirect escaping preview host '${snap.host}' to hardcoded loopback target '${loc}'.",
+                source: "runtime:proxy",
+                suggestion: "Use relative redirect paths or derive absolute redirect URLs from BDEV_PREVIEW_URL (${preview_url}) or X-Forwarded-Host.",
+                service_id: .Some(snap.service_id.clone()),
+                preview_id: .Some(snap.preview_id.clone()),
+            })
+        }
+        if tel.stripped_parent_cookies > 0u64 {
+            items.push(DiagnosticItem {
+                code: "PARENT_DOMAIN_COOKIE_STRIPPED",
+                severity: "warning",
+                category: "cookie",
+                message: "Stripped ${tel.stripped_parent_cookies} upstream Set-Cookie header(s) targeting shared parent domain 'bdev.localhost' to keep preview cookies isolated from the control plane.",
+                source: "runtime:proxy",
+                suggestion: "Omit the Domain attribute (host-only cookie) or scope cookies strictly to '${snap.host}'.",
+                service_id: .Some(snap.service_id.clone()),
+                preview_id: .Some(snap.preview_id.clone()),
+            })
+        }
+    }
+
+    // 3. Startup failure summary (allowlisted fields only; never exposes nonces/raw env).
+    if snap.state == bdev.contract.LifecycleState.Failed {
+        if snap.failure is .Some(fail_detail) {
+            items.push(DiagnosticItem {
+                code: "STARTUP_FAILURE",
+                severity: "error",
+                category: "startup",
+                message: "Service failed during stage '${fail_detail.stage}' (${fail_detail.code}): ${fail_detail.message}",
+                source: "runtime:supervisor:${fail_detail.stage}",
+                suggestion: "Run 'bdev logs ${snap.preview_id}' to inspect redacted startup output and verify readiness configuration.",
+                service_id: .Some(snap.service_id.clone()),
+                preview_id: .Some(snap.preview_id.clone()),
+            })
+        }
+    }
+
+    // 4. A running service that may not receive requests right now, and why.
+    if snap.state == bdev.contract.LifecycleState.Starting && snap.failure is .Some(why) {
+        items.push(DiagnosticItem {
+            code: "SERVICE_NOT_READY",
+            severity: "warning",
+            category: "readiness",
+            message: "${why.message} (${why.code})",
+            source: "runtime:supervisor:${why.stage}",
+            suggestion: "bdev keeps checking and routes requests again once the service verifies. Run 'bdev logs ${snap.preview_id}' to see what it is doing.",
+            service_id: .Some(snap.service_id.clone()),
+            preview_id: .Some(snap.preview_id.clone()),
+        })
+    }
+
+    scrub_diagnostic_items(mut items, forbidden_secrets)
+    items
+}
+
+/// Detects whether an upstream `Location` header value escapes to a hardcoded loopback origin
+/// (`http(s)://127.0.0.1:<port>`, `http(s)://localhost:<port>`, `http(s)://[::1]:<port>`).
+/// Retain only the loopback origin. Credentials, paths, queries and fragments can all carry tokens.
+pub fn extract_escaped_loopback_redirect(location: str) -> Option<str> {
+    let trimmed = location.trim()
+    let lower = bdev.transport.ascii_lower_owned(trimmed)
+    let (scheme, rest_start): (str, u64) = if lower.starts_with("http://") {
+        ("http", 7u64)
+    } else if lower.starts_with("https://") {
+        ("https", 8u64)
+    } else {
+        return .None
+    }
+    let after_scheme = trimmed[rest_start..trimmed.len()]
+    let auth_end = find_authority_end(after_scheme)
+    let raw_auth = after_scheme[0u64..auth_end]
+    // Strip any userinfo (`user:pass@`) before checking host!
+    let at_opt: Option<u64> = try { .Some(raw_auth.find("@")?) } catch { std.NotFound {} => .None }
+    let host_port = match at_opt {
+        .Some(pos) => raw_auth[pos + 1u64..raw_auth.len()],
+        .None => raw_auth,
+    }
+    let hp_lower = bdev.transport.ascii_lower_owned(host_port)
+    let is_loopback = is_hardcoded_loopback_host_port(hp_lower)
+    if !is_loopback {
+        return .None
+    }
+
+    .Some("${scheme}://${hp_lower}")
+}
+
+priv struct DiagScanContext {
+    service_id: str,
+    preview_id: str,
+    preview_host: str,
+    preview_url: str,
+}
+
+priv fn scan_config_content_for_diagnostics(
+    content: str,
+    filename: str,
+    ctx: DiagScanContext,
+    mut out: Vec<DiagnosticItem>,
+) {
+    let lines = content.lines()
+    let seen = Set.new<str>()
+    for idx in 0u64..lines.len() {
+        let line_num = idx + 1u64
+        let line = lines[idx]
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with("//") {
+            continue
+        }
+        let endpoints = extract_hardcoded_loopback_endpoints(line)
+        if endpoints.is_empty() {
+            continue
+        }
+
+        let is_callback = line_indicates_callback_or_auth_url(line)
+        let env_key_opt = extract_safe_key_label(line)
+        for e_idx in 0u64..endpoints.len() {
+            let ep = endpoints[e_idx]
+            let dedup_key = "${filename}:${line_num}:${ep}"
+            if !seen.insert(dedup_key) {
+                continue
+            }
+            let key_prefix = match env_key_opt {
+                .Some(k) => "Key '${k}' references ",
+                .None => "Configuration references ",
+            }
+            if is_callback {
+                out.push(DiagnosticItem {
+                    code: "HARDCODED_CALLBACK_URL",
+                    severity: "warning",
+                    category: "callback",
+                    message: "${key_prefix}hardcoded loopback callback/origin URL '${ep}', which conflicts with preview host '${ctx.preview_host}'.",
+                    source: "${filename}:${line_num}",
+                    suggestion: "Derive callback and app URLs from BDEV_PREVIEW_URL (${ctx.preview_url}) or request Host headers instead of a fixed localhost port.",
+                    service_id: .Some(ctx.service_id.clone()),
+                    preview_id: .Some(ctx.preview_id.clone()),
+                })
+            } else {
+                out.push(DiagnosticItem {
+                    code: "HARDCODED_LOCALHOST_ENDPOINT",
+                    severity: "warning",
+                    category: "endpoint",
+                    message: "${key_prefix}hardcoded loopback endpoint '${ep}', which bypasses preview host '${ctx.preview_host}'.",
+                    source: "${filename}:${line_num}",
+                    suggestion: "Use relative URLs or read BDEV_PREVIEW_URL (${ctx.preview_url}) so requests stay routed through '${ctx.preview_host}'.",
+                    service_id: .Some(ctx.service_id.clone()),
+                    preview_id: .Some(ctx.preview_id.clone()),
+                })
+            }
+        }
+    }
+}
+
+/// Extracts ONLY sanitized loopback endpoints (`http(s)://localhost:3000`, `127.0.0.1:5173`,
+/// `[::1]:8080`) from `line`, stripping any credentials, paths, query strings, or raw values.
+priv fn extract_hardcoded_loopback_endpoints(line: str) -> Vec<str> {
+    let lower = bdev.transport.ascii_lower_owned(line)
+    let found: Vec<str> = []
+    let n = lower.len()
+    let i: u64 = 0u64
+    while i < n {
+        if match_scheme_at(lower, i) is .Some((scheme, after_scheme)) {
+            let rem = lower[after_scheme..n]
+            let tok_end = find_url_token_end(rem)
+            let raw_tok = rem[0u64..tok_end]
+            let auth_end = find_authority_end(raw_tok)
+            let raw_auth = raw_tok[0u64..auth_end]
+            let at_opt: Option<u64> = try { .Some(raw_auth.find("@")?) } catch { std.NotFound {} => .None }
+            let hp = match at_opt {
+                .Some(pos) => raw_auth[pos + 1u64..raw_auth.len()],
+                .None => raw_auth,
+            }
+            if is_hardcoded_loopback_with_port(hp) {
+                push_unique_diag_str(mut found, "${scheme}://${hp}")
+            }
+            i = after_scheme + tok_end
+            continue
+        }
+        if match_bare_loopback_with_port(lower, i) is .Some((hp, next_i)) {
+            push_unique_diag_str(mut found, hp)
+            i = next_i
+            continue
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn match_scheme_at(lower: str, pos: u64) -> Option<(str, u64)> {
+    let rem = lower[pos..lower.len()]
+    if rem.starts_with("http://") {
+        .Some(("http", pos + 7u64))
+    } else if rem.starts_with("https://") {
+        .Some(("https", pos + 8u64))
+    } else if rem.starts_with("ws://") {
+        .Some(("ws", pos + 5u64))
+    } else if rem.starts_with("wss://") {
+        .Some(("wss", pos + 6u64))
+    } else {
+        .None
+    }
+}
+
+priv fn match_bare_loopback_with_port(lower: str, pos: u64) -> Option<(str, u64)> {
+    // Require a delimiter before host so `bdev.localhost:3000` is NOT flagged as `localhost:3000`!
+    if pos > 0u64 {
+        let prev = lower.byte(pos - 1u64)
+        let is_ident = (prev >= 'a' && prev <= 'z')
+            || (prev >= '0' && prev <= '9')
+            || prev == '.'
+            || prev == '-'
+            || prev == '_'
+        if is_ident {
+            return .None
+        }
+    }
+    let rem = lower[pos..lower.len()]
+    let prefix_len: u64 = if rem.starts_with("localhost:") {
+        10u64
+    } else if rem.starts_with("127.0.0.1:") {
+        10u64
+    } else if rem.starts_with("[::1]:") {
+        6u64
+    } else {
+        return .None
+    }
+    let p_start = pos + prefix_len
+    let p_end = p_start
+    while p_end < lower.len() && is_ascii_digit(lower.byte(p_end)) {
+        p_end += 1u64
+    }
+    if p_end == p_start {
+        return .None
+    }
+    let port_str = lower[p_start..p_end]
+    if !is_valid_port_str(port_str) {
+        return .None
+    }
+    .Some((lower[pos..p_end].clone(), p_end))
+}
+
+priv fn is_hardcoded_loopback_host_port(hp_lower: str) -> bool {
+    hp_lower == "localhost"
+        || hp_lower == "127.0.0.1"
+        || hp_lower == "[::1]"
+        || is_hardcoded_loopback_with_port(hp_lower)
+}
+
+priv fn is_hardcoded_loopback_with_port(hp_lower: str) -> bool {
+    let port_opt: Option<str> = if hp_lower.starts_with("localhost:") {
+        .Some(hp_lower[10u64..hp_lower.len()].clone())
+    } else if hp_lower.starts_with("127.0.0.1:") {
+        .Some(hp_lower[10u64..hp_lower.len()].clone())
+    } else if hp_lower.starts_with("[::1]:") {
+        .Some(hp_lower[6u64..hp_lower.len()].clone())
+    } else {
+        .None
+    }
+    match port_opt {
+        .Some(p) => is_valid_port_str(p),
+        .None => false,
+    }
+}
+
+priv fn is_valid_port_str(s: str) -> bool {
+    if s.is_empty() || s.len() > 5u64 || s.byte(0u64) == '0' {
+        return false
+    }
+    let v: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow {} => .None }
+    match v {
+        .Some(n) => n >= 1u64 && n <= 65535u64,
+        .None => false,
+    }
+}
+
+priv fn line_indicates_callback_or_auth_url(line: str) -> bool {
+    let lower = bdev.transport.ascii_lower_owned(line)
+    lower.contains("callback")
+        || lower.contains("redirect_uri")
+        || lower.contains("redirect_url")
+        || lower.contains("nextauth_url")
+        || lower.contains("auth_url")
+        || lower.contains("app_url")
+        || lower.contains("site_url")
+        || lower.contains("public_url")
+        || lower.contains("vite_api_url")
+        || lower.contains("next_public_api_url")
+        || lower.contains("oauth")
+        || lower.contains("return_to")
+        || lower.contains("allowed_origin")
+        || lower.contains("cors_origin")
+}
+
+/// Extracts only the safe identifier key name (never its value!) from lines like
+/// `NEXTAUTH_URL=http://localhost:3000` or `"origin": "http://localhost:5173"`.
+priv fn extract_safe_key_label(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    let sep_pos: Option<u64> = try {
+        .Some(trimmed.find("=")?)
+    } catch {
+        std.NotFound {} => try { .Some(trimmed.find(":")?) } catch { std.NotFound {} => .None },
+    }
+    let .Some(pos) = sep_pos else { return .None }
+    let raw_key = trimmed[0u64..pos].trim()
+    let cleaned = strip_quotes_and_export(raw_key)
+    // Only known configuration keys are safe to include in a diagnostic.
+    match bdev.transport.ascii_lower_owned(cleaned) {
+        "origin" | "allowed_origin" | "cors_origin" | "callback" | "redirect_uri"
+        | "redirect_url" | "nextauth_url" | "auth_url" | "app_url" | "site_url"
+        | "public_url" | "vite_api_url" | "next_public_api_url" => .Some(cleaned),
+        _ => .None,
+    }
+}
+
+priv fn strip_quotes_and_export(raw: str) -> str {
+    let s = raw.trim()
+    if s.starts_with("export ") {
+        s = s[7u64..s.len()].trim()
+    }
+    if s.len() >= 2u64 {
+        let first = s.byte(0u64)
+        let last = s.byte(s.len() - 1u64)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            s = s[1u64..s.len() - 1u64].clone()
+        }
+    }
+    s
+}
+
+priv fn find_authority_end(s: str) -> u64 {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '?' || b == '#' || b <= 0x20u8 || b == '"' || b == '\'' || b == ')' || b == ',' || b == ';' {
+            return i
+        }
+    }
+    s.len()
+}
+
+priv fn find_url_token_end(s: str) -> u64 {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == '"' || b == '\'' || b == '`' || b == ')' || b == ']' || b == '}' || b == ',' || b == ';' || b == '<' || b == '>' {
+            // Allow `]` inside `[::1]` right at start of authority!
+            if b == ']' && i <= 5u64 && s.starts_with("[::1]") {
+                continue
+            }
+            return i
+        }
+    }
+    s.len()
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn push_unique_diag_str(mut xs: Vec<str>, val: str) {
+    for i in 0u64..xs.len() {
+        if xs[i] == val {
+            return
+        }
+    }
+    xs.push(val.clone())
+}
+
+/// Reads a static config file of the checkout strictly as a regular file (`O_NOFOLLOW`),
+/// bounded to `DIAG_MAX_FILE_BYTES`. Returns `.None` on absence, symlink, or I/O error.
+priv fn read_safe_static_text(path: str) -> Option<str> needs { std.os.Libc } {
+    // Opening a FIFO must not stall the daemon before fstat can reject it.
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd_res: Result<std.os.Fd, i32> = try {
+        Result.Ok(std.os.open(path, flags, 0u32)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    let Result.Ok(fd) = move fd_res else { return .None }
+    defer std.os.close_quiet(move fd)
+
+    let raw_fd = fd.borrow().raw_fd()
+    let st = std.sys.zero_stat()
+    let st_ok = try {
+        let _ = std.os.Libc.fstat(raw_fd, mut st)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !st_ok || (std.sys.stat_mode(st) & DIAG_STAT_TYPE_MASK) != DIAG_STAT_REG_TYPE {
+        return .None
+    }
+
+    let acc = std.bytes.Bytes.new()
+    let scratch: Vec<u8> = Vec.filled<u8>(8_192u64, 0u8)
+    while acc.len() < DIAG_MAX_FILE_BYTES {
+        let rem = DIAG_MAX_FILE_BYTES - acc.len()
+        let want = if rem > 8_192u64 { 8_192u64 } else { rem }
+        let n_res: Result<i64, i32> = try {
+            Result.Ok(std.os.Libc.read(raw_fd, mut scratch.items.slice_mut(0u64, want))?)
+        } catch {
+            std.os.Errno { code } => Result.Err(code),
+        }
+        match n_res {
+            Result.Ok(0i64) => break,
+            Result.Ok(n) if n > 0i64 => {
+                acc.push_bytes(scratch.view_of()[0u64..n.to_u64()])
+            },
+            Result.Err(code) if code == std.os.EINTR => continue,
+            _ => break,
+        }
+    }
+    try {
+        .Some(std.text.from_utf8_slice(acc.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn scrub_diagnostic_items(mut items: Vec<DiagnosticItem>, secrets: Vec<str>) {
+    if secrets.is_empty() {
+        return
+    }
+    for item in mut items {
+        let msg = item.message.clone()
+        let sug = item.suggestion.clone()
+        let src = item.source.clone()
+        for s_idx in 0u64..secrets.len() {
+            let sec = secrets[s_idx]
+            if sec.len() >= 6u64 {
+                if msg.contains(sec) { msg = msg.replace(sec, "[REDACTED]") }
+                if sug.contains(sec) { sug = sug.replace(sec, "[REDACTED]") }
+                if src.contains(sec) { src = src.replace(sec, "[REDACTED]") }
+            }
+        }
+        item.message = msg
+        item.suggestion = sug
+        item.source = src
+    }
+}

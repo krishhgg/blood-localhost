@@ -63,7 +63,15 @@ All durable 64-bit counters and cursors (`event_cursor`, `log_cursor`) use canon
 Valid `state` values are `"stopped"`, `"starting"`, `"ready"`, `"draining"`, `"sleeping"`, `"failed"`, `"orphaned"`, and `"removed"`.
 
 - `ready` is `true` only when `state == "ready"`.
+- `bdev run --json` and `bdev start --json` print the service on stdout even when the app did not become ready. The exit code is then `1`, stderr is empty, and `failure` gives the reason. An `error` object on stderr means that there is no service to show.
 - `"stopped"`, `"starting"`, `"draining"`, `"sleeping"`, `"failed"`, `"orphaned"`, and `"removed"` must always set `ready: false`.
+- A running service that fails a later check returns to `"starting"` with a `failure` that gives the reason. It keeps its process, port and launch record, and becomes `"ready"` again when its checks pass. Open streams stay open, unless the process stays unverifiable for at least eight checks in a row over at least 10 seconds. Events are `service.not_ready` and then `service.ready`. A start whose process cannot be verified by its deadline is answered with `503 SERVICE_IDENTITY_UNREADABLE`. The service stays `"starting"` and still becomes `"ready"` when its checks pass.
+- Stopping a service saves the decision first, then signals the process and waits for it to exit. `POST /v1/services/stop`, a start and a removal can be answered with one of these while that runs:
+  - `409 SERVICE_STOP_PENDING`: another request is already stopping this service. The message names the process. Wait a few seconds and try again.
+  - `503 SERVICE_STOP_UNCONFIRMED`: the process could not be verified, or its exit could not be confirmed. It may still be running. The message gives the PID and the reason. The service stays `"draining"`, gets no traffic, and keeps its process, port and launch record. The daemon tries again about every two seconds, and an explicit stop or removal tries again at once. A removal stays in force: the host answers `410 WORKTREE_REMOVED` while the old process is still being stopped.
+- `bdev daemon stop` reports success only when the daemon process has ended and no app it kept a launch for is found running. It fails with a nonzero exit in two cases:
+  - `DAEMON_STOP_INCOMPLETE`: the daemon has ended, but the listed apps may still be running, or could not be checked.
+  - `DAEMON_STOP_TIMEOUT`: the daemon had not ended in time. The wait is 10 seconds plus 6 seconds for each app, 60 seconds at most. The message lists the daemon and the apps that still run.
 - Public `"draining"` projects two distinct internal kernel states and does not guarantee cancellability:
   - Internal `Draining` is a reversible pre-signal drain window (`ready: false`, `process` preserved). An incoming normal request cancels the drain back to `"ready"` while preserving valid leases of the same process incarnation.
   - Internal `Stopping` is an irreversible termination phase (`ready: false`, incremented `generation` from internal `bdev.kernel.Revision`, `process` preserved until confirmed OS exit). An incoming normal request cannot cancel `Stopping`. If the service is stopping in order to sleep, the request waits for the next process incarnation, unless the service is not restartable, in which case it gets `503` at once. If the service was stopped by hand or is stopping after a failure, the request gets `503` at once.
@@ -82,6 +90,11 @@ Valid `state` values are `"stopped"`, `"starting"`, `"ready"`, `"draining"`, `"s
 - `"ready"` must provide a non-null `process_run_id`, non-null `process`, and non-null `readiness` where `process_verified`, `listener_verified`, and `probe_passed` are all `true`.
 - `"failed"` must provide a non-null `failure` object.
 - `"removed"` is a permanent tombstone (`410 WORKTREE_REMOVED`). Deleting a nested worktree inside a parent repository marks the entry `removed` and never falls back to the parent repository. Creating a new checkout at the same path requires a new registration and never resurrects a tombstoned route.
+- A route becomes `removed` only when it is certain that its checkout is gone. Requests, the check at daemon start, `bdev resolve` and `bdev list` use the same rule:
+  - **Gone (`410`).** Another folder on the same device took the path of the checkout or of its Git folder, the Git folder no longer has the registered ID file, the checkout is an empty folder, or the checkout or its Git folder is missing. A missing folder counts only if its parent (or, if Git's `worktrees` folder is gone too, the nearest folder left up to the one that contains the repository) is still on the device that held it.
+  - **Not certain (`503 WORKTREE_METADATA_UNAVAILABLE`).** A folder or its metadata cannot be read, the path is on another device (a disk may not be mounted), the parent folder is missing too, Git has the missing worktree marked as locked, or only `.git` is missing from a checkout that still has files. Nothing is saved, and the route works again once the folder is back. If the folder is gone for good, `bdev remove <preview_id>` ends the route. The message says so.
+  - **Same checkout, new device number.** After a restart or a new mount, a folder can have another device number. If its file number and the registered ID file still match, bdev saves the new number and keeps the preview ID and URL. Without the ID file (a read-only Git folder) that cannot be proven and the route stays at `503` until `bdev remove`.
+- A daemon checks every registered checkout once when it starts. Until the check of a service is done, its route answers `503`. Checkouts on different devices are checked separately, up to three devices at a time, so one mount that hangs does not hold up the others.
 
 ### Process, metrics, eviction, isolation, wait, and guards
 
@@ -112,6 +125,20 @@ When the proxy forwards traffic to an upstream preview server, it strips all inb
 
 `x-bdev-launch-nonce` is forbidden and never emitted.
 
+## Control API access
+
+- The Unix control socket answers only the user who owns the daemon. It needs no token.
+- Over HTTP and HTTPS the control API answers on `bdev.localhost` only. Every request must send `X-Bdev-Control-Token` with the token from `<state_home>/control.token`, except `GET` and `HEAD` of `/v1/health` and `/v1/contract`. A missing, repeated or wrong token gets `403 INVALID_CONTROL_TOKEN`.
+- Every method except `GET` and `HEAD` must also send the exact `Origin` of the control listener. A `GET` or `HEAD` may leave `Origin` out, but one that is sent must match. Anything else gets `403 INVALID_ORIGIN`.
+- `GET /v1/control/token` answers over the Unix socket only.
+- `POST /v1/services/run` and `POST /v1/services/start` answer when the launch has ended, so after the app's startup limit at the latest. A start uses the limit that the last run saved. Give the client enough time. If it gives up, the daemon still finishes the launch. Every other control request over HTTP gets `503 BUSY` after 60 seconds.
+
+## Local TLS commands
+
+`bdev tls init`, `trust` and `untrust` hold one exclusive lock per state directory, on `tls/tls.lock`, from their first read to their last write. They never wait for it: a second command fails with `TLS_BUSY` and changes nothing. The programs they start inherit the lock, so it also outlives a killed `trust` for as long as its password question can still install the certificate. The file is never deleted. `bdev tls status` and the daemon take no lock.
+
+`bdev tls init --renew` fails with `TLS_CA_KEY_MISMATCH` and changes nothing if `ca.key.pem` is not the key of `ca.pem`.
+
 ## Cross-project interoperability
 
 Blood Localhost aligns directly with Blood DevTools (`bdev.contract` `1.0.0` and `bdev.run-trace-linkage/1.0.0-rc1`) and Blood Time Machine so records join with zero translation layer:
@@ -129,4 +156,4 @@ Blood Localhost aligns directly with Blood DevTools (`bdev.contract` `1.0.0` and
 - **Atomic anchor publication across registries.** First-time checkout anchor creation uses atomic create-if-absent (`link(2)` with `EEXIST` read-back) so concurrent registrations targeting different `--state-dir` registries converge on one winning `worktree_id` without clobbering.
 - **Legitimate `git worktree move`.** A linked worktree retains its `<git_dir>` inside `<common_dir>/worktrees/<name>` and updates `<git_dir>/gitdir` to point to the moved checkout. Blood Localhost verifies the `<git_dir>/gitdir` backlink, persisted anchor, and admin directory identity before preserving `project_id`, `worktree_id`, `preview_id`, `service_id`, and `host`. If a linked worktree is deleted with `git worktree remove` and a new worktree reuses the same `<git_dir>` basename without a matching anchor and directory identity, the old registration is tombstoned and the new worktree receives fresh IDs.
 - **Defeating `cp -R`.** Copying a standalone repository duplicates `<git_dir>/blood-localhost-worktree-id`. Copying a linked worktree leaves both checkouts pointing at the original `<git_dir>` whose `gitdir` backlink still targets the original checkout. Blood Localhost checks the backlink before ever touching an admin directory, mints a fresh registry-only identity for a copied linked worktree without altering the original anchor, and mints a fresh identity for a copied standalone repo.
-- **Transient permission or metadata errors.** Temporary `EACCES` or metadata read failures preserve the registration and identity with a transient `WORKTREE_METADATA_UNAVAILABLE` diagnostic instead of creating a permanent `removed` tombstone. Only confirmed absence (`ENOENT`/`ENOTDIR`) or verified replacement tombstones a route.
+- **Transient permission or metadata errors.** Temporary `EACCES` or metadata read failures preserve the registration and identity with a transient `WORKTREE_METADATA_UNAVAILABLE` diagnostic instead of creating a permanent `removed` tombstone. Only confirmed absence or verified replacement tombstones a route, as described under `"removed"` above.
