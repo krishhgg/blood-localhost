@@ -12,7 +12,7 @@ import { direct } from './adapters/direct.mjs'
 import { inTurn } from './commands.mjs'
 import { ownTicks, startMonitor } from './monitor.mjs'
 import { killTagged, taggedProcesses } from './processes.mjs'
-import { chanceOfSplit, measureAll, reasonsInvalid, reasonsToWait, RULES, shuffler, spread } from './rules.mjs'
+import { chanceOfSplit, measureAll, reasonsInvalid, reasonsToStop, reasonsToWait, RULES, shuffler, spread } from './rules.mjs'
 import { runScenario } from './scenario.mjs'
 import { failedRuns, historyOf, readForResume, reasonsNotToResume } from './session.mjs'
 import { median, p95 } from './stats.mjs'
@@ -74,9 +74,24 @@ test('made-up readings: a quiet run is valid, also right at every limit', () => 
   assert.deepEqual(judge(), [])
   assert.deepEqual(judge(() => ({ others_cpu: 0.25 })), [])
   assert.deepEqual(judge((i) => (i < 5 ? { others_cpu: 0.5 } : {})), [])
+  assert.deepEqual(judge((i) => (i < 4 ? { others_cpu: 0.6 } : {})), []) // a burst of 4 seconds
   assert.deepEqual(judge(() => ({ memory_available_mb: 12 * 1024 })), [])
   assert.deepEqual(judge((i) => (i === 3 ? { swapped_mb: 25 } : {})), [])
   assert.deepEqual(judge(undefined, { fileEvents: { before: 5, after: 5 } }), [])
+  const hole = [1, 2, 5, 6].map((second) => ({ ...QUIET, at: second * 1000 }))
+  assert.deepEqual(judge(undefined, { readings: hole, to: 9000 }), []) // 3 seconds without a reading, twice
+  assert.match(judge(undefined, { readings: hole, to: 9001 })[0], /no reading/)
+})
+
+test('made-up readings: only what cannot get better again cuts a run short', () => {
+  const stops = (change) => reasonsToStop(Array.from({ length: 12 }, (_, i) => ({ ...QUIET, ...change(i) })))
+  assert.deepEqual(stops(() => ({ others_cpu: 0.4 })), []) // the average can still fall
+  assert.deepEqual(stops((i) => (i < 4 ? { others_cpu: 0.6 } : {})), [])
+  assert.match(stops((i) => (i < 5 ? { others_cpu: 0.6 } : {})).join(), /^others used 60% of the CPU for 5 seconds$/)
+  assert.deepEqual(stops((i) => (i === 4 ? { memory_available_mb: 12_288 } : {})), [])
+  assert.match(stops((i) => (i === 4 ? { memory_available_mb: 12_287 } : {})).join(), /^only 12287 MB/)
+  assert.deepEqual(stops((i) => (i === 4 ? { swapped_mb: 25 } : {})), [])
+  assert.match(stops((i) => (i === 4 ? { swapped_mb: 26 } : {})).join(), /^the machine swapped 26 MB$/)
 })
 
 test('made-up readings: each limit makes a run invalid by itself', () => {
@@ -109,6 +124,9 @@ test('a run waits until ten readings in a row are fine on average', () => {
   assert.deepEqual(reasonsToWait([...Array(50).fill(busy), ...Array(10).fill(QUIET)]), [])
   assert.match(reasonsToWait([...Array(7).fill(QUIET), ...Array(3).fill(busy)])[0], /28% of the CPU/)
   assert.match(reasonsToWait([...Array(9).fill(QUIET), { ...QUIET, memory_available_mb: 16_383 }])[0], /16383 MB/)
+  const limit = { ...QUIET, others_cpu: 0.25, memory_available_mb: 16_384 }
+  assert.deepEqual(reasonsToWait(Array(10).fill(limit)), [])
+  assert.match(reasonsToWait([...Array(9).fill(limit), { ...limit, others_cpu: 0.26 }])[0], /of the CPU/)
 })
 
 const two = ['a', 'b'].map((tool) => ({ tool, worktrees: 1, mode: 'awake' }))
@@ -358,7 +376,12 @@ test('a tool that fails on a quiet machine has a valid run', async () => {
 
 test('a machine that never gets quiet, and a preparation that fails, are not held against the tool', async () => {
   const busy = { ...fakeMonitor(), readings: Array(10).fill({ ...QUIET, others_cpu: 0.9 }) }
-  const waited = await bench(direct, { monitor: busy, deadline: Date.now() - 1 })
+  let asked = 0
+  busy.next = async () => void (asked += 1)
+  // Passes once the bench has asked for three more readings, however long the preparation takes.
+  const deadline = { valueOf: () => (asked < 3 ? Infinity : 0) }
+  const waited = await bench(direct, { monitor: busy, deadline })
+  assert.equal(asked, 3)
   assert.deepEqual([waited.result.status, waited.result.valid], ['not-measured', false])
   assert.match(waited.result.stop, /no quiet moment/)
   const unprepared = await bench(direct, { options: { ...options, fixture: 'no-such-app' } })
@@ -417,6 +440,30 @@ test('a finished install no longer listens for Ctrl-C', async () => {
   const { signal } = new AbortController()
   await bench(direct, { signal, monitor: { ...fakeMonitor(), readings: Array(10).fill({ ...QUIET, others_cpu: 0.9 }) }, deadline: 0 })
   assert.equal(getEventListeners(signal, 'abort').length, 0)
+})
+
+test('an error before the first run leaves nothing in the temporary folder', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'bench-test-'))
+  try {
+    const [out, TMPDIR] = [join(dir, 'out.jsonl'), join(dir, 'tmp')]
+    await mkdir(TMPDIR)
+    await writeFile(out, 'half a session\n')
+    const channel = process.env.BENCH_CHANNEL ? ['--channel', process.env.BENCH_CHANNEL] : []
+    for (const [option, reason] of [['--out', /EEXIST/], ['--resume', /JSON/]]) {
+      const child = spawn(process.execPath, ['run.mjs', '--trial', ...channel, option, out], {
+        cwd: import.meta.dirname, env: { ...process.env, TMPDIR, NODE_DISABLE_COMPILE_CACHE: '1' }, stdio: ['ignore', 'ignore', 'pipe'],
+      })
+      let errors = ''
+      child.stderr.on('data', (chunk) => (errors += chunk))
+      const [code] = await once(child, 'close')
+      assert.equal(code, 1)
+      assert.match(errors, reason)
+      assert.deepEqual(await readdir(TMPDIR), [], option)
+    }
+    assert.equal(await readFile(out, 'utf8'), 'half a session\n')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test('a missing ability is recorded and not run', async () => {

@@ -42,11 +42,11 @@ A trial shows that everything works. Its summary says that it is not a result. T
 
 ## The rules
 
-They are in [`rules.mjs`](rules.mjs), and the runner applies them by itself. They were written down and committed before the first real measurement. A pilot helped to choose the limits, and none of its numbers are published. If a rule has to change, all cells start again. There is no option to change a rule, except in a trial.
+They are in [`rules.mjs`](rules.mjs), and the runner applies them by itself. They were written down and committed before the first real measurement. The dates in Git are our own statement, and an outside reader cannot prove the order from them. A pilot helped to choose the limits, and none of its numbers are published. If a rule has to change, all cells start again. There is no option to change a rule, except in a trial.
 
 A first start was stopped after one valid run, because the machine was too busy to finish in one go. Only waiting, repeating and resuming changed after that. The limits did not. That run does not count, and nobody looked at its values. All cells started again from zero.
 
-A cell is one tool with one number of worktrees in one mode. "Others" is everything on the machine that does not belong to the run: not the tool, its servers, Chromium or the bench. A tool can therefore never make its own run invalid by using a lot of CPU.
+A cell is one tool with one number of worktrees in one mode. "Others" is everything on the machine that does not belong to the run: not the tool, its servers, Chromium or the bench. A tool can therefore never make its own run invalid by using a lot of CPU. Memory is different: the limits for available memory and swapping look at the whole machine. On a machine with little memory, a heavy tool could make its own runs invalid.
 
 A process belongs to the run if the bench started it, directly or through other processes, or if it carries the session's ID in its environment. This was checked by watching every process that each tool starts, also when pwt puts a server to sleep and wakes it: the monitor counted none of them as others, while a process that was detached with an empty environment on purpose did show up.
 
@@ -118,6 +118,7 @@ Only one thing is measured at a time.
 Both come from `/proc` and are counted the same way for every tool. Each process inherits the run's ID from its environment, and the dev command also marks its own processes as `workload`. The rest of the run's processes are the tool, reported as `supervisor` in the raw file and `tool` in the summary. `whole` is both together. The browser and the bench are not counted.
 
 - Memory is PSS plus swapped-out PSS. Shared pages are divided between the processes that use them, and swapping does not look like a saving. RSS is in the raw file.
+- Compare `whole`, not `tool`. A tool that runs on the same Node.js file as the apps shares that file with them, so `tool` looks smaller than for a tool that is a program of its own. It also rises when the apps end, without the tool growing.
 - PSS also divides a program file between strangers. If another project runs the same `node` file, every server here looks up to 25 MB smaller. The bench therefore gives its runs a copy of Node.js of their own. The pilot did not, which is a second reason not to use its memory numbers.
 - CPU is a share of one core over the quiet window. A process that starts and exits inside the window is missed.
 
@@ -127,6 +128,7 @@ Both come from `/proc` and are counted the same way for every tool. Each process
 - pwt is put to sleep by command. Its idle timer is off, so the time a real user waits before it sleeps is not measured.
 - Portless runs on plain HTTP with `--unprivileged`, which installs no certificate and needs no `sudo`. Its default is HTTPS.
 - The machine may be shared. The rules keep out the busy moments, not every influence of other work.
+- The adapter for pwt stops the worktrees one after another, and the others stop them at once. `teardown_ms` cannot be compared until that is changed. Its `start_ms` includes a call of `pwt router url` of about 50 ms.
 - Chromium drops requests with `ERR_NETWORK_CHANGED` when a network interface appears or disappears, for example when someone starts a container. No rule catches that yet, and the raw file does not record it. If the page stays empty, the run counts as a failure of the tool.
 - pwt 0.4.0 refuses to stop a server for about half a second after a wake. Every tool gets the same one-second pause before teardown, outside the measurement.
 - `start_ms` samples in one run are not alike: the eighth server starts with seven already running.

@@ -2,7 +2,7 @@
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { parseArgs } from 'node:util'
@@ -73,19 +73,16 @@ const browser = await chromium.launch({ channel: values.channel, handleSIGINT: f
 for (const name of ['SIGINT', 'SIGTERM']) {
   process.once(name, () => {
     abort.abort(new Error(`stopped by ${name}`))
-    browser.close() // ends whatever step is waiting on a page, and the run then cleans up
+    browser.close().catch(() => {}) // ends whatever step is waiting on a page, and the run then cleans up
   })
 }
 
 // The memory of a program file is divided between all processes that use the same file, and that
 // includes other people's. With a Node.js file of our own, their servers cannot make ours look smaller.
 const nodeDir = await mkdtemp(join(tmpdir(), 'bench-node-'))
+// However the bench ends. An error can come before the first run, for example if --out exists.
+process.on('exit', () => rmSync(nodeDir, { recursive: true, force: true }))
 await copyFile(process.execPath, join(nodeDir, 'node'))
-
-async function cleanUp() {
-  await browser.close()
-  await rm(nodeDir, { recursive: true, force: true })
-}
 
 const text = (program, ...args) => execFileSync(program, args, { encoding: 'utf8' }).trim()
 const { framework } = FIXTURES[fixture]
@@ -109,10 +106,7 @@ let history = []
 if (values.resume) {
   const { records, cut } = readForResume(file)
   const reasons = reasonsNotToResume(records, session)
-  if (reasons.length) {
-    await cleanUp()
-    throw new Error(`cannot continue ${file}: ${reasons.join('; ')}`)
-  }
+  if (reasons.length) throw new Error(`cannot continue ${file}: ${reasons.join('; ')}`)
   history = historyOf(records)
   Object.assign(session, { id: records[0].id, started: records[0].started })
   // Only if the bench was killed outright. Nobody else has this ID.
@@ -168,7 +162,7 @@ try {
 } finally {
   emit({ type: 'end', ended: new Date().toISOString(), ...end })
   monitor.stop()
-  await cleanUp()
+  await browser.close()
 }
 console.log(`raw results: ${file}`)
 if (!end.complete) console.error(`INCOMPLETE, not a result: ${end.reason}`)
