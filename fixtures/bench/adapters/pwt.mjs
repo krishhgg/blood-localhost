@@ -20,13 +20,14 @@ export const pwt = {
 
     // The first port goes to the main checkout and the next ones to the worktrees.
     const firstPort = await freePortBlock(worktrees.length + 1, PUBLIC_PORTS)
-    await writeFile(join(main, 'Pwtfile'), `PORT_BASE=${firstPort + 1}
-server() {
+    await writeFile(join(main, 'Pwtfile'), `server() {
   export PORT="$PWT_PORT"
   exec ${command.map(quoted).join(' ')}
 }
 `)
     await pwt('--no-input', 'init')
+    // Not PORT_BASE in the Pwtfile: the router does not read it and would also listen on 15000.
+    await pwt('config', 'base_port', String(firstPort))
     for (const { dir } of worktrees) await pwt('--no-input', 'adopt', dir)
     // The idle timer stays off, so nothing sleeps except when the run asks for it.
     await pwt('router', 'config', 'idle_minutes', '0')

@@ -132,7 +132,7 @@ The measurement of 29 December 2026 used the code before these changes. Its raw 
 | A run in which Chromium dropped a request with `ERR_NETWORK_CHANGED` is invalid | The browser and the machine cause this, never the tool. The rule is the same for all and does not look at a time or a size |
 | `pwt` stops all its servers at once in the teardown | `direct` and `portless` already did. Changes `teardown_ms` of `pwt` |
 | Every tool is asked for the address before `start_ms` begins | `pwt` answers with a command of about 50 ms, `portless` has a fixed name, and `direct` looks for a free port. None of that is starting a server |
-| `pwt` gets free ports instead of always the same ones, and its `Pwtfile` sets `PORT` in the shell instead of through one more `env` | The other two already got free ports. The dev command is the same |
+| `pwt` gets free ports instead of always the same ones | The other two already got free ports. The dev command is the same |
 | A run begins with a new reading of the machine | The first reading could cover the end of `npm ci`. The installs are the same for every tool |
 
 ## Limits

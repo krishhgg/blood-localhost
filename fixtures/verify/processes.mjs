@@ -7,24 +7,30 @@ import { promisify } from 'node:util'
 
 const run = promisify(execFile)
 
-// The first of `count` ports in a row that are all free, and also free `offset` higher. Below the
-// ports that systems hand out by themselves, so that nobody gets one of them by chance.
-export async function freePortBlock(count, offset = 0) {
-  const isFree = async (port) => {
-    const server = createServer().listen(port, '127.0.0.1')
+// Whether nothing listens on this port on either loopback address. A system without IPv6 has only one.
+async function isFree(port) {
+  const answers = await Promise.all(['127.0.0.1', '::1'].map(async (host) => {
+    const server = createServer().listen(port, host)
     try {
       await once(server, 'listening')
-    } catch {
-      return false
+    } catch ({ code }) {
+      return code === 'EADDRNOTAVAIL' || code === 'EAFNOSUPPORT'
     }
     server.close()
     await once(server, 'close')
     return true
-  }
+  }))
+  return answers.every(Boolean)
+}
+
+// The first of `count` ports in a row that are all free, and also free `offset` higher. Below the
+// ports that systems hand out by themselves, so that nobody gets one of them by chance.
+export async function freePortBlock(count, offset, pick = randomInt) {
+  if (offset < count) throw new Error(`the second ports have to be at least ${count} higher`)
   for (let tries = 0; tries < 100; tries++) {
-    const first = randomInt(10_000, 32_768 - offset - count)
-    const ports = Array.from({ length: count }, (_, i) => first + i)
-    if ((await Promise.all([...ports, ...ports.map((port) => port + offset)].map(isFree))).every(Boolean)) return first
+    const first = pick(10_000, 32_768 - offset - count)
+    const ports = Array.from({ length: count }, (_, i) => [first + i, first + i + offset]).flat()
+    if ((await Promise.all(ports.map(isFree))).every(Boolean)) return first
   }
   throw new Error(`no ${count} free ports in a row`)
 }

@@ -59,7 +59,7 @@ export function reasonsToWait(readings, rules = RULES) {
 export function reasonsToStop(readings, rules = RULES, networkChanges = 0) {
   const reasons = []
   if (networkChanges > rules.network_changed_requests) {
-    reasons.push(`the network of the machine changed, and Chromium dropped ${networkChanges} requests`)
+    reasons.push(`the network of the machine changed, and Chromium dropped ${networkChanges} request${networkChanges === 1 ? '' : 's'}`)
   }
   let burst = 0
   for (let end = rules.burst_readings; end <= readings.length; end++) {

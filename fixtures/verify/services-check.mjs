@@ -234,17 +234,19 @@ const raceFor = (namespace) =>
 test('the queue check counts through a socket too, and fails at once if it loses its connection', async () => {
   const proxy = await redisProxy(undefined, join(dir, 'my redis.sock'))
   const namespace = `${keep}-pushes`
+  const urls = [proxy.url, `${proxy.url}?db=2`]
   try {
-    for (const url of [proxy.url, `${proxy.url}?db=2`]) {
+    for (const url of urls) {
       const push = () => withRedis(url, (client) => client.lPush(`${namespace}:jobs`, ['one', 'two']))
       await withPushes(url, namespace, 2, push)
       await assert.rejects(withPushes(url, namespace, 0, push), /entries put into the queue/)
-      await withRedis(url, (client) => client.del(`${namespace}:jobs`))
     }
     const began = performance.now()
     await assert.rejects(withPushes(proxy.url, namespace, 0, async () => proxy.drop()), /lost the connection/)
     assert.ok(performance.now() - began < 10_000)
   } finally {
+    // Also after a failure, and in both databases. The cleanup at the end looks at one only.
+    await Promise.allSettled(urls.map((url) => withRedis(url, (client) => client.del(`${namespace}:jobs`))))
     proxy.close()
   }
 })

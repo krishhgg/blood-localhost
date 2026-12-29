@@ -11,7 +11,8 @@ import { after, before, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright'
 import { direct } from './adapters/direct.mjs'
-import { inTurn, run } from './commands.mjs'
+import { pwt } from './adapters/pwt.mjs'
+import { bin, inTurn, run } from './commands.mjs'
 import { ownTicks, startMonitor } from './monitor.mjs'
 import { killTagged, taggedProcesses } from './processes.mjs'
 import { chanceOfSplit, measureAll, reasonsInvalid, reasonsToStop, reasonsToWait, RULES, shuffler, spread, TRIAL } from './rules.mjs'
@@ -106,7 +107,7 @@ test('made-up readings: each limit makes a run invalid by itself', () => {
   only(judge((i) => (i >= 25 ? { others_cpu: 0.6 } : {})), /60% of the CPU for 5 seconds/) // at the very end
   only(judge((i) => (i === 7 ? { memory_available_mb: 12_287 } : {})), /12287 MB of memory/)
   only(judge(() => ({ swapped_mb: 1 })), /swapped 30 MB/)
-  only(judge(undefined, { networkChanges: 1 }), /network of the machine changed, and Chromium dropped 1 /)
+  only(judge(undefined, { networkChanges: 1 }), /network of the machine changed, and Chromium dropped 1 request$/)
   only(judge(undefined, { fileEvents: { before: 0.2, after: 5.1 } }), /5.1 ms to report a changed file after/)
 })
 
@@ -451,6 +452,40 @@ test('requests that Chromium dropped because the network changed make the run in
   })), { count: 1 })
   assert.deepEqual([result.status, result.valid, result.network_changed_requests], ['cut-short', false, 1])
   assert.match(result.invalid_because.join(), /network of the machine changed/)
+})
+
+test('a teardown that is over its time limit leaves no time behind', async () => {
+  const later = Promise.withResolvers()
+  let done
+  const { result, records } = await bench(broken((tool) => ({
+    teardown: () => (done = tool.teardown().then(() => later.promise)),
+  })), { count: 1, teardownLimitMs: 2000 })
+  assert.deepEqual([result.status, result.reason], ['failed', 'teardown: no result after 2000 ms'])
+  later.resolve()
+  await done
+  await delay(10)
+  assert.equal(records.filter(({ metric }) => metric === 'teardown_ms').length, 0)
+})
+
+test('every port that pwt listens on for an app is in the block that was free', async () => {
+  let routes
+  const watching = {
+    ...pwt,
+    async setup(context) {
+      const tool = await pwt.setup(context)
+      const options = { cwd: join(context.workspace, 'main'), env: { ...context.env, PWT_DIR: join(context.workspace, 'pwt-state') } }
+      routes = (await run(bin('pwt'), ['router', 'routes', '--porcelain'], options)).stdout.trim().split('\n').map((line) => line.split('\t'))
+      return tool
+    },
+  }
+  const { result } = await bench(watching)
+  assert.equal(result.status, 'passed', result.reason)
+  // The main checkout has a route too, although nothing serves it. Without a setting that is port 5000.
+  const first = Number(routes.find(([, , worktree]) => worktree === '@')[3])
+  assert.ok(first >= 10_000, `the main checkout has port ${first}`)
+  assert.deepEqual(routes.map(([, , worktree, own, , , open]) => [worktree, Number(own), Number(open)]).sort(), [
+    ['@', first, first + 10_000], ['wt1', first + 1, first + 10_001], ['wt2', first + 2, first + 10_002],
+  ])
 })
 
 test('no reading of a run covers the time before it', async () => {

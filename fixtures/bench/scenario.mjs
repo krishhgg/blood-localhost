@@ -27,7 +27,7 @@ class NoLongerValid extends Error {}
 //   stop:   set if the whole measurement cannot go on. This is never about the tool.
 export async function runScenario({
   adapter, browser, count, mode, round = 1, attempt: attemptNumber = 1, options, emit, signal, monitor, rules = RULES, env: extra, log = () => {},
-  afterInvalid = false, deadline = Infinity, measuring = () => {},
+  afterInvalid = false, deadline = Infinity, measuring = () => {}, teardownLimitMs = 90_000,
 }) {
   const tag = randomUUID()
   const about = { run: tag, tool: adapter.name, fixture: options.fixture, worktrees: count, mode, round, attempt: attemptNumber }
@@ -236,8 +236,12 @@ export async function runScenario({
     // pwt 0.4.0 refuses to stop a server within about half a second of a wake. Every tool gets the
     // same pause, and it is not part of the measurement.
     await delay(1000)
-    const steps = [['teardown', async () => sample('teardown_ms', await timed(() => tool.teardown((error) => fail(new Error(`teardown: ${error.message}`)))))]]
-    for (const failure of await runEach(steps, 90_000)) fail(new Error(failure))
+    const failed = (error) => fail(new Error(`teardown: ${error.message}`))
+    let ms
+    const failures = await runEach([['teardown', async () => (ms = await timed(() => tool.teardown(failed)))]], teardownLimitMs)
+    for (const failure of failures) fail(new Error(failure))
+    // Not inside the step: over the limit, it can still finish when the run has already ended.
+    if (!failures.length) sample('teardown_ms', ms)
   }
   let left = []
   await attempt([['process table', async () => (left = await waitUntilGone(tag, 5000))]])
