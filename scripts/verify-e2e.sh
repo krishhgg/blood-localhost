@@ -1414,6 +1414,10 @@ python3 "${REPO_ROOT}/scripts/verify-daemon-stop.py" "${BDEV_BIN}" | tee "${EVID
 record_scenario "drive-12-daemon-stop" "Stop answers checked against the processes that still run, slow apps, and a crash during a stop" 0 "passed" \
   "49-daemon-stop.txt"
 
+python3 "${REPO_ROOT}/scripts/verify-main-process-ended.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-main-process-ended.txt"
+record_scenario "drive-12-main-process-ended" "Apps whose main process ended while a process it started still ran, short ones, one that stays and one that cannot be verified" 0 "passed" \
+  "49-main-process-ended.txt"
+
 python3 "${REPO_ROOT}/scripts/verify-control-requests.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-control-requests.txt"
 record_scenario "drive-12-control-requests" "Control requests refused by their head, late and large bodies, HEAD and hosts that are no preview, over HTTP and HTTPS" 0 "passed" \
   "49-control-requests.txt"

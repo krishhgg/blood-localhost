@@ -211,14 +211,14 @@ def wrapper(fx):
     (snap["home"] / "leave").touch()
     until(lambda: not fx.alive(root))
     until(lambda: fx.status(snap) != 200)
-    # The preview can answer 503 while the daemon still holds the launch. A stop would then rightly end the child.
-    def service():
-        return next(row for row in fx.json("list")["services"] if row["preview_id"] == snap["preview_id"])
-    until(lambda: service()["state"] == "orphaned")
-    assert fx.status(snap) == 503
-    fx.refused(fx.run("daemon", "stop"), "DAEMON_STOP_INCOMPLETE", snap["host"], child)
-    assert fx.alive(child)
-    return "a child that outlives its wrapper is named instead of a success"
+    def failure():
+        service = next(row for row in fx.json("list")["services"] if row["preview_id"] == snap["preview_id"])
+        return (service["failure"] or {}).get("code")
+    until(lambda: failure() == "SERVICE_PROCESS_EXITED")
+    assert fx.status(snap) == 503 and fx.alive(child)
+    done = fx.run("daemon", "stop")
+    assert done.returncode == 0 and not done.stderr and not fx.alive(child) and not fx.alive(fx.daemon), done
+    return "a child that outlives its wrapper is ended before the success"
 
 
 def left_behind(fx):
