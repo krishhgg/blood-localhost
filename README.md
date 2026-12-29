@@ -44,6 +44,11 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 - If a disk hangs without an error, `bdev list` can block all previews until it answers.
 - If a disk is unmounted and another disk without the checkout takes its place at the same path, the system can give it the same device number. `bdev` then treats the worktree as deleted, and its preview answers 410 from then on.
 
+**Local HTTPS on macOS**
+
+- Installing trust in a real macOS login keychain has not been tested end to end.
+- `bdev tls trust` and `untrust` can wait for a password window. Over SSH or without a desktop, nobody may see that window. Press Ctrl-C to end the command.
+
 ### Planned capabilities
 
 The items below are target architecture and are not implemented yet:
