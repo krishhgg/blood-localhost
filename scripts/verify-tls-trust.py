@@ -73,6 +73,7 @@ class Fixture:
         self.binary, self.home, self.state = binary, home, home / "state"
         self.db, self.export = home / ".pki/nssdb", home / ".local/share/ca-certificates"
         self.tools, self.begun = home / "tools", []
+        self.unrelated_first = False
         self.tools.mkdir(parents=True)
         self.env = {"HOME": str(home), "PATH": f"{self.tools}:/usr/bin:/bin", "REAL_CERTUTIL": str(REAL),
                     **{key: os.environ[key] for key in ("LD_LIBRARY_PATH", "TMPDIR") if key in os.environ}}
@@ -228,9 +229,12 @@ class Fixture:
             return None
         # NSS prints every certificate with this subject name, newest first, so "unrelated" can come before ours.
         unrelated, = fingerprints(self.other().read_text())
-        others = [fp for fp in fingerprints(self.certutil("-L", "-a", "-n", self.nick)) if fp != unrelated]
-        assert len(others) == 1, f"expected one certificate besides the unrelated one: {others}"
-        return others[0]
+        found = fingerprints(self.certutil("-L", "-a", "-n", self.nick))
+        assert found.count(unrelated) == 1 and len(found) == 2, \
+            f"expected the unrelated certificate {unrelated} once and one other: {found}"
+        assert not self.unrelated_first or found[0] == unrelated, "the unrelated certificate did not come first"
+        found.remove(unrelated)
+        return found[0]
 
 
 def fingerprints(text):
@@ -254,6 +258,7 @@ def user_store(fx):
     second = int(time.time())
     until(lambda: int(time.time()) > second)
     fx.nss()
+    fx.unrelated_first = True
 
 
 def rotate_while_asked(fx):
