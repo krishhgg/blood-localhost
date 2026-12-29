@@ -1,4 +1,5 @@
-"""Check what a preview answers when its checkout changed while no daemon was running."""
+"""Check what a preview answers when its checkout changed while no daemon was running, and that
+commands which only read leave a changed checkout to the next request or start."""
 
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
@@ -354,10 +355,75 @@ def renumbered_unproven(fx):
     return f"{seen}, and a new preview after 'bdev remove'"
 
 
+def reads(kind):
+    """Neither the saved registry nor the app may change, whatever happened to the checkout."""
+    def case(fx):
+        (fx.root / "disk").mkdir()
+        path = fx.linked("disk/feature")
+        snap, other = fx.run(path), fx.run(fx.main)
+        name = snap["preview_id"]
+
+        def http(route):
+            url = urlsplit(snap["url"])
+            client = HTTPConnection("127.0.0.1", url.port, timeout=10)
+            try:
+                client.request("GET", route, headers={"Host": f"bdev.localhost:{url.port}"})
+                reply = client.getresponse()
+                return reply.status, reply.read().decode()
+            finally:
+                client.close()
+
+        def saved():
+            files = [(fx.state / part).read_bytes() for part in ("state.json", "journal.jsonl")]
+            status, text = http("/v1/state")
+            assert status == 200, text
+            services = json.loads(text)["services"]
+            for service in services:
+                del service["revision"]["observed_at"]  # The time of this look.
+            return files, services
+
+        if kind == "moved":
+            git("-C", fx.main, "worktree", "move", path, fx.root / "elsewhere")
+        elif kind == "hidden":
+            (fx.root / "disk").rename(fx.root / "away")
+        elif kind != "untouched":
+            shutil.rmtree(path)
+            if kind == "replaced":
+                git("-C", fx.main, "worktree", "prune")
+                git("-C", fx.main, "worktree", "add", "-q", "--detach", path)
+        before, answers = saved(), {}
+        for _ in range(3):
+            for args in (["inspect", name], ["logs", name], ["list"], ["status"]):
+                proc = subprocess.run([fx.binary, *args, "--state-dir", str(fx.state), "--json"], text=True,
+                                      capture_output=True, timeout=60)
+                assert proc.stdout or proc.stderr, args
+                answers[args[0]] = proc.returncode
+            for route in ("diagnostics", f"diagnostics?target={name}", f"services/inspect?target={name}",
+                          f"services/logs?target={name}"):
+                status, text = http(f"/v1/{route}")
+                assert status not in (403, 404, 405) and (status == 200 or kind != "untouched"), (route, status, text)
+                answers[route.split("?")[0]] = status
+        time.sleep(1)
+        after = saved()
+        assert after[0] == before[0], ("saved files changed", after[0], before[0])
+        assert after[1] == before[1], [
+            {key: (old[key], new[key]) for key in old if old[key] != new[key]} for old, new in zip(before[1], after[1])]
+        assert fx.alive(snap["process"]["pid"]) and fx.alive(other["process"]["pid"]), "an app was stopped"
+        assert kind != "untouched" or not any(answers[k] for k in ("inspect", "logs", "list", "status")), answers
+        # The comparison does notice a change: a request for the preview is allowed to make one.
+        if kind in ("deleted", "replaced"):
+            assert fx.answers(snap, 1)[-1] == GONE and saved()[0] != before[0]
+        assert fx.get(other) == (200, "")
+        return f"{answers}"
+    case.__name__ = f"reads_{kind}"
+    return case
+
+
 def main():
     cases = [gone(kind, own, running) for kind in ("deleted", "removed", "replaced") for own in (False, True)
              for running in (True, False) if not (own and kind == "removed")] + [
-                moved, *AWAY, removed_by_hand, renumbered(False), renumbered(True), renumbered_run, renumbered_unproven]
+                moved, *AWAY, removed_by_hand, renumbered(False), renumbered(True), renumbered_run, renumbered_unproven,
+                *map(reads, ("untouched", "deleted", "replaced", "moved", "hidden"))]
     chosen = [case for case in cases if case.__name__ in sys.argv[2:]] or cases
     binary = str(Path(sys.argv[1]).resolve())
 
