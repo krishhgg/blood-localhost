@@ -45,7 +45,35 @@ priv fn stop_in_progress_error(service_id: str, pid: u32) -> Error {
 
 /// The root, or the process that an earlier attempt found left after the root had exited.
 priv fn pid_being_stopped(rt: RuntimeState, rec: bdev.identity.PersistedLaunchRecord) -> u32 {
-    if active_launch(rt, rec) is .Some(handle) { handle.unstopped_pid() } else { rec.root_pid }
+    if held_launch(rt, rec) is .Some(handle) { handle.unstopped_pid() } else { rec.root_pid }
+}
+
+/// The earlier attempt to stop exactly this launch, with what it learned.
+priv fn unconfirmed_stop_of(rt: RuntimeState, rec: bdev.identity.PersistedLaunchRecord) -> Option<StopJob> {
+    for i in 0u64..rt.unconfirmed_stops.len() {
+        if matches_launch_record(rec, rt.unconfirmed_stops[i].handle) { return .Some(rt.unconfirmed_stops[i].clone()) }
+    }
+    .None
+}
+
+/// The launch of a record as the supervisor holds it, or as the last attempt to stop it left it.
+priv fn held_launch(rt: RuntimeState, rec: bdev.identity.PersistedLaunchRecord) -> Option<bdev.runtime.SupervisedLaunch> {
+    if active_launch(rt, rec) is .Some(handle) { return .Some(handle) }
+    if unconfirmed_stop_of(rt, rec) is .Some(job) { .Some(job.handle) } else { .None }
+}
+
+/// The record that a stop of the service works on: a launch that nobody has stopped yet comes first.
+/// `.None` if there is none or only orphaned ones.
+priv fn record_to_stop(rt: RuntimeState, service_id: str) -> Option<bdev.identity.PersistedLaunchRecord> {
+    let records = rt.store.snapshot().launch_records
+    let stopping: Option<bdev.identity.PersistedLaunchRecord> = .None
+    for i in 0u64..records.len() {
+        let rec = records[i]
+        if rec.service_id != service_id || rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned { continue }
+        if !(rec.phase is bdev.identity.PersistedLaunchPhase.Stopping) { return .Some(rec.clone()) }
+        if stopping.is_none() { stopping = .Some(rec.clone()) }
+    }
+    stopping
 }
 
 /// The answer to a stop that ended without a confirmed exit. The launch and its port are kept.
@@ -112,16 +140,20 @@ priv fn finish_stop_with_store(mut rt: RuntimeState, done: StopResult) -> Option
     // While a stop runs, the app may still finish its answers. Without a confirmed exit nothing
     // vouches any more for what is at the other end.
     if !exited { end_streams_of(mut rt, handle.service_id, handle.incarnation) }
-    forget_unconfirmed_stop(mut rt, done.job.claim)
+    forget_unconfirmed_stop(mut rt, handle)
     let unconfirmed: Option<Error> = if done.outcome is bdev.runtime.ShutdownOutcome.Unconfirmed { reason } {
         rt.next_stop_retry_ns = std.sys.Clock.now() + STOP_RETRY_NS
         .Some(stop_unconfirmed_error(done.job.claim, handle, reason))
     } else { .None }
-    let rec_opt: Option<bdev.identity.PersistedLaunchRecord> = if done.job.service is .Some(id) { rt.store.find_launch_record(id) } else { .None }
+    let rec_opt: Option<bdev.identity.PersistedLaunchRecord> = if done.job.service.is_some() { launch_record_of(rt.store, handle) } else { .None }
     let .Some(rec) = rec_opt else {
         if unconfirmed.is_some() {
-            // The attempt may have found descendants, or collected the root.
-            rt.unconfirmed_stops.push(StopJob { handle, ..done.job.clone() })
+            // The attempt may have found descendants, or collected the root. A record that is gone
+            // by now does not come back.
+            rt.unconfirmed_stops.push(StopJob {
+                claim: "unrecorded ${handle.service_id.value}/${handle.incarnation.value}", service: .None, handle,
+                ..done.job.clone()
+            })
             return unconfirmed
         }
         if exited {
@@ -131,7 +163,7 @@ priv fn finish_stop_with_store(mut rt: RuntimeState, done: StopResult) -> Option
         }
         return .None
     }
-    if !matches_launch_record(rec, handle) || !(rec.phase is bdev.identity.PersistedLaunchPhase.Stopping) { return .None }
+    if !(rec.phase is bdev.identity.PersistedLaunchPhase.Stopping) { return .None }
     let removed = is_service_removed_in_store(rt.store, rec.service_id)
     if unconfirmed.is_some() {
         rt.unconfirmed_stops.push(StopJob { handle: handle.clone(), ..done.job.clone() })
@@ -156,10 +188,11 @@ priv fn finish_stop_with_store(mut rt: RuntimeState, done: StopResult) -> Option
     .None
 }
 
-priv fn forget_unconfirmed_stop(mut rt: RuntimeState, claim: str) {
+priv fn forget_unconfirmed_stop(mut rt: RuntimeState, handle: bdev.runtime.SupervisedLaunch) {
     let kept: Vec<StopJob> = []
     for i in 0u64..rt.unconfirmed_stops.len() {
-        if rt.unconfirmed_stops[i].claim != claim { kept.push(rt.unconfirmed_stops[i].clone()) }
+        let other = rt.unconfirmed_stops[i].handle
+        if other.service_id != handle.service_id || other.incarnation != handle.incarnation { kept.push(rt.unconfirmed_stops[i].clone()) }
     }
     rt.unconfirmed_stops = kept
 }
@@ -167,32 +200,39 @@ priv fn forget_unconfirmed_stop(mut rt: RuntimeState, claim: str) {
 /// Queues every stop that has not been confirmed and that no one is working on, including those
 /// an earlier daemon left behind.
 priv fn queue_unconfirmed_stops(mut rt: RuntimeState) needs { std.sys.Clock, bdev.identity.Store } {
+    // The one that has waited longest comes first, so of two launches of a service both get a turn.
     let earlier = rt.unconfirmed_stops.clone()
-    let records = rt.store.snapshot().launch_records
-    for i in 0u64..records.len() {
-        let rec = records[i]
-        if !(rec.phase is bdev.identity.PersistedLaunchPhase.Stopping) || rt.retiring.contains(rec.service_id) { continue }
-        let .Some(handle) = active_launch(rt, rec) else { continue }
-        if handle.orphaned || !matches_launch_record(rec, handle) { continue }
-        let final_state = bdev.contract.LifecycleState.Stopped
-        let failure: Option<bdev.contract.FailureDetail> = .None
-        for j in 0u64..earlier.len() {
-            if earlier[j].claim == rec.service_id && earlier[j].handle.incarnation == handle.incarnation {
-                final_state = earlier[j].final_state
-                failure = earlier[j].failure.clone()
-            }
-        }
-        // The record is already `Stopping`, so this claim writes nothing.
-        let claimed: Result<StopJob, Error> = try {
-            Result.Ok(claim_stop_with_store(mut rt, rec, handle, rec.generation, final_state, failure)?)
-        } catch { err => Result.Err(err) }
-        if claimed is Result.Ok(job) { rt.queued_stops.push(job.clone()) }
-    }
     for j in 0u64..earlier.len() {
-        if earlier[j].service.is_some() || rt.retiring.contains(earlier[j].claim) { continue }
+        if earlier[j].service.is_some() {
+            if launch_record_of(rt.store, earlier[j].handle) is .Some(rec) { queue_stop_again(mut rt, rec) }
+            else { forget_unconfirmed_stop(mut rt, earlier[j].handle) }
+            continue
+        }
+        if rt.retiring.contains(earlier[j].claim) { continue }
         rt.retiring.push(earlier[j].claim.clone())
         rt.queued_stops.push(earlier[j].clone())
     }
+    let records = rt.store.snapshot().launch_records
+    for i in 0u64..records.len() { queue_stop_again(mut rt, records[i]) }
+}
+
+priv fn queue_stop_again(
+    mut rt: RuntimeState, rec: bdev.identity.PersistedLaunchRecord,
+) needs { std.sys.Clock, bdev.identity.Store } {
+    if !(rec.phase is bdev.identity.PersistedLaunchPhase.Stopping) || rt.retiring.contains(rec.service_id) { return }
+    let .Some(handle) = held_launch(rt, rec) else { return }
+    if handle.orphaned || !matches_launch_record(rec, handle) { return }
+    let final_state = bdev.contract.LifecycleState.Stopped
+    let failure: Option<bdev.contract.FailureDetail> = .None
+    if unconfirmed_stop_of(rt, rec) is .Some(earlier) {
+        final_state = earlier.final_state
+        failure = earlier.failure.clone()
+    }
+    // The record is already `Stopping`, so this claim writes nothing.
+    let claimed: Result<StopJob, Error> = try {
+        Result.Ok(claim_stop_with_store(mut rt, rec, handle, rec.generation, final_state, failure)?)
+    } catch { err => Result.Err(err) }
+    if claimed is Result.Ok(job) { rt.queued_stops.push(job.clone()) }
 }
 
 /// Stops claimed launches that no request waits for. A serving daemon hands them to its stop
@@ -209,27 +249,69 @@ priv fn queue_stop_with_store(mut rt: RuntimeState, job: StopJob) needs {
     let _ = finish_stop_with_store(mut rt, run_stop(job))?
 }
 
-/// Claims the live launch of a service, if it has one.
+/// Claims a launch of a service that still has to stop, if it has one.
 priv fn begin_service_stop_with_store(
     mut rt: RuntimeState, service_id: str, generation: u64, final_state: bdev.contract.LifecycleState,
-) -> Option<StopJob> needs { std.sys.Clock, bdev.identity.Store } fails { Error } {
-    let .Some(rec) = rt.store.find_launch_record(service_id) else { return .None }
+) -> Option<StopJob> needs {
+    std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, bdev.runtime.OsProcSys,
+    bdev.identity.Store,
+} fails { Error } {
+    let .Some(rec) = record_to_stop(rt, service_id) else {
+        if rt.store.has_orphaned_launch(service_id) { fail orphaned_service_error(service_id) }
+        return .None
+    }
     if rt.retiring.contains(service_id) { fail stop_in_progress_error(service_id, pid_being_stopped(rt, rec)) }
-    if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned { fail orphaned_service_error(service_id) }
-    let .Some(handle) = active_launch(rt, rec) else { return .None }
-    if handle.orphaned || !matches_launch_record(rec, handle) { fail orphaned_service_error(service_id) }
-    .Some(claim_stop_with_store(mut rt, rec, handle, generation + 1u64, final_state, .None)?)
+    claim_record_with_store(mut rt, rec, generation + 1u64, final_state)?
 }
 
-priv fn stop_live_service_if_running_with_store(
-    mut rt: RuntimeState, service_id: str, generation: u64, final_state: bdev.contract.LifecycleState,
+/// Takes in a launch that only the store knew. A newer launch keeps its place in the supervisor,
+/// and this one then has only the job of its stop.
+priv fn hold_recorded_launch(
+    mut rt: RuntimeState, rec: bdev.identity.PersistedLaunchRecord, handle: bdev.runtime.SupervisedLaunch,
+) {
+    if rec.port > 0u16 { let _ = rt.ports.adopt_port(handle.service_id, handle.incarnation, rec.port) }
+    let _: Result<(), bdev.runtime.SupervisorError> = try {
+        rt.supervisor.register_launch(handle.clone())?
+        Result.Ok(())
+    } catch { err => Result.Err(err) }
+}
+
+/// Claims the launch of one record. A launch that nobody holds is found again through its record.
+/// `.None` if that shows that it has ended or is not ours any more, which is then recorded.
+priv fn claim_record_with_store(
+    mut rt: RuntimeState, rec: bdev.identity.PersistedLaunchRecord, generation: u64,
+    final_state: bdev.contract.LifecycleState,
+) -> Option<StopJob> needs {
+    std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, bdev.runtime.OsProcSys,
+    bdev.identity.Store,
+} fails { Error } {
+    let held = held_launch(rt, rec)
+    if held.is_none() {
+        if bdev.runtime.adopt_persisted_launch(to_runtime_persisted_handle(rec)) is bdev.runtime.AdoptOutcome.Adopted { handle, .. } {
+            hold_recorded_launch(mut rt, rec, handle)
+            held = .Some(handle)
+        }
+    }
+    let .Some(handle) = held else {
+        rt.store.persist_launch_phase_with_store(rec.service_id, rec.incarnation,
+            bdev.identity.PersistedLaunchPhase.Stopping, rec.generation, rec.quarantined_port, rec.known_descendants, .None)?
+        reconcile_live_launches_against_store_with_store(mut rt)?
+        return .None
+    }
+    if handle.orphaned || !matches_launch_record(rec, handle) { fail orphaned_service_error(rec.service_id) }
+    .Some(claim_stop_with_store(mut rt, rec, handle, generation, final_state, .None)?)
+}
+
+priv fn stop_recorded_launch_with_store(
+    mut rt: RuntimeState, seen: bdev.identity.PersistedLaunchRecord,
 ) needs {
     std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, bdev.runtime.OsProcSys,
     bdev.identity.Store,
 } fails { Error } {
-    if begin_service_stop_with_store(mut rt, service_id, generation, final_state)? is .Some(job) {
-        if finish_stop_with_store(mut rt, run_stop(job))? is .Some(err) { fail err }
-    }
+    let .Some(rec) = rt.store.find_launch(seen.service_id, seen.incarnation) else { return }
+    if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned { return }
+    let claimed = claim_record_with_store(mut rt, rec, rec.generation + 1u64, bdev.contract.LifecycleState.Stopped)?
+    if claimed is .Some(job) && finish_stop_with_store(mut rt, run_stop(job))? is .Some(err) { fail err }
 }
 
 /// A stop or removal request between its claim and its answer.
@@ -270,7 +352,7 @@ priv fn begin_stop_request_with_store(mut rt: RuntimeState, req: ControlRequest)
         parsed.expected_process_id)?
     // Removal tombstones the checkout even when the launch must remain
     // quarantined. Only a non-orphaned launch can enter Stopping.
-    let job: Option<StopJob> = if removal.is_some() && rt.store.has_orphaned_launch(current.service_id) { .None } else {
+    let job: Option<StopJob> = if removal.is_some() && record_to_stop(rt, current.service_id).is_none() { .None } else {
         begin_service_stop_with_store(mut rt, current.service_id, current.generation, bdev.contract.LifecycleState.Stopped)?
     }
     StopRequest { service_id: current.service_id.clone(), preview_id: current.preview_id.clone(), removal, job }
@@ -287,6 +369,9 @@ priv fn complete_stop_request_with_store(
         if asked.removal is .Some(reason) {
             Result.Ok(remove_stopped_worktree_with_store(mut rt, asked, reason)?)
         } else {
+            if record_to_stop(rt, asked.service_id) is .Some(rec) {
+                fail stop_in_progress_error(asked.service_id, pid_being_stopped(rt, rec))
+            }
             if rt.store.has_orphaned_launch(asked.service_id) { fail orphaned_service_error(asked.service_id) }
             Result.Ok(resolve_live_target_with_store(mut rt, asked.preview_id)?)
         }
@@ -307,8 +392,7 @@ priv fn remove_stopped_worktree_with_store(
     std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.ProcSys, bdev.runtime.OsProcSys,
     bdev.identity.Store,
 } fails { Error } {
-    if rt.store.find_launch_record(asked.service_id) is .Some(rec)
-        && !(rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned) {
+    if record_to_stop(rt, asked.service_id).is_some() {
         fail Error.Conflict {
             code: "SERVICE_STOP_PENDING",
             message: "Service '${asked.preview_id}' still has an active launch.",
@@ -371,13 +455,12 @@ priv fn stop_request_shared(
 }
 
 /// Takes over every stop when the daemon ends and its workers have ended. A launch with a durable
-/// record is found again through that record. One without has only its job, so that job is kept.
+/// record is found again through that record. Its job is kept for what the supervisor does not hold.
 priv fn take_over_stops(mut rt: RuntimeState) {
     rt.stops_in_background = false
     for i in 0u64..rt.queued_stops.len() {
         let job = rt.queued_stops[i].clone()
-        if job.service.is_some() { continue }
-        forget_unconfirmed_stop(mut rt, job.claim)
+        forget_unconfirmed_stop(mut rt, job.handle)
         rt.unconfirmed_stops.push(job)
     }
     rt.queued_stops = []
