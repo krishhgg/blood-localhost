@@ -131,9 +131,9 @@ When the proxy forwards traffic to an upstream preview server, it strips all inb
 - Over HTTP and HTTPS the control API answers on `bdev.localhost` only. Every request must send `X-Bdev-Control-Token` with the token from `<state_home>/control.token`, except `GET` and `HEAD` of `/v1/health` and `/v1/contract`. A missing, repeated or wrong token gets `403 INVALID_CONTROL_TOKEN`.
 - Every method except `GET` and `HEAD` must also send the exact `Origin` of the control listener. A `GET` or `HEAD` may leave `Origin` out, but one that is sent must match. Anything else gets `403 INVALID_ORIGIN`.
 - `GET /v1/control/token` answers over the Unix socket only.
-- These checks need only the request head. A refused request gets its answer at once, whatever its body is, and the daemon keeps nothing of that body.
-- A body needs a `Content-Length` of at most 1 MiB, otherwise the answer is `400 UNSUPPORTED_TRANSFER_ENCODING` or `413 PAYLOAD_TOO_LARGE`. All of it must arrive within 10 seconds of the head, otherwise the answer is `408 REQUEST_BODY_TIMEOUT` and nothing was done.
-- The answer to a `HEAD` has no body. Its `Content-Length` names the length of the body that was left out.
+- Over HTTP and HTTPS these checks need only the request head. A refused request gets its answer at once, whatever its body is, and the connection ends right after it. The daemon keeps nothing of that body.
+- Over HTTP and HTTPS a body needs a `Content-Length` of at most 1 MiB, otherwise the answer is `400 UNSUPPORTED_TRANSFER_ENCODING` or `413 PAYLOAD_TOO_LARGE`. All of it must arrive within 10 seconds of the head, otherwise the answer is `408 REQUEST_BODY_TIMEOUT` and nothing was done.
+- Over HTTP and HTTPS the answer to a `HEAD` has no body. Its `Content-Length` names the length of the body that was left out.
 - A host that cannot belong to a preview, such as `127.0.0.1`, gets `403 INVALID_CONTROL_HOST` for a path under `/v1/` and `404 ROUTE_NOT_FOUND` for any other.
 - `POST /v1/services/run` and `POST /v1/services/start` answer when the launch has ended, so after the app's startup limit at the latest. A start uses the limit that the last run saved. Give the client enough time. If it gives up, the daemon still finishes the launch. Every other control request over HTTP gets `503 BUSY` after 60 seconds.
 
