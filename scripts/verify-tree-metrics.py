@@ -83,6 +83,21 @@ def identity(pid):
     return seen.stdout.strip() or None
 
 
+def log_writers(state):
+    """The running log writers of this run's apps, told by their log folder: PID to what identity() says."""
+    seen = subprocess.run(["ps", "-axww", "-o", "pid=,command="], text=True, capture_output=True, timeout=10, check=True)
+    pids = [int(line.split()[0]) for line in seen.stdout.splitlines() if f" __log-writer --dir {state}/logs/" in line]
+    return {pid: was for pid in pids if (was := identity(pid)) is not None}
+
+
+def wait_for_writers(writers, seconds=10):
+    """A log writer is a process of its own. It saves the end of the log after its app and the daemon have ended."""
+    end = time.monotonic() + seconds
+    while left := {pid: was for pid, was in writers.items() if identity(pid) == was}:
+        assert time.monotonic() < end, f"log writers still running {seconds} seconds after their apps ended: {left}"
+        time.sleep(0.02)
+
+
 def report(what, pids, read_memory):
     """Not a check: shows how memory_bytes compares to the resident size and what one read costs."""
     real = [read_memory(pid) for pid in pids]
@@ -188,6 +203,7 @@ def verify(binary, root):
         cli("start", snap["preview_id"])
         assert service()["process"]["pid"] != pids[0]
         pids = remember(service())
+        assert log_writers(state), "no log writer found for a running app"
         # Whatever is shown first for the new process must not contain the old one.
         again = first_values()["metrics"]
         assert again["cpu_ns"] / 1e9 < sum(read_cpu(pid) for pid in pids) + 0.2, again
@@ -197,15 +213,20 @@ def verify(binary, root):
         for p in idle:
             p.kill()
             p.wait()
+        writers = log_writers(state)
         try:
             cli("daemon", "stop")
         finally:
             for pid, was in started.items():
                 if was is not None and identity(pid) == was:
+                    # Not a check yet: a stop can miss a worker in another session whose parent has ended.
+                    print(f"NOTE process {pid} of the app was still running after `daemon stop`, so this script ends it")
                     try:
                         os.kill(pid, 9)
                     except ProcessLookupError:
                         pass
+        # Its log folder can be deleted only when nobody writes there any more.
+        wait_for_writers(writers)
 
 
 if __name__ == "__main__":
