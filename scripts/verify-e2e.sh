@@ -1364,6 +1364,10 @@ python3 "${REPO_ROOT}/scripts/verify-cli-worktrees.py" "${BDEV_BIN}" >"${EVIDENC
 record_scenario "drive-12-cli-worktrees" "Caller-relative run, guarded offline removal and read-only targeted queries" 0 "passed" \
   "49-cli-worktrees.txt"
 
+python3 "${REPO_ROOT}/scripts/verify-daemon-stop.py" "${BDEV_BIN}" >"${EVIDENCE_DIR}/49-daemon-stop.txt"
+record_scenario "drive-12-daemon-stop" "Stop answers checked against the processes that still run, slow apps, and a crash during a stop" 0 "passed" \
+  "49-daemon-stop.txt"
+
 CHECKOUT_REPO="${SCRATCH_DIR}/repos/admission-main"
 init_repo "${CHECKOUT_REPO}" main
 python3 "${REPO_ROOT}/scripts/verify-checkout-admission.py" "${BDEV_BIN}" "${LIVE_PROXY_STATE_DIR}" "${CHECKOUT_REPO}" \
