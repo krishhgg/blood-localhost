@@ -61,6 +61,10 @@ export function reasonsNotToResume(records, session) {
 export const historyOf = (records) =>
   records.filter(({ type, status }) => type === 'run' && !['unsupported', 'not-measured'].includes(status))
 
+// Runs that make the bench end with an error. A measurement counts valid runs only. A trial does not
+// repeat invalid runs, so there it counts all of them.
+export const failedRuns = (runs, trial) => runs.filter(({ valid, status }) => (valid || trial) && status !== 'passed')
+
 // A crash can leave half a line at the end. Returns the records before it and how much was cut off.
 export function readForResume(file) {
   const bytes = readFileSync(file)

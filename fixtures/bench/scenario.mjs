@@ -87,7 +87,7 @@ export async function runScenario({
   try {
     const branches = Array.from({ length: count }, (_, i) => `wt${i + 1}`)
     const { hotEditFile } = FIXTURES[options.fixture]
-    workspace = await createWorkspace(join(import.meta.dirname, '..', options.fixture), { branches, hotEditFile })
+    workspace = await createWorkspace(join(import.meta.dirname, '..', options.fixture), { branches, hotEditFile, signal })
     const apps = workspace.worktrees.slice(1) // the main checkout is not served
     await waitForQuiet()
     measuring(true)

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
-import { once } from 'node:events'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { execFileSync, spawn } from 'node:child_process'
+import { getEventListeners, once } from 'node:events'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:net'
 import { cpus, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
@@ -13,7 +14,7 @@ import { ownTicks, startMonitor } from './monitor.mjs'
 import { killTagged, taggedProcesses } from './processes.mjs'
 import { chanceOfSplit, measureAll, reasonsInvalid, reasonsToWait, RULES, shuffler, spread } from './rules.mjs'
 import { runScenario } from './scenario.mjs'
-import { historyOf, readForResume, reasonsNotToResume } from './session.mjs'
+import { failedRuns, historyOf, readForResume, reasonsNotToResume } from './session.mjs'
 import { median, p95 } from './stats.mjs'
 import { summarize } from './summary.mjs'
 
@@ -363,6 +364,59 @@ test('a machine that never gets quiet, and a preparation that fails, are not hel
   const unprepared = await bench(direct, { options: { ...options, fixture: 'no-such-app' } })
   assert.equal(unprepared.result.status, 'not-measured')
   assert.ok(unprepared.result.stop)
+})
+
+test('a trial counts every run that did not pass, a measurement only the valid ones', () => {
+  const runs = [
+    { status: 'passed', valid: true }, { status: 'passed', valid: false },
+    { status: 'failed', valid: true }, { status: 'failed', valid: false }, { status: 'wrong-branch', valid: false },
+  ]
+  assert.deepEqual(failedRuns(runs, false), [runs[2]])
+  assert.deepEqual(failedRuns(runs, true), runs.slice(2))
+})
+
+test('Ctrl-C during the install ends npm at once and removes the folder', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'bench-test-'))
+  // The real npm waits for a registry that never answers.
+  const sockets = []
+  const registry = createServer((socket) => sockets.push(socket.on('error', () => {}))).listen(0, '127.0.0.1')
+  await once(registry, 'listening')
+  const changed = {
+    FIXTURE_TMPDIR: join(dir, 'work'), npm_config_cache: join(dir, 'cache'),
+    npm_config_registry: `http://127.0.0.1:${registry.address().port}`,
+  }
+  const saved = Object.fromEntries(Object.keys(changed).map((name) => [name, process.env[name]]))
+  const installs = () => execFileSync('ps', ['-eo', 'ppid=,args='], { encoding: 'utf8' }).split('\n')
+    .filter((line) => Number(line.trim().split(' ')[0]) === process.pid && line.includes('npm ci'))
+  try {
+    await mkdir(changed.FIXTURE_TMPDIR)
+    Object.assign(process.env, changed)
+    const abort = new AbortController()
+    const running = bench(direct, { signal: abort.signal })
+    await once(registry, 'connection')
+    assert.ok(installs().length > 0)
+    const began = performance.now()
+    abort.abort(new Error('Ctrl-C'))
+    // Well below npm's own time limit of minutes.
+    const ended = await Promise.race([running, delay(10_000, null, { ref: false })])
+    if (!ended) for (const socket of sockets) socket.destroy()
+    assert.ok(ended, 'the bench still waits for npm')
+    assert.ok(performance.now() - began < 5000)
+    assert.deepEqual([ended.result.status, ended.result.stop], ['not-measured', 'Ctrl-C'])
+    assert.deepEqual(installs(), [])
+    assert.deepEqual(await readdir(changed.FIXTURE_TMPDIR), [])
+  } finally {
+    for (const [name, value] of Object.entries(saved)) value === undefined ? delete process.env[name] : (process.env[name] = value)
+    registry.close()
+    for (const socket of sockets) socket.destroy()
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  }
+})
+
+test('a finished install no longer listens for Ctrl-C', async () => {
+  const { signal } = new AbortController()
+  await bench(direct, { signal, monitor: { ...fakeMonitor(), readings: Array(10).fill({ ...QUIET, others_cpu: 0.9 }) }, deadline: 0 })
+  assert.equal(getEventListeners(signal, 'abort').length, 0)
 })
 
 test('a missing ability is recorded and not run', async () => {

@@ -15,7 +15,7 @@ import { startMonitor } from './monitor.mjs'
 import { killTagged } from './processes.mjs'
 import { measureAll, RULES } from './rules.mjs'
 import { FIXTURES, runScenario } from './scenario.mjs'
-import { describeCode, historyOf, readForResume, reasonsNotToResume } from './session.mjs'
+import { describeCode, failedRuns, historyOf, readForResume, reasonsNotToResume } from './session.mjs'
 
 const ADAPTERS = { direct, portless, pwt }
 
@@ -145,7 +145,7 @@ const scenario = ({ tool, worktrees, ...rest }) =>
   })
 
 const monitor = startMonitor(session.id)
-let failed = history.filter(({ valid, status }) => valid && status !== 'passed').length
+let failed = failedRuns(history, values.trial).length
 let end = { complete: false, reason: 'the bench itself failed' }
 try {
   if (!values.resume) for (const cell of cells) if (!can(cell)) await scenario(cell) // only records that it cannot
@@ -157,7 +157,7 @@ try {
     deadline,
     async attempt(place, { afterInvalid }) {
       const result = await scenario({ ...place, afterInvalid })
-      if (result.valid && result.status !== 'passed') failed += 1
+      if (!result.stop) failed += failedRuns([result], values.trial).length
       const notes = [result.status !== 'cut-short' && result.reason, ...result.invalid_because.map((why) => `INVALID: ${why}`)].filter(Boolean)
       const about = `round ${place.round}  ${place.tool} x${place.worktrees} ${place.mode}`
       console.log(`${about}: ${result.status} ${result.took_seconds}s after waiting ${result.waited_seconds}s${notes.length ? ` (${notes.join('; ')})` : ''}`)
@@ -172,5 +172,5 @@ try {
 }
 console.log(`raw results: ${file}`)
 if (!end.complete) console.error(`INCOMPLETE, not a result: ${end.reason}`)
-if (failed) console.error(`${failed} valid run(s) failed`)
+if (failed) console.error(`${failed} ${values.trial ? '' : 'valid '}run(s) failed`)
 if (!end.complete || failed) process.exitCode = 1
