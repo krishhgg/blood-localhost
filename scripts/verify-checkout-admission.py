@@ -30,16 +30,21 @@ def verify(binary, state, repo):
 import http.server, json, os, sys
 from pathlib import Path
 root = Path.cwd()
+def record_pid(path):
+    # Renamed into place, so a reader never sees the file before its content.
+    part = path.with_name(path.name + ".part")
+    part.write_text(str(os.getpid()))
+    part.replace(path)
 class App(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/" and len(sys.argv) == 3:
             gate = Path(sys.argv[2])
             if gate.exists():
-                gate.with_suffix(".waiting").write_text(str(os.getpid()))
+                record_pid(gate.with_suffix(".waiting"))
                 self.send_error(503)
                 return
             if gate.with_suffix(".waiting").exists():
-                gate.with_suffix(".released").write_text(str(os.getpid()))
+                record_pid(gate.with_suffix(".released"))
         if self.path != "/":
             with open(sys.argv[1], "a") as out:
                 print(os.getpid(), self.command, self.path, file=out)
