@@ -3,8 +3,9 @@
 Every case uses its own throwaway HOME, so no real keychain or database is read or changed. On Linux
 the NSS cases need `certutil` on PATH. On macOS a stand-in replaces the `security` command.
 
-`--real-keychain` uses the real login keychain instead. It changes trust settings of the account, so
-it runs only on a GitHub-hosted machine, which is thrown away afterwards."""
+`--real-keychain` checks the search, the status and the removal in the real login keychain. It
+also trusts a CA for all users for a moment, so it runs only on a GitHub-hosted machine, which is
+thrown away afterwards."""
 
 import json
 import os
@@ -14,6 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 REAL = shutil.which("certutil")
 
@@ -343,47 +345,66 @@ def macos_stand_in(fx):
 
 
 def macos_real_keychain(fx):
-    """Trust, distrust and removal as macOS itself sees them."""
-    def security(*args):
-        return subprocess.run(["security", *map(str, args)], text=True, capture_output=True, timeout=60)
+    """Search, status and removal in the real login keychain.
+
+    Setting trust for one user always waits for the password in a window, so no script can finish it.
+    This ends `trust` at that window and sets trust for all users with sudo instead."""
+    def security(*args, sudo=False):
+        return subprocess.run([*(["sudo", "-n"] if sudo else []), "security", *map(str, args)], text=True,
+                              capture_output=True, timeout=20)
 
     def there(fp):
         found = security("find-certificate", "-a", "-Z", keychain)
         assert found.returncode == 0, found.stderr
         return fp.upper() in found.stdout
 
-    def settings():
-        """The names with trust settings. macOS fails this command if there are none."""
-        return security("dump-trust-settings").stdout
+    def windows():
+        return set(subprocess.run(["pgrep", "-x", "SecurityAgent"], text=True, capture_output=True).stdout.split())
 
     keychain, own = Path(os.environ["HOME"]) / "Library/Keychains/login.keychain-db", fx.state / "tls/ca.pem"
-    assert keychain.is_file() and "Blood Localhost" not in settings(), "the login keychain is not as expected"
+    assert keychain.is_file(), "there is no login keychain"
     unrelated = fx.other()
     other_fp = json.loads((fx.home / "other/tls/tls-state.json").read_text())["ca_fingerprint_sha256"]
     fx.env["HOME"] = os.environ["HOME"]
     added = security("add-certificates", "-k", keychain, unrelated)
-    assert added.returncode == 0 and there(other_fp), added.stderr
+    assert added.returncode == 0 and there(other_fp) and not there(fx.fp), added.stderr
 
-    done = fx.tls("trust")
-    assert done["action"] == "trusted" and there(fx.fp) and "Blood Localhost" in settings(), fx.brief(done)
-    fx.shows(True, True)
-    assert fx.tls("trust")["action"] == "already_trusted"
-    removed = security("remove-trusted-cert", own)
-    assert removed.returncode == 0, removed.stderr
+    waiting = subprocess.Popen([fx.binary, "tls", "trust", "--state-dir", str(fx.state)], env=fx.env, text=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        note = waiting.stderr.readline()
+        time.sleep(5)
+        assert waiting.poll() is None and "in a window" in note, (waiting.poll(), note)
+    finally:
+        os.killpg(waiting.pid, signal.SIGKILL)
+        waiting.communicate(timeout=20)
+    present = there(fx.fp)
+    print("certificate in the keychain after trust ended at the window:", present, flush=True)
+    if not present:
+        fx.shows(False, False, "no longer")
+        added = security("add-certificates", "-k", keychain, own)
+        assert added.returncode == 0 and there(fx.fp), added.stderr
     fx.shows(True, False, "does not trust")
-    assert fx.tls("untrust")["action"] == "untrusted" and not there(fx.fp), "untrust without trust settings"
 
-    assert fx.tls("trust")["trusted"]
-    assert fx.tls("untrust")["action"] == "untrusted" and not there(fx.fp)
-    assert "Blood Localhost" not in settings(), settings()
+    system = "/Library/Keychains/System.keychain"
+    try:
+        done = security("add-trusted-cert", "-d", "-r", "trustRoot", "-k", system, own, sudo=True)
+        assert done.returncode == 0, done.stderr
+        fx.shows(True, True)
+    finally:
+        undone = security("remove-trusted-cert", "-d", own, sudo=True)
+        removed = security("delete-certificate", "-c", "Blood Localhost Dev CA", system, sudo=True)
+    assert undone.returncode == 0 and removed.returncode == 0, undone.stderr + removed.stderr
+    fx.shows(True, False, "does not trust")
+
+    before = windows()
+    try:
+        assert fx.tls("untrust")["action"] == "untrusted"
+    except subprocess.TimeoutExpired:
+        raise AssertionError(f"untrust waits. New password windows: {windows() - before}") from None
+    assert not there(fx.fp), "the certificate is still in the keychain"
+    fx.shows(False, False)
     assert fx.tls("untrust")["action"] == "already_untrusted"
-
-    assert fx.tls("trust")["trusted"]
-    deleted = security("delete-certificate", "-Z", fx.fp.upper(), keychain)
-    assert deleted.returncode == 0 and not there(fx.fp), deleted.stderr
-    fx.shows(False, False, "no longer")
-    fx.tls("untrust")
-    assert "Blood Localhost" not in settings(), settings()
     assert there(other_fp), "an unrelated certificate was removed"
 
 
