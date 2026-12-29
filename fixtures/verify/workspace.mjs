@@ -66,12 +66,18 @@ async function install(dir, signal) {
   signal?.throwIfAborted()
   const args = ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline']
   const npm = startProcess('npm', args, { cwd: dir, env: childEnvironment() })
+  let stop
   const aborted = new Promise((_, reject) => {
-    signal?.addEventListener('abort', () => npm.kill().then(() => reject(signal.reason), reject))
+    stop = () => npm.kill().then(() => reject(signal.reason), reject)
   })
-  const { code, signal: killedBy, error } = await Promise.race([npm.exited, aborted])
-  if (signal?.aborted) await aborted // the folder is removed next, so npm has to be gone
-  if (code !== 0) throw new Error(`npm ci failed (${error ?? killedBy ?? code}):\n${npm.output()}`)
+  signal?.addEventListener('abort', stop)
+  try {
+    const { code, signal: killedBy, error } = await Promise.race([npm.exited, aborted])
+    if (signal?.aborted) await aborted // the folder is removed next, so npm has to be gone
+    if (code !== 0) throw new Error(`npm ci failed (${error ?? killedBy ?? code}):\n${npm.output()}`)
+  } finally {
+    signal?.removeEventListener('abort', stop) // one signal can serve many installs
+  }
 }
 
 // Saves through a rename, as many editors do. Writing in place empties the file first, and a dev
