@@ -44,6 +44,27 @@ http.server.HTTPServer.server_bind = socketserver.TCPServer.server_bind
 http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_forever()
 """
 
+# Takes a WebSocket and, without any framing, sends the first five bytes back in capitals. Then it ends the connection.
+ECHO = """import base64, hashlib, http.server, os, socketserver
+class App(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        key = self.headers.get("Sec-WebSocket-Key")
+        self.send_response(101 if key else 200)
+        if key:
+            accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Sec-WebSocket-Accept", accept)
+        else:
+            self.send_header("Content-Length", "0")
+        self.end_headers()
+        if key:
+            self.wfile.write(self.rfile.read(5).upper())
+            self.close_connection = True
+http.server.HTTPServer.server_bind = socketserver.TCPServer.server_bind
+http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_forever()
+"""
+
 
 def cpu_seconds(pid):
     stat = Path(f"/proc/{pid}/stat")
@@ -94,8 +115,9 @@ class Tls:
     def write(self, data):
         assert not data or self.ssl.SSL_write(self.tls, data, len(data)) == len(data)
 
-    def ask_for_keys(self):
-        assert self.ssl.SSL_key_update(self.tls, 1) == 1 and self.ssl.SSL_do_handshake(self.tls) == 1
+    def ask_for_keys(self, wants_reply=True):
+        """Changes the keys for what the client writes, and asks the daemon to do the same if it `wants_reply`."""
+        assert self.ssl.SSL_key_update(self.tls, int(wants_reply)) == 1 and self.ssl.SSL_do_handshake(self.tls) == 1
 
     def step(self, seconds, reads):
         """Waits up to `seconds`, then sends and, if it `reads`, receives what is possible. Whether anything moved."""
@@ -351,9 +373,10 @@ def main(bdev, state):
             assert not bad, "; ".join(bad)
 
         def key_update_with_data(scheme):
-            """New keys are asked for in the middle of a request, in one packet with the rest of it. Nothing comes after that."""
-            app = cli("run", "--cwd", str(repo("packet")), "--adapter", "custom", "--state-dir", str(state), "--json", "--",
-                      sys.executable, "-c", UPLOAD, at=None)["host"]
+            """New keys come in the middle of a request, with and without a wish for a reply, in one packet with the rest of it.
+            Nothing comes after that."""
+            app, echo = (cli("run", "--cwd", str(repo(name)), "--adapter", "custom", "--state-dir", str(state), "--json", "--",
+                             sys.executable, "-c", program, at=None)["host"] for name, program in (("packet", UPLOAD), ("echo", ECHO)))
             close, bad = "Connection: close", []
             for stage, first, rest, want in (
                 ("head", head_of("GET", "/v1/health", close)[:-2], b"\r\n", " 200 "),
@@ -361,14 +384,33 @@ def main(bdev, state):
                                  "Content-Length: 17"), b'{"target":"none"}', " 404 "),
                 ("upload", head_of("POST", "/", close, "Content-Length: 5", host=app), b"hello", " 200 "),
                 ("chunked", head_of("POST", "/", close, "Transfer-Encoding: chunked", host=app), b"5\r\nhello\r\n0\r\n\r\n", " 200 "),
+                ("tunnel", head_of("GET", "/", "Connection: Upgrade", "Upgrade: websocket", "Sec-WebSocket-Version: 13",
+                                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", host=echo), b"hello", "HELLO"),
             ):
+                for wants_reply in (True, False):
+                    with Tls(ports["https_port"], HOST) as client:
+                        client.write(first)
+                        client.talk(.5)
+                        client.ask_for_keys(wants_reply)
+                        client.write(rest)
+                        said = client.talk(5)
+                        if want not in (said if stage == "tunnel" else said.partition("\r\n")[0]):
+                            bad.append(f"{stage}, reply {wants_reply}: {client.said[:100]}")
+            # The same with the end of the client's side instead of the rest.
+            for wants_reply in (True, False):
                 with Tls(ports["https_port"], HOST) as client:
-                    client.write(first)
+                    client.write(head_of("POST", "/", close, "Transfer-Encoding: chunked", host=app) + b"5\r\nhello\r\n")
                     client.talk(.5)
-                    client.ask_for_keys()
-                    client.write(rest)
-                    if want not in client.talk(5).partition("\r\n")[0]:
-                        bad.append(f"{stage}: {client.said[:100]}")
+                    client.ask_for_keys(wants_reply)
+                    client.ssl.SSL_shutdown(client.tls)
+                    client.step(0, False)
+                    client.conn.setblocking(True)
+                    client.conn.settimeout(4)
+                    try:
+                        while client.conn.recv(65536):
+                            pass
+                    except TimeoutError:
+                        bad.append(f"chunked and the end, reply {wants_reply}: still open after 4 s")
             assert not bad, "; ".join(bad)
 
         def key_updates_after_refusal(scheme):
