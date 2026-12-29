@@ -125,6 +125,13 @@ When the proxy forwards traffic to an upstream preview server, it strips all inb
 
 `x-bdev-launch-nonce` is forbidden and never emitted.
 
+## Control API access
+
+- The Unix control socket answers only the user who owns the daemon. It needs no token.
+- Over HTTP and HTTPS the control API answers on `bdev.localhost` only. Every request must send `X-Bdev-Control-Token` with the token from `<state_home>/control.token`, except `GET` and `HEAD` of `/v1/health` and `/v1/contract`. A missing, repeated or wrong token gets `403 INVALID_CONTROL_TOKEN`.
+- Every method except `GET` and `HEAD` must also send the exact `Origin` of the control listener. A `GET` or `HEAD` may leave `Origin` out, but one that is sent must match. Anything else gets `403 INVALID_ORIGIN`.
+- `GET /v1/control/token` answers over the Unix socket only.
+
 ## Cross-project interoperability
 
 Blood Localhost aligns directly with Blood DevTools (`bdev.contract` `1.0.0` and `bdev.run-trace-linkage/1.0.0-rc1`) and Blood Time Machine so records join with zero translation layer:

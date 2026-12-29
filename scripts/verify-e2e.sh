@@ -1088,6 +1088,19 @@ function rawHttp(port, rawReq) {
   });
 }
 
+function rawHttps(port, rawReq) {
+  return new Promise((resolve, reject) => {
+    const s = tls.connect(
+      { host: "127.0.0.1", port, servername: "bdev.localhost", ca: caPem, minVersion: "TLSv1.3" },
+      () => s.write(rawReq)
+    );
+    const chunks = [];
+    s.on("data", (c) => chunks.push(c));
+    s.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    s.on("error", reject);
+  });
+}
+
 function wsRoundTrip(useTls, port, host, payloadText) {
   return new Promise((resolve, reject) => {
     const wsKey = crypto.randomBytes(16).toString("base64");
@@ -1180,6 +1193,25 @@ function wsRoundTrip(useTls, port, host, payloadText) {
   assert(hCtrl.startsWith("HTTP/1.1 200 OK\r\n") && !hCtrl.includes("Access-Control-Allow-Origin"), hCtrl);
   const tokHttp = await rawHttp(httpPort, `GET /v1/control/token HTTP/1.1\r\nHost: bdev.localhost:${httpPort}\r\nConnection: close\r\n\r\n`);
   assert(tokHttp.startsWith("HTTP/1.1 403 Forbidden\r\n"), tokHttp);
+  // Reads need the token too, over HTTP and HTTPS. Only health and contract are open.
+  for (const [ask, port] of [[rawHttp, httpPort], [rawHttps, httpsPort]]) {
+    const read = (route, more) =>
+      ask(port, `GET ${route} HTTP/1.1\r\nHost: bdev.localhost:${port}\r\n${more}Connection: close\r\n\r\n`);
+    for (const route of [
+      "/v1/state", "/v1/events", "/v1/diagnostics",
+      `/v1/services/inspect?target=${v4Prev}`, `/v1/services/logs?target=${v4Prev}`,
+    ]) {
+      for (const more of ["", `X-Bdev-Control-Token: ${"0".repeat(64)}\r\n`]) {
+        const refused = await read(route, more);
+        assert(refused.startsWith("HTTP/1.1 403 ") && refused.includes("INVALID_CONTROL_TOKEN"), `${port} ${route} answered without the token`);
+      }
+      const allowed = await read(route, `X-Bdev-Control-Token: ${ctrlTok}\r\n`);
+      assert(allowed.startsWith("HTTP/1.1 200 OK\r\n"), `${port} ${route} with the token: ${allowed.split("\r\n")[0]}`);
+    }
+    for (const route of ["/v1/health", "/v1/contract"]) {
+      assert((await read(route, "")).startsWith("HTTP/1.1 200 OK\r\n"), `${port} ${route} needs no token`);
+    }
+  }
   const regBody = JSON.stringify({ path: repoV4 });
   const bl = Buffer.byteLength(regBody);
   for (const [label, reqStr] of [

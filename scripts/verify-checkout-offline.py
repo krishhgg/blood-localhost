@@ -369,7 +369,8 @@ def reads(kind):
             url = urlsplit(snap["url"])
             client = HTTPConnection("127.0.0.1", url.port, timeout=10)
             try:
-                client.request("GET", route, headers={"Host": f"bdev.localhost:{url.port}"})
+                client.request("GET", route, headers={"Host": f"bdev.localhost:{url.port}",
+                                                      "X-Bdev-Control-Token": (fx.state / "control.token").read_text().strip()})
                 reply = client.getresponse()
                 return reply.status, reply.read().decode()
             finally:
