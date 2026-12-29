@@ -2,6 +2,8 @@
 
 Runs dev-server tools side by side on the [fixtures](..) and records how long people wait and what the tools cost. It uses real dev servers, real Git worktrees and a real Chromium.
 
+The latest measurement: [29 December 2026](results/2026-12-29.md).
+
 | Tool | Version | Sleep and wake |
 | --- | --- | --- |
 | `direct`, the dev script on its own port | – | Unsupported |
@@ -125,6 +127,7 @@ Both come from `/proc` and are counted the same way for every tool. Each process
 - pwt is put to sleep by command. Its idle timer is off, so the time a real user waits before it sleeps is not measured.
 - Portless runs on plain HTTP with `--unprivileged`, which installs no certificate and needs no `sudo`. Its default is HTTPS.
 - The machine may be shared. The rules keep out the busy moments, not every influence of other work.
+- Chromium drops requests with `ERR_NETWORK_CHANGED` when a network interface appears or disappears, for example when someone starts a container. No rule catches that yet, and the raw file does not record it. If the page stays empty, the run counts as a failure of the tool.
 - pwt 0.4.0 refuses to stop a server for about half a second after a wake. Every tool gets the same one-second pause before teardown, outside the measurement.
 - `start_ms` samples in one run are not alike: the eighth server starts with seven already running.
 
