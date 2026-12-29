@@ -8,14 +8,17 @@ export const direct = {
 
   async setup({ env, command: [file, ...args] }) {
     const servers = []
+    const ports = new Map()
     return {
-      async start({ dir }) {
-        const port = await freePort()
-        servers.push(startProcess(file, args, { cwd: dir, env: { ...env, PORT: String(port) } }))
-        return `http://127.0.0.1:${port}`
+      async url({ branch }) {
+        ports.set(branch, await freePort())
+        return `http://127.0.0.1:${ports.get(branch)}`
       },
-      async teardown() {
-        await Promise.all(servers.map((server) => server.terminate()))
+      async start({ dir, branch }) {
+        servers.push(startProcess(file, args, { cwd: dir, env: { ...env, PORT: String(ports.get(branch)) } }))
+      },
+      async teardown(failed) {
+        await Promise.all(servers.map((server) => server.terminate().catch(failed)))
       },
     }
   },
