@@ -316,6 +316,10 @@ No model reaches these cases, so unit tests in `src/kernel/kernel_tests.blood` c
 - count memory, blockers, or a stop under way for a service that holds no memory
 - drop the check of the limit just before the spawn, leave given-up launches out of it, or let one too many in
 - count quarantined ports toward the limit instead of given-up launches
+- count the process of the current run toward the limit
+- count a page request that the limit refused as activity
+- forget a spawn that is in flight when the service is stopped by hand
+- accept the launch nonce of an earlier launch that may still be running
 - choose a service that holds no memory, or one measured at 0 bytes
 - ignore an unmeasured launch when the caller says the service holds no memory
 - let an old job report, or one about another incarnation, mark a worker or take away trust
