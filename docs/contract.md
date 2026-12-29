@@ -99,7 +99,17 @@ Valid `state` values are `"stopped"`, `"starting"`, `"ready"`, `"draining"`, `"s
 ### Process, metrics, eviction, isolation, wait, and guards
 
 - `process`: `{ pid, pgid, start_unix, start_usec }` or `null`.
-- `metrics`: `{ rss_bytes, cpu_ns, cpu_percent, active_http, active_sse, hmr_ws, stateful_ws, running_jobs }`. Every field is nullable; unavailable readings are `null`.
+- `metrics`: `{ memory_bytes, cpu_ns, cpu_percent, active_http, active_sse, hmr_ws, stateful_ws, running_jobs }`. Every field is nullable; unavailable readings are `null`.
+  - `memory_bytes`, `cpu_ns` and `cpu_percent` cover the app's whole process tree: the started process, every process that carries its launch marker, and their descendants. The daemon measures all running apps about every 5 seconds.
+  - A value that is not certain is `null`, never `0` and never a partial sum. That is so before the first scan, when a process of the tree cannot be read, and when no process is left.
+  - `memory_bytes` is the memory that the app is responsible for. The two systems count it differently, so do not compare a number from one with a number from the other:
+    - Linux: `Pss + SwapPss` of `/proc/<pid>/smaps_rollup`. A page that several processes share is divided among them, so the sum over all apps counts it once. Swapped-out memory is included.
+    - macOS: the physical footprint, which Activity Monitor shows as "Memory". It includes compressed and swapped memory and leaves out most memory that is only mapped from files, such as program code.
+    - On Linux, an app's number can change when other apps start or stop, because shared pages are then divided differently. Stopping an app frees less than its number: the pages it shared stay in use.
+  - `cpu_ns` is the CPU time of the processes that run now, plus the time of ended children that their parent has collected. It can go down when a process ends and nobody collects it.
+  - `cpu_percent` is the CPU use between the last two complete scans of the same launch. `100` is one full core, so it can be higher. It is `null` until there are two, after a restart, and when the time of an ended or newly found process cannot be placed in the interval.
+  - Known limit: a process without a readable launch marker that has left the app's process group, and whose parent ended before the daemon first saw it, cannot be linked to the app. It is not counted, and the value is not `null`.
+  - The lifecycle kernel (`src/kernel/`) calls its memory numbers "rss". They are meant to be `memory_bytes`. The daemon does not run that kernel yet.
 - `eviction`: `{ pinned, restartable, eligible, blockers }`. Pinned or non-restartable services cannot be eligible. Eligible services have an empty `blockers` list.
 - `isolation`: three-state model with `mode` (`"standard"` or `"strict"`), `verified`, resource IDs (`browser_context_id`, `database_id`, `redis_namespace_id`, `queue_destination_id`), and pairwise disjoint arrays `verified_resources`, `shared`, and `unknown`. In `"strict"` mode, `verified` may be `true` only when `shared` and `unknown` are both empty.
 - `wait_result`: `{ schema, status, waited_ms, event_cursor, service, failure }` where `status` is `"ready"`, `"failed"`, or `"timed_out"`.

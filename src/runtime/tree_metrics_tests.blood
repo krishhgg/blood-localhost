@@ -1,0 +1,353 @@
+/// Tests for launch-tree memory and CPU readings. The tree tests start real processes.
+namespace bdev.runtime
+
+priv struct RunningTree {
+    app: std.sys.IoChild,
+    target: TreeTarget,
+    /// The PIDs that the script printed.
+    pids: Vec<u32>,
+}
+
+/// Starts `script` as the root of a launch and waits for the line of PIDs that it prints.
+priv fn start_tree(script: str, incarnation: u64) -> RunningTree needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.os.Libc, OsProcSys, std.test.Asserts,
+} fails { Error, std.sys.IoError } {
+    let nonce = generate_launch_nonce()?
+    let app = spawn_python_script("import os, subprocess, sys, time\n${script}", .Some(nonce), true)?
+    let line = match read_line_with_timeout(mut app) { .Ok(text) => text, .Err(_) => "" }
+    let pids: Vec<u32> = []
+    for word in split_ascii_ws(line) { pids.push((parse_ascii_u64_strict(word) ?? 0u64).to_u32()) }
+    let bdev.kernel.InspectionOutcome.Observed { process: root } = capture_spawned_process(app.pid(), nonce) else {
+        app.abort()
+        std.test.fail_msg("the root could not be captured, it printed '${line}'")
+        fail Error.InvalidLaunchIdentity
+    }
+    RunningTree { app: move app, pids, target: TreeTarget {
+        service_id: bdev.kernel.ServiceId { value: 7u64 }, incarnation: bdev.kernel.Incarnation { value: incarnation },
+        root, known: [],
+    } }
+}
+
+priv fn kill_quiet(pid: u32) needs { std.sys.Process } {
+    if pid <= 1u32 { return }
+    let _sent = try { std.sys.Process.kill(pid.to_u64(), SIGKILL_NUM)?; true } catch { std.os.Errno { .. } => false }
+}
+
+priv fn pause_ms(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+priv fn has_member(history: TreeHistory, pid: u32) -> bool {
+    for i in 0u64..history.launches.len() {
+        for j in 0u64..history.launches[i].members.len() {
+            if history.launches[i].members[j].pid == pid { return true }
+        }
+    }
+    false
+}
+
+priv const SLEEPER: str = "[sys.executable, '-c', 'import time; time.sleep(60)']"
+priv const MIB: u64 = 1_048_576u64
+
+test "a detached process whose parent has ended still counts" {
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        let tree = start_tree("m = subprocess.Popen([sys.executable, '-c', '''\nimport subprocess, sys\nc = subprocess.Popen([sys.executable, \"-c\", \"import sys, time; b = bytearray(b'x') * (40 << 20); sys.stdout.write('1'); sys.stdout.flush(); time.sleep(60)\"], stdout=subprocess.PIPE)\nc.stdout.read(1)\nprint(c.pid, flush=True)\n'''], start_new_session=True, stdout=subprocess.PIPE)\npid = int(m.stdout.readline())\nm.wait()\nprint(pid, flush=True)\ntime.sleep(60)", 1u64)?
+        let history = TreeHistory.new()
+        let detached = tree.pids[0u64]
+        let seen = os_read_basic_proc(detached)
+        let readings = read_launch_trees(mut history, [tree.target.clone()])
+        let found = has_member(history, detached)
+        kill_quiet(detached)
+        tree.app.abort()
+        // It is in no way linked to the root any more, except by its marker.
+        assert seen is BasicProcRead.Live { info } && info.ppid != tree.target.root.pid && info.pgid != tree.target.root.pgid
+        assert found
+        assert readings[0u64].memory_bytes is .Some(bytes) && bytes > 40u64 * MIB
+        assert readings[0u64].cpu_ns is .Some(ns) && ns > 0u64
+        assert readings[0u64].cpu_percent is .None
+    }
+}
+
+test "a child with a cleaned environment counts, also after its parent ended" {
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        // The middle process ends as soon as its input closes.
+        let tree = start_tree("m = subprocess.Popen([sys.executable, '-c', '''\nimport subprocess, sys\nc = subprocess.Popen([sys.executable, \"-c\", \"import time; time.sleep(60)\"], env={}, start_new_session=True)\nprint(c.pid, flush=True)\nsys.stdin.read()\n'''], stdin=subprocess.PIPE, stdout=subprocess.PIPE)\nprint(m.stdout.readline().decode().strip(), m.pid, flush=True)\nm.wait()\ntime.sleep(60)", 1u64)?
+        let history = TreeHistory.new()
+        let clean = tree.pids[0u64]
+        let marker = os_read_candidate_launch_nonce(clean)
+        let first = read_launch_trees(mut history, [tree.target.clone()])
+        let found_first = has_member(history, clean)
+        kill_quiet(tree.pids[1u64])
+        for _ in 0u64..100u64 {
+            if os_read_basic_proc(tree.pids[1u64]) is BasicProcRead.Exited { break }
+            pause_ms(20i64)
+        }
+        let second = read_launch_trees(mut history, [tree.target.clone()])
+        let found_second = has_member(history, clean)
+        kill_quiet(clean)
+        tree.app.abort()
+        assert !(marker is NonceReadOutcome.Found { .. })
+        assert found_first && first[0u64].memory_bytes.is_some()
+        assert found_second && second[0u64].memory_bytes.is_some()
+    }
+}
+
+test "a member that ends during the scan leaves the memory known and the CPU time unknown" {
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        let tree = start_tree("c = subprocess.Popen(${SLEEPER})\nprint(c.pid, flush=True)\nc.wait()\ntime.sleep(60)", 1u64)?
+        let child = tree.pids[0u64]
+        let snapshot = os_enumerate_basic_procs()
+        let claims = claim_processes(snapshot, [tree.target.clone()], TreeHistory.new())
+        let members = parents_first(snapshot.procs, claims.owner, 0u64)
+        let whole = read_members(members)
+        kill_quiet(child)
+        for _ in 0u64..100u64 {
+            if os_read_basic_proc(child) is BasicProcRead.Exited { break }
+            pause_ms(20i64)
+        }
+        let after = read_members(members)
+        tree.app.abort()
+        assert members.len() == 2u64 && members[0u64].pid == tree.target.root.pid && members[1u64].pid == child
+        assert whole.memory is .Some(before) && after.memory is .Some(left) && left > 0u64 && left < before
+        assert whole.cpu.is_some() && whole.live.len() == 2u64
+        assert after.cpu.is_none() && after.live.len() == 1u64
+        // Nothing is left of a tree that ended as a whole.
+        assert read_members(members).memory is .None
+    }
+}
+
+test "a reused PID is not a member" {
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        let tree = start_tree("c = subprocess.Popen(${SLEEPER})\nprint(c.pid, flush=True)\ntime.sleep(60)", 1u64)?
+        let snapshot = os_enumerate_basic_procs()
+        let claims = claim_processes(snapshot, [tree.target.clone()], TreeHistory.new())
+        let members = parents_first(snapshot.procs, claims.owner, 0u64)
+        let alone = read_members([members[0u64]])
+        // The scan saw another process under the child's PID.
+        members[1u64].start_unix -= 5i64
+        let sums = read_members(members)
+        tree.app.abort()
+        assert sums.live.len() == 1u64 && sums.cpu.is_none()
+        assert sums.memory is .Some(a) && alone.memory is .Some(b) && a < b + 4u64 * MIB
+    }
+}
+
+test "a member that cannot be read makes the memory unknown, not smaller" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        // A process that is not dumpable hides its memory and environment from its own user.
+        let hide = "import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); print(1, flush=True); time.sleep(60)"
+        for orphaned in 0u64..2u64 {
+            // The second one also loses its parent, so that only its group still points at the app.
+            let script = if orphaned == 0u64 {
+                "c = subprocess.Popen([sys.executable, '-c', '${hide}'], stdout=subprocess.PIPE)\nc.stdout.readline()\nprint(c.pid, flush=True)\ntime.sleep(60)"
+            } else {
+                "m = subprocess.Popen([sys.executable, '-c', '''\nimport subprocess, sys\nc = subprocess.Popen([sys.executable, \"-c\", \"${hide}\"], stdout=subprocess.PIPE)\nc.stdout.readline()\nprint(c.pid, flush=True)\n'''], stdout=subprocess.PIPE)\npid = int(m.stdout.readline())\nm.wait()\nprint(pid, flush=True)\ntime.sleep(60)"
+            }
+            let tree = start_tree(script, 1u64)?
+            let hidden = tree.pids[0u64]
+            let marker = os_read_candidate_launch_nonce(hidden)
+            let history = TreeHistory.new()
+            let readings = read_launch_trees(mut history, [tree.target.clone()])
+            let still_ours = inspect_process(tree.target.root) is bdev.kernel.InspectionOutcome.Observed { .. }
+            kill_quiet(hidden)
+            tree.app.abort()
+            assert marker is NonceReadOutcome.AmbiguousOrMalformed
+            assert still_ours
+            assert readings[0u64].memory_bytes is .None
+            assert readings[0u64].cpu_percent is .None
+        }
+    }
+}
+
+test "memory that two apps share is not counted twice" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, OsProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-shared-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = std.path.join(tmp.path(), "shared")
+        let script = "import mmap\nf = open('${file}', 'a+b')\nf.truncate(64 << 20)\nm = mmap.mmap(f.fileno(), 64 << 20)\nn = sum(m[i] for i in range(0, 64 << 20, 4096))\nprint(1, flush=True)\ntime.sleep(60)"
+        let a = start_tree(script, 1u64)?
+        let second: Result<RunningTree, Error> = try {
+            Result.Ok(start_tree(script, 2u64)?)
+        } catch {
+            std.sys.IoError { .. } => Result.Err(Error.InvalidLaunchIdentity),
+            err => Result.Err(err),
+        }
+        let b = match move second {
+            Result.Ok(tree) => move tree,
+            Result.Err(err) => { a.app.abort(); std.test.fail_msg("the second app did not start: ${err}"); return },
+        }
+        let history = TreeHistory.new()
+        let readings = read_launch_trees(mut history, [a.target.clone(), b.target.clone()])
+        let resident = 0u64
+        for root in [a.target.root, b.target.root] {
+            if inspect_process_tree(root) is TreeInspectionOutcome.Observed { tree } {
+                resident += tree.total_rss_bytes ?? 0u64
+            }
+        }
+        a.app.abort()
+        b.app.abort()
+        assert resident > 128u64 * MIB
+        assert readings[0u64].memory_bytes is .Some(x) && readings[1u64].memory_bytes is .Some(y)
+            && x + y + 60u64 * MIB < resident
+    }
+}
+
+test "a relaunch between two samples gives no CPU percentage from both launches" {
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        let busy = "print(1, flush=True)\nwhile True: pass"
+        let history = TreeHistory.new()
+        let old = start_tree(busy, 1u64)?
+        let first = read_launch_trees(mut history, [old.target.clone()])
+        pause_ms(300i64)
+        let second = read_launch_trees(mut history, [old.target.clone()])
+        old.app.abort()
+        let new = start_tree(busy, 2u64)?
+        let third = read_launch_trees(mut history, [new.target.clone()])
+        pause_ms(300i64)
+        let fourth = read_launch_trees(mut history, [new.target.clone()])
+        // The same incarnation number with another marker is another launch too.
+        new.app.abort()
+        let again = start_tree(busy, 2u64)?
+        let fifth = read_launch_trees(mut history, [again.target.clone()])
+        again.app.abort()
+        assert first[0u64].cpu_percent is .None && first[0u64].cpu_ns.is_some()
+        assert second[0u64].cpu_percent is .Some(x) && x > 5.0 && x < 130.0
+        assert third[0u64].cpu_percent is .None && third[0u64].cpu_ns.is_some()
+        assert fourth[0u64].cpu_percent is .Some(y) && y > 5.0 && y < 130.0
+        assert fifth[0u64].cpu_percent is .None
+    }
+}
+
+test "work done by a child that ended between two samples is counted once" {
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        // The child has used far more CPU time before the first sample than fits between the two.
+        let tree = start_tree("c = subprocess.Popen([sys.executable, '-c', 'import time\\nwhile time.process_time() < 1.2: pass\\nprint(1, flush=True)\\ntime.sleep(60)'], stdout=subprocess.PIPE)\nc.stdout.readline()\nprint(c.pid, flush=True)\nc.wait()\ntime.sleep(60)", 1u64)?
+        let history = TreeHistory.new()
+        let first = read_launch_trees(mut history, [tree.target.clone()])
+        kill_quiet(tree.pids[0u64])
+        for _ in 0u64..100u64 {
+            if os_read_basic_proc(tree.pids[0u64]) is BasicProcRead.Exited { break }
+            pause_ms(20i64)
+        }
+        pause_ms(300i64)
+        let second = read_launch_trees(mut history, [tree.target.clone()])
+        tree.app.abort()
+        assert first[0u64].cpu_ns is .Some(a) && a > 1_000_000_000u64
+            && second[0u64].cpu_ns is .Some(b) && b + 100_000_000u64 > a
+        assert second[0u64].cpu_percent is .Some(p) && p < 50.0
+    }
+}
+
+test "a launch without a readable root has no values and a launch that ended has none left" {
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        let tree = start_tree("print(1, flush=True)\ntime.sleep(60)", 1u64)?
+        let history = TreeHistory.new()
+        let other = TreeTarget { service_id: tree.target.service_id, incarnation: tree.target.incarnation,
+            root: bdev.kernel.ProcessEvidence { launch_nonce: 1u64, ..tree.target.root }, known: [] }
+        let wrong = read_launch_trees(mut history, [other])
+        tree.app.abort()
+        let ended = read_launch_trees(mut history, [tree.target.clone()])
+        for r in [wrong[0u64], ended[0u64]] {
+            assert r.memory_bytes is .None && r.cpu_ns is .None && r.cpu_percent is .None
+        }
+        assert read_launch_trees(mut history, []).is_empty()
+        assert history.launches.is_empty()
+    }
+}
+
+priv fn cpu_of(pid: u32, ppid: u32, start: i64, own_ms: u64, waited_ms: u64) -> MemberCpu {
+    MemberCpu { pid, ppid, start_unix: start, start_usec: 0u32, own_ns: own_ms * 1_000_000u64, waited_ns: waited_ms * 1_000_000u64 }
+}
+
+priv fn cpu_sample(at_ms: u64, youngest: i64, members: Vec<MemberCpu>) -> CpuSample {
+    CpuSample { at_ns: at_ms * 1_000_000u64, youngest_unix: youngest, youngest_usec: 0u32, members: members.clone() }
+}
+
+/// A parent and a child that had used 90 s of CPU time.
+priv fn older_sample() -> CpuSample {
+    cpu_sample(1_000u64, 50i64, [cpu_of(10u32, 1u32, 10i64, 500u64, 0u64), cpu_of(11u32, 10u32, 20i64, 90_000u64, 0u64)])
+}
+
+priv fn step(new: CpuSample, zombies: bool) -> CpuStep { cpu_between(older_sample(), new, zombies, 4u64) }
+
+/// The older sample one second later, with one more process.
+priv fn with_new_child(start: i64) -> CpuSample {
+    cpu_sample(2_000u64, 60i64, [cpu_of(10u32, 1u32, 10i64, 500u64, 0u64), cpu_of(11u32, 10u32, 20i64, 90_000u64, 0u64),
+        cpu_of(12u32, 10u32, start, 300u64, 0u64)])
+}
+
+test "CPU percentage counts each process once and refuses samples that do not fit" {
+    let same = older_sample().members
+    // 100 ms and 400 ms of work in one second.
+    assert step(cpu_sample(2_000u64, 50i64, [cpu_of(10u32, 1u32, 10i64, 600u64, 0u64), cpu_of(11u32, 10u32, 20i64, 90_400u64, 0u64)]), true)
+        == CpuStep.Percent { value: 50.0 }
+    // The child ended and its parent collected it, with 200 ms of work since the last sample.
+    assert step(cpu_sample(2_000u64, 50i64, [cpu_of(10u32, 1u32, 10i64, 500u64, 90_200u64)]), true) == CpuStep.Percent { value: 20.0 }
+    // The child ended and its time is nowhere.
+    let lost = cpu_sample(2_000u64, 50i64, [cpu_of(10u32, 1u32, 10i64, 600u64, 0u64)])
+    assert step(lost, true) == CpuStep.Restart
+    assert step(lost, false) == CpuStep.Unsettled
+    // The parent ended too, so nobody is left who could have it.
+    assert step(cpu_sample(2_000u64, 50i64, [cpu_of(11u32, 1u32, 20i64, 90_400u64, 0u64)]), false) == CpuStep.Restart
+    // The same PID with another start time is another process.
+    assert step(cpu_sample(2_000u64, 60i64, [cpu_of(10u32, 1u32, 10i64, 600u64, 0u64), cpu_of(11u32, 10u32, 55i64, 5u64, 0u64)]), true)
+        == CpuStep.Restart
+    // A new process brings only work from this interval. One that the older sample missed does not.
+    assert step(with_new_child(50i64), true) == CpuStep.Percent { value: 30.0 }
+    assert step(with_new_child(49i64), true) == CpuStep.Restart
+    // The clock did not advance.
+    assert step(cpu_sample(1_000u64, 50i64, same), true) == CpuStep.Restart
+    assert step(cpu_sample(900u64, 50i64, same), true) == CpuStep.Restart
+    // An idle app uses 0, and a counter that ran backwards is not 0.
+    assert step(cpu_sample(2_000u64, 50i64, same), true) == CpuStep.Percent { value: 0.0 }
+    assert step(cpu_sample(2_000u64, 50i64, [cpu_of(10u32, 1u32, 10i64, 500u64, 0u64), cpu_of(11u32, 10u32, 20i64, 80_000u64, 0u64)]), true)
+        == CpuStep.Restart
+    // Four cores cannot do ten seconds of work in one second.
+    assert step(cpu_sample(2_000u64, 50i64, [cpu_of(10u32, 1u32, 10i64, 10_500u64, 0u64), cpu_of(11u32, 10u32, 20i64, 90_000u64, 0u64)]), true)
+        == CpuStep.Restart
+}
+
+test "Linux memory needs both the resident and the swapped part" {
+    let text = "aaaa0000-ffff0000 ---p 00000000 00:00 0    [rollup]\nRss:  5000 kB\nPss:  1000 kB\nPss_Anon:  900 kB\nSwap:  700 kB\nSwapPss:  24 kB\nLocked:  0 kB\n"
+    assert parse_linux_smaps_rollup(text) == .Some(1024u64 * 1024u64)
+    assert parse_linux_smaps_rollup("Rss:  5000 kB\nPss:  1000 kB\n") is .None
+    assert parse_linux_smaps_rollup("Rss:  5000 kB\nSwapPss:  24 kB\n") is .None
+    assert parse_linux_smaps_rollup("Pss:  x kB\nSwapPss:  24 kB\n") is .None
+    assert parse_linux_smaps_rollup("Pss:  18446744073709551615 kB\nSwapPss:  0 kB\n") is .None
+    assert parse_linux_smaps_rollup("") is .None
+}
+
+test "macOS usage is read at the documented offsets" {
+    let buf: Vec<u8> = Vec.filled<u8>(144u64, 0u8)
+    buf[16u64] = 3u8
+    buf[24u64] = 4u8
+    buf[64u64] = 99u8
+    buf[72u64] = 5u8
+    buf[73u64] = 1u8
+    buf[96u64] = 6u8
+    buf[104u64] = 7u8
+    assert decode_macos_rusage_v1(buf.view_of()) == .Some(MacRusage { footprint_bytes: 261u64, own_ticks: 7u64, waited_ticks: 13u64 })
+    assert decode_macos_rusage_v1(buf.view_of()[0u64..143u64]) is .None
+}
+
+test "a reading belongs to one launch and expires" {
+    let sid = bdev.kernel.ServiceId { value: 7u64 }
+    let inc = bdev.kernel.Incarnation { value: 3u64 }
+    let reading = TreeReading { service_id: sid, incarnation: inc, launch_nonce: 9u64, taken_ns: 1_000u64, memory_bytes: .Some(5u64) }
+    assert find_reading([reading.clone()], sid, inc, 9u64, 1_000u64).is_some() && find_reading([reading.clone()], sid, inc, 9u64, 1_000u64 + TREE_READING_MAX_AGE_NS).is_some()
+    assert !find_reading([reading.clone()], sid, inc, 9u64, 1_001u64 + TREE_READING_MAX_AGE_NS).is_some()
+    assert !find_reading([reading.clone()], sid, inc, 8u64, 1_000u64).is_some()
+    assert find_reading([reading.clone()], sid, bdev.kernel.Incarnation { value: 4u64 }, 9u64, 1_000u64) is .None
+}
+
+test "what was seen of one launch is never used for another" {
+    let sid = bdev.kernel.ServiceId { value: 7u64 }
+    let inc = bdev.kernel.Incarnation { value: 3u64 }
+    let seen = LaunchHistory { service_id: sid, incarnation: inc, launch_nonce: 9u64, members: [], baseline: .None }
+    let root = bdev.kernel.ProcessEvidence { pid: 10u32, pgid: 10u32, start_unix: 1i64, start_usec: 0u32,
+        launch_nonce: 9u64, control_capable: true }
+    let target = TreeTarget { service_id: sid, incarnation: inc, root, known: [] }
+    assert same_target(seen, target)
+    assert !same_target(seen, TreeTarget { root: bdev.kernel.ProcessEvidence { launch_nonce: 8u64, ..root }, ..target.clone() })
+    assert !same_target(seen, TreeTarget { incarnation: bdev.kernel.Incarnation { value: 4u64 }, ..target.clone() })
+    assert !same_target(seen, TreeTarget { service_id: bdev.kernel.ServiceId { value: 8u64 }, ..target.clone() })
+}
