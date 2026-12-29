@@ -1,0 +1,878 @@
+namespace bdev.daemon
+
+// Launches that have to stop but that the supervisor does not hold, and two records of one service.
+
+priv struct Pair {
+    rt: RuntimeState,
+    reg: bdev.contract.ServiceSnapshot,
+    /// Real apps, the oldest first, each with its own record.
+    apps: Vec<bdev.runtime.SupervisedLaunch>,
+    controls: Vec<str>,
+}
+
+priv fn start_recorded_apps(root: str, count: u64) -> Pair needs {
+    std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store,
+} fails { TestFail } {
+    try {
+        let dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "app")
+        init_test_git_repo(repo, "main")?
+        let reg = bdev.identity.register(dir, repo, "default")?
+        let cfg = bdev.runtime.SupervisorConfig {
+            log_writer: prepare_daemon_test_log_writer(root)?, graceful_shutdown_ms: 400u64, kill_reap_timeout_ms: 1_500u64,
+        }
+        let (store, _) = StateStore.open(dir)?
+        let ports = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let apps: Vec<bdev.runtime.SupervisedLaunch> = []
+        errdefer { for i in 0u64..apps.len() { kill_verified_handle_quiet(mut apps[i]) } }
+        let controls: Vec<str> = []
+        for i in 0u64..count {
+            let control = "${root}/control${i}"
+            std.sys.write_text(control, "serve")?
+            let spec = make_steerable_http_spec(reg.worktree_path, pick_free_test_port()?, control, 8_000u64)?
+            let prep = prepare_and_persist_launch_intent(mut store, mut ports, reg.service_id, reg.generation + 1u64, spec,
+                "${root}/logs${i}", 1u64, LaunchCrashFault.None)?
+            apps.push(spawn_and_record_launch(mut store, mut ports, prep, spec, cfg, LaunchCrashFault.None)?)
+            controls.push(control.clone())
+            if !steer(control, "serve") { fail TestFail { msg: "the app did not start" } }
+        }
+        let rt = make_test_runtime_state(move store, bdev.runtime.ServiceSupervisor.new(cfg), move ports, cfg.clone())
+        rt.stops_in_background = true
+        Pair { rt, reg, apps, controls }
+    } catch {
+        TestFail { msg } => fail TestFail { msg },
+        std.sys.IoError { .. } => fail TestFail { msg: "io error" },
+        _ => fail TestFail { msg: "the apps could not be started" },
+    }
+}
+
+priv fn end_apps(mut pair: Pair) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, bdev.runtime.OsProcSys } {
+    for i in 0u64..pair.apps.len() {
+        let _ = steer(pair.controls[i], "serve")
+        kill_verified_handle_quiet(mut pair.apps[i])
+    }
+}
+
+priv fn save_phase(
+    mut rt: RuntimeState, service_id: str, app: bdev.runtime.SupervisedLaunch, phase: bdev.identity.PersistedLaunchPhase,
+) needs { bdev.identity.Store } fails { TestFail } {
+    try { persist_shutdown_phase_with_store(mut rt.store, service_id, app, phase, rt.store.generation_for(service_id), .None)? }
+        catch { _ => fail TestFail { msg: "the phase could not be saved" } }
+}
+
+/// The phases of the service's records in their order, the oldest launch as `old`.
+priv fn phases_of(pair: Pair) -> str {
+    let out: Vec<str> = []
+    let records = pair.rt.store.snapshot().launch_records
+    for i in 0u64..records.len() {
+        let name = if records[i].incarnation == pair.apps[0u64].incarnation.value { "old" } else { "new" }
+        out.push("${name}:${"${records[i].phase}".replace("PersistedLaunchPhase.", "")}")
+    }
+    std.text.join(out, ",")
+}
+
+priv fn is_running(app: bdev.runtime.SupervisedLaunch) -> bool needs {
+    std.sys.Fs, std.sys.Process, std.os.Libc, bdev.runtime.OsProcSys,
+} {
+    bdev.runtime.is_process_identity_alive(app.root_process.pid, app.root_process.start_unix, app.root_process.start_usec) == .Some(true)
+}
+
+/// What the stop worker does in one round, without waiting for the next retry.
+priv fn work_once(mut rt: RuntimeState) needs {
+    std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store,
+} {
+    rt.next_stop_retry_ns = 0u64
+    while next_stop_work(mut rt) is .Some(work) {
+        let StopWork.Launch { job } = work else { return }
+        stop_work_accepted(mut rt, work)
+        let _ = finish_stop_with_store(mut rt, run_stop(job)) ?? .None
+        rt.next_stop_retry_ns = std.sys.Clock.now() + STOP_RETRY_NS
+    }
+}
+
+priv fn ask(mut rt: RuntimeState, path: str, target: str) -> str needs {
+    std.sys.Host, std.os.Libc, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store,
+} {
+    let body = std.json.encode(StopServiceRequest { target: target.clone() })
+    let (resp, _) = stop_request_inline_with_store(mut rt, ControlRequest {
+        method: "POST", path: path.clone(), query: "", headers: [], body,
+    })
+    let ControlResponse.Json { body: text, .. } = resp else { return "no answer" }
+    for code in ["SERVICE_STOP_PENDING", "SERVICE_STOP_UNCONFIRMED", "SERVICE_ORPHANED", "\"removed\"", "\"stopped\"", "\"failed\""] {
+        if text.contains(code) { return code.replace("\"", "") }
+    }
+    text
+}
+
+priv fn may_start(rt: RuntimeState, service_id: str) -> str {
+    try { ensure_service_not_currently_live(rt, service_id, "preview")?; "yes" } catch {
+        Error.Conflict { code, .. } => code.clone(),
+        err => err.message(),
+    }
+}
+
+/// The old app has lost its nonce for good and has to stop. The supervisor does not hold it.
+priv fn give_up_unheld(how: str) -> str needs {
+    std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store,
+} fails { TestFail } {
+    let tmp = try { std.r#test.TempDir.with_prefix("bdev-unheld-")? } catch { _ => fail TestFail { msg: "temp dir" } }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    let two = how != "alone"
+    let pair = start_recorded_apps(root, if two { 2u64 } else { 1u64 })?
+    defer end_apps(mut pair)
+    let sid = pair.reg.service_id.clone()
+    try {
+        let old = pair.apps[0u64].clone()
+        if two { pair.rt.supervisor.register_launch(pair.apps[1u64].clone())? }
+        if how == "last" {
+            let records = pair.rt.store.snapshot().launch_records
+            pair.rt.store.clear_launch_record(sid, old.incarnation.value, bdev.contract.LifecycleState.Stopped,
+                records[0u64].generation, .None)?
+            pair.rt.store.persist_launch_started(records[0u64])?
+        }
+        let bare = steer(pair.controls[0u64], "bare")
+        if two { save_phase(mut pair.rt, sid, old, bdev.identity.PersistedLaunchPhase.Stopping)? }
+        else { stop_failed_spawn_locked(mut pair.rt, sid, old, "SUPERVISOR_REGISTER_FAILED", "The launch could not be registered.")? }
+        if how == "asked" { save_phase(mut pair.rt, sid, pair.apps[1u64], bdev.identity.PersistedLaunchPhase.Stopping)? }
+        let began = std.sys.Clock.now()
+        let answers: Vec<str> = []
+        while !phases_of(pair).contains("old:Orphaned") && std.sys.Clock.now() - began < 25_000_000_000u64 {
+            // Every request comes through here first, and must not start the count again.
+            if two { reconcile_live_launches_against_store_with_store(mut pair.rt)? }
+            if how == "asked" && pair.rt.queued_stops.is_empty() {
+                let answer = ask(mut pair.rt, "/v1/services/stop", pair.reg.preview_id)
+                if answers.is_empty() || answers[answers.len() - 1u64] != answer { answers.push(answer) }
+            } else { work_once(mut pair.rt) }
+            wait_ms_helper(300i64)
+        }
+        let early = std.sys.Clock.now() - began < 9_000_000_000u64
+        let shown = listed(pair.rt.store.state_dir()) ?? "unreadable"
+        let why = shown.starts_with("orphaned ") && shown != "orphaned no failure"
+        let seen = "bare=${bare} early=${early} ${phases_of(pair)} why=${why}"
+        // Only then does a stop get to the other launch.
+        if how == "asked" { answers.push(ask(mut pair.rt, "/v1/services/stop", pair.reg.preview_id)) }
+        if how == "asked" { seen = "${seen} answers=${std.text.join(answers, ",")} new=${is_running(pair.apps[1u64])}" }
+        if how == "first" || how == "last" {
+            seen = "${seen} orphan=${pair.rt.store.has_orphaned_launch(sid)}"
+            // The app of the newer launch was left alone and can still be stopped.
+            seen = "${seen} new=${is_running(pair.apps[1u64])} stop=${ask(mut pair.rt, "/v1/services/stop", pair.reg.preview_id)}"
+            seen = "${seen} new=${is_running(pair.apps[1u64])}"
+        }
+        seen = "${seen} start=${may_start(pair.rt, sid)} remove=${ask(mut pair.rt, "/v1/worktrees/remove", pair.reg.preview_id)}"
+        // The checkout is free for a new start, as after every launch that was given up.
+        let again = bdev.identity.register(pair.rt.store.state_dir(), pair.reg.worktree_path, "default")?
+        pair.rt.store.reconcile_from_disk()?
+        let control = std.path.join(root, "again")
+        std.sys.write_text(control, "serve")?
+        let spec = make_steerable_http_spec(again.worktree_path, pick_free_test_port()?, control, 8_000u64)?
+        let start = may_start(pair.rt, again.service_id)
+        let prep = prepare_and_persist_launch_intent(mut pair.rt.store, mut pair.rt.ports, again.service_id,
+            again.generation + 1u64, spec, "${root}/logs-again", 1u64, LaunchCrashFault.None)?
+        let next = spawn_and_record_launch(mut pair.rt.store, mut pair.rt.ports, prep, spec, pair.rt.sup_cfg, LaunchCrashFault.None)?
+        let serves = steer(control, "serve")
+        kill_verified_handle_quiet(mut next)
+        "${seen} again=${start} serves=${serves}"
+    } catch {
+        TestFail { msg } => fail TestFail { msg },
+        std.sys.IoError { .. } => fail TestFail { msg: "io error" },
+        _ => fail TestFail { msg: "fixture error at ${phases_of(pair)}" },
+    }
+}
+
+test "an older launch that the supervisor does not hold is given up after its checks, first in the list" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        assert give_up_unheld("first")?
+            == "bare=true early=false old:Orphaned,new:Starting why=true orphan=true new=true stop=SERVICE_ORPHANED new=false start=SERVICE_ORPHANED remove=removed again=yes serves=true"
+    }
+}
+
+test "an older launch that the supervisor does not hold is given up after its checks, last in the list" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        assert give_up_unheld("last")?
+            == "bare=true early=false new:Starting,old:Orphaned why=true orphan=true new=true stop=SERVICE_ORPHANED new=false start=SERVICE_ORPHANED remove=removed again=yes serves=true"
+    }
+}
+
+test "a failed start that was never registered is given up after its checks" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        assert give_up_unheld("alone")?
+            == "bare=true early=false old:Orphaned why=true start=SERVICE_ORPHANED remove=removed again=yes serves=true"
+    }
+}
+
+test "stop requests alone go on with the count of a launch that the supervisor does not hold" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        assert give_up_unheld("asked")?
+            == "bare=true early=false old:Orphaned,new:Stopping why=true answers=SERVICE_STOP_UNCONFIRMED,SERVICE_STOP_PENDING,SERVICE_ORPHANED new=false start=SERVICE_ORPHANED remove=removed again=yes serves=true"
+    }
+}
+
+/// An app that could not be read at first is stopped once it can be read, although the supervisor
+/// does not hold it.
+priv fn stop_unheld(by: str) -> str needs {
+    std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store,
+} fails { TestFail } {
+    let tmp = try { std.r#test.TempDir.with_prefix("bdev-unheld-")? } catch { _ => fail TestFail { msg: "temp dir" } }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let pair = start_recorded_apps(tmp.path(), 1u64)?
+    defer end_apps(mut pair)
+    let sid = pair.reg.service_id.clone()
+    let app = pair.apps[0u64].clone()
+    try {
+        let hidden = steer(pair.controls[0u64], "hide")
+        stop_failed_spawn_locked(mut pair.rt, sid, app, "SUPERVISOR_REGISTER_FAILED", "The launch could not be registered.")?
+        // `queued`: the daemon ends before the worker has taken the stop.
+        if by != "queued" { work_once(mut pair.rt) }
+        let start = may_start(pair.rt, sid)
+        let before = "hidden=${hidden} ${phases_of(pair)} running=${is_running(app)} start=${start}"
+        let shown = steer(pair.controls[0u64], "serve")
+        if by == "worker" { work_once(mut pair.rt) }
+        else if by == "stop" { before = "${before} stop=${ask(mut pair.rt, "/v1/services/stop", pair.reg.preview_id)}" }
+        else { stop_all_live_services_on_shutdown(mut pair.rt) }
+        let port = pair.rt.ports.is_reserved_or_quarantined(app.port)
+        "${before} shown=${shown} running=${is_running(app)} records=${pair.rt.store.snapshot().launch_records.len()} port=${port} start=${may_start(pair.rt, sid)} ${listed(pair.rt.store.state_dir())?}"
+    } catch {
+        TestFail { msg } => fail TestFail { msg },
+        err => fail TestFail { msg: err.message() },
+    }
+}
+
+test "a launch that the supervisor does not hold is stopped later by the worker, by a stop and by the end of the daemon" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        let before = "hidden=true old:Stopping running=true start=SERVICE_STOP_PENDING"
+        let after = "shown=true running=false records=0 port=false start=yes failed The launch could not be registered."
+        assert stop_unheld("worker")? == "${before} ${after}"
+        assert stop_unheld("stop")? == "${before} stop=failed ${after}"
+        assert stop_unheld("shutdown")? == "${before} ${after}"
+        assert stop_unheld("queued")? == "${before} ${after}"
+    }
+}
+
+test "a failed start behind an older record of its service is stopped and gives its port back" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        for stopping in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("bdev-two-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let pair = start_recorded_apps(tmp.path(), 2u64)?
+            defer end_apps(mut pair)
+            let old = if stopping { "old:Stopping" } else { "old:Starting" }
+            if stopping {
+                save_phase(mut pair.rt, pair.reg.service_id, pair.apps[0u64], bdev.identity.PersistedLaunchPhase.Stopping)?
+            }
+            let newer = pair.apps[1u64].clone()
+            stop_failed_spawn_locked(mut pair.rt, pair.reg.service_id, newer, "SUPERVISOR_REGISTER_FAILED",
+                "The launch could not be registered.")?
+            let during = phases_of(pair)
+            work_once(mut pair.rt)
+            assert during == "${old},new:Stopping"
+            assert "${phases_of(pair)} new=${is_running(newer)} port=${pair.rt.ports.is_reserved_or_quarantined(newer.port)}"
+                == "${old} new=false port=false"
+        }
+    }
+}
+
+test "a launch that can never be read does not keep the other launch of its service from being stopped" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        for tried in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("bdev-turns-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let pair = start_recorded_apps(tmp.path(), 2u64)?
+            defer end_apps(mut pair)
+            let sid = pair.reg.service_id.clone()
+            let newer = pair.apps[1u64].clone()
+            pair.rt.supervisor.register_launch(newer.clone())?
+            // The old app stays unreadable, and a first attempt to stop it is behind it.
+            let hidden = steer(pair.controls[0u64], "hide")
+            stop_failed_spawn_locked(mut pair.rt, sid, pair.apps[0u64], "SUPERVISOR_REGISTER_FAILED",
+                "The launch could not be registered.")?
+            work_once(mut pair.rt)
+            save_phase(mut pair.rt, sid, newer, bdev.identity.PersistedLaunchPhase.Stopping)?
+            let before = "hidden=${hidden} ${phases_of(pair)} waiting=${pair.rt.unconfirmed_stops.len()}"
+            if tried {
+                // The newer one gets a first attempt too, so from then on both wait and take turns.
+                let both = steer(pair.controls[1u64], "hide")
+                work_once(mut pair.rt)
+                before = "${before} both=${both} waiting=${pair.rt.unconfirmed_stops.len()} shown=${steer(pair.controls[1u64], "serve")}"
+                work_once(mut pair.rt)
+            }
+            work_once(mut pair.rt)
+            let after = "${phases_of(pair)} old=${is_running(pair.apps[0u64])} new=${is_running(newer)}"
+            // The old one keeps its turn and is stopped as soon as it can be read.
+            let shown = steer(pair.controls[0u64], "serve")
+            work_once(mut pair.rt)
+            let first = "hidden=true old:Stopping,new:Stopping waiting=1"
+            assert before == if tried { "${first} both=true waiting=2 shown=true" } else { first }
+            assert after == "old:Stopping old=true new=false"
+            assert "shown=${shown} old=${is_running(pair.apps[0u64])} records=${phases_of(pair)}" == "shown=true old=false records="
+        }
+    }
+}
+
+test "an ending daemon still stops a failed start whose root was never identified" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-unknown-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let pair = start_recorded_apps(tmp.path(), 1u64)?
+        defer end_apps(mut pair)
+        // Only the daemon that started this root may stop it, so its record alone is not enough.
+        let unknown = pair.apps[0u64].clone()
+        unknown.root_process.start_unix = 0i64
+        unknown.root_process.start_usec = 0u32
+        unknown.root_process.control_capable = false
+        pair.rt.store.persist_launch_started(launch_record_from_handle(pair.reg.service_id, pair.reg.generation + 1u64,
+            pair.reg.worktree_path, bdev.adapters.HttpReadinessContract { path: "/" }, unknown,
+            bdev.identity.PersistedLaunchPhase.Stopping, .None))?
+        stop_failed_spawn_locked(mut pair.rt, pair.reg.service_id, unknown, "IDENTITY_CAPTURE_FAILED", "Not identified.")?
+        stop_all_live_services_on_shutdown(mut pair.rt)
+        assert "running=${is_running(pair.apps[0u64])} records=${phases_of(pair)}" == "running=false records="
+    }
+}
+
+test "a record that the supervisor does not hold refuses a start until a stop has ended its app" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-one-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let pair = start_recorded_apps(tmp.path(), 1u64)?
+        defer end_apps(mut pair)
+        let sid = pair.reg.service_id.clone()
+        let before = may_start(pair.rt, sid)
+        let stop = ask(mut pair.rt, "/v1/services/stop", pair.reg.preview_id)
+        assert "${before} stop=${stop} running=${is_running(pair.apps[0u64])} records=${phases_of(pair)} start=${may_start(pair.rt, sid)}"
+            == "SERVICE_ALREADY_RUNNING stop=stopped running=false records= start=yes"
+    }
+}
+
+test "a process that got the number of an ended app process is not said to be the app" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-number-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "other"))?
+        let app = start_loose_app(tmp.path())?
+        defer kill_verified_handle_quiet(mut app.spawned)
+        let other = start_loose_app(std.path.join(tmp.path(), "other"))?
+        defer kill_verified_handle_quiet(mut other.spawned)
+        let steered = steer(other.control, "closed") && steer(other.control, "wild")
+        let root = other.spawned.root_process
+        let seen: Vec<bool> = []
+        // The app had a process with this number that has ended, and then the very process.
+        for age in [1i64, 0i64] {
+            let handle = app.spawned.clone()
+            handle.known_descendants = [bdev.runtime.TrackedDescendant {
+                pid: root.pid, ppid: 1u32, pgid: root.pgid, start_unix: root.start_unix - age, start_usec: root.start_usec,
+                nonce_verified: true,
+            }]
+            seen.push(handle.listens_beyond_loopback(other.spawned.port))
+            // The same for the number of the app's own root.
+            let itself = other.spawned.clone()
+            itself.root_process.start_unix -= age
+            seen.push(itself.listens_beyond_loopback(other.spawned.port))
+        }
+        assert steered && seen == [false, false, true, true]
+    }
+}
+
+/// A record of a launch without a process.
+priv fn plain_record(
+    service_id: str, incarnation: u64, generation: u64, phase: bdev.identity.PersistedLaunchPhase,
+) -> bdev.identity.PersistedLaunchRecord {
+    bdev.identity.PersistedLaunchRecord {
+        service_id: service_id.clone(), numeric_service_id: 77u64, generation, incarnation, attempt: 1u32, port: 0u16,
+        app_nonce_hex: "${incarnation}", writer_nonce_hex: "${incarnation}", log_dir: "/tmp", adapter: "custom", program: "true",
+        args: [], cwd: "/tmp", redacted_command: "true", readiness_path: "/", readiness_min_status: 200u16,
+        readiness_max_status: 399u16, startup_timeout_ms: 1_000u64, readiness_probe_interval_ms: 100u64,
+        readiness_probe_timeout_ms: 100u64, readiness_host_header: .None, root_pid: 1u32, root_pgid: 1u32, root_start_unix: 1i64,
+        root_start_usec: 0u32, writer_pid: 1u32, writer_pgid: 1u32, writer_start_unix: 1i64, writer_start_usec: 0u32,
+        known_descendants: [], phase, quarantined_port: .None,
+    }
+}
+
+/// What `bdev list` shows of the only service when no daemon runs.
+priv fn listed(dir: str) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, bdev.identity.Store } fails { TestFail } {
+    try {
+        let snap = bdev.identity.list(dir)?.services[0u64]
+        "${snap.state.wire_name()} ${if snap.failure is .Some(f) { f.message } else { "no failure" }}"
+    } catch { err => fail TestFail { msg: map_identity_error(err).message() } }
+}
+
+test "a service with an orphaned launch stays orphaned when its other launch changes or ends" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, bdev.identity.Store.Live } {
+        for unknown in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("bdev-entry-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.path.join(tmp.path(), "state")
+            let repo = std.path.join(tmp.path(), "app")
+            init_test_git_repo(repo, "main")?
+            let sid = bdev.identity.register(dir, repo, "default")?.service_id
+            let (store, _) = StateStore.open(dir)?
+            store.persist_launch_started(plain_record(sid, 1u64, 5u64, bdev.identity.PersistedLaunchPhase.Starting))?
+            store.persist_launch_started(plain_record(sid, 2u64, 7u64, bdev.identity.PersistedLaunchPhase.Starting))?
+            store.persist_launch_phase_with_failure(sid, 1u64, bdev.identity.PersistedLaunchPhase.Orphaned, 7u64, .None, [],
+                .Some(launch_failure("OLD", "stop", "The old app was given up.")))?
+            let other = Option.Some(launch_failure("NEW", "stop", "The new app failed."))
+            let orphaned = "orphaned The old app was given up."
+            let seen: Vec<str> = [listed(dir)?]
+            if unknown {
+                // Earlier versions could write these.
+                store.commit_op(bdev.identity.JournalOp.ClearLaunchRecord {
+                    service_id: sid.clone(), incarnation: 9u64, final_state: bdev.contract.LifecycleState.Stopped,
+                    generation: 8u64, failure: .None, event_cursor: store.event_cursor() + 1u64,
+                }, false)?
+                seen.push(listed(dir)?)
+                store.commit_op(bdev.identity.JournalOp.RecordLaunchStarted {
+                    record: plain_record(sid, 2u64, 9u64, bdev.identity.PersistedLaunchPhase.Starting),
+                    event_cursor: store.event_cursor() + 1u64,
+                }, false)?
+                seen.push(listed(dir)?)
+            } else {
+                store.persist_launch_phase_with_failure(sid, 2u64, bdev.identity.PersistedLaunchPhase.Stopping, 8u64, .None, [], other)?
+                seen.push(listed(dir)?)
+                store.clear_launch_record(sid, 2u64, bdev.contract.LifecycleState.Failed, 9u64, other)?
+                seen.push(listed(dir)?)
+            }
+            // The same after a snapshot and in the next daemon.
+            let live = store.snapshot().entries[0u64].state
+            store.commit_ops([], true)?
+            let (next, _) = StateStore.open(dir)?
+            seen.push(listed(dir)?)
+            for i in 0u64..seen.len() { assert seen[i] == orphaned }
+            assert live == bdev.contract.LifecycleState.Orphaned && next.snapshot().entries[0u64].state == live
+            assert next.snapshot().launch_records.len() == if unknown { 2u64 } else { 1u64 }
+        }
+    }
+}
+
+test "the store refuses to change or clear a launch that has no record" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, bdev.identity.Store.Live } {
+        for orphan in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("bdev-no-record-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.path.join(tmp.path(), "state")
+            let repo = std.path.join(tmp.path(), "app")
+            init_test_git_repo(repo, "main")?
+            let sid = bdev.identity.register(dir, repo, "default")?.service_id
+            let (store, _) = StateStore.open(dir)?
+            store.persist_launch_started(plain_record(sid, 1u64, 5u64, bdev.identity.PersistedLaunchPhase.Starting))?
+            if orphan { store.persist_launch_phase(sid, 1u64, bdev.identity.PersistedLaunchPhase.Orphaned, 6u64, .None, [])? }
+            let before = listed(dir)?
+            let answers: Vec<str> = []
+            for clear in [false, true] {
+                answers.push(try {
+                    if clear { store.clear_launch_record(sid, 2u64, bdev.contract.LifecycleState.Stopped, 9u64, .None)? }
+                    else { store.persist_launch_phase(sid, 2u64, bdev.identity.PersistedLaunchPhase.Stopping, 9u64, .None, [])? }
+                    "done"
+                } catch {
+                    Error.Conflict { code, .. } => code.clone(),
+                    Error.ContractViolation { field, .. } => field.clone(),
+                    err => err.message(),
+                })
+            }
+            assert answers == if orphan { ["SERVICE_ORPHANED", "SERVICE_ORPHANED"] } else { ["incarnation", "incarnation"] }
+            assert listed(dir)? == before
+        }
+    }
+}
+
+test "the generation of a service is the largest of its launches" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, bdev.identity.Store.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-generation-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (store, _) = StateStore.open(std.path.join(tmp.path(), "state"))?
+        store.persist_launch_started(plain_record("svc", 1u64, 5u64, bdev.identity.PersistedLaunchPhase.Starting))?
+        store.persist_launch_started(plain_record("svc", 2u64, 7u64, bdev.identity.PersistedLaunchPhase.Starting))?
+        assert store.generation_for("svc") == 7u64
+    }
+}
+
+test "a stop goes by its first look at a launch that nobody held" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        for ended in [true, false] {
+            let tmp = std.r#test.TempDir.with_prefix("bdev-first-look-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let pair = start_recorded_apps(tmp.path(), 1u64)?
+            defer end_apps(mut pair)
+            let changed = if ended {
+                kill_verified_handle_quiet(mut pair.apps[0u64])
+                !is_running(pair.apps[0u64])
+            } else { steer(pair.controls[0u64], "other") }
+            let journal = std.path.join(pair.rt.store.state_dir(), bdev.identity.JOURNAL_FILE_NAME)
+            let before = std.sys.Fs.read_text(journal)?.len()
+            let stop = ask(mut pair.rt, "/v1/services/stop", pair.reg.preview_id)
+            let written = std.sys.Fs.read_text(journal)?[before..]
+            assert changed && stop == if ended { "stopped" } else { "SERVICE_ORPHANED" }
+            assert phases_of(pair) == if ended { "" } else { "old:Orphaned" }
+            // A second look would come after a save of the phase in between.
+            assert !written.contains("Stopping") && !written.contains("stopping")
+        }
+    }
+}
+
+/// Nothing can be written or read as long as a directory is in the place of the journal.
+priv fn break_journal(mut rt: RuntimeState) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let journal = std.path.join(rt.store.state_dir(), bdev.identity.JOURNAL_FILE_NAME)
+    std.sys.Fs.rename(journal, "${journal}.aside")?
+    std.sys.Fs.make_dir_all(journal)?
+    let cursor = rt.store.event_cursor() + 1u64
+    rt.store.commit_op(bdev.identity.JournalOp.AdvanceEventCursor { event_cursor: cursor }, false) ?? ()
+    journal
+}
+
+priv fn mend_journal(journal: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = std.sys.Process.run(std.sys.argv_command(["rmdir", journal.clone()]))?
+    std.sys.Fs.rename("${journal}.aside", journal)?
+}
+
+/// A stop whose result cannot be saved because the state is out of order already. `asked`: by a request, so
+/// it has no reason of its own. Otherwise a failed start is stopped.
+priv fn save_result_later(outcome: bdev.runtime.ShutdownOutcome, asked: bool) -> str needs {
+    std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store,
+} fails { TestFail } {
+    let tmp = try { std.r#test.TempDir.with_prefix("bdev-later-")? } catch { _ => fail TestFail { msg: "temp dir" } }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let pair = start_recorded_apps(tmp.path(), 1u64)?
+    defer end_apps(mut pair)
+    let sid = pair.reg.service_id.clone()
+    let app = pair.apps[0u64].clone()
+    let exited = outcome is bdev.runtime.ShutdownOutcome.AlreadyExited { .. }
+    try {
+        if exited {
+            // The app has ended, and its number belongs to another process by now.
+            app.root_process.start_unix -= 100i64
+            pair.rt.store.clear_launch_record(sid, app.incarnation.value, bdev.contract.LifecycleState.Stopped, 2u64, .None)?
+            pair.rt.store.persist_launch_started(launch_record_from_handle(sid, 2u64, pair.reg.worktree_path,
+                bdev.adapters.HttpReadinessContract { path: "/" }, app, bdev.identity.PersistedLaunchPhase.Starting, .None))?
+        }
+        if asked {
+            let claimed = begin_service_stop_with_store(mut pair.rt, sid, 2u64, bdev.contract.LifecycleState.Stopped)?
+            if claimed is .Some(job) { pair.rt.queued_stops.push(job.clone()) }
+        } else { stop_failed_spawn_locked(mut pair.rt, sid, app, "SUPERVISOR_REGISTER_FAILED", "The launch could not be registered.")? }
+        let .Some(StopWork.Launch { job }) = next_stop_work(mut pair.rt) else { return "no work" }
+        stop_work_accepted(mut pair.rt, StopWork.Launch { job: job.clone() })
+        let journal = break_journal(mut pair.rt)?
+        let _ = finish_stop_with_store(mut pair.rt, StopResult { job: job.clone(), handle: job.handle.clone(), outcome: outcome.clone() }) ?? .None
+        mend_journal(journal)?
+        let during = phases_of(pair)
+        let recovered = try_recover_store_sync_with_store(mut pair.rt)
+        work_once(mut pair.rt)
+        "${during} recovered=${recovered} records=${phases_of(pair)} ${listed(pair.rt.store.state_dir())?} running=${is_running(pair.apps[0u64])} waiting=${pair.rt.unconfirmed_stops.len()}"
+    } catch {
+        TestFail { msg } => fail TestFail { msg },
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => fail TestFail { msg: "io error" },
+        err => fail TestFail { msg: err.message() },
+    }
+}
+
+test "a launch that was given up is not adopted again when that could not be saved" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        assert save_result_later(bdev.runtime.ShutdownOutcome.Orphaned { reason: "no nonce" }, false)?
+            == "old:Stopping recovered=true records=old:Orphaned orphaned The launch could not be registered. running=true waiting=0"
+        assert save_result_later(bdev.runtime.ShutdownOutcome.Orphaned { reason: "no nonce" }, true)?
+            == "old:Stopping recovered=true records=old:Orphaned orphaned bdev can no longer tell that this launch is its own or that it has ended: no nonce. running=true waiting=0"
+    }
+}
+
+test "a confirmed exit stays confirmed when it could not be saved and its number is used again" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        assert save_result_later(bdev.runtime.ShutdownOutcome.AlreadyExited { root_exit_code: .None, root_signal: .None }, false)?
+            == "old:Stopping recovered=true records= failed The launch could not be registered. running=true waiting=0"
+    }
+}
+
+test "an older launch waits apart from the supervisor when a newer one has to stop too" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-apart-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let pair = start_recorded_apps(tmp.path(), 2u64)?
+        defer end_apps(mut pair)
+        let sid = pair.reg.service_id.clone()
+        pair.rt.supervisor.register_launch(pair.apps[0u64].clone())?
+        let hidden = steer(pair.controls[0u64], "hide") && steer(pair.controls[1u64], "hide")
+        for i in 0u64..2u64 { save_phase(mut pair.rt, sid, pair.apps[i], bdev.identity.PersistedLaunchPhase.Stopping)? }
+        reconcile_live_launches_against_store_with_store(mut pair.rt)?
+        for _ in 0u64..2u64 { work_once(mut pair.rt) }
+        // Neither may become a cleanup, where a second stop would work on it and its record would stay.
+        let during = "cleanups=${pair.rt.supervisor.pending_cleanup_count()} ${phases_of(pair)}"
+        let shown = steer(pair.controls[0u64], "serve") && steer(pair.controls[1u64], "serve")
+        for _ in 0u64..2u64 { work_once(mut pair.rt) }
+        assert hidden && shown && during == "cleanups=0 old:Stopping,new:Stopping"
+        assert "records=${phases_of(pair)} old=${is_running(pair.apps[0u64])} new=${is_running(pair.apps[1u64])}"
+            == "records= old=false new=false"
+    }
+}
+
+/// Leaves only the intent of a launch, as a daemon does that ends right after the spawn. Without
+/// `whole` it does not tell the nonce.
+priv fn back_to_intent(mut store: StateStore, app: bdev.runtime.SupervisedLaunch, sid: str, whole: bool) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let .Some(rec) = store.find_launch(sid, app.incarnation.value) else { return }
+    store.clear_launch_record(sid, rec.incarnation, bdev.contract.LifecycleState.Stopped, rec.generation, .None)?
+    store.persist_launch_intent(bdev.identity.PersistedLaunchIntent {
+        service_id: sid.clone(), numeric_service_id: rec.numeric_service_id, generation: rec.generation,
+        incarnation: rec.incarnation, attempt: rec.attempt, port: rec.port, app_nonce_hex: if whole { rec.app_nonce_hex.clone() } else { "none" },
+        writer_nonce_hex: rec.writer_nonce_hex.clone(), log_dir: rec.log_dir.clone(), adapter: rec.adapter.clone(),
+        program: rec.program.clone(), args: rec.args.clone(), cwd: rec.cwd.clone(), redacted_command: rec.redacted_command.clone(),
+        readiness_path: rec.readiness_path.clone(), readiness_min_status: rec.readiness_min_status,
+        readiness_max_status: rec.readiness_max_status, startup_timeout_ms: rec.startup_timeout_ms,
+        readiness_probe_interval_ms: rec.readiness_probe_interval_ms, readiness_probe_timeout_ms: rec.readiness_probe_timeout_ms,
+        readiness_host_header: rec.readiness_host_header.clone(), created_at: "2026-01-01T00:00:00Z",
+    })?
+}
+
+/// Waits until the service has ended, starts its app again and stops it.
+priv fn start_again(root: str, dir: str, reg: bdev.contract.ServiceSnapshot) -> (str, str) needs {
+    std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, PeerAuth,
+} fails { TestFail } {
+    try {
+        let client = Client.discover_live(dir)?
+        let snap = wait_service_snapshot_matching(client, reg.preview_id, bdev.contract.LifecycleState.Stopped, 8_000u64)
+        let control = std.path.join(root, "again")
+        std.sys.write_text(control, "serve")?
+        let spec = make_steerable_http_spec(reg.worktree_path, pick_free_test_port()?, control, 8_000u64)?
+        let command: Vec<str> = [spec.program.clone()]
+        for i in 0u64..spec.args.len() { command.push(spec.args[i].clone()) }
+        let run = client.run_service(RunServiceRequest {
+            cwd: reg.worktree_path.clone(), adapter: .Some("custom"), command, port: .Some(spec.port),
+            ready_path: .Some("/"), ready_timeout_ms: .Some(8_000u64),
+        })?
+        (if snap.is_some() { "stopped" } else { "not stopped" }, "${run.state.wire_name()} stop=${send_change(client, reg.preview_id, "stop")}")
+    } catch { _ => fail TestFail { msg: "the app did not start again" } }
+}
+
+/// A daemon starts with a running launch and an older one, serves none, and the app is started again.
+/// `first`, `last`: the older one was being
+/// stopped, cannot be read, and has this place in the list. `newer-intent`: so too, but of the newer
+/// one only the intent was saved. `running`: so too, but the newer one had been ready before.
+/// `starting`, `intent`: no one has stopped the older one yet.
+priv fn restart_with_two(how: str) -> str needs {
+    std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store,
+    std.tasks.Tasks, PeerAuth,
+} fails { TestFail, Error } {
+    let tmp = try { std.r#test.TempDir.with_prefix("bdev-restart-")? } catch { _ => fail TestFail { msg: "temp dir" } }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let pair = start_recorded_apps(tmp.path(), 2u64)?
+    defer end_apps(mut pair)
+    let sid = pair.reg.service_id.clone()
+    let old = pair.apps[0u64].clone()
+    let stopped = how != "starting" && how != "intent"
+    if how == "last" {
+        let rec = pair.rt.store.snapshot().launch_records[0u64]
+        pair.rt.store.clear_launch_record(sid, old.incarnation.value, bdev.contract.LifecycleState.Stopped, rec.generation, .None)?
+        pair.rt.store.persist_launch_started(rec)?
+    }
+    if stopped { save_phase(mut pair.rt, sid, old, bdev.identity.PersistedLaunchPhase.Stopping)? }
+    if how == "intent" { back_to_intent(mut pair.rt.store, old, sid, true)? }
+    if how == "running" { save_phase(mut pair.rt, sid, pair.apps[1u64], bdev.identity.PersistedLaunchPhase.Running)? }
+    if how == "newer-intent" { back_to_intent(mut pair.rt.store, pair.apps[1u64], sid, true)? }
+    let before = "steered=${steer(pair.controls[0u64], if stopped { "hide" } else { "serve" })} ${phases_of(pair)}"
+    let dir = pair.rt.store.state_dir()
+    let writer = pair.rt.sup_cfg.log_writer.clone()
+    let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+    defer close_server_ctrl_ch(move ctrl_ch)
+    let seen = "the daemon did not start"
+    scope {
+        let task = fork {
+            let (srv, ctrl) = Server.bind(ServerConfig {
+                state_dir: dir.clone(), enable_tls: false, install_signals: false, log_writer: writer.clone(),
+            })?
+            send_server_ctrl(ctrl_ch, move ctrl)
+            srv.run(.None)
+        }
+        let got = recv_server_ctrl(ctrl_ch)
+        match move got {
+            .None => (),
+            .Some(ctrl) => {
+                defer stop_and_release_server_ctrl(move ctrl)
+                wait_ms_helper(1_500i64)
+                let during = "old=${is_running(old)} records=${phases_on_disk(dir, old)}"
+                // Nobody asks for it: the daemon itself finishes the stop.
+                let shown = show_again(pair.controls[0u64], old.root_process)
+                let until = std.sys.Clock.now() + 8_000_000_000u64
+                while phases_on_disk(dir, old).contains("old") && std.sys.Clock.now() < until { wait_ms_helper(50i64) }
+                let after = "old=${is_running(old)} new=${is_running(pair.apps[1u64])} records=${phases_on_disk(dir, old)}"
+                // Nothing of the service is left, so the user can start the app again.
+                let (state, again) = try { start_again(tmp.path(), dir, pair.reg)? } catch { TestFail { msg } => ("not asked", msg) }
+                seen = "${before}; ${during}; shown=${shown} ${after} ${state}; again=${again}"
+            },
+        }
+        let _ = task.join()?
+    }
+    seen
+}
+
+priv fn phases_on_disk(dir: str, old: bdev.runtime.SupervisedLaunch) -> str needs {
+    std.os.Libc, bdev.identity.Store,
+} {
+    let loaded: Result<bdev.identity.LoadedState, bdev.identity.Error> = try { Result.Ok(bdev.identity.load_state(dir)?) } catch { err => Result.Err(err) }
+    let Result.Ok(disk) = loaded else { return "unreadable" }
+    let out: Vec<str> = []
+    for i in 0u64..disk.state.launch_records.len() {
+        let rec = disk.state.launch_records[i]
+        // The newer one may become ready or not meanwhile, which is not the subject here.
+        out.push(if rec.incarnation == old.incarnation.value { "old:${"${rec.phase}".replace("PersistedLaunchPhase.", "")}" } else { "new" })
+    }
+    std.text.join(out, ",")
+}
+
+test "a new daemon serves none of two launches, stops both in any order, and starts the app again, the older one being stopped" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+        std.tasks.PoolTasks, PeerAuth.Live,
+    } {
+        let after = "shown=true old=false new=false records= stopped; again=ready stop=stopped"
+        assert restart_with_two("first")? == "steered=true old:Stopping,new:Starting; old=true records=old:Stopping; ${after}"
+        assert restart_with_two("running")? == "steered=true old:Stopping,new:Running; old=true records=old:Stopping; ${after}"
+    }
+}
+
+test "a new daemon serves none of two launches, stops both in any order, and starts the app again, in another order or with an intent" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+        std.tasks.PoolTasks, PeerAuth.Live,
+    } {
+        let after = "shown=true old=false new=false records= stopped; again=ready stop=stopped"
+        assert restart_with_two("last")? == "steered=true new:Starting,old:Stopping; old=true records=old:Stopping; ${after}"
+        assert restart_with_two("newer-intent")? == "steered=true old:Stopping; old=true records=old:Stopping; ${after}"
+    }
+}
+
+test "a new daemon serves none of two launches, stops both in any order, and starts the app again, stopping what it can read before it serves" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+        std.tasks.PoolTasks, PeerAuth.Live,
+    } {
+        let after = "shown=true old=false new=false records= stopped; again=ready stop=stopped"
+        assert restart_with_two("starting")? == "steered=true old:Starting,new:Starting; old=false records=; ${after}"
+        assert restart_with_two("intent")? == "steered=true new:Starting; old=false records=; ${after}"
+    }
+}
+
+/// The daemon ends after a stop that was not confirmed. `lost`: the app never shows its nonce again.
+/// `unsaved`: the supervisor holds the launch, and the state has to be read again first.
+priv fn end_with_reason(lost: bool, unsaved: bool) -> str needs {
+    std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store,
+} fails { TestFail } {
+    let tmp = try { std.r#test.TempDir.with_prefix("bdev-end-")? } catch { _ => fail TestFail { msg: "temp dir" } }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let pair = start_recorded_apps(tmp.path(), 1u64)?
+    defer end_apps(mut pair)
+    let steered = steer(pair.controls[0u64], if lost { "bare" } else { "hide" })
+    try {
+        if unsaved { pair.rt.supervisor.register_launch(pair.apps[0u64].clone())? }
+        stop_failed_spawn_locked(mut pair.rt, pair.reg.service_id, pair.apps[0u64], "SUPERVISOR_REGISTER_FAILED",
+            "The launch could not be registered.")?
+        let began = std.sys.Clock.now()
+        work_once(mut pair.rt)
+        // The end of the daemon alone tries for two seconds, and a count lasts at least ten.
+        while lost && std.sys.Clock.now() - began < 8_600_000_000u64 { wait_ms_helper(200i64); work_once(mut pair.rt) }
+        let before = phases_of(pair)
+        if !lost { steered = steer(pair.controls[0u64], "serve") && steered }
+        if unsaved { mend_journal(break_journal(mut pair.rt)?)? }
+        let broken = pair.rt.needs_store_recovery()
+        stop_all_live_services_on_shutdown(mut pair.rt)
+        "steered=${steered} ${before} broken=${broken} records=${phases_of(pair)} ${listed(pair.rt.store.state_dir())?} running=${is_running(pair.apps[0u64])}"
+    } catch {
+        TestFail { msg } => fail TestFail { msg },
+        _ => fail TestFail { msg: "the stop could not be prepared" },
+    }
+}
+
+test "the end of the daemon keeps the reason of a stop and goes on with its count" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        assert end_with_reason(false, false)?
+            == "steered=true old:Stopping broken=false records= failed The launch could not be registered. running=false"
+        assert end_with_reason(true, false)?
+            == "steered=true old:Stopping broken=false records=old:Orphaned orphaned The launch could not be registered. running=true"
+    }
+}
+
+test "the end of the daemon keeps the reason of a stop also when the state has to be read again first" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        assert end_with_reason(false, true)?
+            == "steered=true old:Stopping broken=true records= failed The launch could not be registered. running=false"
+        assert end_with_reason(true, true)?
+            == "steered=true old:Stopping broken=true records=old:Orphaned orphaned The launch could not be registered. running=true"
+    }
+}
+
+/// A start failed while its app still runs. `restart`: the daemon ends before the stop is confirmed.
+/// `claim`: the stop itself cannot be saved. `wait`: the state was out of order when the wait ended.
+priv fn reason_after(how: str) -> str needs {
+    std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store,
+} fails { TestFail, Error } {
+    let tmp = try { std.r#test.TempDir.with_prefix("bdev-reason-")? } catch { _ => fail TestFail { msg: "temp dir" } }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let pair = start_recorded_apps(tmp.path(), 1u64)?
+    defer end_apps(mut pair)
+    let app = pair.apps[0u64].clone()
+    let dir = pair.rt.store.state_dir()
+    try { pair.rt.supervisor.register_launch(app.clone())? } catch { _ => fail TestFail { msg: "not registered" } }
+    let spec = try { make_steerable_http_spec(pair.reg.worktree_path, app.port, pair.controls[0u64], 8_000u64)? } catch {
+        _ => fail TestFail { msg: "no launch spec" },
+    }
+    let launched = LaunchedForWait {
+        service_id: pair.reg.service_id.clone(), preview_id: pair.reg.preview_id.clone(), generation: pair.reg.generation, spec,
+        handle: app.clone(), sup_cfg: pair.rt.sup_cfg.clone(),
+    }
+    let late = WaitReadyPhaseOutcome.Failed {
+        handle: app.clone(), failure: launch_failure("READINESS_TIMEOUT", "readiness_probe", "The app was not ready in time."),
+    }
+    if how == "restart" {
+        let step = phase3_finalize_launch_locked(mut pair.rt, launched, late)?
+        if !(step is StartStep.GiveUp { .. }) { return "not given up" }
+        let cfg = pair.rt.sup_cfg.clone()
+        let (store, _) = StateStore.open(dir)?
+        let sup = bdev.runtime.ServiceSupervisor.new(cfg)
+        let ports = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let _ = recover_state(mut store, mut sup, mut ports, cfg)?
+        return "running=${is_running(app)} ${listed(dir)?}"
+    }
+    let journal = std.path.join(dir, bdev.identity.JOURNAL_FILE_NAME)
+    let failed = try {
+        if how == "wait" { let _ = break_journal(mut pair.rt)? } else { let _ = test_run_cmd(["chmod", "0400", journal.clone()])? }
+        let begun: Result<StartStep, Error> = try { Result.Ok(phase3_finalize_launch_locked(mut pair.rt, launched, late)?) } catch { err => Result.Err(err) }
+        if how == "wait" { mend_journal(journal)? } else { let _ = test_run_cmd(["chmod", "0600", journal.clone()])? }
+        begun is Result.Err(_)
+    } catch { _ => fail TestFail { msg: "the journal could not be changed" } }
+    let recovered = try_recover_store_sync_with_store(mut pair.rt)
+    work_once(mut pair.rt)
+    "failed=${failed} recovered=${recovered} running=${is_running(app)} ${listed(dir)?}"
+}
+
+test "a start that failed keeps its reason when its stop is not confirmed or cannot be saved" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        let seen = "restart ${reason_after("restart")?}, claim ${reason_after("claim")?}, wait ${reason_after("wait")?}"
+        let late = "running=false failed The app was not ready in time."
+        assert seen == "restart ${late}, claim failed=true recovered=true ${late}, wait failed=true recovered=true ${late}"
+    }
+}
