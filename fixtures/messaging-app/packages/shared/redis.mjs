@@ -35,14 +35,15 @@ export async function keysIn(client, namespace) {
 }
 
 export async function namespaceState(client, { redisNamespace, owner }) {
-  const mark = await client.get(ownerKey(redisNamespace))
+  const readMark = () => client.get(ownerKey(redisNamespace))
+  const mark = await readMark()
   if (mark === owner) return 'ours'
-  return mark === null && !(await keysIn(client, redisNamespace)).length ? 'empty' : 'foreign'
+  if (mark !== null) return 'foreign'
+  if (!(await keysIn(client, redisNamespace)).length) return 'empty'
+  // The API and the worker can start at the same moment, so the other one may have marked it since.
+  return (await readMark()) === owner ? 'ours' : 'foreign'
 }
 
-// Marks an empty namespace. Fails if someone else has marked it since it was checked.
-export async function claimNamespace(client, { redisNamespace, owner }) {
-  if ((await client.set(ownerKey(redisNamespace), owner, { NX: true })) !== 'OK') {
-    throw new Error(`Redis namespace ${redisNamespace} was just marked by a process that ${owner} did not create`)
-  }
-}
+// Marks an empty namespace. Returns false if it has been marked since it was checked.
+export const claimNamespace = async (client, { redisNamespace, owner }) =>
+  (await client.set(ownerKey(redisNamespace), owner, { NX: true })) === 'OK'
