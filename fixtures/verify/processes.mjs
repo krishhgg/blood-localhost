@@ -34,8 +34,10 @@ const PS_LINE = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\w+\s+\w+\s+\d+\s+[\d:]+\s+\d+)\s+
 
 // `lstart` is part of the identity, so a reused PID is not mistaken for a survivor.
 export function parseProcesses(output) {
+  const lines = output.split('\n').filter((line) => line.trim())
+  if (!lines.length) throw new Error('ps listed no processes')
   const processes = []
-  for (const line of output.split('\n').filter((line) => line.trim())) {
+  for (const line of lines) {
     const match = line.match(PS_LINE)
     if (!match) throw new Error(`cannot read this ps line: ${line}`)
     const [, pid, ppid, pgid, started, stat, command] = match
@@ -77,26 +79,36 @@ export function startProcess(command, args, { cwd, env }) {
 
   // Until Node has collected the exit, the kernel cannot give the PID to anyone else.
   const rootIsOurs = () => child.pid !== undefined && child.exitCode === null && child.signalCode === null
-  let rootKey
   let gone = false
 
   // Every live process this server owns: its group, their descendants, and any seen earlier.
   // `seen` holds the proven ones. Only those may be signalled.
   async function owned() {
     if (gone) return []
-    const table = await processTable()
-    const root = table.find(({ pid }) => pid === child.pid)
-    if (rootIsOurs()) rootKey ??= root?.key
+    let ours
+    let table
+    // If the root exits while the table is read, the table is about neither state. This repeats at
+    // most once, because an exited root stays exited.
+    do {
+      ours = rootIsOurs()
+      table = await processTable()
+    } while (ours !== rootIsOurs())
+    // A PID that left the table can come back as someone else's. So can the root's, even within the
+    // same start second.
+    const live = new Set(table.map(({ key }) => key))
+    for (const [key, { pid }] of seen) if (!live.has(key) || (!ours && pid === child.pid)) seen.delete(key)
     const inGroup = ({ pgid }) => pgid === child.pid
-    const reused = root && root.key !== rootKey
+    // A stranger that leads a group with this number. One that only has the PID proves nothing about
+    // the group, which can still hold children of ours.
+    const reused = !ours && table.some((entry) => entry.pid === child.pid && inGroup(entry))
     // A known member proves that the group is still ours. Without one, its members are only reported.
-    const proven = !reused && (root || table.some((entry) => inGroup(entry) && seen.has(entry.key)))
+    const proven = ours || (!reused && table.some((entry) => inGroup(entry) && seen.has(entry.key)))
     const found = new Set(table.filter((entry) => seen.has(entry.key) || (proven && inGroup(entry))))
     // A Set visits entries that are added during the loop.
     for (const { pid } of found) for (const entry of table) if (entry.ppid === pid) found.add(entry)
     for (const entry of found) seen.set(entry.key, entry)
     if (!proven && !reused) for (const entry of table.filter(inGroup)) found.add(entry)
-    if (!found.size && !rootIsOurs()) gone = true
+    if (!found.size && !ours) gone = true
     return [...found]
   }
 
@@ -117,12 +129,12 @@ export function startProcess(command, args, { cwd, env }) {
     owned,
     // Signals only the root process, or its whole group, then waits for everything it owns.
     async terminate({ group = false, timeoutMs = 10_000 } = {}) {
-      await owned()
+      const { length: processes } = await owned()
       const began = performance.now()
       if (rootIsOurs()) signal(group ? -child.pid : child.pid, 'SIGTERM')
       const exit = await Promise.race([exited, sleep(timeoutMs, null, { ref: false })])
       const survivors = await waitUntilGone(timeoutMs - (performance.now() - began))
-      return { exit, survivors, processes: seen.size, ms: Math.round(performance.now() - began) }
+      return { exit, survivors, processes, ms: Math.round(performance.now() - began) }
     },
     // For when the process table cannot be read. Does nothing once the root has exited, because
     // then nothing proves whose group it is.
@@ -130,10 +142,22 @@ export function startProcess(command, args, { cwd, env }) {
       if (rootIsOurs()) signal(-child.pid, 'SIGKILL')
     },
     // Cleanup after a check, never part of one.
-    async kill() {
-      for (const { pid, key } of await owned()) if (seen.has(key)) signal(pid, 'SIGKILL')
-      const left = await waitUntilGone(5000)
-      if (left.length) throw new Error(`could not kill ${JSON.stringify(left)}`)
+    // Repeats the signal, because a process can start another one while it is being killed.
+    async kill(timeoutMs = 5000) {
+      const deadline = performance.now() + timeoutMs
+      let left = await owned()
+      while (left.length) {
+        if (performance.now() >= deadline) throw new Error(`could not kill ${JSON.stringify(left)}`)
+        for (const { pid, key } of left) if (seen.has(key)) signal(pid, 'SIGKILL')
+        await sleep(50)
+        left = await owned()
+      }
+    },
+    // Signals one process, after checking again that it belongs to this server.
+    async signal(pid, name) {
+      const entry = (await owned()).find((candidate) => candidate.pid === pid)
+      if (!entry || !seen.has(entry.key)) throw new Error(`PID ${pid} does not belong to this server`)
+      signal(pid, name)
     },
   }
 }

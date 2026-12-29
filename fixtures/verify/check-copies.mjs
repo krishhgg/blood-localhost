@@ -21,6 +21,11 @@ for (const file of await list('vite-app/server')) {
   pairs.push([`vite-app/server/${file}`, `next-app/16.5/server/${file}`])
 }
 
+pairs.push(
+  ['vite-app/server/identity.mjs', 'messaging-app/packages/shared/identity.mjs'],
+  ['vite-app/src/hot-edit.jsx', 'messaging-app/packages/web/src/hot-edit.jsx'],
+)
+
 for (const [a, b] of pairs) {
   const [left, right] = await Promise.all([a, b].map((file) => readFile(join(fixtures, file), 'utf8')))
   if (left !== right) throw new Error(`${a} and ${b} differ`)
