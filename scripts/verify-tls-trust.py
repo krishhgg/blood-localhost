@@ -310,6 +310,12 @@ def macos_stand_in(fx):
     (fx.home / "err").unlink()
     assert "in a window" in fx.raw("untrust").stderr
     assert not fx.raw("trust", "--json").stderr
+    assert fx.tls("untrust")["action"] == "untrusted"
+    # An isolated store opens no window, also when it is only known from the last trust.
+    assert not fx.raw("trust", "--trust-store-dir", str(fx.home / "store")).stderr
+    done = fx.raw("untrust")
+    assert done.returncode == 0 and not done.stderr, done.stderr
+    fx.tls("trust")
 
     # A user who refuses keeps both, and the next attempt still knows what to remove.
     refuse.touch()
