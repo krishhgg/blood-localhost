@@ -6637,7 +6637,11 @@ priv fn change_during_stop(change: str) -> str needs {
             .None => (),
             .Some(ctrl) => {
                 defer stop_and_release_server_ctrl(move ctrl)
-                seen = try { Result.Ok(hold_stop(root, state_dir, main, linked, ctrl.http_port(), change)?) } catch {
+                seen = try {
+                    if change == "root" || change == "scan" || change == "start" {
+                        Result.Ok(stop_unverifiable(root, state_dir, main, ctrl.http_port(), change)?)
+                    } else { Result.Ok(hold_stop(root, state_dir, main, linked, ctrl.http_port(), change)?) }
+                } catch {
                     tf => Result.Err(tf),
                 }
             },
@@ -6832,6 +6836,201 @@ test "a stop that cannot be saved signals nothing" {
     } {
         assert change_during_stop("unwritable")?
             == "refused=true signalled=false alive=true"
+    }
+}
+
+/// The only launch on disk: its phase, whether it still holds its port, and its app.
+priv fn describe_launch(state_dir: str, port: u16) -> str needs {
+    bdev.identity.Store, std.sys.Fs, std.sys.Process, std.os.Libc, bdev.runtime.OsProcSys,
+} fails { TestFail } {
+    let disk = try { bdev.identity.load_state(state_dir)? } catch { _ => fail TestFail { msg: "load state" } }
+    if disk.state.launch_records.len() != 1u64 { return "records=${disk.state.launch_records.len()}" }
+    let rec = disk.state.launch_records[0u64]
+    let alive = bdev.runtime.is_process_identity_alive(rec.root_pid, rec.root_start_unix, rec.root_start_usec) == .Some(true)
+    let stopping = rec.phase is bdev.identity.PersistedLaunchPhase.Stopping
+    "stopping=${stopping} port=${rec.port == port} alive=${alive}"
+}
+
+/// Asks for `change` until no earlier attempt is in progress. A refusal must name the process.
+priv fn unconfirmed_answer(client: Client, preview_id: str, change: str, pid: u32) -> str needs {
+    std.os.Libc, std.sys.Poll, std.sys.Clock, PeerAuth,
+} {
+    let last = ""
+    for _ in 0u64..20u64 {
+        last = send_change(client, preview_id, change)
+        if last != "SERVICE_STOP_PENDING" { break }
+        wait_ms_helper(100i64)
+    }
+    if last.contains("process ${pid})") && last.contains("may still be running") { "unconfirmed" } else { last }
+}
+
+/// Stops an app that cannot be verified, then lets it be verified again.
+/// `root`: its root cannot be read. `scan`: only a descendant cannot. `start`: the same while it
+/// starts, until the deadline.
+priv fn stop_unverifiable(
+    root: str, state_dir: str, repo: str, http_port: u16, mode: str,
+) -> str needs {
+    std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Net,
+    bdev.runtime.OsProcSys, PeerAuth, std.tasks.Tasks, bdev.identity.Store,
+} fails { TestFail } {
+    try {
+        let client = Client.discover_live(state_dir)?
+        let control = std.path.join(root, "control")
+        let port = try { pick_free_test_port()? } catch { _ => fail TestFail { msg: "port" } }
+        std.sys.write_text(control, if mode == "start" { "quiet" } else { "serve" })?
+        let spec = try { make_steerable_http_spec(repo, port, control, 3_000u64)? } catch { _ => fail TestFail { msg: "launch spec" } }
+        let command: Vec<str> = [spec.program.clone()]
+        for i in 0u64..spec.args.len() { command.push(spec.args[i].clone()) }
+        let run = RunServiceRequest {
+            cwd: repo.clone(), adapter: .Some("custom"), command, port: .Some(port), ready_path: .Some("/"),
+            ready_timeout_ms: .Some(if mode == "start" { 3_000u64 } else { 8_000u64 }),
+        }
+        let reg = client.register_worktree(repo, "default")?
+        let slot = std.sync.Shared.new_mutex<str>("")
+        defer std.sync.Shared.release_mutex<str>(move slot)
+        let steps = ""
+        scope {
+            let start = fork {
+                let res: Result<bdev.contract.ServiceSnapshot, Error> = try { Result.Ok(client.run_service(run)?) } catch { err => Result.Err(err) }
+                let text = answer_of(res)
+                std.sync.Shared.with_mutex<str, ()>(slot, |mut s: str| { s = text.clone() })
+            }
+            // The start is over by then, except when it is the start itself that is stopped.
+            if mode != "start" {
+                let _ = wait_service_snapshot_matching(client, reg.preview_id, bdev.contract.LifecycleState.Ready, 8_000u64)
+            }
+            let tracked = mode == "root"
+            if mode == "start" {
+                tracked = steer(control, "quiet")
+                // Long enough for the wait loop to see and track both descendants.
+                wait_ms_helper(700i64)
+            } else if mode == "scan" {
+                let _ = steer(control, "family")
+                let until = std.sys.Clock.now() + 2_500_000_000u64
+                while !tracked && std.sys.Clock.now() < until {
+                    let disk: Result<bdev.identity.LoadedState, bdev.identity.Error> = try {
+                        Result.Ok(bdev.identity.load_state(state_dir)?)
+                    } catch { err => Result.Err(err) }
+                    tracked = disk is Result.Ok(d) && d.state.launch_records.len() == 1u64
+                        && d.state.launch_records[0u64].known_descendants.len() == 2u64
+                    wait_ms_helper(20i64)
+                }
+            }
+            let hidden = steer(control, if mode == "root" { "hide" } else if mode == "scan" { "detach" } else { "lone" })
+            if mode != "root" { hidden = wait_file_present("${control}.worker", 4_000u64) && hidden }
+            steps = "tracked=${tracked} hidden=${hidden}"
+            let _ = start.join()
+        }
+        let .Some(app) = recorded_root(state_dir) else { return "no record" }
+        let first = std.sync.Shared.with_mutex<str, str>(slot, |mut s: str| -> str { s.clone() })
+        steps = "${steps} start=${if first.contains("process ${app.pid})") { "unconfirmed" } else { first }}"
+        if mode != "start" {
+            steps = "${steps} stop=${unconfirmed_answer(client, reg.preview_id, "stop", app.pid)}"
+            steps = "${steps} remove=${unconfirmed_answer(client, reg.preview_id, "remove", app.pid)}"
+        }
+        steps = "${steps} ${describe_launch(state_dir, port)?}"
+        let start = send_change(client, reg.preview_id, "start")
+        let resp = send_tcp_http_raw(http_port, "GET / HTTP/1.1\r\nHost: ${reg.host}:${http_port}\r\nConnection: close\r\n\r\n")?
+        steps = "${steps} start=${start} served=${resp.contains("STEERED")}"
+        // Nobody asks again: the daemon itself finishes the stop.
+        let shown = steer(control, "serve")
+        let want = if mode == "start" { bdev.contract.LifecycleState.Failed } else { bdev.contract.LifecycleState.Stopped }
+        let state = if wait_service_snapshot_matching(client, reg.preview_id, want, 8_000u64) is .Some(s) { s.state.wire_name() } else { "other" }
+        let gone = bdev.runtime.is_process_identity_alive(app.pid, app.start_unix, app.start_usec) != .Some(true)
+        let orphaned = client.events_once(0u64)?.contains("event: service.orphaned")
+        "${steps} shown=${shown} state=${state} gone=${gone} orphaned=${orphaned} ${describe_launch(state_dir, port)?}"
+    } catch {
+        std.sys.IoError { .. } => fail TestFail { msg: "io error" },
+        TestFail { msg } => fail TestFail { msg },
+        e => fail TestFail { msg: e.message() },
+    }
+}
+
+test "a stop whose root cannot be read is an error, keeps the launch and is finished later" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+        std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        assert change_during_stop("root")?
+            == "tracked=true hidden=true start=ready stop=unconfirmed remove=unconfirmed stopping=true port=true alive=true start=SERVICE_STOP_PENDING served=false shown=true state=stopped gone=true orphaned=false records=0"
+    }
+}
+
+test "a stop whose descendant scan is incomplete is an error, keeps the launch and is finished later" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+        std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        assert change_during_stop("scan")?
+            == "tracked=true hidden=true start=ready stop=unconfirmed remove=unconfirmed stopping=true port=true alive=true start=SERVICE_STOP_PENDING served=false shown=true state=stopped gone=true orphaned=false records=0"
+    }
+}
+
+test "a start that times out while a descendant cannot be read keeps the launch and is finished later" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+        std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        assert change_during_stop("start")?
+            == "tracked=true hidden=true start=unconfirmed stopping=true port=true alive=true start=SERVICE_STOP_PENDING served=false shown=true state=failed gone=true orphaned=false records=0"
+    }
+}
+
+test "a daemon that crashed during a stop finishes it at the next start and never serves the app again" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+        std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-stop-crash-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "app")
+        init_test_git_repo(repo, "main")?
+        let reg = bdev.identity.register(dir, repo, "default")?
+        let cfg = bdev.runtime.SupervisorConfig { log_writer: prepare_daemon_test_log_writer(root)? }
+        let (store, _) = StateStore.open(dir)?
+        let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let control = std.path.join(root, "control")
+        let port = pick_free_test_port()?
+        let spec = make_steerable_http_spec(reg.worktree_path, port, control, 8_000u64)?
+        let prep = prepare_and_persist_launch_intent(mut store, mut alloc, reg.service_id, reg.generation + 1u64, spec,
+            std.path.join(root, "logs"), 1u64, LaunchCrashFault.None)?
+        let spawned = spawn_and_record_launch(mut store, mut alloc, prep, spec, cfg, LaunchCrashFault.None)?
+        errdefer kill_verified_handle_quiet(mut spawned)
+        let up = steer(control, "serve")
+        provide { bdev.identity.Store.AlreadyLocked } {
+            persist_shutdown_phase_with_store(mut store, reg.service_id, spawned,
+                bdev.identity.PersistedLaunchPhase.Stopping, reg.generation + 2u64)?
+        }
+        // The daemon is gone at this point. The next one cannot read the app at first.
+        let hidden = steer(control, "hide")
+        let (next, _) = StateStore.open(dir)?
+        let sup = bdev.runtime.ServiceSupervisor.new(cfg)
+        let ports = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let report = recover_state(mut next, mut sup, mut ports, cfg)?
+        let retained = report.actions.len() == 1u64 && report.actions[0u64] is RecoveryAction.RecordShutdownRetained { .. }
+        let held = describe_launch(dir, port)?
+        let port_kept = ports.is_reserved_or_quarantined(port) && ports.quarantined_count() == 0u64
+        let rt = make_test_runtime_state(move next, move sup, move ports, cfg.clone())
+        let routed = resolve_preview_route_locked(rt, reg.host, "/") is bdev.transport.RouteDecision.Forward { .. }
+        let started: Result<(), Error> = try {
+            ensure_service_not_currently_live(rt, reg.service_id, reg.preview_id)?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        let shown = steer(control, "serve")
+        let (last, _) = StateStore.open(dir)?
+        let last_sup = bdev.runtime.ServiceSupervisor.new(cfg)
+        let last_ports = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let _ = recover_state(mut last, mut last_sup, mut last_ports, cfg)?
+        let after = describe_launch(dir, port)?
+        let gone = bdev.runtime.is_process_identity_alive(spawned.root_process.pid, spawned.root_process.start_unix,
+            spawned.root_process.start_usec) != .Some(true)
+        kill_verified_handle_quiet(mut spawned)
+        assert up && hidden && shown
+        assert retained && held == "stopping=true port=true alive=true" && port_kept
+        assert !routed && started is Result.Err(Error.Conflict { code: "SERVICE_STOP_PENDING", .. })
+        assert after == "records=0" && gone && !last_ports.is_reserved_or_quarantined(port)
     }
 }
 
