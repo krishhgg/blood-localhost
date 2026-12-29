@@ -78,6 +78,9 @@ test "listener evidence rejects an incomplete or failed kernel answer" {
     assert decode_diag_chunk(interrupted.view_of(), 4321u16, mut rows) is DiagChunk.Failed
     let failed_dump = diag_message(3u16, 2u16, [254u8, 255u8, 255u8, 255u8])
     assert decode_diag_chunk(failed_dump.view_of(), 4321u16, mut rows) is DiagChunk.Failed
+    // The end without its error code does not prove that there is no listener.
+    assert decode_diag_chunk(diag_message(3u16, 2u16, []).view_of(), 4321u16, mut rows) is DiagChunk.Failed
+    assert decode_diag_chunk(diag_message(3u16, 2u16, [0u8, 0u8, 0u8, 0u8]).view_of(), 4321u16, mut rows) is DiagChunk.Done
 }
 
 test "listener evidence requires the same sockets held by the app" {
@@ -102,6 +105,148 @@ test "listener evidence and full inspection refuse an unreadable listener table"
     provide { std.sys.Host, std.os.Libc, OsProcSys } {
         assert linux_read_ns_listening_entries("not-a-process", 4321u16) is .None
         assert capture_listener_evidence(bdev.kernel.ListenerOwnership.Unavailable) is .None
+    }
+}
+
+// A row as Linux prints it. State `0A` is a listening socket, `01` and `06` are connections.
+priv fn tcp_row(port: str, state: str, inode: str) -> str {
+    "   0: 0100007F:${port} 00000000:0000 ${state} 00000000:00000000 00:00000000 00000000  1000        0 ${inode} 1 0000000000000000 100 0 0 10 0                     \n"
+}
+
+priv const TCP_HEADER: str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode                                                     \n"
+
+priv fn listeners_of_77(
+    rows: str, namespace_link: Option<str>, answer: Option<Vec<LinuxNetListenEntry>>,
+) -> (Option<Vec<u64>>, u64) fails { std.sys.IoError } {
+    listeners_in_tables(rows, .None, namespace_link, answer)?
+}
+
+/// Asks for the listeners on port 4321 of process 77, whose tables hold `rows` and `rows6`. The
+/// kernel's answer is `answer`. Returns the inodes that were found, and how often it was asked.
+priv fn listeners_in_tables(
+    rows: str, rows6: Option<str>, namespace_link: Option<str>, answer: Option<Vec<LinuxNetListenEntry>>,
+) -> (Option<Vec<u64>>, u64) fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/77/net")?
+        std.sys.Fs.make_dir_all("/proc/77/ns")?
+        std.sys.Fs.make_dir_all("/proc/self/ns")?
+        std.sys.Fs.write("/proc/77/net/tcp", std.bytes.of_str("${TCP_HEADER}${rows}"))?
+        if rows6 is .Some(text) { std.sys.Fs.write("/proc/77/net/tcp6", std.bytes.of_str("${TCP_HEADER}${text}"))? }
+        std.sys.Fs.symlink("net:[1]", "/proc/self/ns/net")?
+        if namespace_link is .Some(link) { std.sys.Fs.symlink(link, "/proc/77/ns/net")? }
+        let asked: Vec<u64> = []
+        let found = linux_listening_entries_from("77", 4321u16) { => { asked.push(1u64); answer.clone() } }
+        let inodes: Option<Vec<u64>> = match found {
+            .Some(entries) => {
+                let out: Vec<u64> = []
+                for i in 0u64..entries.len() { out.push(entries[i].inode) }
+                .Some(out)
+            },
+            .None => .None,
+        }
+        (inodes, asked.len())
+    }
+}
+
+test "the kernel is asked for a port only in the same network namespace, and the whole table is read otherwise" {
+    // Port 4321 is 10E1. As gVisor prints it: a foreign listener after connections.
+    let mixed = "${tcp_row("10E1", "0A", "11")}${tcp_row("10E1", "01", "15")}${tcp_row("0050", "0A", "12")}${tcp_row("10E1", "06", "0")}${tcp_row("10E1", "0A", "13")}"
+    let known = LinuxNetListenEntry { endpoint: bdev.kernel.LoopbackEndpoint.ipv4_loopback(4321u16), uid: 7u32, inode: 21u64 }
+
+    // A complete answer counts, also an empty one.
+    assert listeners_of_77(mixed, .Some("net:[1]"), .Some([known]))? == (.Some([21u64]), 1u64)
+    assert listeners_of_77(mixed, .Some("net:[1]"), .Some([]))? == (.Some([]), 1u64)
+    // Without a complete answer, all rows count, in any order.
+    assert listeners_of_77(mixed, .Some("net:[1]"), .None)? == (.Some([11u64, 13u64]), 3u64)
+    // Another namespace, or one that cannot be read, is never answered from ours.
+    assert listeners_of_77(mixed, .Some("net:[2]"), .Some([known]))? == (.Some([11u64, 13u64]), 0u64)
+    assert listeners_of_77(mixed, .None, .Some([known]))? == (.Some([11u64, 13u64]), 0u64)
+
+    // The IPv6 table counts as much as the first one, and both have to be read whole.
+    let row6 = tcp_row("10E1", "0A", "14").replace("0100007F:", "00000000000000000000000001000000:")
+    assert listeners_in_tables(mixed, .Some(row6.clone()), .None, .None)? == (.Some([11u64, 13u64, 14u64]), 0u64)
+    assert listeners_in_tables(mixed, .Some(row6.repeat(30_000u64)), .None, .None)? == (.None, 0u64)
+
+    // About 6 MB of connections: only the kernel can answer.
+    let busy = "${mixed}${tcp_row("10E1", "06", "0").repeat(40_000u64)}"
+    assert listeners_of_77(busy, .Some("net:[1]"), .Some([known]))? == (.Some([21u64]), 1u64)
+    assert listeners_of_77(busy, .Some("net:[2]"), .Some([known]))? == (.None, 0u64)
+}
+
+test "a listening row that cannot be read is refused if it may be on our port" {
+    let ours = tcp_row("10E1", "0A", "11")
+    let foreign = tcp_row("10E1", "0A", "12")
+    for row in [
+        // No socket number, a user that is no number, an address of another length, no port at all.
+        tcp_row("10E1", "0A", "0"), foreign.replace(" 1000 ", " 10x0 "), foreign.replace("0100007F:", "007F:"),
+        foreign.replace(":10E1", ""), foreign.replace(":10E1", ":1XE1"),
+        // Cut inside the row.
+        "   1: 0100007F:10E1 00000000:0000 0A 00000000:00000000\n", "   1: 0100007F:10E1\n",
+    ] {
+        assert listeners_of_77("${ours}${row}", .None, .None)? == (.None, 0u64)
+    }
+    // The same on another port says nothing about ours.
+    for row in [tcp_row("0050", "0A", "0"), tcp_row("0050", "0A", "12").replace(" 1000 ", " 10x0 "), tcp_row("0000", "0A", "12")] {
+        assert listeners_of_77("${ours}${row}", .None, .None)? == (.Some([11u64]), 0u64)
+    }
+}
+
+/// Opens listeners in every form and prints one `<port>:<inode>` for each.
+priv const LISTENERS: str = """
+import os, socket, time
+def listener(family, address, port=0, v6only=None, share=False):
+    s = socket.socket(family)
+    if v6only is not None: s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, v6only)
+    if share: s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    s.bind((address, port))
+    s.listen()
+    return s
+v4, v6 = socket.AF_INET, socket.AF_INET6
+first = listener(v4, "127.0.0.1", share=True)
+open_ = [
+    first, listener(v4, "127.0.0.1", first.getsockname()[1], share=True), listener(v4, "0.0.0.0"), listener(v4, "127.0.0.2"),
+    listener(v6, "::1"), listener(v6, "::", v6only=1), listener(v6, "::", v6only=0),
+    listener(v6, "::ffff:127.0.0.1", v6only=0), listener(v6, "::ffff:0.0.0.0", v6only=0), listener(v6, "::ffff:127.0.0.2", v6only=0),
+]
+# Connections on the same ports are never listeners.
+pair = socket.create_connection(first.getsockname())
+print(*(f"{s.getsockname()[1]}:{os.fstat(s.fileno()).st_ino}" for s in open_), flush=True)
+time.sleep(30)
+"""
+
+test "the kernel's answer and the whole table show the same listeners" {
+    provide { std.sys.Host, std.os.Libc, OsProcSys } {
+        let server = try { spawn_python_script(LISTENERS, .Some(0x73616d65u64), true)? } catch {
+            err => { std.test.fail_msg("spawn failed: ${err}"); return },
+        }
+        let line = match read_line_with_timeout(mut server) {
+            .Ok(l) => l,
+            .Err(msg) => { server.abort(); std.test.fail_msg(msg); return },
+        }
+        let pid = "${server.pid()}"
+        let wrong = if linux_shares_net_namespace(pid) { "" } else { " another namespace" }
+        let loopback = ""
+        let opened = split_ascii_ws(line)
+        for i in 0u64..opened.len() {
+            let parts = opened[i].split(":")
+            let port = (parse_ascii_u64_strict(parts[0u64]) ?? 0u64).to_u16()
+            let inode = parse_ascii_u64_strict(parts[1u64]) ?? 0u64
+            let table: Vec<LinuxNetListenEntry> = []
+            let read4 = linux_read_listening_table("/proc/${pid}/net/tcp", false, port, mut table)
+            let read6 = linux_read_listening_table("/proc/${pid}/net/tcp6", true, port, mut table)
+            let asked = linux_diag_listeners(port) ?? []
+            let used = linux_read_ns_listening_entries(pid, port) ?? []
+            if !(read4 is ProcFileRead.Ok) || !(read6 is ProcFileRead.Ok) { wrong = "${wrong} ${i}: table not read" }
+            // Other programs may listen on the same port number of another address.
+            let entry: Option<LinuxNetListenEntry> = for j in 0u64..table.len() { if table[j].inode == inode { break .Some(table[j]) } } else { .None }
+            let .Some(row) = entry else { wrong = "${wrong} ${i}: not in the table"; continue }
+            if !asked.contains(row) || !used.contains(row) { wrong = "${wrong} ${i}: the kernel answers differently" }
+            loopback = "${loopback}${if row.endpoint.matches_reserved_loopback(port) { "1" } else { "0" }}"
+        }
+        server.abort()
+        if wrong != "" { std.test.fail_msg(wrong) }
+        // Only 127.0.0.1 and ::1 are safe for an app, also when mapped into IPv6.
+        assert loopback == "1100100100"
     }
 }
 
