@@ -2,6 +2,8 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
+import ctypes
+import errno
 import json
 import os
 from pathlib import Path
@@ -203,6 +205,33 @@ def stuck(fx):
     return "a daemon that does not end in time is reported with the app that still runs"
 
 
+class Skipped(Exception):
+    """This machine cannot build the case."""
+
+
+def system_hides_environment():
+    """Whether this system hides the environment of some programs from the user who runs them.
+
+    On macOS the kernel is asked for the flag it checks itself, 0x20 (CSR_ALLOW_UNRESTRICTED_DTRACE).
+    System Integrity Protection hides the environment of the system's own programs, and hosted Macs
+    have it switched off. Any answer but these two is an error."""
+    if sys.platform != "darwin":
+        return True
+    libc = ctypes.CDLL(None, use_errno=True)
+    answer = libc.csr_check(0x20)
+    known = {(0, 0): False, (-1, errno.EPERM): True}
+    key = (answer, ctypes.get_errno() if answer else 0)
+    assert key in known, f"csr_check gave an unknown answer: {key}"
+    return known[key]
+
+
+def hidden_from_user(shell):
+    """Whether bdev must refuse a root that runs `shell`. A shell somebody installed can be read."""
+    if not system_hides_environment():
+        return False
+    return sys.platform != "darwin" or os.path.realpath(shutil.which(shell)).startswith(("/bin/", "/usr/bin/"))
+
+
 def unreadable_shells(fx):
     """Shells whose environment the system hides from their own user."""
     if sys.platform == "darwin":
@@ -215,7 +244,9 @@ def unreadable_shells(fx):
 
 
 def unidentified(fx):
-    """A root whose environment cannot be read fails the start. Its app must not stay behind."""
+    """A root whose environment cannot be read fails the start. Its app must not stay behind.
+
+    Where the system hides nothing, every start must work and be verified instead."""
     script = fx.root / "app.py"
     script.write_text(APP)
     shells = unreadable_shells(fx)
@@ -236,20 +267,29 @@ def unidentified(fx):
         proc = fx.run("run", "--cwd", repo, "--adapter", "custom", "--json", command=("--", *command))
         def service(repo=os.path.realpath(repo)):
             return next(row for row in fx.json("list")["services"] if row["worktree_path"] == repo)
-        if proc.returncode == 0:
-            # Some installed shells can be read, and then the start works.
-            fx.run("stop", service()["preview_id"])
-        else:
+        # The kernel's answer decides what must happen, never the outcome of the start.
+        hidden = hidden_from_user("/bin/sh" if from_file and sys.platform == "darwin" else shell)
+        if hidden:
             refused += 1
-            assert "LAUNCH_SPAWN_FAILED" in proc.stderr, proc.stderr
+            assert proc.returncode != 0 and "LAUNCH_SPAWN_FAILED" in proc.stderr, proc
+        else:
+            assert proc.returncode == 0 and not proc.stderr, proc
+            snap = json.loads(proc.stdout)
+            assert snap["state"] == "ready" and snap["process_run_id"] and snap["readiness"]["process_verified"], snap
+            assert fx.alive(snap["process"]["pid"]) and fx.left(home), "a verified start has no running app"
+            fx.json("stop", snap["preview_id"])
         until(lambda: not fx.left(home), 15)
-        until(lambda: service()["state"] == ("failed" if proc.returncode else "stopped"))
-    assert refused, "no start failed, so nothing was tested"
+        until(lambda: service()["state"] == ("failed" if hidden else "stopped"))
+    assert bool(refused) == system_hides_environment(), refused
     assert fx.run("daemon", "stop").returncode == 0
+    if not refused:
+        return "all starts through a shell were verified, because this system hides no environment"
     return f"{refused} starts that could not be verified left no process behind"
 
 
 def unidentified_crash(fx):
+    if not system_hides_environment():
+        raise Skipped("System Integrity Protection is off, so every process can be verified")
     script, repo, home = fx.root / "app.py", fx.root / "repo", fx.root / "home"
     script.write_text(APP)
     home.mkdir()
@@ -306,13 +346,20 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="bdev-stop-", dir="/tmp") as base, ThreadPoolExecutor(4) as pool:
         base = os.path.realpath(base)
-        failed = 0
+        passed = failed = skipped = 0
         for case, job in [(case, pool.submit(run, case)) for case in chosen]:
             try:
                 print("PASS", job.result(), flush=True)
+                passed += 1
+            except Skipped as why:
+                # Only a Mac whose kernel says that it hides nothing may skip a case.
+                allowed = sys.platform == "darwin" and not system_hides_environment()
+                skipped, failed = skipped + allowed, failed + (not allowed)
+                print("SKIP" if allowed else "FAIL skipped", case.__name__, why, flush=True)
             except Exception as err:  # Report every case before failing.
                 failed += 1
                 print("FAIL", case.__name__, type(err).__name__, err, flush=True)
+        print(f"{passed} passed, {skipped} skipped, {failed} failed", flush=True)
     sys.exit(1 if failed else 0)
 
 
