@@ -53,6 +53,15 @@ if mode == "hides":
     threading.Thread(target=hide, daemon=True).start()
 if mode == "hidden":
     write("hidden", "1")
+if mode == "leaves":
+    def leave():
+        while not asked("leave"):
+            time.sleep(.02)
+        code = "import os, sys, time; open(sys.argv[1] + '/left', 'w').write(str(os.getpid())); time.sleep(60)"
+        if os.fork() == 0:
+            os.execve(sys.executable, [sys.executable, "-c", code, home], {})
+        os._exit(0)
+    threading.Thread(target=leave, daemon=True).start()
 server.serve_forever()
 """
 
@@ -202,9 +211,28 @@ def wrapper(fx):
     (snap["home"] / "leave").touch()
     until(lambda: not fx.alive(root))
     until(lambda: fx.status(snap) != 200)
+    # The preview can answer 503 while the daemon still holds the launch. A stop would then rightly end the child.
+    def service():
+        return next(row for row in fx.json("list")["services"] if row["preview_id"] == snap["preview_id"])
+    until(lambda: service()["state"] == "orphaned")
+    assert fx.status(snap) == 503
     fx.refused(fx.run("daemon", "stop"), "DAEMON_STOP_INCOMPLETE", snap["host"], child)
     assert fx.alive(child)
     return "a child that outlives its wrapper is named instead of a success"
+
+
+def left_behind(fx):
+    """The app ends right after it started a process with an empty environment. Nothing recorded that
+    process, and it cannot be verified."""
+    snap = fx.app("leaves")
+    (snap["home"] / "leave").touch()
+    left = snap["home"] / "left"
+    until(lambda: left.exists() and left.read_text())
+    child = int(left.read_text())
+    until(lambda: not fx.alive(snap["process"]["pid"]) and fx.status(snap) != 200)
+    fx.refused(fx.run("daemon", "stop"), "DAEMON_STOP_INCOMPLETE", snap["host"], child)
+    assert fx.alive(child)
+    return "a process that the app left behind unseen is named instead of a success"
 
 
 def stuck(fx):
@@ -353,7 +381,7 @@ def crash(fx):
 
 
 def main():
-    cases = [plain, slow, pending, hidden, wrapper, stuck, unidentified, unidentified_crash, crash]
+    cases = [plain, slow, pending, hidden, wrapper, left_behind, stuck, unidentified, unidentified_crash, crash]
     chosen = [case for case in cases if case.__name__ in sys.argv[2:]] or cases
     binary = str(Path(sys.argv[1]).resolve())
 

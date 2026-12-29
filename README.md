@@ -43,6 +43,7 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 - `bdev stop` and `bdev remove` never signal an app that `bdev` cannot identify. They answer `503 SERVICE_STOP_UNCONFIRMED`, and the daemon goes on trying about every two seconds. Which end this has depends on the cause:
   - The app's environment can be read but no longer holds the launch nonce, because the app replaced or cleared it. On macOS this is also what one of the system's own programs shows, such as `/bin/sh`. After at least eight such checks in a row over at least 10 seconds, a stop answers `409 SERVICE_ORPHANED` and `bdev remove` works. The app may still run, so its port stays reserved. End the process yourself. Without a stop nothing is given up, and the app is used again once it can be identified.
   - The app's environment cannot be read at all, for example on Linux when a process made itself non-dumpable. Then `bdev remove` works only after the process has ended.
+  - The app itself has exited, but a process that `bdev` never recorded is left in its process group and cannot be identified. The message names that process. After the same eight checks over 10 seconds, a stop answers `409 SERVICE_ORPHANED` and `bdev remove` works. The port stays reserved. End the process yourself.
 - `bdev daemon stop` never signals an app that it cannot identify. The daemon ends, the command fails with `DAEMON_STOP_INCOMPLETE` and names the process. End it yourself.
 - If `daemon.lock` is deleted from the state directory while the daemon runs, `bdev daemon stop` answers `DAEMON_NOT_RUNNING` although the daemon is still there. End the daemon process yourself.
 
@@ -51,7 +52,7 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 - Slow starts, runs and stops share four places. While four of them take their time, all previews answer 503 until one ends.
 - Each request opens a new connection to the app, even when the browser reuses its own.
 - If a disk hangs without an error, `bdev list`, `status`, `inspect`, `logs` and the state and diagnostics requests can block all previews until it answers.
-- Control requests over HTTP cannot use chunked transfer encoding, and their body can be at most 1 MiB.
+- Control requests over HTTP and HTTPS cannot use chunked transfer encoding. Their body can be at most 1 MiB and must arrive within 10 seconds.
 - Over HTTP, `/v1/events` sends the saved events and then ends. Following new events works only on the control socket.
 - On macOS, an app that listens on `::ffff:127.0.0.1` is not accepted. Java programs that bind to `127.0.0.1` may listen in this form.
 - If a disk is unmounted and another disk without the checkout takes its place at the same path, the system can give it the same device number. `bdev` then treats the worktree as deleted, and its preview answers 410 from then on.

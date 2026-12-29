@@ -7,9 +7,12 @@ the NSS cases need `certutil` on PATH, and CI fails without it. On macOS a stand
 trusted in the real login keychain. It adds certificates there, so it runs only on a GitHub-hosted
 machine, which is thrown away afterwards."""
 
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -70,6 +73,7 @@ class Fixture:
         self.binary, self.home, self.state = binary, home, home / "state"
         self.db, self.export = home / ".pki/nssdb", home / ".local/share/ca-certificates"
         self.tools, self.begun = home / "tools", []
+        self.unrelated_first = False
         self.tools.mkdir(parents=True)
         self.env = {"HOME": str(home), "PATH": f"{self.tools}:/usr/bin:/bin", "REAL_CERTUTIL": str(REAL),
                     **{key: os.environ[key] for key in ("LD_LIBRARY_PATH", "TMPDIR") if key in os.environ}}
@@ -223,10 +227,20 @@ class Fixture:
             return trusted.read_text().strip().lower() if trusted.exists() else None
         if not self.names():
             return None
-        pem = self.certutil("-L", "-a", "-n", self.nick)
-        shown = subprocess.run(["openssl", "x509", "-noout", "-fingerprint", "-sha256"], input=pem, text=True,
-                               capture_output=True, check=True).stdout
-        return shown.split("=")[1].strip().replace(":", "").lower()
+        # NSS prints every certificate with this subject name, newest first, so "unrelated" can come before ours.
+        unrelated, = fingerprints(self.other().read_text())
+        found = fingerprints(self.certutil("-L", "-a", "-n", self.nick))
+        assert found.count(unrelated) == 1 and len(found) == 2, \
+            f"expected the unrelated certificate {unrelated} once and one other: {found}"
+        assert not self.unrelated_first or found[0] == unrelated, "the unrelated certificate did not come first"
+        found.remove(unrelated)
+        return found[0]
+
+
+def fingerprints(text):
+    """Of every certificate in the text, in its order."""
+    blocks = re.findall("-----BEGIN CERTIFICATE-----(.+?)-----END CERTIFICATE-----", text, re.S)
+    return [hashlib.sha256(base64.b64decode(block)).hexdigest() for block in blocks]
 
 
 def until(true, seconds=10):
@@ -237,7 +251,14 @@ def until(true, seconds=10):
 
 
 def user_store(fx):
-    fx.stand_in() if sys.platform == "darwin" else fx.nss()
+    if sys.platform == "darwin":
+        fx.stand_in()
+        return
+    # The unrelated CA gets a later second than ours, because NSS then prints it first.
+    second = int(time.time())
+    until(lambda: int(time.time()) > second)
+    fx.nss()
+    fx.unrelated_first = True
 
 
 def rotate_while_asked(fx):
@@ -419,6 +440,7 @@ def linux_nss_other_certificate(fx):
     fx.certutil("-D", "-n", fx.nick)
     fx.certutil("-A", "-t", "C,,", "-n", fx.nick, "-i", fx.other("replacement"))
     fx.shows(False, False, "fingerprint")
+    assert [fx.installed()] == fingerprints(fx.other("replacement").read_text())
     assert fx.refused("untrust")[0] == "STORE_CORRUPT" and fx.names()
 
 
