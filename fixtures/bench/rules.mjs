@@ -1,4 +1,5 @@
-// When a run counts. These limits were fixed before the first real measurement. README.md says why.
+// When a run counts. These limits were fixed before the first real measurement. README.md
+// says why, and what changed after it.
 // Nothing here looks at how fast or how small a tool was, only at what the rest of the machine did.
 import { median } from './stats.mjs'
 

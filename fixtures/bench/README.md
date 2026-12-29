@@ -42,7 +42,7 @@ A trial shows that everything works. Its summary says that it is not a result. T
 
 ## The rules
 
-They are in [`rules.mjs`](rules.mjs), and the runner applies them by itself. They were written down and committed before the first real measurement. The dates in Git are our own statement, and an outside reader cannot prove the order from them. A pilot helped to choose the limits, and none of its numbers are published. If a rule has to change, all cells start again. There is no option to change a rule, except in a trial.
+They are in [`rules.mjs`](rules.mjs), and the runner applies them by itself. They were written down and committed before the first real measurement, and [changed once](#what-changed-after-the-first-measurement) after it. The dates in Git are our own statement, and an outside reader cannot prove the order from them. A pilot helped to choose the limits, and none of its numbers are published. If a rule has to change, all cells start again. There is no option to change a rule, except in a trial.
 
 A first start was stopped after one valid run, because the machine was too busy to finish in one go. Only waiting, repeating and resuming changed after that. The limits did not. That run does not count, and nobody looked at its values. All cells started again from zero.
 
@@ -122,6 +122,18 @@ Both come from `/proc` and are counted the same way for every tool. Each process
 - Compare `whole`, not `tool`. A tool that runs on the same Node.js file as the apps shares that file with them, so `tool` looks smaller than for a tool that is a program of its own. It also rises when the apps end, without the tool growing.
 - PSS also divides a program file between strangers. If another project runs the same `node` file, every server here looks up to 25 MB smaller. The bench therefore gives its runs a copy of Node.js of their own. The pilot did not, which is a second reason not to use its memory numbers.
 - CPU is a share of one core over the quiet window. A process that starts and exits inside the window is missed.
+
+## What changed after the first measurement
+
+The measurement of 29 December 2026 used the code before these changes. Its raw file cannot be continued, and its numbers must not be mixed with later ones.
+
+| Change | Why it is fair to every tool |
+| --- | --- |
+| A run in which Chromium dropped a request with `ERR_NETWORK_CHANGED` is invalid | The browser and the machine cause this, never the tool. The rule is the same for all and does not look at a time or a size |
+| `pwt` stops all its servers at once in the teardown | `direct` and `portless` already did. Changes `teardown_ms` of `pwt` |
+| Every tool is asked for the address before `start_ms` begins | `pwt` answers with a command of about 50 ms, `portless` has a fixed name, and `direct` looks for a free port. None of that is starting a server |
+| `pwt` gets free ports instead of always the same ones, and its `Pwtfile` sets `PORT` in the shell instead of through one more `env` | The other two already got free ports. The dev command is the same |
+| A run begins with a new reading of the machine | The first reading could cover the end of `npm ci`. The installs are the same for every tool |
 
 ## Limits
 
