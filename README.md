@@ -48,6 +48,7 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 
 - Installing trust in a real macOS login keychain has not been tested end to end.
 - `bdev tls trust` and `untrust` can wait for a password window. Over SSH or without a desktop, nobody may see that window. Press Ctrl-C to end the command.
+- macOS can leave this window open after the command has ended.
 
 ### Planned capabilities
 
