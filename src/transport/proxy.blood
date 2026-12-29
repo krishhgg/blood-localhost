@@ -354,6 +354,8 @@ priv struct ProxyConn {
     drop_until_ns: u64 = 0u64,
     /// The client waits for `100 Continue` and has sent nothing of its body.
     body_held: bool = false,
+    /// The app gets no more of the request body: it closed its side, or the client did.
+    upload_off: bool = false,
     local_tx: std.bytes.Bytes,
     local_tx_off: u64,
     req_rx: std.bytes.Bytes,
@@ -1523,6 +1525,7 @@ priv fn route_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, 
         conn.req_body_mode = ReqBodyMode.Empty
     }
     conn.body_held = parsed.head.expect_continue && conn.req_rx.len() == 0u64
+    conn.upload_off = false
 
     let dial_res: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
         Result.Ok(std.sys.Net.connect_start(target.addr)?)
@@ -2254,8 +2257,51 @@ priv enum ProxyStepOutcome {
     ClientDisconnected,
 }
 
-priv fn response_head_accepted(phase: RespPhase) -> bool {
-    !(phase is RespPhase.ReadingHead)
+/// Whether the app is still to get some of the request body. An app may answer before it has all of it.
+priv fn upload_goes_on(conn: ProxyConn) -> bool {
+    !conn.upload_off && (req_body_needs_more(conn.req_body_mode) || conn.c2u.pending() > 0u64)
+}
+
+priv fn stop_upload(mut conn: ProxyConn) {
+    conn.upload_off = true
+    conn.c2u.clear()
+}
+
+priv fn end_app_input(mut conn: ProxyConn) needs { std.sys.Net } {
+    let old_up = std.mem.replace<UpstreamSide>(mut conn.upstream, UpstreamSide.None)
+    match move old_up {
+        UpstreamSide.Open { duplex } => {
+            let ended = duplex_plain_half_close(move duplex)
+            set_upstream_side(mut conn, UpstreamSide.Open { duplex: move ended })
+        },
+        other => set_upstream_side(mut conn, move other),
+    }
+}
+
+/// Looks for the end of the app's side once its answer is complete. Bytes behind the answer are dropped.
+/// Returns whether there was anything.
+priv fn watch_app_side(mut conn: ProxyConn) -> bool needs { std.sys.Net } {
+    let old_up = std.mem.replace<UpstreamSide>(mut conn.upstream, UpstreamSide.None)
+    let flow = match move old_up {
+        UpstreamSide.Open { duplex } if !conn.upstream_read_eof => {
+            let (after, got) = duplex.read(mut conn.resp_rx, 16384u64)
+            set_upstream_side(mut conn, UpstreamSide.Open { duplex: move after })
+            got
+        },
+        other => {
+            set_upstream_side(mut conn, move other)
+            http.DuplexFlow.Ended
+        },
+    }
+    conn.resp_rx.clear()
+    match flow {
+        http.DuplexFlow.Moved { n } => n > 0u64,
+        http.DuplexFlow.Blocked => false,
+        http.DuplexFlow.Ended | http.DuplexFlow.Failed { .. } => {
+            stop_upload(mut conn)
+            true
+        },
+    }
 }
 
 priv fn drive_proxying<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, O: RequestObserver + ?Discard>(
@@ -2316,6 +2362,7 @@ priv fn drive_proxying<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Disca
         },
         ProxyStepOutcome.UpstreamWriteFailed => {
             if conn.resp_phase is RespPhase.ReadingHead {
+                stop_upload(mut conn)
                 let rescued = try_rescue_early_response<O>(mut eng, mut conn, mut observer)
                 if rescued {
                     drive_proxying<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
@@ -2347,9 +2394,8 @@ priv fn proxy_micro_step<O: RequestObserver + ?Discard>(
     let made_progress: bool = false
 
     // 1. Drain c2u -> upstream (crossing PreCommit -> Committed on first byte written!).
-    // Once a final upstream response head has been accepted (e.g. early 413 rejection), stop
-    // uploading so request-side write failures never tear down the response relay.
-    if !response_head_accepted(conn.resp_phase) && conn.c2u.pending() > 0u64 && (conn.upstream is UpstreamSide.Open { .. }) {
+    // This goes on after the app has begun to answer. From then on an app that takes no more ends only the upload, not its answer.
+    if !conn.upload_off && conn.c2u.pending() > 0u64 && (conn.upstream is UpstreamSide.Open { .. }) {
         let old_up = std.mem.replace<UpstreamSide>(mut conn.upstream, UpstreamSide.None)
         let (drain_st, moved) = match move old_up {
             UpstreamSide.Open { duplex: up_d } => {
@@ -2370,12 +2416,14 @@ priv fn proxy_micro_step<O: RequestObserver + ?Discard>(
             }
         }
         if drain_st is DrainStatus.Failed {
-            return ProxyStepOutcome.UpstreamWriteFailed
+            if conn.resp_phase is RespPhase.ReadingHead { return ProxyStepOutcome.UpstreamWriteFailed }
+            stop_upload(mut conn)
+            made_progress = true
         }
     }
 
-    // 2. Pump client request body -> c2u (strictly bounded by c2u.available(), stopped after final response head).
-    if !response_head_accepted(conn.resp_phase) && req_body_needs_more(conn.req_body_mode) && conn.c2u.available() > 0u64 {
+    // 2. Pump client request body -> c2u (strictly bounded by c2u.available()).
+    if !conn.upload_off && req_body_needs_more(conn.req_body_mode) && conn.c2u.available() > 0u64 {
         let body_res = pump_client_request_body(mut eng, mut conn)
         match body_res {
             ReqBodyPumpResult.Moved => {
@@ -2383,7 +2431,13 @@ priv fn proxy_micro_step<O: RequestObserver + ?Discard>(
                 conn.body_held = false
             },
             ReqBodyPumpResult.Idle => (),
-            ReqBodyPumpResult.Bad => return ProxyStepOutcome.BadClientBody,
+            ReqBodyPumpResult.Bad => {
+                if conn.resp_phase is RespPhase.ReadingHead { return ProxyStepOutcome.BadClientBody }
+                // The app learns that no more comes, and may still finish its answer.
+                stop_upload(mut conn)
+                end_app_input(mut conn)
+                made_progress = true
+            },
         }
     }
 
@@ -2443,15 +2497,18 @@ priv fn proxy_micro_step<O: RequestObserver + ?Discard>(
 
     // 5. Check completion of the HTTP response.
     if conn.resp_phase is RespPhase.Done {
-        if !(conn.upstream is UpstreamSide.None) {
+        if upload_goes_on(conn) && watch_app_side(mut conn) { made_progress = true }
+        let uploading = upload_goes_on(conn)
+        if !uploading && !(conn.upstream is UpstreamSide.None) {
             close_upstream_only(mut eng, mut conn)
         }
         let client_flushed = match conn.client {
             ClientSide.Open { duplex } => !duplex.wants_write(),
             _ => true,
         }
-        if conn.u2c.is_empty() && client_flushed {
+        if !uploading && conn.u2c.is_empty() && client_flushed {
             let can_keep_alive = conn.downstream_keep_alive
+                && !conn.upload_off
                 && !req_body_needs_more(conn.req_body_mode)
                 && !conn.client_read_eof
             if can_keep_alive {
@@ -2755,11 +2812,13 @@ priv fn pump_upstream_response_head<O: RequestObserver + ?Discard>(
         }
 
         // Case C: Final HTTP response (status >= 200).
-        let body_unknown_or_incomplete = (span.framing is http.BodyFraming.UntilClose)
-            || conn.req_is_ws_upgrade
-            || req_body_needs_more(conn.req_body_mode)
-            || conn.c2u.pending() > 0u64
-        let next_keep_alive = conn.req_keep_alive && !body_unknown_or_incomplete
+        // A client that waits for `100 Continue` sends no body after a final answer.
+        if conn.body_held || conn.req_is_ws_upgrade { stop_upload(mut conn) }
+        // Some clients end their upload when an early answer says that the connection closes, so it says so only if it will.
+        let next_keep_alive = conn.req_keep_alive
+            && !(span.framing is http.BodyFraming.UntilClose)
+            && !conn.upload_off
+            && !(upload_goes_on(conn) && reply_ends_connection(conn.resp_rx.view_range(0u64, head_end), span))
         let head_buf = std.bytes.Bytes.new()
         let empty_ws: Vec<str> = Vec.new<str>()
         let rw_res: Result<RewrittenResponseHead, ResponseRewriteError> = try {
@@ -2796,8 +2855,6 @@ priv fn pump_upstream_response_head<O: RequestObserver + ?Discard>(
             return RespHeadPumpResult.Bad { detail: "rewritten upstream response head exceeded max_head_bytes" }
         }
         conn.downstream_keep_alive = next_keep_alive
-        // Stop forwarding any queued client upload bytes once a final upstream response arrives.
-        conn.c2u.clear()
         if conn.req_is_ws_upgrade {
             observer.on_event(RequestEvent.WebSocketRejected {
                 request_id: conn.request_id.clone(),
@@ -3057,6 +3114,13 @@ priv fn handle_upstream_failure<O: RequestObserver + ?Discard>(
     let has_link = conn.route_has_linkage
     close_upstream_only(mut eng, mut conn)
     match conn.write_phase {
+        WritePhase.ResponseStarted if conn.resp_phase is RespPhase.Done && conn.u2c.is_empty() => {
+            // The client has its whole answer, so only the upload breaks off.
+            let now_ns = eng.now_ns
+            stop_upload(mut conn)
+            note_unread_upload(mut eng, mut conn)
+            begin_graceful_client_close<O>(mut eng, move conn, now_ns, TerminalOutcome.Aborted, mut observer)
+        },
         WritePhase.ResponseStarted => {
             // Response headers already started flowing to the client: abort downstream without
             // TLS close_notify so the client never treats truncated data as complete.
@@ -3566,7 +3630,7 @@ priv fn sync_interests(mut eng: Engine, conn: ProxyConn) needs { std.sys.Poll } 
                     ExchangeStage.AwaitingLocalResponse | ExchangeStage.AwaitingAdmission => conn.req_rx.len() + conn.client_post_upgrade.len() < eng.config.max_head_bytes,
                     ExchangeStage.Proxying => {
                         !conn.client_read_eof
-                            && !response_head_accepted(conn.resp_phase)
+                            && !conn.upload_off
                             && req_body_needs_more(conn.req_body_mode)
                             && conn.req_rx.len() == 0u64
                             && conn.c2u.available() > 0u64
@@ -3607,14 +3671,14 @@ priv fn sync_interests(mut eng: Engine, conn: ProxyConn) needs { std.sys.Poll } 
                         RespPhase.ReadingHead => {
                             conn.u2c.available() > 0u64 && conn.resp_rx.len() < eng.config.max_head_bytes + 4u64
                         },
-                        RespPhase.Done => false,
+                        RespPhase.Done => upload_goes_on(conn),
                         _ => !conn.upstream_read_eof && conn.resp_rx.len() == 0u64 && conn.u2c.available() > 0u64,
                     },
                     ExchangeStage.Tunneling => conn.resp_rx.len() == 0u64 && !conn.upstream_read_eof && conn.u2c.available() > 0u64,
                     _ => false,
                 }
                 let stop_up_write = (conn.stage is ExchangeStage.AwaitingAdmission)
-                    || ((conn.stage is ExchangeStage.Proxying) && response_head_accepted(conn.resp_phase))
+                    || ((conn.stage is ExchangeStage.Proxying) && conn.upload_off)
                 let want_write = !conn.upstream_write_shutdown && !stop_up_write && (conn.c2u.pending() > 0u64 || duplex.wants_write())
                 let _ = eng.poll_table.update(
                     mut eng.poller,
