@@ -5636,8 +5636,11 @@ priv fn read_stream_to_end(port: u16, req: str) -> (u64, str) needs { std.sys.Ne
     (std.sys.Clock.now(), text)
 }
 
+/// With `lasting`, one unreadable spell that goes on until the streams end. Otherwise two short
+/// ones, which together are long enough and have enough checks but must not be added up.
 priv fn drive_unreadable_streams(
     client: Client, http_port: u16, control: str, reg: bdev.contract.ServiceSnapshot, root: bdev.kernel.ProcessEvidence,
+    lasting: bool,
 ) -> Vec<str> needs {
     std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Process,
     bdev.runtime.OsProcSys, PeerAuth, std.tasks.Tasks,
@@ -5652,91 +5655,113 @@ priv fn drive_unreadable_streams(
                 "${head}Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
         }
         wait_ms_helper(500i64)
-        // Shorter than the limit, and it must not count towards the second spell.
-        if steer(control, "hide") { seen.push("hidden") }
-        wait_ms_helper(3_000i64)
-        if steer(control, "serve") && returns_to_ready(client, reg.preview_id, root) { seen.push("ready again") }
         let hidden_at = std.sys.Clock.now()
         if steer(control, "hide") { seen.push("hidden") }
-        wait_ms_helper(14_000i64)
+        if !lasting {
+            wait_ms_helper(3_000i64)
+            if steer(control, "serve") && returns_to_ready(client, reg.preview_id, root) { seen.push("ready again") }
+            if steer(control, "hide") { seen.push("hidden") }
+        }
+        wait_ms_helper(if lasting { 14_000i64 } else { 9_000i64 })
         let limit = std.sys.Clock.now()
         if bdev.runtime.is_process_identity_alive(root.pid, root.start_unix, root.start_usec) == .Some(true) { seen.push("alive") }
         let evs = try { client.events_once(0u64)? } catch { e => "event: service.orphaned ${e.message()}" }
         if !evs.contains("event: service.orphaned") && !evs.contains("event: service.failed") { seen.push("kept") }
         if steer(control, "serve") && returns_to_ready(client, reg.preview_id, root) { seen.push("recovered") }
-        // Ends a stream that is still open, so that its reader reports a late end.
-        let _ = steer(control, "quit")
+        // Ends a stream that is still open, so that its reader reports a late end. The app leaves
+        // at once and acknowledges nothing.
+        let _ = try { std.sys.write_text(control, "quit")?; true } catch { std.sys.IoError { .. } => false }
         let ends = [("events", events.join()), ("socket", socket.join())]
         for i in 0u64..ends.len() {
             let (kind, ended) = ends[i]
             let Result.Ok((at, text)) = ended else { continue }
             let ticks = text.split("tick").len()
             let status = if kind == "events" { "HTTP/1.1 200" } else { "HTTP/1.1 101" }
-            if text.starts_with(status) && at >= hidden_at + 10_000_000_000u64 && at < limit
-                && ticks > 80u64 { seen.push("${kind} ended") }
+            let alive = text.starts_with(status) && ticks > 80u64
+            if alive && at >= hidden_at + 10_000_000_000u64 && at < limit { seen.push("${kind} ended") }
+            else if alive && at >= limit { seen.push("${kind} outlived it") }
             else { seen.push("${kind}: ${(at.to_i64() - hidden_at.to_i64()) / 1_000_000i64} ms, ${ticks} ticks") }
         }
     }
     seen
 }
 
-test "open streams outlive a short unreadable spell and end after a lasting one while the app stays held" {
+priv fn run_unreadable_streams(lasting: bool) -> str needs {
+    std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.ProcSys,
+    bdev.runtime.OsProcSys, PeerAuth, bdev.identity.Store, std.tasks.Tasks,
+    std.sys.FsSys,
+    std.sys.Signals,
+} fails { TestFail, std.sys.IoError, std.sys.Nonzero, bdev.identity.Error, bdev.daemon.Error, bdev.runtime.Error, bdev.adapters.AdapterError } {
+    let tmp = std.r#test.TempDir.with_prefix("bdev-streams-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    let state_dir = std.path.join(root, "state")
+    let repo = std.path.join(root, "app")
+    init_test_git_repo(repo, "feat/streams")?
+    let writer_exe = prepare_daemon_test_log_writer(root)?
+    let sup_cfg = bdev.runtime.SupervisorConfig { log_writer: writer_exe.clone() }
+    let reg = bdev.identity.register(state_dir, repo, "default")?
+    let (store, _) = StateStore.open(state_dir)?
+    let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+    let control = std.path.join(root, "control")
+    let spec = make_steerable_http_spec(reg.worktree_path, pick_free_test_port()?, control, 5_000u64)?
+    let prep = prepare_and_persist_launch_intent(mut store, mut alloc, reg.service_id, reg.generation + 1u64, spec,
+        store.incarnation_log_dir(reg.service_id, store.next_incarnation_for(reg.service_id)), 1u64, LaunchCrashFault.None)?
+    let spawned = spawn_and_record_launch(mut store, mut alloc, prep, spec, sup_cfg, LaunchCrashFault.None)?
+    errdefer kill_verified_handle_quiet(mut spawned)
+    store.compact()?
+    let up = steer(control, "serve")
+
+    let seen: Vec<str> = []
+    let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+    defer close_server_ctrl_ch(move ctrl_ch)
+    scope {
+        let srv_task = fork {
+            let (srv, ctrl) = Server.bind(ServerConfig {
+                state_dir: state_dir.clone(), install_signals: false, log_writer: writer_exe.clone(),
+            })?
+            send_server_ctrl(ctrl_ch, move ctrl)
+            srv.run(.None)
+        }
+        let ctrl_opt = recv_server_ctrl(ctrl_ch)
+        match move ctrl_opt {
+            .None => (),
+            .Some(ctrl) => {
+                defer stop_and_release_server_ctrl(move ctrl)
+                let run: Result<Vec<str>, TestFail> = try {
+                    let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
+                    Result.Ok(drive_unreadable_streams(client, ctrl.http_port(), control, reg, spawned.root_process, lasting))
+                } catch { e => Result.Err(e) }
+                match run {
+                    Result.Ok(steps) => { seen = steps.clone() },
+                    Result.Err(TestFail { msg }) => seen.push(msg),
+                }
+            },
+        }
+        let srv_res = srv_task.join()
+        let _ = srv_res?
+    }
+    kill_verified_handle_quiet(mut spawned)
+    if !up { fail TestFail { msg: "the app did not answer" } }
+    std.text.join(seen, ",")
+}
+
+test "open streams end after a lasting unreadable spell while the app stays held" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.FsSys, std.sys.ProcSys,
         bdev.runtime.OsProcSys, PeerAuth.Live, bdev.identity.Store.Live,
     } {
-        let tmp = std.r#test.TempDir.with_prefix("bdev-streams-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = tmp.path()
-        let state_dir = std.path.join(root, "state")
-        let repo = std.path.join(root, "app")
-        init_test_git_repo(repo, "feat/streams")?
-        let writer_exe = prepare_daemon_test_log_writer(root)?
-        let sup_cfg = bdev.runtime.SupervisorConfig { log_writer: writer_exe.clone() }
-        let reg = bdev.identity.register(state_dir, repo, "default")?
-        let (store, _) = StateStore.open(state_dir)?
-        let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
-        let control = std.path.join(root, "control")
-        let spec = make_steerable_http_spec(reg.worktree_path, pick_free_test_port()?, control, 5_000u64)?
-        let prep = prepare_and_persist_launch_intent(mut store, mut alloc, reg.service_id, reg.generation + 1u64, spec,
-            store.incarnation_log_dir(reg.service_id, store.next_incarnation_for(reg.service_id)), 1u64, LaunchCrashFault.None)?
-        let spawned = spawn_and_record_launch(mut store, mut alloc, prep, spec, sup_cfg, LaunchCrashFault.None)?
-        errdefer kill_verified_handle_quiet(mut spawned)
-        store.compact()?
-        let up = steer(control, "serve")
+        assert run_unreadable_streams(true)? == "ready,hidden,alive,kept,recovered,events ended,socket ended"
+    }
+}
 
-        let seen: Vec<str> = []
-        let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
-        defer close_server_ctrl_ch(move ctrl_ch)
-        scope {
-            let srv_task = fork {
-                let (srv, ctrl) = Server.bind(ServerConfig {
-                    state_dir: state_dir.clone(), install_signals: false, log_writer: writer_exe.clone(),
-                })?
-                send_server_ctrl(ctrl_ch, move ctrl)
-                srv.run(.None)
-            }
-            let ctrl_opt = recv_server_ctrl(ctrl_ch)
-            match move ctrl_opt {
-                .None => (),
-                .Some(ctrl) => {
-                    defer stop_and_release_server_ctrl(move ctrl)
-                    let run: Result<Vec<str>, TestFail> = try {
-                        let client = try { Client.discover_live(state_dir)? } catch { e => fail TestFail { msg: e.message() } }
-                        Result.Ok(drive_unreadable_streams(client, ctrl.http_port(), control, reg, spawned.root_process))
-                    } catch { e => Result.Err(e) }
-                    match run {
-                        Result.Ok(steps) => { seen = steps.clone() },
-                        Result.Err(TestFail { msg }) => seen.push(msg),
-                    }
-                },
-            }
-            let srv_res = srv_task.join()
-            let _ = srv_res?
-        }
-        kill_verified_handle_quiet(mut spawned)
-        assert up
-        assert std.text.join(seen, ",") == "ready,hidden,ready again,hidden,alive,kept,recovered,events ended,socket ended"
+test "open streams outlive short unreadable spells, which are not added up" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.FsSys, std.sys.ProcSys,
+        bdev.runtime.OsProcSys, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        assert run_unreadable_streams(false)?
+            == "ready,hidden,ready again,hidden,alive,kept,recovered,events outlived it,socket outlived it"
     }
 }
 
