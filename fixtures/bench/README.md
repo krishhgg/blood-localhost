@@ -42,7 +42,7 @@ A trial shows that everything works. Its summary says that it is not a result. T
 
 ## The rules
 
-They are in [`rules.mjs`](rules.mjs), and the runner applies them by itself. They were written down and committed before the first real measurement. The dates in Git are our own statement, and an outside reader cannot prove the order from them. A pilot helped to choose the limits, and none of its numbers are published. If a rule has to change, all cells start again. There is no option to change a rule, except in a trial.
+They are in [`rules.mjs`](rules.mjs), and the runner applies them by itself. They were written down and committed before the first real measurement, and [changed once](#what-changed-after-the-first-measurement) after it. The dates in Git are our own statement, and an outside reader cannot prove the order from them. A pilot helped to choose the limits, and none of its numbers are published. If a rule has to change, all cells start again. There is no option to change a rule, except in a trial.
 
 A first start was stopped after one valid run, because the machine was too busy to finish in one go. Only waiting, repeating and resuming changed after that. The limits did not. That run does not count, and nobody looked at its values. All cells started again from zero.
 
@@ -66,7 +66,9 @@ Every run waits for its own quiet moment. The whole measurement has 24 hours, in
 | Less than 12 GB of memory available at any moment | In the pilot, the runs that went wrong this way had 8 to 31 GB left at one end and swapped heavily |
 | The machine swapped more than 25 MB | Swapped servers look small and answer late |
 | A changed file took more than 5 ms to be reported, before or after the steps | The edit times would describe the machine. It is normally 0.2 to 0.4 ms |
+| Chromium dropped a request because a network interface appeared or disappeared (`ERR_NETWORK_CHANGED`) | Someone started or stopped a container, for example. The page can stay empty, and that is not the tool's fault |
 | More than 3 seconds without a reading of the machine | Nobody knows what happened |
+| The process table could not be read after the teardown, in a run that had not failed | Nobody knows whether the teardown was clean. Whatever is left is still removed |
 
 The runner reads the machine once a second. None of the rules looks at how fast or small the tool was.
 
@@ -99,13 +101,13 @@ Every run builds a new repository with one worktree per app and installs the dep
 | Step | Metric | From, to |
 | --- | --- | --- |
 | Set up | `setup_ms` | The tool's one-time work: configuration, starting its proxy |
-| Start, one worktree after another | `start_ms` | Command, usable page |
+| Start, one worktree after another | `start_ms` | Command, usable page. The tool is asked for the address before |
 | Load each page 10 more times | `warm_ms` | Navigation, usable page |
 | Edit a source file 5 times per worktree | `edit_ms` | Save, new text in the open page |
 | Close the pages and wait | `idle` | Memory and CPU over 10 seconds |
 | Sleep and wait | `sleep_ms`, `asleep` | The tool's command; memory and CPU |
 | Open the sleeping page | `wake_ms` | Navigation, usable page |
-| Tear down | `teardown_ms` | The tool's own commands, until they return |
+| Tear down | `teardown_ms` | The tool's own commands, until they return. Only written if every step worked within 90 seconds, no process was left, and Ctrl-C had not come |
 
 In the `awake` control, everything stays up for a second window (`left awake`) and the pages are then opened again (`revisit_ms`). Compare `wake_ms` with that.
 
@@ -122,14 +124,26 @@ Both come from `/proc` and are counted the same way for every tool. Each process
 - PSS also divides a program file between strangers. If another project runs the same `node` file, every server here looks up to 25 MB smaller. The bench therefore gives its runs a copy of Node.js of their own. The pilot did not, which is a second reason not to use its memory numbers.
 - CPU is a share of one core over the quiet window. A process that starts and exits inside the window is missed.
 
+## What changed after the first measurement
+
+The measurement of 29 December 2026 used the code before these changes. Its raw file cannot be continued, and its numbers must not be mixed with later ones.
+
+| Change | Why it is fair to every tool |
+| --- | --- |
+| A run in which Chromium dropped a request with `ERR_NETWORK_CHANGED` is invalid | The browser and the machine cause this, never the tool. The rule is the same for all and does not look at a time or a size |
+| A run that had not failed is invalid if the process table could not be read after its teardown | The machine causes this, never the tool. The rule is the same for all |
+| `pwt` stops all its servers at once in the teardown | `direct` and `portless` already did. Changes `teardown_ms` of `pwt` |
+| Every tool is asked for the address before `start_ms` begins | `pwt` answers with a command of about 50 ms, `portless` has a fixed name, and `direct` looks for a free port. None of that is starting a server |
+| `pwt` gets free ports instead of always the same ones | The other two already got free ports. The dev command is the same |
+| A run begins with a new reading of the machine | The first reading could cover the end of `npm ci`. The installs are the same for every tool |
+
 ## Limits
 
 - Linux only.
 - pwt is put to sleep by command. Its idle timer is off, so the time a real user waits before it sleeps is not measured.
 - Portless runs on plain HTTP with `--unprivileged`, which installs no certificate and needs no `sudo`. Its default is HTTPS.
 - The machine may be shared. The rules keep out the busy moments, not every influence of other work.
-- The adapter for pwt stops the worktrees one after another, and the others stop them at once. `teardown_ms` cannot be compared until that is changed. Its `start_ms` includes a call of `pwt router url` of about 50 ms.
-- Chromium drops requests with `ERR_NETWORK_CHANGED` when a network interface appears or disappears, for example when someone starts a container. No rule catches that yet, and the raw file does not record it. If the page stays empty, the run counts as a failure of the tool.
+- The rule for `ERR_NETWORK_CHANGED` sees dropped requests only. A hot-reload socket that is closed for the same reason is not seen.
 - pwt 0.4.0 refuses to stop a server for about half a second after a wake. Every tool gets the same one-second pause before teardown, outside the measurement.
 - `start_ms` samples in one run are not alike: the eighth server starts with seven already running.
 
@@ -148,9 +162,10 @@ One JSON object per line:
 
 Write an adapter in `adapters/` and add it to `ADAPTERS` in `run.mjs`. It has a `name`, a `version()`, an `unsupported` list, and a `setup()` that returns:
 
-- `start(worktree)`: runs the tool's command and returns the URL
+- `url(worktree)`: the address of the app, asked before the clock starts
+- `start(worktree)`: runs the tool's command
 - `sleep(worktree)`: only if the tool can sleep. Loading the URL must wake it
-- `teardown()`: stops everything with the tool's own commands
+- `teardown(failed)`: stops everything with the tool's own commands, all worktrees at once. It calls `failed(error)` as soon as a step fails and goes on, so that a later Ctrl-C does not hide the failure
 
 Visits, edits, measurements and rules are shared, so an adapter cannot change them.
 

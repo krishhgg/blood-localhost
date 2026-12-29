@@ -68,6 +68,17 @@ priv enum DiagChunk {
     More,
     Done,
     Failed,
+    /// The kernel cannot answer this question at all.
+    Unsupported,
+}
+
+/// What `sock_diag` says about the listeners on a port.
+priv enum DiagAnswer {
+    Complete { rows: Vec<LinuxNetListenEntry> },
+    /// Cut, or sockets changed while they were listed. Another try can succeed.
+    Incomplete,
+    /// Another try cannot succeed, and each one can start `modprobe` where the module is missing.
+    Unsupported,
 }
 
 /// Records evidence right after a full inspection returned `VerifiedOwned`. Returns `.None`
@@ -223,6 +234,13 @@ priv fn listeners_unchanged(
 
 /// Lists every listening TCP socket on `port`. `.None` means the answer is incomplete.
 priv fn linux_diag_listeners(port: u16) -> Option<Vec<LinuxNetListenEntry>> needs { std.os.Libc } {
+    match linux_ask_diag(port) {
+        DiagAnswer.Complete { rows } => .Some(rows.clone()),
+        DiagAnswer.Incomplete | DiagAnswer.Unsupported => .None,
+    }
+}
+
+priv fn linux_ask_diag(port: u16) -> DiagAnswer needs { std.os.Libc } {
     let rows: Vec<LinuxNetListenEntry> = []
     try {
         let fd = std.os.from_raw(std.os.Libc.socket(NETLINK_FAMILY, NETLINK_SOCKET_TYPE, NETLINK_SOCK_DIAG)?)
@@ -230,21 +248,28 @@ priv fn linux_diag_listeners(port: u16) -> Option<Vec<LinuxNetListenEntry>> need
         let buf: Vec<u8> = Vec.filled<u8>(DIAG_BUFFER_BYTES, 0u8)
         for family in [DIAG_AF_INET, DIAG_AF_INET6] {
             let request = diag_request(family, port)
-            if std.os.send(fd, request.view_of())? != DIAG_REQUEST_BYTES { return .None }
+            if std.os.send(fd, request.view_of())? != DIAG_REQUEST_BYTES { return DiagAnswer.Incomplete }
             let finished = for _ in 0u64..DIAG_MAX_READS {
                 let got = std.os.recv(fd, mut buf.items.slice_mut(0u64, DIAG_BUFFER_BYTES))?
-                match decode_diag_chunk(buf.view_of()[0u64..got], port, mut rows) {
+                match decode_diag_chunk(buf.view_of()[0u64..got], family, port, mut rows) {
                     DiagChunk.More => continue,
-                    DiagChunk.Failed => return .None,
+                    DiagChunk.Failed => return DiagAnswer.Incomplete,
+                    DiagChunk.Unsupported => return DiagAnswer.Unsupported,
                     DiagChunk.Done => break true,
                 }
             } else { false }
-            if !finished { return .None }
+            if !finished { return DiagAnswer.Incomplete }
         }
-        .Some(rows)
+        DiagAnswer.Complete { rows }
     } catch {
-        std.os.Errno { .. } => .None,
+        std.os.Errno { code } => if diag_error_is_permanent(code) { DiagAnswer.Unsupported } else { DiagAnswer.Incomplete },
     }
+}
+
+/// Not allowed, no netlink or `sock_diag` in this kernel, or no handler for TCP.
+priv fn diag_error_is_permanent(code: i32) -> bool {
+    code == std.os.EPERM || code == std.os.ENOENT || code == std.os.EPROTONOSUPPORT
+        || code == std.os.EAFNOSUPPORT || code == std.os.ECONNREFUSED
 }
 
 /// One `inet_diag_req_v2` dump limited to listening TCP sockets of one family on one port.
@@ -255,6 +280,8 @@ priv fn diag_request(family: u8, port: u16) -> Vec<u8> {
     // `NLM_F_REQUEST | NLM_F_DUMP`, little-endian.
     req[6u64] = 0x01u8
     req[7u64] = 0x03u8
+    // The family is also the sequence number, which the kernel repeats in every part of its answer.
+    req[8u64] = family
     req[16u64] = family
     req[17u64] = 6u8
     // The state mask `1 << TCP_LISTEN`, little-endian.
@@ -264,7 +291,8 @@ priv fn diag_request(family: u8, port: u16) -> Vec<u8> {
     req
 }
 
-priv fn decode_diag_chunk(buf: [u8], port: u16, mut rows: Vec<LinuxNetListenEntry>) -> DiagChunk {
+/// Reads one part of the answer about `asked`, an address family.
+priv fn decode_diag_chunk(buf: [u8], asked: u8, port: u16, mut rows: Vec<LinuxNetListenEntry>) -> DiagChunk {
     let off = 0u64
     if buf.len == 0u64 { return DiagChunk.Failed }
     while off < buf.len {
@@ -273,18 +301,23 @@ priv fn decode_diag_chunk(buf: [u8], port: u16, mut rows: Vec<LinuxNetListenEntr
         let kind = read_u16_le(buf, off + 4u64)
         // The kernel sets this flag when sockets changed while it was listing them.
         if size < NLMSG_HEADER_BYTES || size > buf.len - off
-            || (read_u16_le(buf, off + 6u64) & NLM_F_DUMP_INTR) != 0u16 { return DiagChunk.Failed }
+            || (read_u16_le(buf, off + 6u64) & NLM_F_DUMP_INTR) != 0u16
+            || read_u32_le(buf, off + 8u64) != asked.to_u32() { return DiagChunk.Failed }
         let body = off + NLMSG_HEADER_BYTES
-        if kind == NLMSG_DONE {
-            // It always carries an error code. Without one, the answer proves nothing.
-            let clean = size >= NLMSG_HEADER_BYTES + 4u64 && read_u32_le(buf, body) == 0u32
-            return if clean { DiagChunk.Done } else { DiagChunk.Failed }
+        let next = off + ((size + 3u64) & ~3u64)
+        if kind == NLMSG_DONE || kind == NLMSG_ERROR {
+            // Both always carry an error code. Without one, the answer proves nothing.
+            if size < NLMSG_HEADER_BYTES + 4u64 { return DiagChunk.Failed }
+            // The kernel sends it as a negative number.
+            let code = 0u32.wrapping_sub(read_u32_le(buf, body))
+            if code == 0u32 { return if kind == NLMSG_DONE && next >= buf.len { DiagChunk.Done } else { DiagChunk.Failed } }
+            return if code < 4096u32 && diag_error_is_permanent(code.to_i32()) { DiagChunk.Unsupported } else { DiagChunk.Failed }
         }
-        if kind == NLMSG_ERROR || kind != SOCK_DIAG_BY_FAMILY || size < NLMSG_HEADER_BYTES + DIAG_REPLY_BYTES {
+        if kind != SOCK_DIAG_BY_FAMILY || size < NLMSG_HEADER_BYTES + DIAG_REPLY_BYTES {
             return DiagChunk.Failed
         }
         let row_port = (buf[body + 4u64].to_u16() << 8u16) | buf[body + 5u64].to_u16()
-        if buf[body + 1u64] != TCP_LISTEN || row_port != port { return DiagChunk.Failed }
+        if buf[body] != asked || buf[body + 1u64] != TCP_LISTEN || row_port != port { return DiagChunk.Failed }
         let .Some(address) = diag_address(buf[body], buf[body + 8u64..body + 24u64]) else { return DiagChunk.Failed }
         let family = if buf[body] == DIAG_AF_INET
             || address is bdev.kernel.EndpointAddress.LoopbackV4 | bdev.kernel.EndpointAddress.WildcardV4 {
@@ -297,7 +330,7 @@ priv fn decode_diag_chunk(buf: [u8], port: u16, mut rows: Vec<LinuxNetListenEntr
             uid: read_u32_le(buf, body + 64u64),
             inode: read_u32_le(buf, body + 68u64).to_u64(),
         })
-        off += (size + 3u64) & ~3u64
+        off = next
     }
     DiagChunk.More
 }

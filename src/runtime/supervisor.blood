@@ -373,6 +373,41 @@ pub fn readiness_loss_for_ownership(ownership: bdev.kernel.ListenerOwnership) ->
     }
 }
 
+/// What holds the port of a start that was not ready in time.
+@derive(Copy, Eq, Show)
+pub enum PortBinding {
+    Free,
+    Taken,
+    /// The app listens on it at another address than 127.0.0.1 or [::1].
+    AppBeyondLoopback,
+}
+
+/// Why a start did not become ready in time, from the last look at its processes and its port.
+pub fn not_ready_reason(
+    standing: LaunchStanding, ownership: bdev.kernel.ListenerOwnership, port: u16, binding: PortBinding, path: str,
+) -> str {
+    if standing is LaunchStanding.RootExited {
+        return "The process that was started has exited, and only processes that it left behind are running."
+    }
+    match ownership {
+        bdev.kernel.ListenerOwnership.VerifiedOwned { .. } => "The app listens on port ${port}, but gave no accepted answer on '${path}'.",
+        bdev.kernel.ListenerOwnership.ForeignOwner { foreign_pid, .. } => {
+            let who = if foreign_pid == 0u32 { "Another process" } else { "Another process (PID ${foreign_pid})" }
+            "${who} listens on port ${port}."
+        },
+        bdev.kernel.ListenerOwnership.NotListening => {
+            if binding != PortBinding.Free {
+                "Port ${port} is not free, but the app does not listen on it at 127.0.0.1 or [::1]."
+            } else { "The app is running, but does not listen on port ${port}." }
+        },
+        bdev.kernel.ListenerOwnership.Unavailable => {
+            if binding is PortBinding.AppBeyondLoopback {
+                "The app listens on port ${port} at another address than 127.0.0.1 or [::1]. Make it listen on 127.0.0.1."
+            } else { "bdev could not read which process listens on port ${port}." }
+        },
+    }
+}
+
 /// What a tree inspection proves about our authority over the launch.
 @derive(Copy, Eq, Show)
 pub enum LaunchStanding {
@@ -470,6 +505,57 @@ priv fn clear_handle_readiness(mut handle: SupervisedLaunch) {
 /// The process to name when a stop was not confirmed.
 pub fn SupervisedLaunch.unstopped_pid(handle: SupervisedLaunch) -> u32 {
     if handle.left_pid == 0u32 { handle.root_process.pid } else { handle.left_pid }
+}
+
+/// Whether the app listens on its port at another address than 127.0.0.1 or [::1].
+/// Only for a message. It proves nothing about who may answer on the port.
+pub fn SupervisedLaunch.listens_beyond_loopback(handle: SupervisedLaunch, port: u16) -> bool needs {
+    std.sys.Fs, std.os.Libc, std.sys.Process, OsProcSys,
+} {
+    let root = handle.root_process
+    // Linux gives one list for a network namespace, and the port is reserved in that of the root.
+    let entries: Vec<LinuxNetListenEntry> = []
+    if std.os.target() is .Linux {
+        let .Some(read) = linux_read_ns_listening_entries("${root.pid}", port) else { return false }
+        entries = read
+        if entries.is_empty() { return false }
+    }
+    if !is_still_process(root.pid, root.start_unix, root.start_usec) { return false }
+    // A number can go to another process during the look, so it is checked again after it.
+    if pid_listens_beyond_loopback(root.pid, port, entries)
+        && is_still_process(root.pid, root.start_unix, root.start_usec) { return true }
+    for i in 0u64..handle.known_descendants.len() {
+        let member = handle.known_descendants[i]
+        // Those that ended stay in the list, and their number may belong to another process by now.
+        if pid_listens_beyond_loopback(member.pid, port, entries)
+            && is_still_process(member.pid, member.start_unix, member.start_usec) { return true }
+    }
+    false
+}
+
+priv fn is_still_process(pid: u32, start_unix: i64, start_usec: u32) -> bool needs {
+    std.sys.Fs, std.sys.Process, OsProcSys,
+} {
+    os_read_basic_proc(pid) is BasicProcRead.Live { info } && info.start_unix == start_unix && info.start_usec == start_usec
+}
+
+/// `entries` are the listeners of the root's namespace on Linux. macOS lists them for each process.
+priv fn pid_listens_beyond_loopback(pid: u32, port: u16, entries: Vec<LinuxNetListenEntry>) -> bool needs {
+    std.sys.Fs, std.sys.Process, OsProcSys,
+} {
+    if std.os.target() is .MacOs {
+        let MacSocketScan.Ok { endpoints, .. } = macos_scan_pid_listening_sockets(pid, port) else { return false }
+        for i in 0u64..endpoints.len() {
+            if !endpoints[i].matches_reserved_loopback(port) { return true }
+        }
+        return false
+    }
+    let inodes: Vec<u64> = []
+    if !(linux_read_pid_socket_inodes(pid, mut inodes) is FdScanStatus.Ok) { return false }
+    for i in 0u64..entries.len() {
+        if u64_list_contains(inodes, entries[i].inode) && !entries[i].endpoint.matches_reserved_loopback(port) { return true }
+    }
+    false
 }
 
 /// Compares two `SupervisedLaunch` handles by their complete authoritative launch identity:
@@ -1145,12 +1231,7 @@ priv fn finalize_post_spawn_capture(
                     config.kill_reap_timeout_ms,
                     config.poll_interval_ms,
                 )
-                if shut is ShutdownOutcome.AlreadyExited { .. }
-                    || shut is ShutdownOutcome.GracefulExit { .. }
-                    || shut is ShutdownOutcome.KilledAfterGrace { .. }
-                {
-                    reap_pid_bounded(provisional.log_writer_process.pid, 500u64)
-                }
+                collect_log_writer(mut provisional, shut)
                 let unresolved = cleanup_record_if_unresolved(provisional, shut, detail)
                 fail SupervisorError.IdentityCaptureFailed {
                     detail,
@@ -1166,7 +1247,7 @@ priv fn finalize_post_spawn_capture(
                     config.kill_reap_timeout_ms,
                     config.poll_interval_ms,
                 )
-                reap_pid_bounded(provisional.log_writer_process.pid, 500u64)
+                collect_log_writer(mut provisional, shut)
                 let unresolved = cleanup_record_if_unresolved(provisional, shut, detail)
                 fail SupervisorError.LogWriterSpawnFailed {
                     detail,
@@ -1187,7 +1268,7 @@ priv fn finalize_post_spawn_capture(
                     config.kill_reap_timeout_ms,
                     config.poll_interval_ms,
                 )
-                reap_pid_bounded(provisional.log_writer_process.pid, 500u64)
+                collect_log_writer(mut provisional, shut)
                 let unresolved = cleanup_record_if_unresolved(provisional, shut, detail)
                 fail SupervisorError.LogWriterSpawnFailed {
                     detail,
@@ -1217,12 +1298,7 @@ priv fn finalize_post_spawn_capture(
                     config.kill_reap_timeout_ms,
                     config.poll_interval_ms,
                 )
-                if shut is ShutdownOutcome.AlreadyExited { .. }
-                    || shut is ShutdownOutcome.GracefulExit { .. }
-                    || shut is ShutdownOutcome.KilledAfterGrace { .. }
-                {
-                    reap_pid_bounded(provisional.log_writer_process.pid, 500u64)
-                }
+                collect_log_writer(mut provisional, shut)
                 let unresolved = cleanup_record_if_unresolved(provisional, shut, detail)
                 fail SupervisorError.IdentityCaptureFailed {
                     detail,
@@ -1232,13 +1308,18 @@ priv fn finalize_post_spawn_capture(
             // Root itself remains live/unverifiable: NEVER issue unverified root-only SIGKILL and
             // NEVER drop cleanup ownership! Retain explicit CleanupRecord with quarantined port.
             let qport: Option<u16> = if provisional.port > 0u16 { .Some(provisional.port) } else { .None }
+            // As long as it is our uncollected child it can still be stopped, so nothing is lost yet.
+            let last_outcome = if provisional.holds_unidentified_root() {
+                ShutdownOutcome.Unconfirmed { reason: detail.clone() }
+            } else {
+                ShutdownOutcome.Orphaned { reason: detail.clone() }
+            }
+            collect_log_writer(mut provisional, last_outcome)
             let rec = CleanupRecord {
                 handle: provisional,
                 quarantined_port: qport,
                 reason: detail.clone(),
-                last_outcome: ShutdownOutcome.Orphaned {
-                    reason: detail.clone(),
-                },
+                last_outcome,
             }
             fail SupervisorError.IdentityCaptureFailed {
                 detail,
@@ -2387,6 +2468,10 @@ pub fn adopt_persisted_launch(
             reason: "5-tuple process identity mismatch (PID recycled or launch_nonce changed)",
         },
         bdev.kernel.InspectionOutcome.Unavailable => {
+            // Nothing is on record that could ever show that this is our root.
+            if record.root_start_unix == 0i64 {
+                return AdoptOutcome.Orphaned { reason: "the process of a root that was never identified cannot be read" }
+            }
             adopt_unpublished(record, expected_root, .Some(ReadinessLoss.IdentityUnreadable))
         },
     }
@@ -3771,6 +3856,18 @@ pub fn ServiceSupervisor.finish_cleanup(
     }
     sup.pending_cleanups = kept
     rebuild_quarantined_ports(mut sup)
+}
+
+/// Collects the log writer of a start that failed. It ends after the app, so only a confirmed exit
+/// is worth a wait. A collected PID may belong to another process, so it is marked and not used again.
+priv fn collect_log_writer(mut handle: SupervisedLaunch, shut: ShutdownOutcome) needs { std.sys.ProcSys, std.sys.Clock } {
+    if handle.log_writer_reaped { return }
+    let max_ms = if shut is ShutdownOutcome.Orphaned { .. } | ShutdownOutcome.Unconfirmed { .. } { 0u64 } else { 500u64 }
+    if reap_pid_bounded_status(handle.log_writer_process.pid, max_ms) is .Some((code, sig)) {
+        handle.log_writer_reaped = true
+        handle.log_writer_exit_code = code
+        handle.log_writer_signal = sig
+    }
 }
 
 priv fn cleanup_record_if_unresolved(

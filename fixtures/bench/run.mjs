@@ -15,7 +15,7 @@ import { startMonitor } from './monitor.mjs'
 import { killTagged } from './processes.mjs'
 import { measureAll, RULES, TRIAL } from './rules.mjs'
 import { FIXTURES, runScenario } from './scenario.mjs'
-import { claim, describeCode, failedRuns, historyOf, resumeFile } from './session.mjs'
+import { claim, describeCode, failedRuns, historyOf, resumeFile, unrecorded } from './session.mjs'
 
 const ADAPTERS = { direct, portless, pwt }
 
@@ -104,9 +104,11 @@ const file = values.resume ?? values.out
 if (values.resume) await claim(file)
 abort.signal.throwIfAborted() // before anything is written
 const emit = (record) => appendFileSync(file, `${JSON.stringify({ ...record, rules_commit: code.rules_commit })}\n`)
+let records = []
 let history = []
 if (values.resume) {
-  const { records, cut } = resumeFile(file, session)
+  let cut
+  ;({ records, cut } = resumeFile(file, session))
   history = historyOf(records)
   Object.assign(session, { id: records[0].id, started: records[0].started })
   // Only if the bench was killed outright. Nobody else has this ID.
@@ -144,7 +146,8 @@ try {
   measuring(false) // left by a bench that was killed
   process.on('exit', () => measuring(false))
   monitor = startMonitor(session.id)
-  if (!values.resume) for (const cell of cells) if (!can(cell)) await scenario(cell) // only records that it cannot
+  // Only records that the tool cannot do this.
+  for (const cell of unrecorded(cells.filter((cell) => !can(cell)), records)) await scenario(cell)
   end = await measureAll({
     cells: cells.filter(can),
     rules,
@@ -156,8 +159,9 @@ try {
       const result = await scenario({ ...place, afterInvalid })
       if (!result.stop) failed += failedRuns([result], values.trial).length
       const notes = [result.status !== 'cut-short' && result.reason, ...result.invalid_because.map((why) => `INVALID: ${why}`)].filter(Boolean)
-      // After an interruption, also what is not in the reason, such as servers that were left running.
-      if (abort.signal.aborted || result.stop) notes.push(...result.problems.map(({ text }) => text).filter((text) => text !== result.reason))
+      // Also what is not in the reason, such as servers that were left running. The summary does not
+      // show the problems of a run that does not count.
+      if (abort.signal.aborted || result.stop || result.status === 'cut-short') notes.push(...result.problems.map(({ text }) => text).filter((text) => text !== result.reason))
       const about = `round ${place.round}  ${place.tool} x${place.worktrees} ${place.mode}`
       console.log(`${about}: ${result.status} ${result.took_seconds}s after waiting ${result.waited_seconds}s${notes.length ? ` (${notes.join('; ')})` : ''}`)
       // The records of a trial still say which runs were invalid.

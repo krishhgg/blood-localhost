@@ -677,7 +677,7 @@ priv fn stop_failed_spawn_locked(
     std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, bdev.runtime.OsProcSys,
 } fails { Error } {
     provide { bdev.identity.Store.AlreadyLocked } {
-        let .Some(rec) = rt.store.find_launch_record(service_id) else { return }
+        let .Some(rec) = launch_record_of(rt.store, handle) else { return }
         let job = claim_stop_with_store(mut rt, rec, handle, rec.generation,
             bdev.contract.LifecycleState.Failed, .Some(launch_failure(code, "spawn", message)))?
         queue_stop_with_store(mut rt, job)?
@@ -741,9 +741,9 @@ priv fn spawn_prepared_phase1_locked(
             message: "failed registering active launch: ${err}",
         }
     }
-    if handle.holds_unidentified_root() {
+    if spawn_needs_stop(rt.store, handle) {
         stop_failed_spawn_locked(mut rt, service_id, handle, "IDENTITY_CAPTURE_FAILED",
-            "The process that was started could not be identified, so it was stopped.")?
+            "The launch could not be verified after its start.")?
         fail Error.SupervisorFailed {
             code: "LAUNCH_SPAWN_FAILED",
             message: "supervised launch failed before LaunchRecorded",
@@ -847,6 +847,7 @@ priv fn phase2_wait_for_readiness(
     let spec = launched.spec.clone()
     let cfg = launched.sup_cfg.clone()
     let poll_ms = readiness_poll_ms(spec)
+    let last_ownership = bdev.kernel.ListenerOwnership.Unavailable
 
     loop {
         // Check under brief lock whether service was stopped/removed/superseded or daemon shutting down.
@@ -928,6 +929,7 @@ priv fn phase2_wait_for_readiness(
                     spec.port,
                     known_pids,
                 )
+                last_ownership = ownership
                 if ownership is bdev.kernel.ListenerOwnership.VerifiedOwned { endpoint, .. } {
                     if ownership.authorizes_route_publish(handle.root_process, handle.incarnation, spec.port) {
                         let now = std.sys.Clock.now()
@@ -954,6 +956,18 @@ priv fn phase2_wait_for_readiness(
         let now = std.sys.Clock.now()
         if now >= startup_deadline_ns {
             if standing is bdev.runtime.LaunchStanding.Unreadable { return WaitReadyPhaseOutcome.Unverified { handle } }
+            let binding = if standing is bdev.runtime.LaunchStanding.Controlled
+                && last_ownership is bdev.kernel.ListenerOwnership.Unavailable && handle.listens_beyond_loopback(spec.port) {
+                bdev.runtime.PortBinding.AppBeyondLoopback
+            } else if standing is bdev.runtime.LaunchStanding.Controlled
+                && last_ownership is bdev.kernel.ListenerOwnership.NotListening
+                && bdev.runtime.is_dual_stack_loopback_port_free(spec.port) {
+                // Only this case has a text of its own for a free port, so only it opens the port.
+                bdev.runtime.PortBinding.Free
+            } else { bdev.runtime.PortBinding.Taken }
+            let reason = bdev.runtime.not_ready_reason(
+                standing, last_ownership, spec.port, binding, spec.readiness.path,
+            )
             let secrets = collect_secrets_for_handle(shared_rt, handle)
             let (cursor, tail) = bdev.runtime.read_redacted_log_tail(
                 handle.log_dir,
@@ -966,7 +980,7 @@ priv fn phase2_wait_for_readiness(
                 failure: bdev.contract.FailureDetail {
                     code: "READINESS_TIMEOUT",
                     stage: "readiness_probe",
-                    message: "service did not pass Option A listener ownership and HTTP readiness on '${spec.readiness.path}' within ${spec.readiness.startup_timeout_ms}ms",
+                    message: "The service was not ready within ${spec.readiness.startup_timeout_ms}ms. ${reason}",
                     redacted_command: .Some(handle.redacted_command.clone()),
                     exit_code: handle.root_exit_code,
                     signal: handle.root_signal,
@@ -1011,7 +1025,9 @@ priv fn phase3_finalize_launch_locked(
     bdev.runtime.OsProcSys,
 } fails { Error } {
     if !try_recover_store_sync(mut rt) {
-        remember_failed_start(mut rt, launched.service_id, launched.handle)
+        let reason: Option<bdev.contract.FailureDetail> = .None
+        if outcome is WaitReadyPhaseOutcome.Failed { failure: detail, .. } { reason = .Some(detail.clone()) }
+        remember_failed_start(mut rt, launched.service_id, launched.handle, reason)
         fail store_sync_degraded_error(rt)
     }
     if !can_complete_start(rt, launched) || outcome is WaitReadyPhaseOutcome.CancelledByLifecycle {
@@ -1064,18 +1080,18 @@ priv fn phase3_finalize_launch_locked(
     // Only the current launch may be claimed, and only its claimant signals it. Uncertain
     // ownership permanently revokes this authority and retains the port for reconciliation.
     if !h.confirmed_exited && !h.orphaned && failure.code != "PROCESS_UNVERIFIABLE" {
-        let .Some(rec) = rt.store.find_launch_record(launched.service_id) else { fail store_sync_degraded_error(rt) }
+        let .Some(rec) = launch_record_of(rt.store, h) else { fail store_sync_degraded_error(rt) }
         let claimed: Result<StopJob, Error> = provide { bdev.identity.Store.AlreadyLocked } {
             try {
                 Result.Ok(claim_stop_with_store(mut rt, rec, h, rec.generation,
-                    bdev.contract.LifecycleState.Failed, .Some(failure))?)
+                    bdev.contract.LifecycleState.Failed, .Some(failure.clone()))?)
             } catch { err => Result.Err(err) }
         }
         match claimed {
             Result.Ok(job) => return StartStep.GiveUp { job },
             Result.Err(err) => {
                 // Nothing was signalled. The launch is stopped once the store is writable again.
-                remember_failed_start(mut rt, launched.service_id, h)
+                remember_failed_start(mut rt, launched.service_id, h, .Some(failure))
                 fail err
             },
         }
@@ -1105,7 +1121,7 @@ priv fn commit_verified_launch_with_store(
     } catch { err => Result.Err(err) }
     if result is Result.Err(_) {
         update_supervisor_launch_quiet(mut rt.supervisor, handle)
-        if !adopted { remember_failed_start(mut rt, service_id, handle) }
+        if !adopted { remember_failed_start(mut rt, service_id, handle, .None) }
         rt.store_sync_degraded = true
         schedule_store_recovery_backoff(mut rt)
         return false
@@ -1115,9 +1131,10 @@ priv fn commit_verified_launch_with_store(
 
 priv fn remember_failed_start(
     mut rt: RuntimeState, service_id: str, handle: bdev.runtime.SupervisedLaunch,
+    failure: Option<bdev.contract.FailureDetail>,
 ) {
-    if rt.store.find_launch_record(service_id) is .Some(rec) && matches_launch_record(rec, handle) {
-        rt.failed_starts.push(rec.clone())
+    if launch_record_of(rt.store, handle) is .Some(rec) && rec.service_id == service_id {
+        rt.failed_starts.push(FailedStart { record: rec, failure: failure.clone() })
     }
 }
 
@@ -1493,11 +1510,8 @@ pub fn stop_all_live_services_on_shutdown(
             if recovered {
                 let launches = rt.store.snapshot().launch_records
                 for i in 0u64..launches.len() {
-                    let rec = launches[i]
                     if rt.needs_store_recovery() { break }
-                    let _ = stop_live_service_if_running_with_store(
-                        mut rt, rec.service_id, rec.generation, bdev.contract.LifecycleState.Stopped,
-                    ) ?? ()
+                    let _ = stop_recorded_launch_with_store(mut rt, launches[i]) ?? ()
                 }
             }
         }
@@ -1664,30 +1678,24 @@ priv fn ensure_service_not_currently_live(
     service_id: str,
     preview_id: str,
 ) fails { Error } {
-    if rt.store.find_launch_record(service_id) is .Some(rec) {
-        if rt.retiring.contains(service_id) { fail stop_in_progress_error(service_id, pid_being_stopped(rt, rec)) }
-        if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned {
-            fail Error.Conflict {
-                code: "SERVICE_ORPHANED",
-                message: "Service '${preview_id}' has an unresolved orphaned process tree on quarantined port ${rec.port}.",
-                hint: .None,
-            }
+    // Any record that is left blocks the next launch, also when only the store knows it. So a service
+    // never gets a second one. `bdev stop` ends each of them, and `bdev remove` an orphaned one.
+    let .Some(rec) = rt.store.find_launch_record(service_id) else { return }
+    if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned {
+        fail Error.Conflict {
+            code: "SERVICE_ORPHANED",
+            message: "Service '${preview_id}' has an unresolved orphaned process tree on quarantined port ${rec.port}.",
+            hint: .Some("End its process yourself if it still runs. Then run 'bdev remove ${preview_id}' and register the checkout again."),
         }
-        let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
-        let inc = bdev.kernel.Incarnation { value: rec.incarnation }
-        let launches = rt.supervisor.launches_snapshot()
-        for i in 0u64..launches.len() {
-            if launches[i].service_id == sid && launches[i].incarnation == inc && !launches[i].confirmed_exited {
-                if rec.phase is bdev.identity.PersistedLaunchPhase.Stopping {
-                    fail stop_in_progress_error(service_id, pid_being_stopped(rt, rec))
-                }
-                fail Error.Conflict {
-                    code: "SERVICE_ALREADY_RUNNING",
-                    message: "Service '${preview_id}' is already active (incarnation ${rec.incarnation}).",
-                    hint: .Some("Run 'bdev stop ${preview_id}' before starting a new launch."),
-                }
-            }
-        }
+    }
+    if running_stop(rt, service_id).is_some()
+        || rec.phase is bdev.identity.PersistedLaunchPhase.Stopping | bdev.identity.PersistedLaunchPhase.Draining {
+        fail stop_in_progress_error(service_id, pid_being_stopped(rt, rec))
+    }
+    fail Error.Conflict {
+        code: "SERVICE_ALREADY_RUNNING",
+        message: "Service '${preview_id}' is already active (incarnation ${rec.incarnation}).",
+        hint: .Some("Run 'bdev stop ${preview_id}' before starting a new launch."),
     }
 }
 

@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
-import { runEach } from '../verify/cleanup.mjs'
+import { reason, runEach } from '../verify/cleanup.mjs'
 import { childEnvironment } from '../verify/environment.mjs'
 import { createWorkspace, replaceInFile } from '../verify/workspace.mjs'
 import { fileEventDelay } from './machine.mjs'
@@ -27,7 +27,7 @@ class NoLongerValid extends Error {}
 //   stop:   set if the whole measurement cannot go on. This is never about the tool.
 export async function runScenario({
   adapter, browser, count, mode, round = 1, attempt: attemptNumber = 1, options, emit, signal, monitor, rules = RULES, env: extra, log = () => {},
-  afterInvalid = false, deadline = Infinity, measuring = () => {},
+  afterInvalid = false, deadline = Infinity, measuring = () => {}, teardownLimitMs = 90_000,
 }) {
   const tag = randomUUID()
   const about = { run: tag, tool: adapter.name, fixture: options.fixture, worktrees: count, mode, round, attempt: attemptNumber }
@@ -52,6 +52,7 @@ export async function runScenario({
   let workspace
   let tool
   const fileEvents = {}
+  let networkChanges = 0
   const contexts = []
   let from
   const began = performance.now()
@@ -60,7 +61,7 @@ export async function runScenario({
   const enter = (name) => {
     signal?.throwIfAborted()
     // A run that can only become invalid ends here, so that the repeat starts sooner.
-    const reasons = reasonsToStop(monitor.between(from, Date.now()), rules)
+    const reasons = reasonsToStop(monitor.between(from, Date.now()), rules, networkChanges)
     if (reasons.length) throw new NoLongerValid(reasons.join('; '))
     phase = name
   }
@@ -81,6 +82,8 @@ export async function runScenario({
       }
       await monitor.next()
     }
+    // The run begins with a new reading, so that none of its readings covers the installs before it.
+    if (!waited) await monitor.next()
     waited = performance.now() - start
   }
 
@@ -116,6 +119,10 @@ export async function runScenario({
     const openPage = async (app) => {
       app.page = await app.context.newPage()
       app.page.on('pageerror', (error) => problems.push({ phase, text: String(error) }))
+      // Chromium drops its requests when a network interface appears or disappears on the machine.
+      app.page.on('requestfailed', (request) => {
+        if (/ERR_NETWORK_CHANGED/.test(request.failure()?.errorText)) networkChanges += 1
+      })
     }
 
     enter('start')
@@ -124,8 +131,9 @@ export async function runScenario({
       app.context = await browser.newContext()
       contexts.push(app.context)
       await openPage(app)
+      app.url = await tool.url(app)
       const began = performance.now()
-      app.url = await tool.start(app)
+      await tool.start(app)
       const commandMs = performance.now() - began
       await waitUntilHealthy(`${app.url}/healthz`, signal)
       const healthyMs = performance.now() - began
@@ -224,22 +232,40 @@ export async function runScenario({
     for (const failure of await runEach(steps)) fail(new Error(failure))
   }
   await attempt(contexts.map((context, i) => [`browser context ${i + 1}`, () => context.close()]))
+  let teardownMs // stays empty without a teardown, after a failed step and over the time limit
   if (tool) {
     // pwt 0.4.0 refuses to stop a server within about half a second of a wake. Every tool gets the
     // same pause, and it is not part of the measurement.
     await delay(1000)
-    const steps = [['teardown', async () => sample('teardown_ms', await timed(() => tool.teardown()))]]
-    for (const failure of await runEach(steps, 90_000)) fail(new Error(failure))
+    let allWorked = true
+    const failed = (error) => {
+      allWorked = false
+      fail(new Error(`teardown: ${reason(error)}`))
+    }
+    let ms
+    const failures = await runEach([['teardown', async () => (ms = await timed(() => tool.teardown(failed)))]], teardownLimitMs)
+    for (const failure of failures) fail(new Error(failure))
+    // Not inside the step: over the limit, it can still finish when the run has already ended.
+    if (allWorked && !failures.length) teardownMs = ms
   }
-  let left = []
-  await attempt([['process table', async () => (left = await waitUntilGone(tag, 5000))]])
+  let left // stays empty if the process table cannot be read
+  const unread = await runEach([['process table', async () => (left = await waitUntilGone(tag, 5000))]])
+  for (const text of unread) problems.push({ phase, text })
   // The teardown ends here. Ctrl-C before this point disturbed it, so a run that had not failed yet
   // starts again. One that had failed keeps that result.
   if (signal?.aborted && status === 'passed') [status, error, stop] = ['not-measured', signal.reason, signal.reason.message]
-  if (left.length) {
+  // The time is that of the tool's own commands. It counts only if they are known to have left nothing.
+  if (teardownMs !== undefined && left?.length === 0 && !signal?.aborted) sample('teardown_ms', teardownMs)
+  // Not the tool's fault, and nobody knows whether the teardown was clean. So a run that had not
+  // failed is invalid and is repeated. `stop` would end the whole measurement.
+  const unknown = left === undefined && status === 'passed' ? unread : []
+  if (unknown.length) [status, error] = ['cut-short', new Error(unknown[0])]
+  if (left?.length) {
     // Counted before the cleanup, so cleaning up never hides a leak.
     const count = (role) => left.filter((entry) => entry.role === role).length
     fail(new Error(`left running: ${count('supervisor')} supervisor, ${count('workload')} workload processes`))
+  }
+  if (left === undefined || left.length) {
     await attempt([['kill', async () => {
       const survivors = await killTagged(tag)
       if (survivors.length) throw new Error(`could not kill ${survivors.length} processes`)
@@ -250,7 +276,7 @@ export async function runScenario({
   // Readings come once a second, so the one after the end still belongs to the run.
   await Promise.all([from && monitor.next(), attempt([['temporary folder', async () => workspace?.remove()]])])
   const readings = from ? monitor.between(from, to + 1500) : []
-  const invalid = stop ? [stop] : reasonsInvalid({ readings, from, to, fileEvents }, rules)
+  const invalid = stop ? [stop] : [...unknown, ...reasonsInvalid({ readings, from, to, fileEvents, networkChanges }, rules)]
   const clean = (text) => {
     let cleaned = stripVTControlCharacters(String(text))
     if (workspace) cleaned = cleaned.replaceAll(workspace.root, '<workspace>')
@@ -266,6 +292,7 @@ export async function runScenario({
     restarts,
     problems: problems.map(({ phase, text }) => ({ phase, text: clean(text) })),
     file_event_ms: fileEvents,
+    network_changed_requests: networkChanges,
     waited_seconds: Math.round(waited / 1000),
     took_seconds: Math.round((performance.now() - began - waited) / 1000),
     machine: Object.fromEntries(['others_cpu', 'own_cpu', 'memory_available_mb', 'swapped_mb'].map((name) => [
