@@ -303,7 +303,9 @@ def crowd(at):
     before = at.daemon_cpu(1.5)
     waiting = [at.send("/v1/services/start", {"target": "none"}) for _ in range(80)]
     began = time.monotonic()
-    waiting += [at.send("/v1/services/stop", {"target": apps[i % WORKERS]}) for i in range(80)]
+    waiting += [at.send("/v1/services/stop", {"target": app}) for app in apps]
+    at.wait(lambda: len(list(at.root.glob("asked-*"))) == WORKERS, "the first four stops run", 3)
+    waiting += [at.send("/v1/services/stop", {"target": apps[i % WORKERS]}) for i in range(80 - WORKERS)]
     quick_began = time.monotonic()
     quick = at.send("/v1/health")
     quick.settimeout(1)
