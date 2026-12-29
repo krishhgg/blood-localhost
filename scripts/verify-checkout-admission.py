@@ -143,7 +143,11 @@ else:
             if cursor is None:
                 cursor = view["event_cursor"]
             assert view["event_cursor"] == cursor
-        assert durable() == before, "read-only projection changed durable state"
+        after = durable()
+        if after != before:
+            old, new = before[1][1], after[1][1]
+            added = new[len(old):].decode() if new.startswith(old) else "the journal was rewritten"
+            raise AssertionError(f"read-only projection changed durable state, added to the journal: {added!r}")
 
     def get(svc, expected, method="GET", tls=False, upgrade=False):
         url = urlsplit(svc["https_url" if tls else "url"])
@@ -355,6 +359,8 @@ else:
         # Its recovery saves an event, so let it finish before the next part looks at the files.
         wait_until(lambda: any(snap["preview_id"] == owner["preview_id"] and snap["ready"]
                                for snap in cli("status")["services"]))
+        # The next inspection also saves the replacement worker, which could fall into that part.
+        cli("stop", owner["preview_id"])
     print("PASS a replaced worker socket is accepted and a listener joining the port is refused")
 
     linked = repo.with_name("live-linked")
