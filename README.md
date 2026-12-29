@@ -50,6 +50,7 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 
 **Serving previews**
 
+- A page that is opened while its app starts waits for the app, up to its startup limit plus 5 seconds and 60 seconds at most. 32 requests can wait for one app and 96 for all together. The next one gets 503. WebSockets do not wait.
 - Slow starts, runs and stops share four places. While four of them take their time, all previews answer 503 until one ends.
 - Each request opens a new connection to the app, even when the browser reuses its own.
 - If a disk hangs without an error, `bdev list`, `status`, `inspect`, `logs` and the state and diagnostics requests can block all previews until it answers.

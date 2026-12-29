@@ -84,7 +84,13 @@ Valid `state` values are `"stopped"`, `"starting"`, `"ready"`, `"draining"`, `"s
 - `"orphaned"` means the process was confirmed to be a different one, or confirmed to be out of our control. A failed check alone never leads to it.
 - `"stopped"` and `"failed"` services stay down until an explicit start. A page request to one gets `503` at once and starts nothing. `"stopped"` means a person stopped the service; `"sleeping"` means Blood Localhost put it to sleep.
 - A page request to a `"sleeping"` service starts it and waits. If the service is not restartable, the request gets `503` instead and only an explicit start or wake brings the service back.
-- A page request during a launch (internal `Starting`) waits for that launch, bounded by its deadline. It never begins a second one.
+- A page request during a launch (internal `Starting`) waits for that launch, bounded by its deadline. It never begins a second one. The daemon does this too:
+  - The wait lasts the startup limit of the app plus 5 seconds, 60 seconds at most, counted from the arrival of the request. After that the answer is `503 SERVICE_NOT_READY`, and the start goes on.
+  - If the start fails, the answer is `503 SERVICE_FAILED`. If the app is stopped meanwhile, it is `503 SERVICE_NOT_READY`. A removal gives the same until the app has ended, and `410 WORKTREE_REMOVED` from then on. If its checkout is gone when the app is ready, it is `410 WORKTREE_REMOVED`.
+  - 32 requests can wait for one app and 96 for all apps together. The next one gets `503 DAEMON_BUSY` with `Retry-After: 1` at once.
+  - Nothing of the request goes to the app before the app is ready, and it is sent once at most.
+  - A WebSocket does not wait. It gets `503` at once.
+  - A client that leaves gives its place back at once. Only if it has sent more than 64 KiB, the daemon does not notice, and the place stays taken until the wait ends.
 - Allowlisted hot-module-replacement WebSocket upgrades, and the background HTTP probes an open tab sends while that socket is down, are refused while `"draining"` (both internal `Draining` and `Stopping`), `"sleeping"`, `"stopped"`, `"starting"`, or `"failed"` so open browser tabs never cancel drains or trigger wake loops.
 - `"stopped"`, `"sleeping"`, and `"removed"` must set `process: null`, `process_run_id: null`, and `readiness: null`.
 - `"ready"` must provide a non-null `process_run_id`, non-null `process`, and non-null `readiness` where `process_verified`, `listener_verified`, and `probe_passed` are all `true`.
