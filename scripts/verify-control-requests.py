@@ -114,24 +114,27 @@ class Tls:
             self.done = bool(self.ssl.SSL_get_shutdown(self.tls) & 2)
         return self.said.decode()
 
-    def flood(self, most, seconds):
-        """Asks for new keys and reads nothing, until the daemon has taken no more for a second. Returns how many
-        requests it was given, or `None` if it never stopped. The daemon ends a connection that sends more than 32 in a
-        row, so a space follows every 16. More spaces would fill a request head, whose limit is 64 KiB, before the
-        replies fill the connection."""
+    def ask_100(self):
+        """The daemon ends a connection that asks for new keys more than 32 times in a row, so a space follows every 16.
+        More spaces would fill a request head, whose limit is 64 KiB, before the replies fill the connection."""
+        for n in range(100):
+            self.ask_for_keys()
+            if n % 16 == 15 or n == 99:
+                self.write(b" ")
+                self.spaces += 1
+
+    def flood(self, most, seconds, ready=0):
+        """Sends what is written and asks for new keys, and reads nothing, until the daemon has taken no more for a second.
+        Returns how many requests it was given, or `None` if it never stopped. `ready` of them are there already."""
         until = time.monotonic() + seconds
-        for i in range(0, most, 100):
+        for i in range(ready, most, 100):
             if time.monotonic() > until:
                 return None
-            for n in range(100):
-                self.ask_for_keys()
-                if n % 16 == 15 or n == 99:
-                    self.write(b" ")
-                    self.spaces += 1
             while self.step(1, False) and self.out:
                 pass
             if self.out:
                 return i
+            self.ask_100()
         return None
 
 
@@ -297,13 +300,15 @@ def main(bdev, state):
             for stage, (first, rest, want) in stages.items():
                 with Tls(ports["https_port"], HOST) as client:
                     try:
+                        # Making them takes most of the time on a busy machine, so it happens before the request begins.
+                        ready = 60_000 if sys.platform == "linux" else 30_000
                         client.write(first)
-                        client.step(0, False)
-                        time.sleep(0.3)
+                        for _ in range(ready // 100):
+                            client.ask_100()
                         before = resident_mib(daemon_pid())
                         began = time.monotonic()
                         # The body has to be there after 10 s and the start answers after 12 s, so the flood ends before.
-                        taken = client.flood(MIB - 100, 6)
+                        taken = client.flood(MIB - 100, 6, ready)
                         took, grown = time.monotonic() - began, resident_mib(daemon_pid()) - before
                         print(f"     {stage}: {taken} key updates taken in {took:.1f} s, {grown:.1f} MiB more memory", flush=True)
                         assert taken is not None, f"the daemon still took key updates after {took:.1f} s"
