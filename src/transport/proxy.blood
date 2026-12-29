@@ -16,7 +16,6 @@ namespace bdev.transport
 
 priv const NS_PER_MS: u64 = 1000000u64
 priv const MAX_MICRO_STEPS: u64 = 32u64
-priv const FCNTL_F_DUPFD: i32 = 0i32
 priv const EPHEMERAL_DUAL_BIND_ATTEMPTS: u64 = 8u64
 
 /// Thread-safe handle to inspect bound addresses and gracefully stop a running `BoundProxy`.
@@ -794,31 +793,18 @@ priv fn engine_sweep_deadlines<O: RequestObserver + ?Discard>(
             )
         } else if conn.local_wait_deadline_ns > 0u64 && now_ns >= conn.local_wait_deadline_ns {
             conn.local_wait_deadline_ns = 0u64
-            let req_id = conn.request_id.clone()
             if conn.stage is ExchangeStage.ReadingLocalBody {
-                let unread = conn.local_body_expected - conn.req_rx.len()
-                refuse_local_request<O>(
-                    mut eng,
-                    move conn,
-                    now_ns,
-                    unread,
-                    local_error_response(408u16, "REQUEST_BODY_TIMEOUT", "The request body did not arrive in time."),
-                    TerminalOutcome.TimedOut,
-                    mut observer,
-                )
+                refuse_late_body<O>(mut eng, move conn, now_ns, mut observer)
                 continue
             }
-            queue_local_response_and_drain<O>(
-                mut eng,
-                move conn,
-                now_ns,
-                503u16,
-                "application/json",
-                req_id,
-                [],
-                "{\"schema\":\"blood-localhost/v1\",\"error\":{\"code\":\"BUSY\",\"message\":\"Timed out awaiting daemon response.\",\"http_status\":503,\"hint\":null,\"candidates\":[]}}\n",
-                TerminalOutcome.TimedOut,
-                mut observer,
+            // A preview request that waited for its admission may still be uploading.
+            let unread = if conn.stage is ExchangeStage.AwaitingAdmission && conn.admission is .Some((parsed, _)) {
+                body_still_to_come(conn, parsed)
+            } else { 0u64 }
+            refuse_local_request<O>(
+                mut eng, move conn, now_ns, unread,
+                local_error_response(503u16, "BUSY", "Timed out awaiting daemon response."),
+                TerminalOutcome.TimedOut, mut observer,
             )
         } else if conn.tls_half_close_deadline_ns > 0u64 && now_ns >= conn.tls_half_close_deadline_ns {
             conn.tls_half_close_deadline_ns = 0u64
@@ -1679,9 +1665,11 @@ priv fn local_error_response(status: u16, code: str, message: str) -> LocalHttpR
 /// its end is the end of the connection. Once an app is connected the head has left the buffer.
 priv fn body_still_to_come(conn: ProxyConn, parsed: ParsedRequestHead) -> u64 {
     let head = if conn.upstream is UpstreamSide.Open { .. } { 0u64 } else { parsed.end }
-    let (got, size) = (conn.req_rx.len() - head, parsed.head.content_length)
-    if parsed.head.chunked { std.u64.MAX } else if got < size { size - got } else { 0u64 }
+    if parsed.head.chunked { std.u64.MAX } else { less(parsed.head.content_length, less(conn.req_rx.len(), head)) }
 }
+
+/// `a - b`, or 0 if `b` is larger. A plain subtraction would end the daemon then.
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0u64 } }
 
 /// Answers a request while `unread` bytes of its body may still arrive. Closing on them would reset
 /// the connection and could destroy the answer, so they are read and dropped, within the close timeout.
@@ -1700,6 +1688,18 @@ priv fn refuse_local_request<O: RequestObserver + ?Discard>(
     let req_id = conn.request_id.clone()
     queue_local_response_and_drain<O>(
         mut eng, move conn, now_ns, resp.status, resp.content_type, req_id, resp.extra_headers, resp.body, outcome, mut observer,
+    )
+}
+
+priv fn refuse_late_body<O: RequestObserver + ?Discard>(
+    mut eng: Engine, move conn: ProxyConn, now_ns: u64, mut observer: O,
+) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    conn.local_wait_deadline_ns = 0u64
+    let unread = less(conn.local_body_expected, conn.req_rx.len())
+    refuse_local_request<O>(
+        mut eng, move conn, now_ns, unread,
+        local_error_response(408u16, "REQUEST_BODY_TIMEOUT", "The request body did not arrive in time."),
+        TerminalOutcome.TimedOut, mut observer,
     )
 }
 
@@ -1823,6 +1823,11 @@ priv fn drive_reading_local_body<L: LocalHttpHandler + ?Discard, O: RequestObser
         }
     }
 
+    // The rest can arrive while the whole daemon is suspended. Its events are handled before the deadlines.
+    if now_ns >= conn.local_wait_deadline_ns {
+        refuse_late_body<O>(mut eng, move conn, now_ns, mut observer)
+        return
+    }
     conn.local_wait_deadline_ns = 0u64
     let body_len = conn.local_body_expected
     let body_opt: Option<str> = if body_len == 0u64 {
@@ -3020,9 +3025,9 @@ priv fn duplex_plain_half_close(move d: http.Duplex) -> http.Duplex needs { std.
 priv fn end_tls_keep_socket(mut eng: Engine, mut conn: ProxyConn, move d: http.Duplex) -> Option<http.Duplex> needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
     let id = d.id()
     let kept: Option<std.os.Fd> = try {
-        let raw = std.os.Libc.fcntl(d.fd(), FCNTL_F_DUPFD, 3i32)?
-        let _ = std.os.Libc.fcntl(raw, std.os.F_SETFD, std.os.FD_CLOEXEC) ?? 0i32
-        .Some(std.os.from_raw(raw))
+        // F_DUPFD_CLOEXEC, in one step: an app that starts right now must not inherit the client's socket.
+        let dup_cloexec = if std.os.target() is .MacOs { 67i32 } else { 1030i32 }
+        .Some(std.os.from_raw(std.os.Libc.fcntl(d.fd(), dup_cloexec, 3i32)?))
     } catch { std.os.Errno { .. } => .None }
     eng.poll_table.deregister(mut eng.poller, conn.client_slot, true)
     conn.client_slot = INVALID_POLL_SLOT

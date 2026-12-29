@@ -35,18 +35,21 @@ def cpu_seconds(pid):
 
 
 def main(bdev, state):
-    def cli(*args):
-        ran = subprocess.run([bdev, *args, "--state-dir", state, "--json"], text=True, capture_output=True, timeout=60)
+    def cli(*args, at=state):
+        ran = subprocess.run([bdev, *args, "--state-dir", at, "--json"], text=True, capture_output=True, timeout=60)
         assert ran.returncode == 0, ran.stderr
         return json.loads(ran.stdout)
+
+    def health(at):
+        with socket.socket(socket.AF_UNIX) as control:
+            control.connect(json.loads((at / "discovery.json").read_text())["control_socket"])
+            control.sendall(b"GET /v1/health HTTP/1.1\r\nHost: bdev.localhost\r\nConnection: close\r\n\r\n")
+            return json.loads(control.makefile("rb").read().partition(b"\r\n\r\n")[2])
 
     cli("tls", "init")
     try:
         cli("daemon", "start", "--tls")
-        with socket.socket(socket.AF_UNIX) as control:
-            control.connect(json.loads((state / "discovery.json").read_text())["control_socket"])
-            control.sendall(b"GET /v1/health HTTP/1.1\r\nHost: bdev.localhost\r\nConnection: close\r\n\r\n")
-            ports = json.loads(control.makefile("rb").read().partition(b"\r\n\r\n")[2])
+        ports = health(state)
         token = (state / "control.token").read_text().strip()
         trust = ssl.create_default_context(cafile=str(state / "tls" / "ca.pem"))
 
@@ -82,11 +85,15 @@ def main(bdev, state):
                 assert status == 403 and "INVALID_CONTROL_TOKEN" in text and took < 1, (size, status, text, took)
 
         def refused_during_upload(scheme):
-            for more, size, want in (((), MIB, "INVALID_CONTROL_TOKEN"), ((f"X-Bdev-Control-Token: {token}",), MIB + 1,
-                                                                         "PAYLOAD_TOO_LARGE")):
-                got = ask(scheme, "POST", "/v1/services/stop", origin(scheme), *more, f"Content-Length: {size}",
-                          body=[b"x" * size])
-                assert want in got[2] and got[3] < 2, got
+            allowed = f"X-Bdev-Control-Token: {token}"
+            for more, body, want in (
+                ((f"Content-Length: {MIB}",), b"x" * MIB, (403, "INVALID_CONTROL_TOKEN")),
+                ((allowed, f"Content-Length: {MIB + 1}"), b"x" * (MIB + 1), (413, "PAYLOAD_TOO_LARGE")),
+                ((allowed, "Transfer-Encoding: chunked"), b"%x\r\n%s\r\n0\r\n\r\n" % (MIB, b"x" * MIB),
+                 (400, "UNSUPPORTED_TRANSFER_ENCODING")),
+            ):
+                status, _, text, took = ask(scheme, "POST", "/v1/services/stop", origin(scheme), *more, body=[body])
+                assert (status, json.loads(text)["error"]["code"]) == want and took < 2, (want, status, text, took)
             for host, path, want in (("127.0.0.1", "/v1/services/stop", (403, "INVALID_CONTROL_HOST")),
                                      ("p-none.bdev.localhost", "/save", (404, "ROUTE_NOT_FOUND"))):
                 status, _, text, took = ask(scheme, "POST", path, f"Content-Length: {MIB}", body=[b"x" * MIB], host=host)
@@ -119,6 +126,32 @@ def main(bdev, state):
                 for path, want in (("/", (404, "ROUTE_NOT_FOUND")), ("/v1/state", (403, "INVALID_CONTROL_HOST"))):
                     status, _, text, _ = ask(scheme, "GET", path, host=host)
                     assert (status, json.loads(text)["error"]["code"]) == want, (host, path, status, text)
+
+        def late_while_suspended(_scheme):
+            """The daemon is suspended past the deadline. Part of the body arrives in time, which ends its wait for events, and
+            the rest too late. When it wakes it finds the whole body and still does nothing with it. This needs a daemon of
+            its own."""
+            own = state.with_name("suspended")
+            cli("daemon", "start", at=own)
+            try:
+                pid, port = json.loads((own / "daemon.lock").read_text())["pid"], health(own)["http_port"]
+                with socket.create_connection(("127.0.0.1", port), timeout=20) as conn:
+                    conn.sendall("\r\n".join([
+                        "POST /v1/services/stop HTTP/1.1", f"Host: {HOST}:{port}", f"Origin: http://{HOST}:{port}",
+                        f"X-Bdev-Control-Token: {(own / 'control.token').read_text().strip()}", "Content-Length: 17", "", '{"target":',
+                    ]).encode())
+                    time.sleep(0.5)
+                    os.kill(pid, signal.SIGSTOP)
+                    try:
+                        conn.sendall(b'"no')
+                        time.sleep(10)
+                        conn.sendall(b'ne"}')
+                    finally:
+                        os.kill(pid, signal.SIGCONT)
+                    text = conn.makefile("rb").read().decode()
+                assert " 408 " in text and "REQUEST_BODY_TIMEOUT" in text, text
+            finally:
+                cli("daemon", "stop", at=own)
 
         def key_updates(_scheme):
             """A client that asks for new TLS keys during its refused upload and reads nothing back. Once it is quiet, the
@@ -160,9 +193,10 @@ def main(bdev, state):
             print("SKIP https: this Python has no TLS 1.3", flush=True)
         cases = [(scheme, case) for scheme in schemes
                  for case in (refused_first, refused_during_upload, late_body, whole_body, head, other_host)]
+        cases.append(("http", late_while_suspended))
         # The last one measures the daemon, so it runs alone.
         for together in (cases, [("https", key_updates)] if "https" in schemes else []):
-            with ThreadPoolExecutor(6) as pool:
+            with ThreadPoolExecutor(7) as pool:
                 for scheme, case, job in [(scheme, case, pool.submit(case, scheme)) for scheme, case in together]:
                     try:
                         job.result()
