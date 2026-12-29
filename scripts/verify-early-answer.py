@@ -63,6 +63,26 @@ const app = require('http').createServer((req, res) => {
 })
 app.listen(process.env.PORT, '127.0.0.1')
 """
+# Answers without reading the body and keeps its connection open, so it takes what is left of the body for its next request.
+UNREAD = """
+import http.server, os
+seen = []
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        text = " ".join(seen) if self.path == "/seen" else self.path
+        seen.append(self.path)
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(text)))
+        self.end_headers()
+        self.wfile.write(text.encode())
+
+    do_POST = do_GET
+
+http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
+"""
 # Writes its upload in parts and has the answer long before the last one.
 STREAM = """
 const http = require('http'), [host, port, path, size] = process.argv.slice(1), hash = require('crypto').createHash('sha256')
@@ -146,6 +166,33 @@ def check_stored(cli, service, trust):
     print(f"PASS an app that answers first and then stores the upload got every byte of all {len(sent)} uploads, and no connection to it is left open")
 
 
+def check_unread(cli, service, trust):
+    """A body holds a whole request, and the app does not read bodies. The app then handles that request, as it does without
+    bdev. But its answer must not reach the client, whose next request on the connection gets the answer that belongs to it."""
+    host = service["host"]
+    direct = cli("inspect", service["preview_id"])["endpoint"]["port"]
+    for scheme, key in (("http", "url"), ("https", "https_url")):
+        port = urlsplit(service[key]).port
+        client = http.client.HTTPSConnection(host, port, timeout=10, context=trust) if scheme == "https" else http.client.HTTPConnection(host, port, timeout=10)
+        for path in (f"/{scheme}-first", f"/{scheme}-second"):
+            client.request("POST", path, f"GET {path}-inner HTTP/1.1\r\nHost: x\r\n\r\n")
+            got = client.getresponse().read().decode()
+            assert got == path, f"{path} got the answer {got}"
+        client.close()
+    app = http.client.HTTPConnection("127.0.0.1", direct, timeout=10)
+    app.request("POST", "/direct", "GET /direct-inner HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert app.getresponse().read() == b"/direct"
+    app.close()
+    time.sleep(0.3)
+    app = http.client.HTTPConnection("127.0.0.1", direct, timeout=10)
+    app.request("GET", "/seen")
+    seen = collections.Counter(app.getresponse().read().decode().split())
+    app.close()
+    assert max(seen.values()) == 1, f"handled more than once: {seen}"
+    inner = sorted(path for path in seen if path.endswith("-inner"))
+    print(f"PASS a request inside a body that the app never read: its answer reaches no client, the app handled {inner}")
+
+
 def main(bdev, home):
     state, app = home / "state", home / "app"
 
@@ -209,6 +256,12 @@ def main(bdev, home):
             check_stored(cli, keeps, trust)
         else:
             print("     no Node.js, so storing after the answer was not checked")
+        unread = home / "unread"
+        unread.mkdir()
+        (unread / "app.py").write_text(UNREAD)
+        subprocess.run(["git", "init", "-qb", "main"], cwd=unread, check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "fixture", "--allow-empty"], cwd=unread, check=True)
+        check_unread(cli, cli("run", "--cwd", unread, "--adapter", "custom", command=("--", sys.executable, "app.py")), trust)
 
         def keep_uploading(answered):
             with socket.create_connection(("127.0.0.1", ports["http"]), timeout=10) as client:
