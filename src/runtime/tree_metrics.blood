@@ -208,6 +208,9 @@ priv fn next_percent(mut past: LaunchHistory, move sample: CpuSample, cores: u64
 priv struct TreeClaims {
     owner: Map<u32, u64>,
     uncertain: Vec<bool>,
+    /// An ended process of this target cannot be read. It has no memory any more, but its CPU time
+    /// is missing until its parent collects it.
+    cpu_missing: Vec<bool>,
 }
 
 priv fn started_with(info: BasicProcInfo, root: bdev.kernel.ProcessEvidence) -> bool {
@@ -244,7 +247,7 @@ priv struct UnreadableProc {
 /// `known` holds what the launches remember, with start times. `remembered` holds the PIDs of it that
 /// may still run. It decides only where the start time cannot be read, and then for every such app.
 priv fn link_unreadable(
-    procs: Vec<UnreadableProc>, owner: Map<u32, u64>, by_nonce: Map<u64, u64>,
+    procs: Vec<UnreadableProc>, owner: Map<u32, u64>, by_pid: Map<u32, BasicProcInfo>, by_nonce: Map<u64, u64>,
     known: Map<TrackedMemberIdentity, u64>, remembered: Vec<(u32, u64)>,
 ) -> Vec<(u32, u64)> {
     let links: Vec<(u32, u64)> = []
@@ -258,7 +261,11 @@ priv fn link_unreadable(
             let targets: Vec<u64> = []
             if p.nonce is .Some(n) && by_nonce.lookup(n) is .Some(t) { targets.push(t) }
             if targets.is_empty() && p.origin is .Some(o) {
-                if owner.lookup(o.ppid) is .Some(t) { targets.push(t) } else { targets = targets_of(links, o.ppid) }
+                // As for readable processes, a parent is never younger than its child.
+                if owner.lookup(o.ppid) is .Some(t) {
+                    if by_pid.lookup(o.ppid) is .Some(above)
+                        && start_time_not_before(o.start_unix, o.start_usec, above.start_unix, above.start_usec) { targets.push(t) }
+                } else if !younger_unreadable(procs, o) { targets = targets_of(links, o.ppid) }
             }
             if targets.is_empty() {
                 if p.origin is .Some(o) {
@@ -275,6 +282,33 @@ priv fn link_unreadable(
     links
 }
 
+/// Whether the unreadable process with this one's parent PID started later, so that it is not the parent.
+priv fn younger_unreadable(procs: Vec<UnreadableProc>, child: ProcOrigin) -> bool {
+    for i in 0u64..procs.len() {
+        if procs[i].pid == child.ppid && procs[i].origin is .Some(above) {
+            return !start_time_not_before(child.start_unix, child.start_usec, above.start_unix, above.start_usec)
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum UnreadableState {
+    /// It runs, or nobody can say.
+    Running,
+    /// It has ended, and its parent has not collected it yet.
+    Ended,
+    Gone,
+}
+
+/// What became of an unreadable process since the first look. `exited` is what other calls say.
+priv fn unreadable_state(first: Option<ProcOrigin>, now: Option<ProcOrigin>, exited: bool) -> UnreadableState {
+    let .Some(n) = now else { return if exited { UnreadableState.Gone } else { UnreadableState.Running } }
+    // Another process has the PID now. It is newer than the scan.
+    if first is .Some(f) && (f.start_unix != n.start_unix || f.start_usec != n.start_usec) { return UnreadableState.Gone }
+    if n.is_zombie { UnreadableState.Ended } else { UnreadableState.Running }
+}
+
 priv fn targets_of(pairs: Vec<(u32, u64)>, pid: u32) -> Vec<u64> {
     let out: Vec<u64> = []
     for i in 0u64..pairs.len() {
@@ -289,7 +323,7 @@ priv fn targets_of(pairs: Vec<(u32, u64)>, pid: u32) -> Vec<u64> {
 priv fn claim_processes(
     snapshot: ProcEnumSnapshot, targets: Vec<TreeTarget>, history: TreeHistory,
 ) -> TreeClaims needs { std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys } {
-    let claims = TreeClaims { owner: Map.new<u32, u64>(), uncertain: [] }
+    let claims = TreeClaims { owner: Map.new<u32, u64>(), uncertain: [], cpu_missing: [] }
     let by_nonce: Map<u64, u64> = Map.new<u64, u64>()
     let by_group: Map<u32, u64> = Map.new<u32, u64>()
     // By PID and start time: the launches also remember processes that ended long ago.
@@ -313,6 +347,7 @@ priv fn claim_processes(
             _ => { unsure = true },
         }
         claims.uncertain.push(unsure)
+        claims.cpu_missing.push(false)
         by_nonce.insert(target.root.launch_nonce, t)
         by_group.insert(target.root.pgid, t)
         for i in 0u64..target.known.len() { known.insert(target.known[i], t) }
@@ -377,14 +412,28 @@ priv fn claim_processes(
     let unreadable: Vec<UnreadableProc> = []
     for i in 0u64..snapshot.unreadable_pids.len() {
         let pid = snapshot.unreadable_pids[i]
+        // The start time first: most unreadable processes on macOS are older than every app.
+        let origin = os_read_origin_of_unreadable(pid)
+        if origin is .Some(o) {
+            let after_any_root = for t in 0u64..targets.len() {
+                if start_time_not_before(o.start_unix, o.start_usec, targets[t].root.start_unix, targets[t].root.start_usec) { break true }
+            } else { false }
+            if !after_any_root { continue }
+        }
         let nonce: Option<u64> = if os_read_candidate_launch_nonce(pid) is NonceReadOutcome.Found { nonce: n } { .Some(n) } else { .None }
-        unreadable.push(UnreadableProc { pid, nonce, origin: os_read_origin_of_unreadable(pid) })
+        unreadable.push(UnreadableProc { pid, nonce, origin })
     }
-    let links = link_unreadable(unreadable, claims.owner, by_nonce, known, remembered)
+    let links = link_unreadable(unreadable, claims.owner, by_pid, by_nonce, known, remembered)
     for i in 0u64..links.len() {
         let (pid, t) = links[i]
-        // An ended one still counts until it is collected: its CPU time cannot be read either.
-        if !pid_confirmed_exited_or_zombie(pid) || os_read_origin_of_unreadable(pid).is_some() { claims.uncertain[t] = true }
+        let first: Option<ProcOrigin> = for k in 0u64..unreadable.len() {
+            if unreadable[k].pid == pid { break unreadable[k].origin }
+        } else { .None }
+        match unreadable_state(first, os_read_origin_of_unreadable(pid), pid_confirmed_exited_or_zombie(pid)) {
+            UnreadableState.Running => { claims.uncertain[t] = true },
+            UnreadableState.Ended => { claims.cpu_missing[t] = true },
+            UnreadableState.Gone => (),
+        }
     }
     claims
 }
@@ -500,7 +549,7 @@ priv fn measure_trees(
             let sums = read_members(parents_first(snapshot.procs, claims.owner, t))
             reading.memory_bytes = sums.memory
             past.members = sums.live
-            if sums.cpu is .Some(members) {
+            if sums.cpu is .Some(members) && !claims.cpu_missing[t] {
                 reading.cpu_ns = total_cpu(members)
                 let sample = CpuSample { at_ns: now, youngest_unix, youngest_usec, members }
                 reading.cpu_percent = next_percent(mut past, move sample, cores)
