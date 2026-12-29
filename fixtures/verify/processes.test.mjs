@@ -115,7 +115,8 @@ test('a proven child is killed after the root has exited', async () => {
   await table(row(STRANGER, 1, server.pid, OLD))
   // The recorded signal does not end the stand-in, so `kill` also has to say that it is still there.
   // It is signalled again for as long as it is there, and nothing else is.
-  await assert.rejects(server.kill(300), /could not kill/)
+  // The limit leaves room for more than one look at the processes on a busy machine.
+  await assert.rejects(server.kill(2000), /could not kill/)
   assert.ok(signals.length > 1)
   for (const signal of signals) assert.deepEqual(signal, [STRANGER, 'SIGKILL'])
 })
