@@ -1,10 +1,33 @@
 import { execFile, spawn } from 'node:child_process'
+import { randomInt } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 
 const run = promisify(execFile)
+
+// The first of `count` ports in a row that are all free, and also free `offset` higher. Below the
+// ports that systems hand out by themselves, so that nobody gets one of them by chance.
+export async function freePortBlock(count, offset = 0) {
+  const isFree = async (port) => {
+    const server = createServer().listen(port, '127.0.0.1')
+    try {
+      await once(server, 'listening')
+    } catch {
+      return false
+    }
+    server.close()
+    await once(server, 'close')
+    return true
+  }
+  for (let tries = 0; tries < 100; tries++) {
+    const first = randomInt(10_000, 32_768 - offset - count)
+    const ports = Array.from({ length: count }, (_, i) => first + i)
+    if ((await Promise.all([...ports, ...ports.map((port) => port + offset)].map(isFree))).every(Boolean)) return first
+  }
+  throw new Error(`no ${count} free ports in a row`)
+}
 
 export async function freePort() {
   const server = createServer().listen(0, '127.0.0.1')

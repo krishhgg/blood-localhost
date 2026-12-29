@@ -66,6 +66,7 @@ Every run waits for its own quiet moment. The whole measurement has 24 hours, in
 | Less than 12 GB of memory available at any moment | In the pilot, the runs that went wrong this way had 8 to 31 GB left at one end and swapped heavily |
 | The machine swapped more than 25 MB | Swapped servers look small and answer late |
 | A changed file took more than 5 ms to be reported, before or after the steps | The edit times would describe the machine. It is normally 0.2 to 0.4 ms |
+| Chromium dropped a request because a network interface appeared or disappeared (`ERR_NETWORK_CHANGED`) | Someone started or stopped a container, for example. The page can stay empty, and that is not the tool's fault |
 | More than 3 seconds without a reading of the machine | Nobody knows what happened |
 
 The runner reads the machine once a second. None of the rules looks at how fast or small the tool was.
@@ -99,7 +100,7 @@ Every run builds a new repository with one worktree per app and installs the dep
 | Step | Metric | From, to |
 | --- | --- | --- |
 | Set up | `setup_ms` | The tool's one-time work: configuration, starting its proxy |
-| Start, one worktree after another | `start_ms` | Command, usable page |
+| Start, one worktree after another | `start_ms` | Command, usable page. The tool is asked for the address before |
 | Load each page 10 more times | `warm_ms` | Navigation, usable page |
 | Edit a source file 5 times per worktree | `edit_ms` | Save, new text in the open page |
 | Close the pages and wait | `idle` | Memory and CPU over 10 seconds |
@@ -128,8 +129,7 @@ Both come from `/proc` and are counted the same way for every tool. Each process
 - pwt is put to sleep by command. Its idle timer is off, so the time a real user waits before it sleeps is not measured.
 - Portless runs on plain HTTP with `--unprivileged`, which installs no certificate and needs no `sudo`. Its default is HTTPS.
 - The machine may be shared. The rules keep out the busy moments, not every influence of other work.
-- The adapter for pwt stops the worktrees one after another, and the others stop them at once. `teardown_ms` cannot be compared until that is changed. Its `start_ms` includes a call of `pwt router url` of about 50 ms.
-- Chromium drops requests with `ERR_NETWORK_CHANGED` when a network interface appears or disappears, for example when someone starts a container. No rule catches that yet, and the raw file does not record it. If the page stays empty, the run counts as a failure of the tool.
+- The rule for `ERR_NETWORK_CHANGED` sees dropped requests only. A hot-reload socket that is closed for the same reason is not seen.
 - pwt 0.4.0 refuses to stop a server for about half a second after a wake. Every tool gets the same one-second pause before teardown, outside the measurement.
 - `start_ms` samples in one run are not alike: the eighth server starts with seven already running.
 
@@ -148,9 +148,10 @@ One JSON object per line:
 
 Write an adapter in `adapters/` and add it to `ADAPTERS` in `run.mjs`. It has a `name`, a `version()`, an `unsupported` list, and a `setup()` that returns:
 
-- `start(worktree)`: runs the tool's command and returns the URL
+- `url(worktree)`: the address of the app, asked before the clock starts
+- `start(worktree)`: runs the tool's command
 - `sleep(worktree)`: only if the tool can sleep. Loading the URL must wake it
-- `teardown()`: stops everything with the tool's own commands
+- `teardown(failed)`: stops everything with the tool's own commands, all worktrees at once. It calls `failed(error)` as soon as a step fails and goes on, so that a later Ctrl-C does not hide the failure
 
 Visits, edits, measurements and rules are shared, so an adapter cannot change them.
 

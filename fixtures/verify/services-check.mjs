@@ -13,6 +13,7 @@ import { after, before, test } from 'node:test'
 import { childEnvironment } from './environment.mjs'
 import { parseProcesses, waitFor } from './processes.mjs'
 import { keysIn, messagingServices, randomName, withPostgres, withRedis } from './services.mjs'
+import { withPushes } from './messaging.mjs'
 import { createWorkspace } from './workspace.mjs'
 
 const { CHECK_REDIS_URL: redisUrl, CHECK_POSTGRES_URL: postgresUrl, CHECK_CHANNEL: channel } = process.env
@@ -200,7 +201,7 @@ async function runProgram(program, env) {
 }
 
 // Accepts connections, passes everything on, and calls `onData` with each request first.
-async function redisProxy(onData = () => {}) {
+async function redisProxy(onData = () => {}, path) {
   const { hostname, port } = new URL(redisUrl)
   const sockets = new Set()
   const proxy = createServer((socket) => {
@@ -214,14 +215,13 @@ async function redisProxy(onData = () => {}) {
     })
     socket.on('close', () => upstream.destroy())
     upstream.pipe(socket)
-  }).listen(0, '127.0.0.1')
+  }).listen(path ? { path } : { port: 0, host: '127.0.0.1' })
   await once(proxy, 'listening')
-  const url = Object.assign(new URL(redisUrl), { hostname: '127.0.0.1', port: String(proxy.address().port) }).href
-  const close = () => {
+  const url = path ? `unix://${encodeURI(path)}` : Object.assign(new URL(redisUrl), { hostname: '127.0.0.1', port: String(proxy.address().port) }).href
+  const drop = () => {
     for (const socket of sockets) socket.destroy()
-    proxy.close()
   }
-  return { url, close }
+  return { url, drop, close: () => (drop(), proxy.close()) }
 }
 
 // Someone else marks the namespace between the check that it is empty and our own mark.
@@ -230,6 +230,24 @@ const raceFor = (namespace) =>
     if (!chunk.includes('\r\nNX\r\n')) return
     await withRedis(redisUrl, (client) => client.set(`${namespace}:owner`, 'someone-else'))
   })
+
+test('the queue check counts through a socket too, and fails at once if it loses its connection', async () => {
+  const proxy = await redisProxy(undefined, join(dir, 'my redis.sock'))
+  const namespace = `${keep}-pushes`
+  try {
+    for (const url of [proxy.url, `${proxy.url}?db=2`]) {
+      const push = () => withRedis(url, (client) => client.lPush(`${namespace}:jobs`, ['one', 'two']))
+      await withPushes(url, namespace, 2, push)
+      await assert.rejects(withPushes(url, namespace, 0, push), /entries put into the queue/)
+      await withRedis(url, (client) => client.del(`${namespace}:jobs`))
+    }
+    const began = performance.now()
+    await assert.rejects(withPushes(proxy.url, namespace, 0, async () => proxy.drop()), /lost the connection/)
+    assert.ok(performance.now() - began < 10_000)
+  } finally {
+    proxy.close()
+  }
+})
 
 test('api, worker and reset, started directly, refuse data they did not create', async () => {
   const own = { SQLITE_PATH: sqliteFile(`${keep}-own`), REDIS_NAMESPACE: `${keep}-own` }
@@ -504,12 +522,12 @@ for (const [signal, exit, moment, ready] of [
         cwd: import.meta.dirname,
         env: { ...process.env, FIXTURE_TMPDIR: tmp },
         stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 300_000,
       })
       try {
         let output = ''
         for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => (output += chunk))
-        const closed = once(child, 'close')
+        // Not a time limit of `spawn`: that sends SIGTERM too, and would look like the end we expect.
+        const closed = once(child, 'close', { signal: AbortSignal.timeout(300_000) })
         await waitFor(moment, async () => ready.test(output) && (await readdir(tmp)).length)
         child.kill(signal)
         const [code] = await closed

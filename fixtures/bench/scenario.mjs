@@ -52,6 +52,7 @@ export async function runScenario({
   let workspace
   let tool
   const fileEvents = {}
+  let networkChanges = 0
   const contexts = []
   let from
   const began = performance.now()
@@ -60,7 +61,7 @@ export async function runScenario({
   const enter = (name) => {
     signal?.throwIfAborted()
     // A run that can only become invalid ends here, so that the repeat starts sooner.
-    const reasons = reasonsToStop(monitor.between(from, Date.now()), rules)
+    const reasons = reasonsToStop(monitor.between(from, Date.now()), rules, networkChanges)
     if (reasons.length) throw new NoLongerValid(reasons.join('; '))
     phase = name
   }
@@ -81,6 +82,8 @@ export async function runScenario({
       }
       await monitor.next()
     }
+    // The run begins with a new reading, so that none of its readings covers the installs before it.
+    if (!waited) await monitor.next()
     waited = performance.now() - start
   }
 
@@ -116,6 +119,10 @@ export async function runScenario({
     const openPage = async (app) => {
       app.page = await app.context.newPage()
       app.page.on('pageerror', (error) => problems.push({ phase, text: String(error) }))
+      // Chromium drops its requests when a network interface appears or disappears on the machine.
+      app.page.on('requestfailed', (request) => {
+        if (/ERR_NETWORK_CHANGED/.test(request.failure()?.errorText)) networkChanges += 1
+      })
     }
 
     enter('start')
@@ -124,8 +131,9 @@ export async function runScenario({
       app.context = await browser.newContext()
       contexts.push(app.context)
       await openPage(app)
+      app.url = await tool.url(app)
       const began = performance.now()
-      app.url = await tool.start(app)
+      await tool.start(app)
       const commandMs = performance.now() - began
       await waitUntilHealthy(`${app.url}/healthz`, signal)
       const healthyMs = performance.now() - began
@@ -228,7 +236,7 @@ export async function runScenario({
     // pwt 0.4.0 refuses to stop a server within about half a second of a wake. Every tool gets the
     // same pause, and it is not part of the measurement.
     await delay(1000)
-    const steps = [['teardown', async () => sample('teardown_ms', await timed(() => tool.teardown()))]]
+    const steps = [['teardown', async () => sample('teardown_ms', await timed(() => tool.teardown((error) => fail(new Error(`teardown: ${error.message}`)))))]]
     for (const failure of await runEach(steps, 90_000)) fail(new Error(failure))
   }
   let left = []
@@ -250,7 +258,7 @@ export async function runScenario({
   // Readings come once a second, so the one after the end still belongs to the run.
   await Promise.all([from && monitor.next(), attempt([['temporary folder', async () => workspace?.remove()]])])
   const readings = from ? monitor.between(from, to + 1500) : []
-  const invalid = stop ? [stop] : reasonsInvalid({ readings, from, to, fileEvents }, rules)
+  const invalid = stop ? [stop] : reasonsInvalid({ readings, from, to, fileEvents, networkChanges }, rules)
   const clean = (text) => {
     let cleaned = stripVTControlCharacters(String(text))
     if (workspace) cleaned = cleaned.replaceAll(workspace.root, '<workspace>')
@@ -266,6 +274,7 @@ export async function runScenario({
     restarts,
     problems: problems.map(({ phase, text }) => ({ phase, text: clean(text) })),
     file_event_ms: fileEvents,
+    network_changed_requests: networkChanges,
     waited_seconds: Math.round(waited / 1000),
     took_seconds: Math.round((performance.now() - began - waited) / 1000),
     machine: Object.fromEntries(['others_cpu', 'own_cpu', 'memory_available_mb', 'swapped_mb'].map((name) => [

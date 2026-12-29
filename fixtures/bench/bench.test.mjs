@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { getEventListeners, once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
@@ -15,7 +16,7 @@ import { ownTicks, startMonitor } from './monitor.mjs'
 import { killTagged, taggedProcesses } from './processes.mjs'
 import { chanceOfSplit, measureAll, reasonsInvalid, reasonsToStop, reasonsToWait, RULES, shuffler, spread, TRIAL } from './rules.mjs'
 import { runScenario } from './scenario.mjs'
-import { claim, failedRuns, historyOf, reasonsNotToResume, resumeFile } from './session.mjs'
+import { claim, failedRuns, historyOf, reasonsNotToResume, resumeFile, unrecorded } from './session.mjs'
 import { median, p95 } from './stats.mjs'
 import { summarize } from './summary.mjs'
 
@@ -105,6 +106,7 @@ test('made-up readings: each limit makes a run invalid by itself', () => {
   only(judge((i) => (i >= 25 ? { others_cpu: 0.6 } : {})), /60% of the CPU for 5 seconds/) // at the very end
   only(judge((i) => (i === 7 ? { memory_available_mb: 12_287 } : {})), /12287 MB of memory/)
   only(judge(() => ({ swapped_mb: 1 })), /swapped 30 MB/)
+  only(judge(undefined, { networkChanges: 1 }), /network of the machine changed, and Chromium dropped 1 /)
   only(judge(undefined, { fileEvents: { before: 0.2, after: 5.1 } }), /5.1 ms to report a changed file after/)
 })
 
@@ -260,8 +262,8 @@ test('a file that cannot be continued stays as it is, to the byte', async () => 
 test('nothing on the machine cuts a trial short, and its limits survive the raw file', () => {
   const trial = { ...RULES, ...TRIAL }
   const worst = Array(12).fill({ ...QUIET, others_cpu: 1, memory_available_mb: 0, swapped_mb: 50_000 })
-  assert.deepEqual([reasonsToStop(worst, trial), reasonsToWait(worst, trial)], [[], []])
-  assert.equal(reasonsToStop(worst).length, 3)
+  assert.deepEqual([reasonsToStop(worst, trial, 100), reasonsToWait(worst, trial)], [[], []])
+  assert.equal(reasonsToStop(worst, RULES, 1).length, 4)
   assert.deepEqual(JSON.parse(JSON.stringify(trial)), trial)
 })
 
@@ -310,17 +312,18 @@ test('CPU of processes that ended is counted once', () => {
 })
 
 test('the real monitor tells detached processes of the session from everyone else', async () => {
+  const [ours, burner] = [randomUUID(), randomUUID()] // this test can run twice at the same time
   // Both burn one core and lose their parent at once. Only one carries the mark.
   const burn = `const end = Date.now() + 6000; while (Date.now() < end);`
   const start = async (env) => {
     const child = spawn('sh', ['-c', '"$0" -e "$1" & ', process.execPath, burn], {
-      detached: true, stdio: 'ignore', env: { PATH: process.env.PATH, BENCH_TAG: 'burner', ...env },
+      detached: true, stdio: 'ignore', env: { PATH: process.env.PATH, BENCH_TAG: burner, ...env },
     })
     await once(child, 'exit')
   }
-  await start({ BENCH_SESSION: 'ours' })
+  await start({ BENCH_SESSION: ours })
   await start({ BENCH_SESSION: 'other' })
-  const monitor = startMonitor('ours')
+  const monitor = startMonitor(ours)
   try {
     for (let i = 0; i < 4; i++) await monitor.next()
     const { readings } = monitor
@@ -331,7 +334,7 @@ test('the real monitor tells detached processes of the session from everyone els
     assert.ok(median(readings.map(({ others_cpu }) => others_cpu)) * cores > 0.5)
   } finally {
     monitor.stop()
-    await killTagged('burner')
+    await killTagged(burner)
   }
 })
 
@@ -373,8 +376,8 @@ test('a page from the wrong branch fails the run', async () => {
   // Both servers run, but the second worktree is given the address of the first.
   let first
   const { result, records } = await bench(broken((tool) => ({
-    async start(worktree) {
-      const url = await tool.start(worktree)
+    async url(worktree) {
+      const url = await tool.url(worktree)
       return (first ??= url)
     },
   })))
@@ -408,6 +411,45 @@ test('Ctrl-C before the end of teardown means not measured, whatever the teardow
     if (dies) assert.match(problems, /failed \(SIGINT\)[^]*left running: 0 supervisor, [1-9]\d* workload/)
     else assert.equal(problems, '')
   }
+})
+
+test('Ctrl-C while a leftover is waited for does not hide it', async () => {
+  const abort = new AbortController()
+  const teardown = async () => void setTimeout(() => abort.abort(new Error('Ctrl-C')), 1000)
+  const { result } = await bench(broken(() => ({ teardown })), { count: 1, signal: abort.signal })
+  assert.deepEqual([result.status, result.stop], ['not-measured', 'Ctrl-C'])
+  assert.match(result.problems.map(({ text }) => text).join(), /left running/)
+})
+
+test('a step of the teardown that failed before Ctrl-C stays a failure', async () => {
+  const abort = new AbortController()
+  const { result } = await bench(broken((tool) => ({
+    async teardown(failed) {
+      await inTurn([() => Promise.reject(new Error('no')), () => abort.abort(new Error('Ctrl-C'))], failed)
+      await tool.teardown(failed)
+    },
+  })), { count: 1, signal: abort.signal })
+  assert.deepEqual([result.status, result.valid, result.stop, result.reason], ['failed', true, undefined, 'teardown: no'])
+})
+
+test('requests that Chromium dropped because the network changed make the run invalid', async () => {
+  const { result } = await bench(broken((tool) => ({
+    async start(worktree) {
+      await tool.start(worktree)
+      for (const errorText of ['net::ERR_NETWORK_CHANGED', 'net::ERR_ABORTED']) worktree.page.emit('requestfailed', { failure: () => ({ errorText }) })
+    },
+  })), { count: 1 })
+  assert.deepEqual([result.status, result.valid, result.network_changed_requests], ['cut-short', false, 1])
+  assert.match(result.invalid_because.join(), /network of the machine changed/)
+})
+
+test('no reading of a run covers the time before it', async () => {
+  const monitor = fakeMonitor()
+  let asked = 0
+  monitor.next = async () => void (asked += 1)
+  const seen = []
+  await bench(direct, { count: 1, monitor, measuring: (on) => seen.push([on, asked]) })
+  assert.deepEqual(seen[0], [true, 1])
 })
 
 test('Ctrl-C does not change what was settled before it', async () => {
@@ -604,7 +646,7 @@ test('an error or a signal before the first run leaves nothing in the temporary 
   const dir = await mkdtemp(join(tmpdir(), 'bench-test-'))
   const [old, TMPDIR] = [join(dir, 'old.jsonl'), join(dir, 'tmp')]
   const channel = process.env.BENCH_CHANNEL ? ['--channel', process.env.BENCH_CHANNEL] : []
-  const start = async (args, reason, meanwhile = () => {}) => {
+  const start = async (args, reason, meanwhile = () => {}, exit = 1) => {
     const child = spawn(process.execPath, ['run.mjs', '--trial', ...channel, ...args], {
       cwd: import.meta.dirname, env: { ...process.env, TMPDIR, NODE_DISABLE_COMPILE_CACHE: '1' }, stdio: ['ignore', 'ignore', 'pipe'],
     })
@@ -615,7 +657,7 @@ test('an error or a signal before the first run leaves nothing in the temporary 
     await meanwhile(child)
     const [code, signal] = await closed
     clearTimeout(tooLong)
-    assert.deepEqual([code, signal], [1, null], errors)
+    assert.deepEqual([code, signal], [exit, null], errors)
     assert.match(errors, reason)
     assert.deepEqual(await readdir(TMPDIR), [], args[0])
   }
@@ -641,10 +683,16 @@ test('an error or a signal before the first run leaves nothing in the temporary 
     }
     // The busy file cannot be removed, because it is a folder. The session has begun, so it gets an end.
     const begun = join(dir, 'begun.jsonl')
-    await start(['--out', begun, '--busy-file', dir], /EISDIR|is a directory/i)
-    const records = (await readFile(begun, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    const recorded = async () => (await readFile(begun, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    const cannot = ['--tools', 'direct', '--modes', 'sleep'] // so nothing has to be measured
+    await start([...cannot, '--out', begun, '--busy-file', dir], /EISDIR|is a directory/i)
+    const records = await recorded()
     assert.deepEqual(records.map(({ type }) => type), ['session', 'end'])
     assert.deepEqual([records[1].complete, records[1].reason], [false, 'the bench itself failed'])
+    // It ended before it recorded what the tools cannot do. The summary needs that.
+    await start([...cannot, '--resume', begun], /^$/, undefined, 0)
+    const runs = (await recorded()).filter(({ type }) => type === 'run')
+    assert.deepEqual(runs.map(({ worktrees, status }) => [worktrees, status]), [[1, 'unsupported'], [8, 'unsupported']])
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -673,6 +721,6 @@ test('variables from the shell do not reach the dev server', async () => {
 test('one failed cleanup step does not stop the others', async () => {
   const done = []
   const steps = [() => done.push(1), async () => { throw new Error('broken') }, () => done.push(3)]
-  await assert.rejects(inTurn(steps), /broken/)
-  assert.deepEqual(done, [1, 3])
+  await inTurn(steps, ({ message }) => done.push(message))
+  assert.deepEqual(done, [1, 'broken', 3])
 })
