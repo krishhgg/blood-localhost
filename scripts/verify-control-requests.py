@@ -153,9 +153,10 @@ def main(bdev, state):
             finally:
                 cli("daemon", "stop", at=own)
 
-        def key_updates(_scheme):
-            """A client that asks for new TLS keys during its refused upload and reads nothing back. Once it is quiet, the
-            daemon has nothing to do either. Python cannot ask for new keys, so this calls the OpenSSL that Python uses."""
+        def cpu_after_key_updates(head, seconds, read_again):
+            """The CPU time that the daemon uses in 0.8 s, once a client that asked for new TLS keys for `seconds` after
+            `head` is quiet. The client reads the replies at the end or not at all. Python cannot ask for new keys, so
+            this calls the OpenSSL that Python uses."""
             openssl = ctypes.CDLL(_ssl.__file__)
             for name in ("TLS_client_method", "SSL_CTX_new", "SSL_new"):
                 getattr(openssl, name).restype = ctypes.c_void_p
@@ -167,24 +168,44 @@ def main(bdev, state):
                 openssl.SSL_ctrl(tls, 55, 0, HOST.encode())  # The server name.
                 openssl.SSL_set_fd(tls, conn.fileno())
                 assert openssl.SSL_connect(tls) == 1
-                head = f"POST /v1/services/stop HTTP/1.1\r\nHost: {HOST}:{port}\r\n{origin('https')}\r\nContent-Length: {MIB}\r\n\r\n"
                 openssl.SSL_write(tls, head.encode(), len(head))
                 used = []
 
                 def watch():
-                    time.sleep(1)
+                    time.sleep(seconds + 0.2)
+                    end = time.monotonic() + 0.3
+                    while read_again and time.monotonic() < end:
+                        try:
+                            assert conn.recv(65536, socket.MSG_DONTWAIT), "the daemon closed the connection"
+                        except BlockingIOError:
+                            time.sleep(0.01)
                     before = cpu_seconds(pid)
                     time.sleep(0.8)
                     used.append(cpu_seconds(pid) - before)
 
                 watcher = threading.Thread(target=watch)
                 watcher.start()
-                until = time.monotonic() + 0.8
+                until = time.monotonic() + seconds
                 while time.monotonic() < until and openssl.SSL_key_update(tls, 1) == 1 and openssl.SSL_do_handshake(tls) == 1:
                     if openssl.SSL_write(tls, b"x", 1) != 1:
                         break
                 watcher.join()
-            assert used[0] < 0.4, f"the daemon used {used[0]:.2f} s of CPU time in 0.8 s"
+            assert used and used[0] < 0.4, f"the daemon used {used} s of CPU time in 0.8 s"
+
+        def key_updates(scheme):
+            """During a refused upload, by a client that reads nothing back."""
+            cpu_after_key_updates(f"POST /v1/services/stop HTTP/1.1\r\nHost: {HOST}:{ports['https_port']}\r\n{origin(scheme)}\r\n"
+                                  f"Content-Length: {MIB}\r\n\r\n", 0.8, False)
+
+        def key_updates_while_it_runs(scheme):
+            """During a start. The replies fill the connection, and then the client reads them, so the daemon can write again."""
+            repo = state.with_name("repo")
+            subprocess.run(["git", "init", "-q", "-b", "main", repo], check=True)
+            subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q",
+                            "--allow-empty", "-m", "x"], check=True)
+            body = json.dumps({"cwd": str(repo), "adapter": "custom", "ready_timeout_ms": 10_000, "command": [sys.executable, "-c", "import time; time.sleep(60)"]})
+            cpu_after_key_updates(f"POST /v1/services/run HTTP/1.1\r\nHost: {HOST}:{ports['https_port']}\r\n{origin(scheme)}\r\n"
+                                  f"X-Bdev-Control-Token: {token}\r\nContent-Length: {len(body)}\r\n\r\n{body}", 1.5, True)
 
         failed = 0
         schemes = ("http", "https") if ssl.HAS_TLSv1_3 else ("http",)
@@ -194,8 +215,8 @@ def main(bdev, state):
         cases = [(scheme, case) for scheme in schemes
                  for case in (refused_first, refused_during_upload, late_body, whole_body, head, other_host)]
         cases.append(("http", late_while_suspended))
-        # The last one measures the daemon, so it runs alone.
-        for together in (cases, [("https", key_updates)] if "https" in schemes else []):
+        # The last two measure the daemon, so they run alone.
+        for together in (cases, *([("https", case)] for case in (key_updates, key_updates_while_it_runs) if "https" in schemes)):
             with ThreadPoolExecutor(7) as pool:
                 for scheme, case, job in [(scheme, case, pool.submit(case, scheme)) for scheme, case in together]:
                     try:

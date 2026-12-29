@@ -47,7 +47,7 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 
 **Serving previews**
 
-- Slow starts, runs and stops share four places. While four of them take their time, all previews answer 503 until one ends.
+- At most four starts or runs, and four stops or removals, happen at the same time. Further ones wait until one ends. Other previews keep answering.
 - Each request opens a new connection to the app, even when the browser reuses its own.
 - If a disk hangs without an error, `bdev list`, `status`, `inspect`, `logs` and the state and diagnostics requests can block all previews until it answers.
 - Control requests over HTTP and HTTPS cannot use chunked transfer encoding. Their body can be at most 1 MiB and must arrive within 10 seconds.

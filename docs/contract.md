@@ -136,6 +136,9 @@ When the proxy forwards traffic to an upstream preview server, it strips all inb
 - Over HTTP and HTTPS the answer to a `HEAD` has no body. Its `Content-Length` names the length of the body that was left out.
 - A host that cannot belong to a preview, such as `127.0.0.1`, gets `403 INVALID_CONTROL_HOST` for a path under `/v1/` and `404 ROUTE_NOT_FOUND` for any other.
 - `POST /v1/services/run` and `POST /v1/services/start` answer when the launch has ended, so after the app's startup limit at the latest. A start uses the limit that the last run saved. Give the client enough time. If it gives up, the daemon still finishes the launch. Every other control request over HTTP gets `503 BUSY` after 60 seconds.
+- Four starts or runs and four stops or removals can happen at the same time. Up to 64 more of each kind wait for their turn, and the next one gets `503 BUSY`. All other requests, and the checks that a preview needs, have workers of their own, so slow starts and stops do not delay them.
+- A daemon stop needs no free worker. It is answered at once, also while starts and stops run.
+- If a client closes its HTTP connection, or only its sending side, before the answer, the daemon closes the connection. It still finishes the request.
 
 ## Local TLS commands
 

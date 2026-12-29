@@ -527,6 +527,99 @@ pub fn deliver_http_control_completion(
     }
 }
 
+/// Who does the work. An app decides how long its start or its stop takes, so these have workers of
+/// their own, and neither can keep a preview, a short command or the end of the daemon waiting.
+@derive(Copy, std.Eq)
+pub enum ControlWork {
+    /// Everything that waits for no app, and the checks before a preview request is forwarded.
+    Quick,
+    Launch,
+    Stop,
+    /// The daemon's main loop takes these itself.
+    Shutdown,
+}
+
+pub fn control_work_for(path: str) -> ControlWork {
+    match path {
+        "/v1/services/run" | "/v1/services/start" => ControlWork.Launch,
+        "/v1/services/stop" | "/v1/worktrees/remove" => ControlWork.Stop,
+        "/v1/daemon/shutdown" => ControlWork.Shutdown,
+        _ => ControlWork.Quick,
+    }
+}
+
+pub struct ControlQueues {
+    priv quick: std.sync.Shared<std.sync.Channel<ControlWorkItem>>,
+    priv launches: std.sync.Shared<std.sync.Channel<ControlWorkItem>>,
+    priv stops: std.sync.Shared<std.sync.Channel<ControlWorkItem>>,
+    priv shutdowns: std.sync.Shared<std.sync.Channel<ControlWorkItem>>,
+}
+
+priv fn new_control_channel() -> std.sync.Shared<std.sync.Channel<ControlWorkItem>> {
+    std.sync.Shared.new<std.sync.Channel<ControlWorkItem>>(std.sync.Channel.new<ControlWorkItem>(CONTROL_BRIDGE_MAX_PENDING))
+}
+
+pub fn ControlQueues.new() -> ControlQueues {
+    ControlQueues {
+        quick: new_control_channel(), launches: new_control_channel(),
+        stops: new_control_channel(), shutdowns: new_control_channel(),
+    }
+}
+
+pub fn ControlQueues.share(q: ControlQueues) -> ControlQueues {
+    ControlQueues {
+        quick: q.quick.share(), launches: q.launches.share(), stops: q.stops.share(), shutdowns: q.shutdowns.share(),
+    }
+}
+
+pub fn ControlQueues.release(move q: ControlQueues) {
+    let ControlQueues { quick, launches, stops, shutdowns } = move q
+    release_shared_control_channel(move quick)
+    release_shared_control_channel(move launches)
+    release_shared_control_channel(move stops)
+    release_shared_control_channel(move shutdowns)
+}
+
+/// `make` builds the item. `false` when the queue is full or closed: then nobody answers the item.
+pub fn ControlQueues.offer(q: ControlQueues, work: ControlWork, make: () -> ControlWorkItem) -> bool {
+    match work {
+        ControlWork.Quick => offer_control_work(q.quick, make),
+        ControlWork.Launch => offer_control_work(q.launches, make),
+        ControlWork.Stop => offer_control_work(q.stops, make),
+        ControlWork.Shutdown => offer_control_work(q.shutdowns, make),
+    }
+}
+
+priv fn offer_control_work(
+    work_ch: std.sync.Shared<std.sync.Channel<ControlWorkItem>>, make: () -> ControlWorkItem,
+) -> bool {
+    std.sync.Shared.with<std.sync.Channel<ControlWorkItem>, bool>(work_ch, |ch: std.sync.Channel<ControlWorkItem>| -> bool {
+        match ch.try_send(make()) {
+            .Ok(_) => true,
+            .Err(.Full { item: dropped }) | .Err(.Closed { item: dropped }) => {
+                release_control_work_item(move dropped)
+                false
+            },
+        }
+    })
+}
+
+pub fn ControlQueues.waiting_shutdown(q: ControlQueues) -> Option<ControlWorkItem> {
+    std.sync.Shared.with<std.sync.Channel<ControlWorkItem>, Option<ControlWorkItem>>(
+        q.shutdowns, |ch: std.sync.Channel<ControlWorkItem>| -> Option<ControlWorkItem> {
+            match ch.try_recv() { .Ok(item) => .Some(move item), .Err(_) => .None }
+        },
+    )
+}
+
+/// New requests fail at once, and the ones that no worker has taken are refused.
+pub fn ControlQueues.close(q: ControlQueues) {
+    close_control_work_channel_and_reject_pending(q.quick)
+    close_control_work_channel_and_reject_pending(q.launches)
+    close_control_work_channel_and_reject_pending(q.stops)
+    close_control_work_channel_and_reject_pending(q.shutdowns)
+}
+
 pub fn release_shared_control_channel(move ch: std.sync.Shared<std.sync.Channel<ControlWorkItem>>) {
     std.sync.Shared.release_with<std.sync.Channel<ControlWorkItem>>(
         move ch,
@@ -563,7 +656,7 @@ pub fn bridge_error_local_response(err: Error) -> bdev.transport.LocalHttpRespon
 /// `Mutex<RuntimeState>`. Never routes unpublished, adopted-unverified, stopped, starting,
 /// draining, sleeping, failed, orphaned, or tombstoned services.
 pub struct RouteResolver {
-    priv work_ch: std.sync.Shared<std.sync.Channel<ControlWorkItem>>,
+    priv queues: ControlQueues,
     priv proxy_waker: std.sync.Shared<std.sys.Waker>,
     priv revoked_runs: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     pub shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
@@ -572,9 +665,9 @@ pub struct RouteResolver {
 }
 
 pub fn RouteResolver.release(move r: RouteResolver) {
-    let RouteResolver { shared_rt, work_ch, proxy_waker, revoked_runs, .. } = move r
+    let RouteResolver { shared_rt, queues, proxy_waker, revoked_runs, .. } = move r
     std.sync.Shared.release_mutex<Vec<str>>(move revoked_runs)
-    release_shared_control_channel(move work_ch)
+    queues.release()
     release_shared_waker(move proxy_waker)
     std.sync.Shared.release_mutex<RuntimeState>(move shared_rt)
 }
@@ -883,7 +976,7 @@ priv fn control_bridge_timeout_ms(path: str) -> Option<u64> {
 pub struct LocalControlHandler {
     /// Copied in once at the start, so a refusal waits for neither a worker nor the runtime state.
     pub control_token: str,
-    pub work_ch: std.sync.Shared<std.sync.Channel<ControlWorkItem>>,
+    pub queues: ControlQueues,
     pub bridge_closed: std.sync.Shared<std.sync.Atomic<bool>>,
     pub completion_sink: std.sync.Shared<std.sync.Mutex<Vec<bdev.transport.LocalHttpCompletion>>>,
     pub proxy_waker: std.sync.Shared<std.sys.Waker>,
@@ -894,7 +987,7 @@ pub struct LocalControlHandler {
 pub fn LocalControlHandler.release(move h: LocalControlHandler) {
     let LocalControlHandler {
         control_token: _,
-        work_ch,
+        queues,
         bridge_closed,
         completion_sink,
         proxy_waker,
@@ -904,7 +997,7 @@ pub fn LocalControlHandler.release(move h: LocalControlHandler) {
     release_shared_waker(move proxy_waker)
     std.sync.Shared.release_mutex<Vec<bdev.transport.LocalHttpCompletion>>(move completion_sink)
     std.sync.Shared.release_atomic<bool>(move bridge_closed)
-    release_shared_control_channel(move work_ch)
+    queues.release()
 }
 
 impl bdev.transport.LocalHttpHandler for LocalControlHandler {
@@ -948,28 +1041,18 @@ impl bdev.transport.LocalHttpHandler for LocalControlHandler {
             body: req.body.clone(),
         }
 
-        let sent = std.sync.Shared.with<std.sync.Channel<ControlWorkItem>, bool>(
-            h.work_ch,
-            |ch: std.sync.Channel<ControlWorkItem>| -> bool {
-                let item = ControlWorkItem {
-                    is_unix: false,
-                    req: ctrl_req.clone(),
-                    transport: ControlTransport.LoopbackHttp { is_tls: h.is_tls, bound_port: port },
-                    unix_conn_token: 0u64,
-                    http_conn_idx: conn_idx,
-                    http_conn_gen: conn_gen,
-                    http_sink: .Some(h.completion_sink.share()),
-                    proxy_waker: .Some(h.proxy_waker.share()),
-                }
-                match ch.try_send(move item) {
-                    .Ok(_) => true,
-                    .Err(.Full { item: dropped }) | .Err(.Closed { item: dropped }) => {
-                        release_control_work_item(move dropped)
-                        false
-                    },
-                }
-            },
-        )
+        let sent = h.queues.offer(control_work_for(ctrl_req.path), || -> ControlWorkItem {
+            ControlWorkItem {
+                is_unix: false,
+                req: ctrl_req.clone(),
+                transport: ControlTransport.LoopbackHttp { is_tls: h.is_tls, bound_port: port },
+                unix_conn_token: 0u64,
+                http_conn_idx: conn_idx,
+                http_conn_gen: conn_gen,
+                http_sink: .Some(h.completion_sink.share()),
+                proxy_waker: .Some(h.proxy_waker.share()),
+            }
+        })
         if !sent {
             return bdev.transport.LocalDispatchOutcome.Immediate(bridge_error_local_response(Error.Busy {
                 state_dir: "",
