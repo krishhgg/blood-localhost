@@ -214,6 +214,16 @@ test('a measurement continues only with the same code, rules, versions and machi
   assert.deepEqual(historyOf([...records, { type: 'run', status: 'not-measured' }, { type: 'run', status: 'unsupported' }, { type: 'sample' }]), [records[1]])
 })
 
+test('what a tool cannot do is recorded once, also in a continued measurement', () => {
+  const [one, eight] = [1, 8].map((worktrees) => ({ tool: 'a', worktrees, mode: 'sleep' }))
+  const record = { type: 'run', status: 'unsupported', ...one }
+  assert.deepEqual(unrecorded([one, eight], []), [one, eight])
+  assert.deepEqual(unrecorded([one, eight], [record]), [eight])
+  for (const other of [{ tool: 'b' }, { mode: 'awake' }, { status: 'passed' }]) {
+    assert.deepEqual(unrecorded([one], [{ ...record, ...other }]), [one])
+  }
+})
+
 test('half a line from a crash is cut off, and nothing else', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'bench-test-'))
   try {
