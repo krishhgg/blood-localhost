@@ -5,6 +5,7 @@ from contextlib import suppress
 from http.client import HTTPConnection
 import ctypes
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -83,6 +84,16 @@ class Fixture:
         """True while `pid` runs and its command line names this fixture's own folder."""
         proc = subprocess.run(["ps", "-ww", "-o", "stat=,command=", "-p", str(pid)], text=True, capture_output=True)
         return bool(pid) and f"{self.root}/" in proc.stdout and not proc.stdout.lstrip().startswith("Z")
+
+    def unlocked(self):
+        """True once the killed daemon holds its lock no more. Linux empties the command line of a
+        dying process before it closes its files, so `alive` can be false too early."""
+        with open(self.state / "daemon.lock") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+        return True
 
     def left(self, folder):
         """Every running process whose command line names `folder`, which lies in this fixture."""
@@ -304,7 +315,7 @@ def unidentified_crash(fx):
     assert proc.returncode != 0 and "LAUNCH_SPAWN_FAILED" in proc.stderr, proc
     assert fx.left(home), "the app ended before the daemon could be killed"
     os.kill(fx.daemon, signal.SIGKILL)
-    until(lambda: not fx.alive(fx.daemon))
+    until(lambda: not fx.alive(fx.daemon) and fx.unlocked())
     kept = fx.left(home)
     assert kept
     fx.json("daemon", "start")
@@ -325,6 +336,7 @@ def crash(fx):
         until((snap["home"] / "term").exists)
         os.kill(fx.daemon, signal.SIGKILL)
         assert first.result().returncode != 0
+    until(fx.unlocked)
     assert fx.alive(pid)
     with ThreadPoolExecutor(1) as pool:
         again = pool.submit(fx.json, "daemon", "start")

@@ -4,6 +4,7 @@ commands which only read leave a changed checkout to the next request or start."
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from http.client import HTTPConnection
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -106,7 +107,17 @@ class Fixture:
 
     def crash(self):
         os.kill(self.daemon, signal.SIGKILL)
-        until(lambda: not self.alive(self.daemon))
+        until(lambda: not self.alive(self.daemon) and self.unlocked())
+
+    def unlocked(self):
+        """True once the killed daemon holds its lock no more. Linux empties the command line of a
+        dying process before it closes its files, so `alive` can be false too early."""
+        with open(self.state / "daemon.lock") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+        return True
 
     def linked(self, name):
         path = self.root / name
