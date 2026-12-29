@@ -353,7 +353,8 @@ def crowd(at):
     # Four of each kind run already, and forty more of each may wait.
     assert len(refused) == 160 - 2 * 40, len(refused)
     assert {(code, body["error"]["code"]) for code, body in refused} == {(503, "DAEMON_BUSY")}, refused[0]
-    assert len(alive) == WORKERS and more < .15, (alive, before, used)
+    # A thread that keeps waking up shows in the first number, and a cost that many threads share in the second.
+    assert len(alive) == WORKERS and more < .15 and sum(used) < sum(before) + .3, (alive, before, used)
     ended = []
     for conn in waiting:
         try:
