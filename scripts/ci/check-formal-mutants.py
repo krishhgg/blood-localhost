@@ -4,7 +4,7 @@
 A test can keep its name and pass while its body does nothing. This reads the source and requires
 each `formal_mutant_NN` body, and the aggregate test, to be exactly: build the reference space,
 run the pinned mutant against it, and assert that the pinned operation fails with the pinned kind.
-Any other statement fails the check. Every run also makes edits that must be refused and checks that
+Any other statement fails the check, also in the helpers those tests call. Every run also makes edits that must be refused and checks that
 they are. Last, it compares the numbers in the documentation with the tests.
 """
 import re
@@ -90,6 +90,30 @@ REFINE_ARGS = (
 SHORT_FORMS = {"DecMutant": r'dec_refine\("\w+", {}, true\)', "NrMutant": r'nr_refine\("\w+", {}\)'}
 
 
+def refine_helper(params: str, returns: str, model: str, state: str, tag: str, sut: str) -> str:
+    """The exact text of a helper that builds a model's space and refines the kernel against it."""
+    prefix, act = tag.capitalize(), returns
+    return (
+        f"priv fn {tag}_refine({params}) -> verify.Proof<{act}> needs {{ std.test.Asserts }} {{ "
+        f"let sp = verify.spec<{model.split(' ')[0]}, {prefix}Abs, {act}>({model}) "
+        f'let graph = sp.explore(.{{ name: "{SPACE_NAMES[tag]}", deadlock: true }}) '
+        f"let sut = {prefix}Sut.new({sut}) "
+        "sp.try_refine_out( graph, mut sut, .{ name: name.clone(), max_stutter: 0u64 }, "
+        f"|o: {state}| -> {prefix}Abs {{ project_{tag}(o) }}, "
+        f"|s: {prefix}Abs, a: {act}, c: {prefix}Sut| -> bool {{ check_{tag}_out(s, a, c) }}, )"
+    )
+
+
+SPACE_NAMES = {"dec": "formal_decisions", "nr": "formal_not_ready"}
+# A looser stutter bound or output check in a helper would weaken every test that calls it.
+HELPERS = {
+    "dec_refine": refine_helper(
+        "name: str, mutant: DecMutant, restartable: bool", "DecAct", "DecisionModel { restartable }", "DecSnap", "dec", "mutant, restartable"
+    ),
+    "nr_refine": refine_helper("name: str, mutant: NrMutant", "NrAct", "NotReadyModel {}", "State", "nr", "mutant"),
+}
+
+
 # A string can hold a copy of a test that never runs, while an escaped title names the real one.
 # The tests need neither escapes nor such strings. Without them, a line that starts a test is a test.
 FORBIDDEN = {
@@ -149,14 +173,33 @@ def body_of(source: str, title: str) -> str:
     end = source.find("\n}\n", start)
     if end < 0:
         raise Drift(f'found no closing brace on its own line, followed by a newline, for test "{title}"')
-    lines = (line.strip() for line in source[start:end].split("\n"))
+    return flat(source[start:end])
+
+
+def flat(text: str) -> str:
+    """The code on one line, without comment lines."""
+    lines = (line.strip() for line in text.split("\n"))
     return " ".join(" ".join(line for line in lines if line and not line.startswith("//")).split())
+
+
+def helper_text(source: str, name: str) -> str:
+    if len(re.findall(rf"\bfn\s+{name}\b", source)) != 1 or source.count(f"\npriv fn {name}(") != 1:
+        raise Drift(f'expected helper "{name}" exactly once, as: priv fn {name}(')
+    start = source.index(f"\npriv fn {name}(")
+    end = source.find("\n}\n", start)
+    if end < 0:
+        raise Drift(f'found no closing brace on its own line for helper "{name}"')
+    return flat(source[start:end])
 
 
 def check(source: str) -> None:
     for what, pattern in FORBIDDEN.items():
         if found := pattern.search(source):
             raise Drift(f"line {source.count(chr(10), 0, found.start()) + 1} contains {what}, which could hide a test")
+
+    for name, expected in HELPERS.items():
+        if helper_text(source, name) != expected:
+            raise Drift(f'helper "{name}" no longer refines with exact steps and the exact output check')
 
     for number, row in enumerate(MUTANTS, 1):
         title = f"formal_mutant_{number:02d}: {row[0]}"
@@ -186,7 +229,7 @@ def check(source: str) -> None:
 
 
 def decoys(source: str) -> "list[tuple[str, str, str]]":
-    """Edits that stop mutant 1 from being tested: what each is, the text, and why it is refused."""
+    """Edits that weaken a test or stop mutant 1 from being tested: what each is, the text, and why it is refused."""
     title = f"formal_mutant_01: {MUTANTS[0][0]}"
     start = source.index(f'\ntest "{title}" {{\n')
     end = source.index("\n}\n", start) + 3
@@ -198,8 +241,21 @@ def decoys(source: str) -> "list[tuple[str, str, str]]":
     def empty(written_title: str) -> str:
         return f"\ntest {written_title} {{\n    assert true\n}}\n"
 
+    def in_helper(name: str, old: str, new: str) -> str:
+        at = source.index(f"\npriv fn {name}(")
+        stop = source.index("\n}\n", at)
+        return source[:at] + re.sub(old, new, source[at:stop], count=1) + source[stop:]
+
+    loosened = [
+        (f"{what} in {name}", in_helper(name, old, new), f'helper "{name}" no longer refines')
+        for name in HELPERS
+        for what, old, new in (
+            ("a larger stutter bound", r"max_stutter: 0u64", "max_stutter: 9u64"),
+            ("no output check", r"check_\w+\([^)]*\)", "true"),
+        )
+    ]
     raw_copy = f'\npriv const COPY: str = r#"{test}"#\n'
-    return [
+    return loosened + [
         ("an empty test", replaced(empty(f'"{title}"')), "no longer runs exactly"),
         ("a raw copy and a title with \\x66", replaced(empty(f'"\\x66{title[1:]}"') + raw_copy), "a backslash"),
         ("a raw copy and a title with \\u{66}", replaced(empty(f'"\\u{{66}}{title[1:]}"') + raw_copy), "a backslash"),
@@ -224,6 +280,8 @@ def check_documents(source: str, root: Path) -> None:
     sites, invariants = kinds.count("Reachable"), kinds.count("Always")
     guards = f"{sites + invariants} exercised guards ({sites} reachable sites and {invariants} invariants)"
     mutants = f"{len(MUTANTS)} pinned mutants"
+    inventory = (root / "scripts/ci/verify-formal-inventory.sh").read_text(encoding="utf-8")
+    required = len(re.findall(r'^    "bdev\.kernel\.formal_', inventory, re.MULTILINE))
     for name, expected in (
         ("README.md", (guards, mutants)),
         ("AGENTS.md", (mutants,)),
@@ -235,6 +293,11 @@ def check_documents(source: str, root: Path) -> None:
             stated = re.findall(rf"\d+ {unit}(?: \([^)]*\))?" if "(" in phrase else rf"\d+ {unit}", text)
             if not stated or any(found != phrase for found in stated):
                 raise Drift(f"{name} must say \"{phrase}\", found: {stated or 'nothing'}")
+        # Other wordings of the same totals, such as "all 9 mutants".
+        for unit, total in (("mutants", len(MUTANTS)), ("required tests", required)):
+            wrong = [found[0] for found in re.finditer(rf"\b(\d+) (?:[\w-]+ )?{unit}\b", text) if int(found[1]) != total]
+            if wrong:
+                raise Drift(f"{name} must count {total} {unit}, found: {wrong}")
 
 
 def main() -> int:
