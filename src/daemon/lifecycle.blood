@@ -1,0 +1,1766 @@
+/// Live vertical service lifecycle orchestration (`run`, `start`, `logs`, `inspect`,
+/// `diagnostics`) with 3-phase single-writer serialization so startup readiness waits never
+/// block proxy routing for other ready services or non-ready 503 responses.
+namespace bdev.daemon
+
+priv const DEFAULT_RUN_READY_PATH: str = "/"
+priv const DEFAULT_RUN_READY_TIMEOUT_MS: u64 = 15_000u64
+priv const DEFAULT_LOGS_LIMIT: u64 = 200u64
+priv const MAX_LOGS_LIMIT: u64 = 4_096u64
+priv const MAX_LOGS_READ_BYTES: u64 = 262_144u64
+
+/// Phase-1 result handed off to Phase 2 (readiness wait outside `Mutex<RuntimeState>`).
+priv struct LaunchedForWait {
+    service_id: str,
+    preview_id: str,
+    generation: u64,
+    spec: bdev.adapters.LaunchSpec,
+    handle: bdev.runtime.SupervisedLaunch,
+    sup_cfg: bdev.runtime.SupervisorConfig,
+}
+
+/// Phase-2 outcome handed back to Phase 3 (atomic publish or failure commit under mutex).
+priv enum WaitReadyPhaseOutcome {
+    Ready {
+        handle: bdev.runtime.SupervisedLaunch,
+        endpoint: bdev.kernel.LoopbackEndpoint,
+        http_status: u16,
+        probe_deadline_ns: u64,
+        startup_deadline_ns: u64,
+    },
+    Failed {
+        handle: bdev.runtime.SupervisedLaunch,
+        failure: bdev.contract.FailureDetail,
+    },
+    /// The deadline passed while the root could not be read, so the launch is held.
+    Unverified { handle: bdev.runtime.SupervisedLaunch },
+    CancelledByLifecycle,
+}
+
+/// Collects every private secret value held in `RuntimeState` (worktree `launch_nonce`,
+/// intent/record `app_nonce_hex` & `writer_nonce_hex`, decimal nonce forms, and session
+/// `control_token`) for redaction and fail-closed leak detection.
+pub fn collect_private_secrets_from_runtime(rt: RuntimeState) -> Vec<str> {
+    let secrets: Vec<str> = []
+    if !rt.control_token.is_empty() {
+        push_unique_secret(mut secrets, rt.control_token)
+    }
+    let persisted = rt.store.snapshot()
+    for i in 0u64..persisted.entries.len() {
+        let ln = persisted.entries[i].launch_nonce
+        if !ln.is_empty() {
+            push_unique_secret(mut secrets, ln)
+            if bdev.runtime.parse_launch_nonce_value(ln) is .Some(num) {
+                push_unique_secret(mut secrets, "${num}")
+            }
+        }
+    }
+    for i in 0u64..persisted.launch_intents.len() {
+        let it = persisted.launch_intents[i]
+        push_nonce_forms(mut secrets, it.app_nonce_hex)
+        push_nonce_forms(mut secrets, it.writer_nonce_hex)
+    }
+    for i in 0u64..persisted.launch_records.len() {
+        let rec = persisted.launch_records[i]
+        push_nonce_forms(mut secrets, rec.app_nonce_hex)
+        push_nonce_forms(mut secrets, rec.writer_nonce_hex)
+    }
+    let launches = rt.supervisor.launches_snapshot()
+    for i in 0u64..launches.len() {
+        let h = launches[i]
+        if h.root_process.launch_nonce != 0u64 {
+            push_unique_secret(mut secrets, bdev.runtime.format_launch_nonce_value(h.root_process.launch_nonce))
+            push_unique_secret(mut secrets, "${h.root_process.launch_nonce}")
+        }
+        if h.log_writer_process.launch_nonce != 0u64 {
+            push_unique_secret(mut secrets, bdev.runtime.format_launch_nonce_value(h.log_writer_process.launch_nonce))
+            push_unique_secret(mut secrets, "${h.log_writer_process.launch_nonce}")
+        }
+    }
+    secrets
+}
+
+priv fn push_nonce_forms(mut secrets: Vec<str>, hex_val: str) {
+    if hex_val.is_empty() {
+        return
+    }
+    push_unique_secret(mut secrets, hex_val)
+    if bdev.runtime.parse_launch_nonce_value(hex_val) is .Some(num) {
+        push_unique_secret(mut secrets, "${num}")
+    }
+}
+
+priv fn push_unique_secret(mut secrets: Vec<str>, s: str) {
+    if s.is_empty() {
+        return
+    }
+    for i in 0u64..secrets.len() {
+        if secrets[i] == s {
+            return
+        }
+    }
+    secrets.push(s.clone())
+}
+
+/// The longest wait that fits signed nanoseconds. A run may take all of it except the grace period.
+priv const MAX_LAUNCH_WAIT_MS: u64 = 9_223_372_036_854u64
+/// What the client waits longer than the app may take to become ready.
+priv const LAUNCH_REPLY_GRACE_MS: u64 = 15_000u64
+
+priv fn validated_run_timeout_ms(value: Option<u64>) -> u64 fails { Error } {
+    let ms = value ?? DEFAULT_RUN_READY_TIMEOUT_MS
+    if ms == 0u64 || ms > MAX_LAUNCH_WAIT_MS - LAUNCH_REPLY_GRACE_MS {
+        fail Error.BadRequest {
+            code: "INVALID_READY_TIMEOUT",
+            message: "ready_timeout_ms must be positive and fit the monotonic deadline.",
+        }
+    }
+    ms
+}
+
+/// Resolves adapter (`auto | vite | next | nextjs | custom | raw`) and builds a deterministic
+/// `bdev.adapters.LaunchSpec` bound to `allocated_port`.
+pub fn build_launch_spec_for_request(
+    adapter_raw: str,
+    command: Vec<str>,
+    cwd: str,
+    allocated_port: u16,
+    ready_path_opt: Option<str>,
+    ready_timeout_ms_opt: Option<u64>,
+    preview_url: str,
+) -> (str, bdev.adapters.LaunchSpec) needs { std.os.Libc } fails { Error } {
+    if command.is_empty() || command[0u64].trim().is_empty() {
+        fail Error.BadRequest {
+            code: "EMPTY_COMMAND",
+            message: "Launch command must not be empty.",
+        }
+    }
+    let norm = bdev.transport.ascii_lower_owned(adapter_raw.trim())
+    let resolved_adapter = if norm.is_empty() || norm == "auto" {
+        detect_auto_adapter(command, cwd)
+    } else if norm == "vite" {
+        "vite"
+    } else if norm == "next" || norm == "nextjs" {
+        "nextjs"
+    } else if norm == "custom" {
+        "custom"
+    } else if norm == "raw" {
+        "raw"
+    } else {
+        fail Error.BadRequest {
+            code: "INVALID_ADAPTER",
+            message: "Unknown adapter '${adapter_raw}'. Expected one of: auto, vite, next, custom, raw.",
+        }
+    }
+
+    let timeout_ms = validated_run_timeout_ms(ready_timeout_ms_opt)?
+    let ready_path = ready_path_opt ?? DEFAULT_RUN_READY_PATH
+
+    let spec_res: Result<bdev.adapters.LaunchSpec, bdev.adapters.AdapterError> = try {
+        let built = if resolved_adapter == "vite" {
+            bdev.adapters.build_vite_launch(bdev.adapters.ViteConfig {
+                command: command.clone(),
+                cwd: cwd.clone(),
+                port: allocated_port,
+                preview_origin: .Some(preview_url.clone()),
+                preview_url: .Some(preview_url.clone()),
+                readiness_path: .Some(ready_path.clone()),
+                startup_timeout_ms: timeout_ms,
+            })?
+        } else if resolved_adapter == "nextjs" {
+            bdev.adapters.build_nextjs_launch(bdev.adapters.NextJsConfig {
+                command: command.clone(),
+                cwd: cwd.clone(),
+                port: allocated_port,
+                preview_origin: preview_url.clone(),
+                preview_url: .Some(preview_url.clone()),
+                readiness_path: .Some(ready_path.clone()),
+                startup_timeout_ms: timeout_ms,
+            })?
+        } else if resolved_adapter == "raw" {
+            bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+                command: command.clone(),
+                cwd: cwd.clone(),
+                expected_port: allocated_port,
+                readiness: bdev.adapters.HttpReadinessContract {
+                    path: ready_path.clone(),
+                    startup_timeout_ms: timeout_ms,
+                },
+            })?
+        } else {
+            bdev.adapters.build_custom_launch(bdev.adapters.CustomConfig {
+                command: command.clone(),
+                cwd: cwd.clone(),
+                port: .Some(allocated_port),
+                readiness_path: .Some(ready_path.clone()),
+                expected_status_min: 200u16,
+                expected_status_max: 399u16,
+                startup_timeout_ms: timeout_ms,
+                preview_url: .Some(preview_url.clone()),
+            })?
+        }
+        Result.Ok(built)
+    } catch {
+        err => Result.Err(err),
+    }
+
+    match spec_res {
+        Result.Ok(spec) => (resolved_adapter, spec),
+        Result.Err(err) => fail Error.BadRequest {
+            code: "INVALID_LAUNCH_SPEC",
+            message: "Invalid launch configuration for adapter '${resolved_adapter}': ${err}",
+        },
+    }
+}
+
+priv fn detect_auto_adapter(command: Vec<str>, cwd: str) -> str needs { std.os.Libc } {
+    let prog = command_basename(command[0u64])
+    if prog == "vite" {
+        return "vite"
+    }
+    if prog == "next" {
+        return "nextjs"
+    }
+    if started_script(command, cwd) is .Some(script) { return adapter_of_script(script) }
+    for i in 1u64..command.len() {
+        let tok = command_basename(command[i])
+        if tok == "vite" {
+            return "vite"
+        }
+        if tok == "next" {
+            return "nextjs"
+        }
+    }
+    "custom"
+}
+
+priv fn is_one_of(word: str, words: Vec<str>) -> bool { words.contains(word) }
+
+/// The script of `package.json` that a package manager runs for `command`, if it has one there.
+priv fn started_script(command: Vec<str>, cwd: str) -> Option<str> needs { std.os.Libc } {
+    let prog = command_basename(command[0u64])
+    if cwd.is_empty() || command.len() < 2u64 || !is_one_of(prog, ["npm", "pnpm", "yarn", "bun"]) { return .None }
+    let run = command[1u64] == "run" || (prog == "npm" && command[1u64] == "run-script")
+    if prog == "npm" && !run && command[1u64] != "start" { return .None }
+    let at = if run { 2u64 } else { 1u64 }
+    if at >= command.len() { return .None }
+    // The daemon holds its lock here, so a pipe or an endless file must not stop it.
+    let .Some(raw) = read_safe_static_text(std.path.join(cwd, "package.json")) else { return .None }
+    let doc = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(scripts) = doc.get_first_view("scripts") else { return .None }
+    let .Some(script) = scripts.get_first_view(command[at]) else { return .None }
+    // With an option of its own, such as `--workspace`, npm may start the script of another package.
+    if prog == "npm" && at + 1u64 < command.len() && command[at + 1u64] != "--" { return .Some("") }
+    .Some(script.as_str() ?? "")
+}
+
+/// The framework that gets the arguments at the end of `script`, or `custom` if that is not plain to see.
+priv fn adapter_of_script(script: str) -> str {
+    let words: Vec<str> = []
+    for word in script.replace("\n", " ").replace("\t", " ").split(" ") {
+        if is_one_of(word, ["&&", "||", ";", "&", "|"]) {
+            words = []
+            continue
+        }
+        for special in ["&", "|", ";", "<", ">", "(", ")", "$$", "`", "\"", "'", "#", "\\"] {
+            if word.contains(special) { return "custom" }
+        }
+        let prefix = is_one_of(word, ["npx", "bunx", "--bun", "cross-env"]) || (word.contains("=") && !word.starts_with("-"))
+        if !word.is_empty() && !(words.is_empty() && prefix) { words.push(word.clone()) }
+    }
+    if words.is_empty() { return "custom" }
+    let sub = if words.len() > 1u64 { words[1u64].clone() } else { "" }
+    let prog = command_basename(words[0u64])
+    if prog == "vite" && !is_one_of(sub, ["build", "optimize"]) { return "vite" }
+    if prog == "next" && (is_one_of(sub, ["", "dev", "start"]) || sub.starts_with("-")) { return "nextjs" }
+    "custom"
+}
+
+priv fn command_basename(raw: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0u64..raw.len() {
+        if raw.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    let base = match last_slash {
+        .Some(pos) if pos + 1u64 < raw.len() => raw[pos + 1u64..raw.len()].clone(),
+        _ => raw.clone(),
+    }
+    bdev.transport.ascii_lower_owned(base)
+}
+
+/// Executes a full 3-phase `POST /v1/services/run` against the shared `Mutex<RuntimeState>`:
+/// - Phase 1 (locked): register worktree if needed, persist `ServiceSpec`, allocate port,
+///   commit pre-spawn dual-nonce `LaunchIntent` (`fsync`), spawn child + detached log writer,
+///   persist `LaunchRecord` (`Starting`).
+/// - Phase 2 (unlocked): verify Option A listener ownership + HTTP readiness on exact
+///   `LoopbackEndpoint` (while other proxy requests continue serving unblocked!).
+/// - Phase 3 (locked): atomically publish verified route or commit structured `Failed` state.
+pub fn execute_run_service_shared(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    req: RunServiceRequest,
+) -> Result<(bdev.contract.ServiceSnapshot, bool), Error> needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    let phase1_res: Result<LaunchedForWait, Error> = std.sync.Shared.with_mutex<RuntimeState, Result<LaunchedForWait, Error>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Result<LaunchedForWait, Error> {
+            try {
+                Result.Ok(phase1_prepare_and_spawn_for_run(mut rt, req)?)
+            } catch {
+                err => Result.Err(err),
+            }
+        },
+    )
+    let launched = match phase1_res {
+        Result.Ok(l) => l,
+        Result.Err(err) => return Result.Err(err),
+    }
+
+    finish_launch_shared(shared_rt, launched)
+}
+
+/// Executes a full 3-phase `POST /v1/services/start` for a stopped or failed configured service.
+pub fn execute_start_service_shared(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    req: StartServiceRequest,
+) -> Result<(bdev.contract.ServiceSnapshot, bool), Error> needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    let relocated = std.sync.Shared.with_mutex<RuntimeState, Result<Option<StopJob>, Error>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Result<Option<StopJob>, Error> {
+            try { Result.Ok(claim_relocated_launch(mut rt, req.target)?) } catch { err => Result.Err(err) }
+        },
+    )
+    match relocated {
+        Result.Ok(.Some(job)) => {
+            if run_stop_shared(shared_rt, job) is Result.Err(err) { return Result.Err(err) }
+        },
+        Result.Ok(.None) => (),
+        Result.Err(err) => return Result.Err(err),
+    }
+    let phase1_res: Result<LaunchedForWait, Error> = std.sync.Shared.with_mutex<RuntimeState, Result<LaunchedForWait, Error>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Result<LaunchedForWait, Error> {
+            try {
+                Result.Ok(phase1_prepare_and_spawn_for_start(mut rt, req)?)
+            } catch {
+                err => Result.Err(err),
+            }
+        },
+    )
+    let launched = match phase1_res {
+        Result.Ok(l) => l,
+        Result.Err(err) => return Result.Err(err),
+    }
+
+    finish_launch_shared(shared_rt, launched)
+}
+
+/// Apply the preference before building adapter arguments. The resulting launch
+/// intent still requires the exact selected port and never changes it mid-launch.
+priv fn reserve_service_port(
+    mut ports: bdev.runtime.PortAllocator,
+    sid: bdev.kernel.ServiceId,
+    inc: bdev.kernel.Incarnation,
+    preferred: Option<u16>,
+    now_tick: u64,
+) -> u16 needs { std.sys.Net } fails { bdev.runtime.Error } {
+    if preferred is .Some(port) {
+        return try {
+            ports.reserve_specific_port(sid, inc, port, now_tick)?
+        } catch {
+            bdev.runtime.Error.PortInUse { .. } => ports.reserve_port(sid, inc, now_tick)?,
+            err => fail err,
+        }
+    }
+    ports.reserve_port(sid, inc, now_tick)?
+}
+
+priv fn phase1_prepare_and_spawn_for_run(
+    mut rt: RuntimeState,
+    req: RunServiceRequest,
+) -> LaunchedForWait needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} fails { Error } {
+    if req.command.is_empty() || req.command[0u64].trim().is_empty() {
+        fail Error.BadRequest {
+            code: "EMPTY_COMMAND",
+            message: "bdev run requires a command after '--'.",
+        }
+    }
+    if !req.cwd.starts_with("/") {
+        fail Error.BadRequest {
+            code: "INVALID_PATH",
+            message: "Run requests require an absolute working directory.",
+        }
+    }
+    let svc_name = req.service ?? bdev.identity.DEFAULT_SERVICE_NAME
+    if rt.shutdown_requested || !try_recover_store_sync(mut rt) { fail store_sync_degraded_error(rt) }
+    let reg_snap = provide { bdev.identity.Store.AlreadyLocked } {
+        let result: Result<bdev.contract.ServiceSnapshot, Error> = try {
+            Result.Ok(bdev.identity.register(rt.store.state_dir(), req.cwd, svc_name)?)
+        } catch { err => Result.Err(map_identity_error(err)) }
+        let synced = sync_store_after_identity_op_with_store(mut rt, result is Result.Err(_))
+        if synced is Result.Err(err) { fail err }
+        match result {
+            Result.Ok(registered) => registered,
+            Result.Err(err) => fail err,
+        }
+    }
+    if reg_snap.state == bdev.contract.LifecycleState.Removed {
+        fail Error.HttpRejected {
+            status: 410u16,
+            code: "WORKTREE_REMOVED",
+            message: "Worktree '${reg_snap.preview_id}' has been removed.",
+            hint: .None,
+        }
+    }
+
+    ensure_service_not_currently_live(rt, reg_snap.service_id, reg_snap.preview_id)?
+
+    // Compute and validate the normalized relative working directory strictly inside the
+    // registered worktree root (rejecting `..` or symlink escapes outside the worktree).
+    let (canonical_cwd, cwd_rel) = compute_validated_cwd_rel(reg_snap.worktree_path, req.cwd)?
+
+    let numeric_id = rt.store.allocate_numeric_service_id(reg_snap.service_id)
+    let min_inc = next_strict_incarnation(rt, reg_snap.service_id, numeric_id)
+    let sid = bdev.kernel.ServiceId { value: numeric_id }
+    let inc = bdev.kernel.Incarnation { value: min_inc }
+    let now_tick = std.sys.Clock.now() / 1_000_000_000u64
+
+    let allocated_port = try {
+        reserve_service_port(mut rt.ports, sid, inc, req.port, now_tick)?
+    } catch {
+        err => fail Error.SupervisorFailed {
+            code: "PORT_RESERVATION_FAILED",
+            message: "failed reserving dual-stack loopback port: ${err}",
+        },
+    }
+
+    let preview_url = match format_preview_https_url(reg_snap.host, rt.https_port) {
+        .Some(u) => u,
+        .None => format_preview_http_url(reg_snap.host, rt.http_port),
+    }
+    let adapter_in = req.adapter ?? "auto"
+    let spec_build: Result<(str, bdev.adapters.LaunchSpec), Error> = try {
+        Result.Ok(build_launch_spec_for_request(
+            adapter_in,
+            req.command,
+            canonical_cwd,
+            allocated_port,
+            req.ready_path,
+            req.ready_timeout_ms,
+            preview_url,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let (resolved_adapter, launch_spec) = match spec_build {
+        Result.Ok(pair) => pair,
+        Result.Err(err) => {
+            let _ = rt.ports.release(sid, inc, allocated_port)
+            fail err
+        },
+    }
+
+    // Persist the pre-adapter command spec + validated relative `cwd_rel` so `bdev start`
+    // resolves the relocated subdirectory cleanly even after `git worktree move`!
+    let orig_args: Vec<str> = []
+    for i in 1u64..req.command.len() {
+        orig_args.push(req.command[i].clone())
+    }
+    let prev_policy = match rt.store.find_service_spec(reg_snap.service_id) {
+        .Some(sp) => ServicePolicy { pinned: sp.pinned, restartable: sp.restartable },
+        .None => ServicePolicy { pinned: false, restartable: true },
+    }
+    let spec_save_res: Result<(), Error> = try {
+        rt.store.set_service_spec(bdev.identity.PersistedServiceSpec {
+            service_id: reg_snap.service_id.clone(),
+            numeric_service_id: numeric_id,
+            pinned: prev_policy.pinned,
+            restartable: prev_policy.restartable,
+            adapter: resolved_adapter,
+            program: req.command[0u64].clone(),
+            args: orig_args,
+            cwd: canonical_cwd,
+            cwd_rel,
+            readiness_path: launch_spec.readiness.path.clone(),
+            startup_timeout_ms: launch_spec.readiness.startup_timeout_ms,
+            preferred_port: req.port,
+            env_overrides: [],
+        })?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if spec_save_res is Result.Err(err) {
+        let _ = rt.ports.release(sid, inc, allocated_port)
+        fail err
+    }
+
+    // Release our probe reservation cleanly and let prepare_and_persist_launch_intent bind the
+    // exact same port atomically with dual CSPRNG nonces + fsynced LaunchIntent!
+    let _ = rt.ports.release(sid, inc, allocated_port)
+    let log_dir = service_incarnation_log_dir(rt.store.state_dir(), reg_snap.service_id, min_inc)
+
+    spawn_prepared_phase1_locked(
+        mut rt,
+        reg_snap.service_id,
+        reg_snap.preview_id,
+        reg_snap.generation,
+        min_inc,
+        launch_spec,
+        log_dir,
+        now_tick,
+    )?
+}
+
+/// An explicit restart of a relocated preview retires the process bound to the old absolute
+/// cwd before a new incarnation is reserved.
+priv fn claim_relocated_launch(mut rt: RuntimeState, target: str) -> Option<StopJob> needs {
+    std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} fails { Error } {
+    if rt.shutdown_requested { fail store_sync_degraded_error(rt) }
+    let current = resolve_live_target(mut rt, target)?
+    let .Some(prior) = rt.store.find_launch_record(current.service_id) else { return .None }
+    if current.state == bdev.contract.LifecycleState.Removed || launch_at_registered_cwd(rt.store.state, prior) {
+        return .None
+    }
+    provide { bdev.identity.Store.AlreadyLocked } {
+        begin_service_stop_with_store(mut rt, current.service_id, current.generation, bdev.contract.LifecycleState.Stopped)?
+    }
+}
+
+priv fn phase1_prepare_and_spawn_for_start(
+    mut rt: RuntimeState,
+    req: StartServiceRequest,
+) -> LaunchedForWait needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} fails { Error } {
+    if rt.shutdown_requested { fail store_sync_degraded_error(rt) }
+    let current = resolve_live_target(mut rt, req.target)?
+    if current.state == bdev.contract.LifecycleState.Removed {
+        fail Error.HttpRejected {
+            status: 410u16,
+            code: "WORKTREE_REMOVED",
+            message: "Worktree '${current.preview_id}' has been removed.",
+            hint: .None,
+        }
+    }
+    ensure_service_not_currently_live(rt, current.service_id, current.preview_id)?
+
+    let .Some(saved_spec) = rt.store.find_service_spec(current.service_id) else {
+        fail Error.HttpRejected {
+            status: 400u16,
+            code: "SERVICE_NOT_CONFIGURED",
+            message: "Service '${current.preview_id}' has no configured launch command.",
+            hint: .Some("Run 'bdev run --cwd ${current.worktree_path} -- <cmd...>' first."),
+        }
+    }
+    if saved_spec.program.is_empty() {
+        fail Error.HttpRejected {
+            status: 400u16,
+            code: "SERVICE_NOT_CONFIGURED",
+            message: "Service '${current.preview_id}' has no configured launch command.",
+            hint: .Some("Run 'bdev run --cwd ${current.worktree_path} -- <cmd...>' first."),
+        }
+    }
+
+    let numeric_id = rt.store.allocate_numeric_service_id(current.service_id)
+    let min_inc = next_strict_incarnation(rt, current.service_id, numeric_id)
+    let sid = bdev.kernel.ServiceId { value: numeric_id }
+    let inc = bdev.kernel.Incarnation { value: min_inc }
+    let now_tick = std.sys.Clock.now() / 1_000_000_000u64
+
+    let allocated_port = try {
+        reserve_service_port(mut rt.ports, sid, inc, saved_spec.preferred_port, now_tick)?
+    } catch {
+        err => fail Error.SupervisorFailed {
+            code: "PORT_RESERVATION_FAILED",
+            message: "failed reserving dual-stack loopback port: ${err}",
+        },
+    }
+
+    let cmd: Vec<str> = [saved_spec.program.clone()]
+    for i in 0u64..saved_spec.args.len() {
+        cmd.push(saved_spec.args[i].clone())
+    }
+    let preview_url = match format_preview_https_url(current.host, rt.https_port) {
+        .Some(u) => u,
+        .None => format_preview_http_url(current.host, rt.http_port),
+    }
+    // Resolve the service working directory from the CURRENT (possibly relocated) worktree
+    // root + validated relative `cwd_rel`, failing closed on any `..` or symlink escape!
+    let cwd_res: Result<str, Error> = try {
+        Result.Ok(resolve_validated_service_cwd(current.worktree_path, saved_spec.cwd_rel, saved_spec.cwd)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let cwd = match cwd_res {
+        Result.Ok(c) => c,
+        Result.Err(err) => {
+            let _ = rt.ports.release(sid, inc, allocated_port)
+            fail err
+        },
+    }
+    let spec_build: Result<(str, bdev.adapters.LaunchSpec), Error> = try {
+        Result.Ok(build_launch_spec_for_request(
+            saved_spec.adapter,
+            cmd,
+            cwd,
+            allocated_port,
+            .Some(saved_spec.readiness_path),
+            .Some(saved_spec.startup_timeout_ms),
+            preview_url,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let (_, launch_spec) = match spec_build {
+        Result.Ok(pair) => pair,
+        Result.Err(err) => {
+            let _ = rt.ports.release(sid, inc, allocated_port)
+            fail err
+        },
+    }
+
+    let _ = rt.ports.release(sid, inc, allocated_port)
+    let log_dir = service_incarnation_log_dir(rt.store.state_dir(), current.service_id, min_inc)
+
+    spawn_prepared_phase1_locked(
+        mut rt,
+        current.service_id,
+        current.preview_id,
+        current.generation,
+        min_inc,
+        launch_spec,
+        log_dir,
+        now_tick,
+    )?
+}
+
+/// Stops the app of a start that failed right after its spawn. The launch then ends as failed.
+priv fn stop_failed_spawn_locked(
+    mut rt: RuntimeState, service_id: str, handle: bdev.runtime.SupervisedLaunch, code: str, message: str,
+) needs {
+    std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, bdev.runtime.OsProcSys,
+} fails { Error } {
+    provide { bdev.identity.Store.AlreadyLocked } {
+        let .Some(rec) = rt.store.find_launch_record(service_id) else { return }
+        let job = claim_stop_with_store(mut rt, rec, handle, rec.generation,
+            bdev.contract.LifecycleState.Failed, .Some(launch_failure(code, "spawn", message)))?
+        queue_stop_with_store(mut rt, job)?
+    }
+}
+
+priv fn spawn_prepared_phase1_locked(
+    mut rt: RuntimeState,
+    service_id: str,
+    preview_id: str,
+    generation: u64,
+    min_incarnation: u64,
+    spec: bdev.adapters.LaunchSpec,
+    log_dir: str,
+    now_tick: u64,
+) -> LaunchedForWait needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} fails { Error } {
+    let prep = prepare_and_persist_launch_intent_with_min_incarnation(
+        mut rt.store,
+        mut rt.ports,
+        service_id,
+        generation,
+        min_incarnation,
+        spec,
+        log_dir,
+        now_tick,
+        LaunchCrashFault.None,
+    )?
+    let handle = spawn_and_record_launch_with_env(
+        mut rt.store,
+        mut rt.ports,
+        prep,
+        spec,
+        rt.sup_cfg,
+        rt.inherited_env,
+        LaunchCrashFault.None,
+    )?
+    rt.last_incarnations.insert(service_id.clone(), handle.incarnation.value)
+    rt.last_log_dirs.insert(service_id.clone(), handle.log_dir.clone())
+
+    let reg_res: Result<(), bdev.runtime.SupervisorError> = try {
+        rt.supervisor.register_launch(handle.clone())?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if reg_res is Result.Err(err) {
+        stop_failed_spawn_locked(mut rt, service_id, handle, "SUPERVISOR_REGISTER_FAILED",
+            "The launch could not be registered.")?
+        fail Error.SupervisorFailed {
+            code: "SUPERVISOR_REGISTER_FAILED",
+            message: "failed registering active launch: ${err}",
+        }
+    }
+    if handle.holds_unidentified_root() {
+        stop_failed_spawn_locked(mut rt, service_id, handle, "IDENTITY_CAPTURE_FAILED",
+            "The process that was started could not be identified, so it was stopped.")?
+        fail Error.SupervisorFailed {
+            code: "LAUNCH_SPAWN_FAILED",
+            message: "supervised launch failed before LaunchRecorded",
+        }
+    }
+
+    let _ = try_publish_daemon_event(mut rt,
+        "service.starting",
+        "{\"service_id\":\"${service_id}\",\"preview_id\":\"${preview_id}\",\"incarnation\":${handle.incarnation.value}}",
+    )
+
+    LaunchedForWait {
+        service_id: service_id.clone(),
+        preview_id: preview_id.clone(),
+        generation,
+        spec: spec.clone(),
+        handle,
+        sup_cfg: rt.sup_cfg.clone(),
+    }
+}
+
+/// Wait outside the mutex and publish under it. When the last check before publication does not
+/// hold, look again, so that only the startup deadline or a confirmed loss ends the start.
+priv fn finish_launch_shared(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    launched: LaunchedForWait,
+) -> Result<(bdev.contract.ServiceSnapshot, bool), Error> needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    let startup_deadline_ns = std.sys.Clock.now() + launched.spec.readiness.startup_timeout_ms * 1_000_000u64
+    loop {
+        let phase2_out = phase2_wait_for_readiness(shared_rt, launched, startup_deadline_ns)
+        let finished: Result<StartStep, Error> = std.sync.Shared.with_mutex<RuntimeState, Result<StartStep, Error>>(
+            shared_rt,
+            |mut rt: RuntimeState| -> Result<StartStep, Error> {
+                try {
+                    Result.Ok(phase3_finalize_launch_locked(mut rt, launched, phase2_out)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+            },
+        )
+        match finished {
+            Result.Ok(StartStep.Done { snap, ready }) => return Result.Ok((snap, ready)),
+            Result.Ok(StartStep.GiveUp { job }) => return give_up_start(shared_rt, launched, job),
+            Result.Ok(StartStep.LookAgain) => std.sys.Clock.sleep(std.time.nanos(readiness_poll_ms(launched.spec) * 1_000_000u64)),
+            Result.Err(err) => return Result.Err(err),
+        }
+    }
+}
+
+priv enum StartStep {
+    Done { snap: bdev.contract.ServiceSnapshot, ready: bool },
+    /// The last check before publication did not hold.
+    LookAgain,
+    /// The start failed while its app still runs.
+    GiveUp { job: StopJob },
+}
+
+priv fn give_up_start(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>, launched: LaunchedForWait, job: StopJob,
+) -> Result<(bdev.contract.ServiceSnapshot, bool), Error> needs {
+    std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    if run_stop_shared(shared_rt, job) is Result.Err(err) { return Result.Err(err) }
+    std.sync.Shared.with_mutex<RuntimeState, Result<(bdev.contract.ServiceSnapshot, bool), Error>>(
+        shared_rt, |mut rt: RuntimeState| -> Result<(bdev.contract.ServiceSnapshot, bool), Error> {
+            try { Result.Ok((resolve_live_target(mut rt, launched.preview_id)?, false)) } catch { err => Result.Err(err) }
+        },
+    )
+}
+
+priv fn readiness_poll_ms(spec: bdev.adapters.LaunchSpec) -> u64 {
+    if spec.readiness.probe_interval_ms == 0u64 { 25u64 } else { spec.readiness.probe_interval_ms }
+}
+
+priv fn phase2_wait_for_readiness(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    launched: LaunchedForWait,
+    startup_deadline_ns: u64,
+) -> WaitReadyPhaseOutcome needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    let handle = launched.handle.clone()
+    let spec = launched.spec.clone()
+    let cfg = launched.sup_cfg.clone()
+    let poll_ms = readiness_poll_ms(spec)
+
+    loop {
+        // Check under brief lock whether service was stopped/removed/superseded or daemon shutting down.
+        let still_active = std.sync.Shared.with_mutex<RuntimeState, bool>(
+            shared_rt,
+            |mut rt: RuntimeState| -> bool {
+                can_complete_start(rt, launched)
+            },
+        )
+        if !still_active {
+            return WaitReadyPhaseOutcome.CancelledByLifecycle
+        }
+
+        let tree_status = bdev.runtime.inspect_execution_tree(mut handle)
+        let standing = bdev.runtime.launch_standing(handle, tree_status)
+        match standing {
+            bdev.runtime.LaunchStanding.Exited => {
+                bdev.runtime.collect_confirmed_exit(mut handle)
+                let root_exit_code = handle.root_exit_code
+                let root_signal = handle.root_signal
+                let secrets = collect_secrets_for_handle(shared_rt, handle)
+                let (cursor, tail) = bdev.runtime.read_redacted_log_tail(
+                    handle.log_dir,
+                    cfg.failure_tail_bytes,
+                    cfg.failure_tail_lines,
+                    secrets,
+                )
+                let code = if root_signal is .Some(_) {
+                    "PROCESS_KILLED_BY_SIGNAL"
+                } else {
+                    "PROCESS_EXITED_BEFORE_READY"
+                }
+                let msg = match (root_exit_code, root_signal) {
+                    (_, .Some(sig)) => "process terminated by signal ${sig} before passing readiness",
+                    (.Some(ec), .None) => "process exited with code ${ec} before passing readiness",
+                    (.None, .None) => "process exited before passing readiness",
+                }
+                return WaitReadyPhaseOutcome.Failed {
+                    handle: handle.clone(),
+                    failure: bdev.contract.FailureDetail {
+                        code,
+                        stage: "readiness_probe",
+                        message: msg,
+                        redacted_command: .Some(handle.redacted_command.clone()),
+                        exit_code: root_exit_code,
+                        signal: root_signal,
+                        log_cursor: cursor,
+                        log_tail: tail,
+                    },
+                }
+            },
+            bdev.runtime.LaunchStanding.Lost => {
+                let secrets = collect_secrets_for_handle(shared_rt, handle)
+                let (cursor, tail) = bdev.runtime.read_redacted_log_tail(
+                    handle.log_dir,
+                    cfg.failure_tail_bytes,
+                    cfg.failure_tail_lines,
+                    secrets,
+                )
+                return WaitReadyPhaseOutcome.Failed {
+                    handle: handle.clone(),
+                    failure: bdev.contract.FailureDetail {
+                        code: "PROCESS_UNVERIFIABLE",
+                        stage: "verify_process",
+                        message: "process identity became unverifiable during startup",
+                        redacted_command: .Some(handle.redacted_command.clone()),
+                        exit_code: handle.root_exit_code,
+                        signal: handle.root_signal,
+                        log_cursor: cursor,
+                        log_tail: tail,
+                    },
+                }
+            },
+            bdev.runtime.LaunchStanding.Controlled => {
+                let known_pids = collect_tracked_member_identities(handle.known_descendants)
+                let ownership = bdev.runtime.inspect_listener_ownership_with_tracked(
+                    handle.root_process,
+                    handle.incarnation,
+                    spec.port,
+                    known_pids,
+                )
+                if ownership is bdev.kernel.ListenerOwnership.VerifiedOwned { endpoint, .. } {
+                    if ownership.authorizes_route_publish(handle.root_process, handle.incarnation, spec.port) {
+                        let now = std.sys.Clock.now()
+                        if now < startup_deadline_ns {
+                            let probe_cap = now + spec.readiness.probe_timeout_ms * 1_000_000u64
+                            let probe_dl = if probe_cap < startup_deadline_ns { probe_cap } else { startup_deadline_ns }
+                            match bdev.runtime.probe_http_readiness_until(endpoint, spec.readiness, probe_dl) {
+                                bdev.runtime.ReadinessProbeOutcome.Passed { status } => {
+                                    return WaitReadyPhaseOutcome.Ready {
+                                        handle, endpoint, http_status: status,
+                                        probe_deadline_ns: probe_dl, startup_deadline_ns,
+                                    }
+                                },
+                                _ => (),
+                            }
+                        }
+                    }
+                }
+            },
+            // An unreadable root is not a failed one. Nothing is counted against the start.
+            bdev.runtime.LaunchStanding.Unreadable | bdev.runtime.LaunchStanding.RootExited => (),
+        }
+
+        let now = std.sys.Clock.now()
+        if now >= startup_deadline_ns {
+            if standing is bdev.runtime.LaunchStanding.Unreadable { return WaitReadyPhaseOutcome.Unverified { handle } }
+            let secrets = collect_secrets_for_handle(shared_rt, handle)
+            let (cursor, tail) = bdev.runtime.read_redacted_log_tail(
+                handle.log_dir,
+                cfg.failure_tail_bytes,
+                cfg.failure_tail_lines,
+                secrets,
+            )
+            return WaitReadyPhaseOutcome.Failed {
+                handle: handle.clone(),
+                failure: bdev.contract.FailureDetail {
+                    code: "READINESS_TIMEOUT",
+                    stage: "readiness_probe",
+                    message: "service did not pass Option A listener ownership and HTTP readiness on '${spec.readiness.path}' within ${spec.readiness.startup_timeout_ms}ms",
+                    redacted_command: .Some(handle.redacted_command.clone()),
+                    exit_code: handle.root_exit_code,
+                    signal: handle.root_signal,
+                    log_cursor: cursor,
+                    log_tail: tail,
+                },
+            }
+        }
+        let remaining = startup_deadline_ns - now
+        let interval = poll_ms * 1_000_000u64
+        let wait_ns = if interval < remaining { interval } else { remaining }
+        std.sys.Clock.sleep(std.time.nanos(wait_ns))
+    }
+}
+
+priv fn can_complete_start(rt: RuntimeState, launched: LaunchedForWait) -> bool {
+    if rt.shutdown_requested { return false }
+    let .Some(rec) = rt.store.find_launch_record(launched.service_id) else { return false }
+    if !(rec.phase is bdev.identity.PersistedLaunchPhase.Starting)
+        || !matches_launch_record(rec, launched.handle) { return false }
+    let launches = rt.supervisor.launches_snapshot()
+    for i in 0u64..launches.len() {
+        let current = launches[i]
+        if matches_launch_record(rec, current) {
+            return !current.orphaned && !current.confirmed_exited && !current.ready_published
+        }
+    }
+    false
+}
+
+priv fn phase3_finalize_launch_locked(
+    mut rt: RuntimeState,
+    launched: LaunchedForWait,
+    outcome: WaitReadyPhaseOutcome,
+) -> StartStep needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} fails { Error } {
+    if !try_recover_store_sync(mut rt) {
+        remember_failed_start(mut rt, launched.service_id, launched.handle)
+        fail store_sync_degraded_error(rt)
+    }
+    if !can_complete_start(rt, launched) || outcome is WaitReadyPhaseOutcome.CancelledByLifecycle {
+        fail Error.Conflict {
+            code: "LAUNCH_CANCELLED",
+            message: "Launch was stopped or superseded before readiness.",
+            hint: .None,
+        }
+    }
+    let h = launched.handle.clone()
+    let failure = launch_failure("READINESS_TIMEOUT", "readiness_probe",
+        "The service did not become ready before its startup deadline.")
+    if outcome is WaitReadyPhaseOutcome.Ready { handle, endpoint, http_status, probe_deadline_ns, startup_deadline_ns } {
+        h = handle.clone()
+        let verified: Result<Option<bdev.kernel.LoopbackEndpoint>, bdev.runtime.SupervisorError> = try {
+            rt.supervisor.update_active_launch(h.clone())?
+            Result.Ok(rt.supervisor.complete_adopted_readiness_probe(
+                h.service_id, h.incarnation, endpoint, http_status, launched.spec.readiness,
+                probe_deadline_ns, startup_deadline_ns,
+            )?)
+        } catch { err => Result.Err(err) }
+        if verified is Result.Ok(.Some(_)) {
+            let committed = provide { bdev.identity.Store.AlreadyLocked } {
+                commit_verified_launch_with_store(mut rt, launched.service_id, h, false)
+            }
+            if !committed {
+                fail store_sync_degraded_error(rt)
+            }
+            let snap = resolve_live_target(mut rt, launched.preview_id)?
+            if !snap.ready { return StartStep.Done { snap, ready: false } }
+            let _ = try_publish_daemon_event(mut rt, "service.ready", std.json.encode(snap))
+            return StartStep.Done { snap, ready: true }
+        }
+        return StartStep.LookAgain
+    }
+    if outcome is WaitReadyPhaseOutcome.Unverified { handle } {
+        h = handle.clone()
+        let loss = bdev.runtime.ReadinessLoss.IdentityUnreadable
+        let _ = withdraw_launch_readiness(mut rt, launched.service_id, mut h, loss)
+        fail Error.HttpRejected {
+            status: 503u16, code: loss.code(),
+            message: "The app was not ready within ${launched.spec.readiness.startup_timeout_ms}ms. ${loss.message(h.root_process.pid)}",
+            hint: .None,
+        }
+    }
+    if outcome is WaitReadyPhaseOutcome.Failed { handle, failure: detail } {
+        h = handle.clone()
+        failure = detail.clone()
+    }
+    // Only the current launch may be claimed, and only its claimant signals it. Uncertain
+    // ownership permanently revokes this authority and retains the port for reconciliation.
+    if !h.confirmed_exited && !h.orphaned && failure.code != "PROCESS_UNVERIFIABLE" {
+        let .Some(rec) = rt.store.find_launch_record(launched.service_id) else { fail store_sync_degraded_error(rt) }
+        let claimed: Result<StopJob, Error> = provide { bdev.identity.Store.AlreadyLocked } {
+            try {
+                Result.Ok(claim_stop_with_store(mut rt, rec, h, rec.generation,
+                    bdev.contract.LifecycleState.Failed, .Some(failure))?)
+            } catch { err => Result.Err(err) }
+        }
+        match claimed {
+            Result.Ok(job) => return StartStep.GiveUp { job },
+            Result.Err(err) => {
+                // Nothing was signalled. The launch is stopped once the store is writable again.
+                remember_failed_start(mut rt, launched.service_id, h)
+                fail err
+            },
+        }
+    }
+    if h.confirmed_exited {
+        let _ = record_unexpected_exit(mut rt, launched.service_id, h, failure)
+    } else {
+        provide { bdev.identity.Store.AlreadyLocked } {
+            let _ = quarantine_launch_with_store(mut rt, launched.service_id, mut h, failure)
+        }
+    }
+    let snap = resolve_live_target(mut rt, launched.preview_id)?
+    StartStep.Done { snap, ready: false }
+}
+
+/// Commit the phase before releasing the mutex. Even a complete but unsynced
+/// journal frame must not leave a routable handle in memory.
+priv fn commit_verified_launch_with_store(
+    mut rt: RuntimeState, service_id: str, handle: bdev.runtime.SupervisedLaunch, adopted: bool,
+) -> bool needs { std.sys.Clock, bdev.identity.Store } {
+    let result: Result<(), Error> = try {
+        rt.store.persist_launch_phase_with_store(
+            service_id, handle.incarnation.value, bdev.identity.PersistedLaunchPhase.Running,
+            rt.store.generation_for(service_id), .None, map_descendants_for_store(handle.known_descendants), .None,
+        )?
+        Result.Ok(())
+    } catch { err => Result.Err(err) }
+    if result is Result.Err(_) {
+        update_supervisor_launch_quiet(mut rt.supervisor, handle)
+        if !adopted { remember_failed_start(mut rt, service_id, handle) }
+        rt.store_sync_degraded = true
+        schedule_store_recovery_backoff(mut rt)
+        return false
+    }
+    true
+}
+
+priv fn remember_failed_start(
+    mut rt: RuntimeState, service_id: str, handle: bdev.runtime.SupervisedLaunch,
+) {
+    if rt.store.find_launch_record(service_id) is .Some(rec) && matches_launch_record(rec, handle) {
+        rt.failed_starts.push(rec.clone())
+    }
+}
+
+/// Use the same read-only projection as list and status. Resolving against
+/// disk here would commit unrelated checkout moves and removals.
+priv fn read_live_target(
+    mut rt: RuntimeState, target: str,
+) -> bdev.contract.ServiceSnapshot needs {
+    std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random,
+} fails { Error } {
+    select_live_target(rt.live_checkouts()?, target)?
+}
+
+priv fn select_live_target(
+    live: bdev.identity.ProjectedCheckouts, target: str,
+) -> bdev.contract.ServiceSnapshot fails { Error } {
+    try { bdev.identity.select_target(live.list, target)? } catch {
+        err => fail map_identity_error(err),
+    }
+}
+
+/// Read bounded and redacted service logs.
+pub fn read_service_logs_locked(
+    mut rt: RuntimeState,
+    req: ServiceLogsRequest,
+) -> ServiceLogsResponse needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+    bdev.runtime.OsProcSys,
+} fails { Error } {
+    let snap = read_live_target(mut rt, req.target)?
+    let log_dir_opt = resolve_service_log_dir(rt, snap.service_id)
+    let .Some(log_dir) = log_dir_opt else {
+        return ServiceLogsResponse {
+            schema: bdev.contract.SCHEMA_VERSION,
+            daemon_id: rt.store.daemon_id(),
+            service_id: snap.service_id,
+            preview_id: snap.preview_id,
+            from_cursor: "0",
+            next_cursor: "0",
+            earliest_cursor: "0",
+            available_end_cursor: "0",
+            lines: [],
+            truncated: false,
+            dropped_bytes: 0u64,
+            write_error_count: 0u64,
+            writer_exited: true,
+        }
+    }
+
+    let meta = try {
+        bdev.runtime.inspect_log_state(log_dir)?
+    } catch {
+        bdev.runtime.LogError.Io { code, .. } if code == std.os.ENOENT => {
+            return ServiceLogsResponse {
+                schema: bdev.contract.SCHEMA_VERSION,
+                daemon_id: rt.store.daemon_id(),
+                service_id: snap.service_id,
+                preview_id: snap.preview_id,
+                from_cursor: "0",
+                next_cursor: "0",
+                earliest_cursor: "0",
+                available_end_cursor: "0",
+                lines: [],
+                truncated: false,
+                dropped_bytes: 0u64,
+                write_error_count: 0u64,
+                writer_exited: true,
+            }
+        },
+        err => fail Error.StoreIo {
+            path: log_dir,
+            detail: "failed inspecting service log state: ${err}",
+        },
+    }
+
+    let from_cursor: u64 = match req.cursor {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            let .Some(parsed) = bdev.runtime.parse_decimal_u64(trimmed) else {
+                fail Error.BadRequest {
+                    code: "INVALID_LOG_CURSOR",
+                    message: "Log cursor '${raw}' must be a canonical DecimalU64.",
+                }
+            }
+            if parsed < meta.earliest_cursor {
+                fail Error.HttpRejected {
+                    status: 410u16,
+                    code: "CURSOR_EXPIRED",
+                    message: "Requested log cursor ${parsed} has expired; earliest available cursor is ${meta.earliest_cursor}.",
+                    hint: .Some("Retry with '--cursor ${meta.earliest_cursor}' or omit '--cursor' to read from the earliest available byte."),
+                }
+            }
+            parsed
+        },
+        .None => meta.earliest_cursor,
+    }
+
+    let limit = match req.limit {
+        .Some(0u64) => fail Error.BadRequest {
+            code: "INVALID_LOG_LIMIT",
+            message: "Log line limit must be greater than 0.",
+        },
+        .Some(v) => if v > MAX_LOGS_LIMIT { MAX_LOGS_LIMIT } else { v },
+        .None => DEFAULT_LOGS_LIMIT,
+    }
+
+    let secrets = collect_private_secrets_from_runtime(rt)
+    let read_res = try {
+        bdev.runtime.read_logs(log_dir, from_cursor, MAX_LOGS_READ_BYTES, secrets)?
+    } catch {
+        bdev.runtime.LogError.CursorExpired { requested_cursor, earliest_available_cursor } => {
+            fail Error.HttpRejected {
+                status: 410u16,
+                code: "CURSOR_EXPIRED",
+                message: "Requested log cursor ${requested_cursor} has expired; earliest available cursor is ${earliest_available_cursor}.",
+                hint: .Some("Retry with '--cursor ${earliest_available_cursor}'."),
+            }
+        },
+        err => fail Error.StoreIo {
+            path: log_dir,
+            detail: "failed reading service logs: ${err}",
+        },
+    }
+
+    let (lines, consumed_bytes, hit_limit) = slice_lines_exact_bytes(read_res.bytes.view_of(), limit)
+    let actual_next = read_res.from_cursor + consumed_bytes
+    let truncated = hit_limit || actual_next < read_res.available_end_cursor
+
+    ServiceLogsResponse {
+        schema: bdev.contract.SCHEMA_VERSION,
+        daemon_id: rt.store.daemon_id(),
+        service_id: snap.service_id,
+        preview_id: snap.preview_id,
+        from_cursor: bdev.runtime.format_decimal_u64(read_res.from_cursor),
+        next_cursor: bdev.runtime.format_decimal_u64(actual_next),
+        earliest_cursor: bdev.runtime.format_decimal_u64(read_res.earliest_cursor),
+        available_end_cursor: bdev.runtime.format_decimal_u64(read_res.available_end_cursor),
+        lines,
+        truncated,
+        dropped_bytes: read_res.dropped_bytes,
+        write_error_count: read_res.write_error_count,
+        writer_exited: read_res.writer_exited,
+    }
+}
+
+/// Inspects a single service, returning its validated live `ServiceSnapshot`, verified
+/// `LoopbackEndpoint` metadata (ONLY when `ready == true`), and secret-free diagnostics.
+pub fn inspect_service_locked(
+    mut rt: RuntimeState,
+    target: str,
+) -> InspectServiceResponse needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let live = rt.live_checkouts()?
+    let snap = select_live_target(live, target)?
+    let endpoint: Option<VerifiedEndpointInfo> = if snap.ready {
+        verified_endpoint_for_service(rt, snap.service_id)
+    } else {
+        .None
+    }
+    let secrets = collect_private_secrets_from_runtime(rt)
+    let diags = collect_service_diagnostics(snap, live.unverified, rt.telemetry, secrets)
+    let cursor = effective_runtime_event_cursor(rt)
+    InspectServiceResponse {
+        schema: bdev.contract.SCHEMA_VERSION,
+        daemon_id: rt.store.daemon_id(),
+        event_cursor: "${cursor}",
+        service: snap,
+        endpoint,
+        diagnostics: diags,
+    }
+}
+
+/// Collects secret-free diagnostics for either one optional `target` or all registered services.
+pub fn collect_diagnostics_locked(
+    mut rt: RuntimeState,
+    target_opt: Option<str>,
+) -> DiagnosticsResponse needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let secrets = collect_private_secrets_from_runtime(rt)
+    let all_diags: Vec<DiagnosticItem> = []
+    let live = rt.live_checkouts()?
+    match target_opt {
+        .Some(target) if !target.trim().is_empty() => {
+            let snap = select_live_target(live, target)?
+            let items = collect_service_diagnostics(snap, live.unverified, rt.telemetry, secrets)
+            for i in 0u64..items.len() {
+                all_diags.push(items[i].clone())
+            }
+        },
+        _ => {
+            for s_idx in 0u64..live.list.services.len() {
+                let items = collect_service_diagnostics(live.list.services[s_idx], live.unverified, rt.telemetry, secrets)
+                for i in 0u64..items.len() {
+                    all_diags.push(items[i].clone())
+                }
+            }
+        },
+    }
+    let cursor = effective_runtime_event_cursor(rt)
+    DiagnosticsResponse {
+        schema: bdev.contract.SCHEMA_VERSION,
+        daemon_id: rt.store.daemon_id(),
+        event_cursor: "${cursor}",
+        diagnostics: all_diags,
+    }
+}
+
+/// Routing, inspection and snapshots share the same publication condition.
+priv fn launch_at_registered_cwd(state: bdev.identity.PersistedState, rec: bdev.identity.PersistedLaunchRecord) -> bool {
+    for i in 0u64..state.entries.len() {
+        if state.entries[i].service_id == rec.service_id {
+            return launch_at_checkout_cwd(state, rec, state.entries[i].worktree_root)
+        }
+    }
+    false
+}
+
+priv fn launch_at_checkout_cwd(
+    state: bdev.identity.PersistedState, rec: bdev.identity.PersistedLaunchRecord, root: str,
+) -> bool {
+    for i in 0u64..state.service_specs.len() {
+        let spec = state.service_specs[i]
+        if spec.service_id != rec.service_id { continue }
+        let valid: Result<(), Error> = try {
+            validate_normalized_cwd_rel(spec.cwd_rel)?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        if valid is Result.Err(_) { return false }
+        let expected = if spec.cwd_rel.is_empty() { root } else { std.path.join(root, spec.cwd_rel) }
+        return spec.cwd == expected && rec.cwd == expected
+    }
+    // A raw adopted launch without a saved spec can only verify the root itself.
+    rec.cwd == root
+}
+
+pub fn launch_is_published(
+    rec: bdev.identity.PersistedLaunchRecord,
+    h: bdev.runtime.SupervisedLaunch,
+) -> bool {
+    if !(rec.phase is bdev.identity.PersistedLaunchPhase.Running)
+        || !h.has_verified_endpoint() || !matches_launch_record(rec, h)
+    {
+        return false
+    }
+    h.published_endpoint is .Some(ep) && ep.port == rec.port
+}
+
+/// Resolves the verified live `LoopbackEndpoint` for `service_id`, returning `.None` unless
+/// the active incarnation is live and `ready_published == true`.
+pub fn verified_endpoint_for_service(
+    rt: RuntimeState,
+    service_id: str,
+) -> Option<VerifiedEndpointInfo> {
+    let .Some(rec) = rt.store.find_launch_record(service_id) else { return .None }
+    if !launch_at_registered_cwd(rt.store.state, rec) { return .None }
+    let launches = rt.supervisor.launches_snapshot()
+    for i in 0u64..launches.len() {
+        let h = launches[i]
+        if launch_is_published(rec, h) {
+            if h.published_endpoint is .Some(ep) {
+                return match ep.family {
+                    bdev.kernel.LoopbackFamily.Ipv4 => .Some(VerifiedEndpointInfo {
+                        family: "ipv4",
+                        address: "127.0.0.1",
+                        port: ep.port,
+                    }),
+                    bdev.kernel.LoopbackFamily.Ipv6 => .Some(VerifiedEndpointInfo {
+                        family: "ipv6",
+                        address: "::1",
+                        port: ep.port,
+                    }),
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Looks up the latest log directory for `service_id` (active launch record -> in-memory map ->
+/// latest `inc-*` subdirectory on disk).
+pub fn resolve_service_log_dir(rt: RuntimeState, service_id: str) -> Option<str> needs { std.sys.Fs } {
+    if rt.store.find_launch_record(service_id) is .Some(rec) {
+        if !rec.log_dir.is_empty() {
+            return .Some(rec.log_dir.clone())
+        }
+    }
+    if rt.last_log_dirs.get_view(service_id) is .Some(dir) {
+        if !dir.is_empty() {
+            return .Some(dir.to_owned())
+        }
+    }
+    let svc_logs_root = std.path.join(std.path.join(rt.store.state_dir(), "logs"), service_id)
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(svc_logs_root)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let best_inc: u64 = 0u64
+    let best_name: str = ""
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if name.starts_with("inc-") && name.len() > 4u64 {
+            let num_opt: Option<u64> = try {
+                .Some(std.num.parse_u64(name[4u64..name.len()])?)
+            } catch {
+                std.Malformed { .. } | std.Overflow {} => .None,
+            }
+            if num_opt is .Some(n) && n >= best_inc {
+                best_inc = n
+                best_name = name.clone()
+            }
+        }
+    }
+    if best_name.is_empty() {
+        .None
+    } else {
+        .Some(std.path.join(svc_logs_root, best_name))
+    }
+}
+
+/// Reads the latest `DecimalU64` log cursor for `service_id` (`"0"` if no logs exist yet).
+pub fn latest_service_log_cursor(rt: RuntimeState, service_id: str) -> str needs { std.sys.Fs } {
+    let .Some(log_dir) = resolve_service_log_dir(rt, service_id) else { return "0" }
+    let meta_opt: Option<bdev.runtime.LogMeta> = try {
+        .Some(bdev.runtime.inspect_log_state(log_dir)?)
+    } catch {
+        bdev.runtime.LogError.Io { .. }
+        | bdev.runtime.LogError.CorruptMeta { .. }
+        | bdev.runtime.LogError.InvalidConfig { .. }
+        | bdev.runtime.LogError.CursorExpired { .. }
+        | bdev.runtime.LogError.CursorOverflow
+        | bdev.runtime.LogError.StorageWriteError { .. }
+        | bdev.runtime.LogError.SimulatedCrash { .. } => .None,
+    }
+    match meta_opt {
+        .Some(m) => bdev.runtime.format_decimal_u64(m.next_cursor),
+        .None => "0",
+    }
+}
+
+/// Stops every app when the daemon shuts down and its workers have ended, one after another. A stop
+/// whose exit is not confirmed is tried again for a short time, because no later attempt follows
+/// until the next daemon starts.
+pub fn stop_all_live_services_on_shutdown(
+    mut rt: RuntimeState,
+) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} {
+    take_over_stops(mut rt)
+    let recovered = try_recover_store_sync(mut rt)
+    let deadline: Option<u64> = .None
+    loop {
+        provide { bdev.identity.Store.AlreadyLocked } {
+            // These need nothing from the store, so they are stopped even when it is out of order.
+            stop_unrecorded_launches(mut rt)
+            if recovered {
+                let launches = rt.store.snapshot().launch_records
+                for i in 0u64..launches.len() {
+                    let rec = launches[i]
+                    if rt.needs_store_recovery() { break }
+                    let _ = stop_live_service_if_running_with_store(
+                        mut rt, rec.service_id, rec.generation, bdev.contract.LifecycleState.Stopped,
+                    ) ?? ()
+                }
+            }
+        }
+        let end = deadline ?? (std.sys.Clock.now() + SHUTDOWN_RETRY_NS)
+        deadline = .Some(end)
+        let open = for i in 0u64..rt.unconfirmed_stops.len() {
+            if rt.unconfirmed_stops[i].service.is_none() || !rt.needs_store_recovery() { break true }
+        } else { false }
+        if !open || std.sys.Clock.now() >= end { return }
+        std.sys.Clock.sleep(std.time.millis(200i64))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+/// Validates that `cwd_rel` is either empty (`""` for worktree root) or a normalized
+/// relative path containing zero leading/trailing slashes, zero `..` / `.` segments,
+/// zero backslashes, and zero NUL bytes.
+pub fn validate_normalized_cwd_rel(cwd_rel: str) fails { Error } {
+    if cwd_rel.is_empty() {
+        return
+    }
+    if cwd_rel.starts_with("/") || cwd_rel.ends_with("/") || cwd_rel.contains("\\") || cwd_rel.contains("//") {
+        fail Error.BadRequest {
+            code: "INVALID_SERVICE_CWD",
+            message: "Relative service working directory '${cwd_rel}' must be a normalized path strictly inside the worktree root.",
+        }
+    }
+    for i in 0u64..cwd_rel.len() {
+        if cwd_rel.byte(i) == 0u8 {
+            fail Error.BadRequest {
+                code: "INVALID_SERVICE_CWD",
+                message: "Relative service working directory contains a forbidden NUL byte.",
+            }
+        }
+    }
+    let segs = cwd_rel.split("/")
+    for i in 0u64..segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail Error.BadRequest {
+                code: "INVALID_SERVICE_CWD",
+                message: "Relative service working directory '${cwd_rel}' must not contain '.', '..', or empty segments.",
+            }
+        }
+    }
+}
+
+/// Computes `(canonical_cwd, cwd_rel)` for `requested_cwd` strictly contained inside
+/// `worktree_path`, rejecting missing directories, `..` traversal, and symlinks resolving
+/// outside the worktree root.
+pub fn compute_validated_cwd_rel(
+    worktree_path: str,
+    requested_cwd: str,
+) -> (str, str) needs { std.sys.Fs } fails { Error } {
+    let wt_canon = resolve_canonical_dir(worktree_path, "worktree root")?
+    let cwd_canon = resolve_canonical_dir(requested_cwd, "service working directory")?
+    if cwd_canon == wt_canon {
+        return (cwd_canon, "")
+    }
+    let prefix = if wt_canon == "/" { "/" } else { "${wt_canon}/" }
+    if !cwd_canon.starts_with(prefix) {
+        fail Error.BadRequest {
+            code: "INVALID_SERVICE_CWD",
+            message: "Service working directory '${requested_cwd}' resolves outside worktree root '${wt_canon}'.",
+        }
+    }
+    let rel = cwd_canon[prefix.len()..cwd_canon.len()].clone()
+    validate_normalized_cwd_rel(rel)?
+    (cwd_canon, rel)
+}
+
+/// Resolves the live service working directory from the current (possibly relocated via
+/// `git worktree move`) `worktree_path` and persisted `cwd_rel`, failing closed on any
+/// `..` escape, missing target subdirectory, or symlink resolving outside `worktree_path`.
+pub fn resolve_validated_service_cwd(
+    worktree_path: str,
+    cwd_rel: str,
+    legacy_cwd: str,
+) -> str needs { std.sys.Fs } fails { Error } {
+    validate_normalized_cwd_rel(cwd_rel)?
+    let wt_canon = resolve_canonical_dir(worktree_path, "worktree root")?
+    let prefix = if wt_canon == "/" { "/" } else { "${wt_canon}/" }
+
+    if !cwd_rel.is_empty() {
+        let joined = std.path.join(wt_canon, cwd_rel)
+        let cand_canon = resolve_canonical_dir(joined, "service working directory")?
+        if cand_canon != wt_canon && !cand_canon.starts_with(prefix) {
+            fail Error.BadRequest {
+                code: "INVALID_SERVICE_CWD",
+                message: "Service working directory '${cwd_rel}' resolves via symlink outside worktree root '${wt_canon}'.",
+            }
+        }
+        return cand_canon
+    }
+
+    // Backward-compatible fallback for pre-cwd_rel specs only when legacy_cwd still resolves
+    // strictly inside the current worktree root; otherwise launch at the current worktree root.
+    if !legacy_cwd.is_empty() {
+        let leg_opt: Option<str> = try {
+            .Some(resolve_canonical_dir(legacy_cwd, "service working directory")?)
+        } catch {
+            Error.BadRequest { .. }
+            | Error.AlreadyRunning { .. }
+            | Error.NotRunning { .. }
+            | Error.Busy { .. }
+            | Error.InvalidStateDir { .. }
+            | Error.InsecureLayout { .. }
+            | Error.PeerAuthRejected { .. }
+            | Error.StoreCorrupt { .. }
+            | Error.StoreIo { .. }
+            | Error.IpcError { .. }
+            | Error.IdentityFailed { .. }
+            | Error.Conflict { .. }
+            | Error.SupervisorFailed { .. }
+            | Error.ContractViolation { .. }
+            | Error.HttpRejected { .. } => .None,
+        }
+        if leg_opt is .Some(leg_canon) {
+            if leg_canon == wt_canon || leg_canon.starts_with(prefix) {
+                return leg_canon
+            }
+        }
+    }
+    wt_canon
+}
+
+priv fn resolve_canonical_dir(path: str, label: str) -> str needs { std.sys.Fs } fails { Error } {
+    if path.trim().is_empty() {
+        fail Error.BadRequest {
+            code: "INVALID_SERVICE_CWD",
+            message: "Missing ${label} path.",
+        }
+    }
+    let canon = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.BadRequest {
+            code: "INVALID_SERVICE_CWD",
+            message: "Failed resolving ${label} '${path}'.",
+        },
+    }
+    let st = try {
+        std.sys.Fs.stat(canon)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.BadRequest {
+            code: "INVALID_SERVICE_CWD",
+            message: "Failed stating ${label} '${canon}'.",
+        },
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        fail Error.BadRequest {
+            code: "INVALID_SERVICE_CWD",
+            message: "Resolved ${label} '${canon}' is not a directory.",
+        }
+    }
+    canon
+}
+
+priv fn ensure_service_not_currently_live(
+    rt: RuntimeState,
+    service_id: str,
+    preview_id: str,
+) fails { Error } {
+    if rt.store.find_launch_record(service_id) is .Some(rec) {
+        if rt.retiring.contains(service_id) { fail stop_in_progress_error(service_id, rec.root_pid) }
+        if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned {
+            fail Error.Conflict {
+                code: "SERVICE_ORPHANED",
+                message: "Service '${preview_id}' has an unresolved orphaned process tree on quarantined port ${rec.port}.",
+                hint: .None,
+            }
+        }
+        let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
+        let inc = bdev.kernel.Incarnation { value: rec.incarnation }
+        let launches = rt.supervisor.launches_snapshot()
+        for i in 0u64..launches.len() {
+            if launches[i].service_id == sid && launches[i].incarnation == inc && !launches[i].confirmed_exited {
+                if rec.phase is bdev.identity.PersistedLaunchPhase.Stopping {
+                    fail stop_in_progress_error(service_id, rec.root_pid)
+                }
+                fail Error.Conflict {
+                    code: "SERVICE_ALREADY_RUNNING",
+                    message: "Service '${preview_id}' is already active (incarnation ${rec.incarnation}).",
+                    hint: .Some("Run 'bdev stop ${preview_id}' before starting a new launch."),
+                }
+            }
+        }
+    }
+}
+
+priv fn next_strict_incarnation(rt: RuntimeState, service_id: str, numeric_id: u64) -> u64 {
+    let best = rt.store.next_incarnation_for(service_id)
+    if rt.last_incarnations.get_view(service_id) is .Some(prev) {
+        if prev + 1u64 > best {
+            best = prev + 1u64
+        }
+    }
+    let sid = bdev.kernel.ServiceId { value: numeric_id }
+    if rt.supervisor.current_incarnation(sid) is .Some(cur) {
+        if cur.value + 1u64 > best {
+            best = cur.value + 1u64
+        }
+    }
+    best
+}
+
+priv fn service_incarnation_log_dir(state_dir: str, service_id: str, incarnation: u64) -> str {
+    std.path.join(
+        std.path.join(std.path.join(state_dir, "logs"), service_id),
+        "inc-${incarnation}",
+    )
+}
+
+priv fn collect_secrets_for_handle(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    handle: bdev.runtime.SupervisedLaunch,
+) -> Vec<str> {
+    let secrets = std.sync.Shared.with_mutex<RuntimeState, Vec<str>>(
+        shared_rt,
+        |mut rt: RuntimeState| -> Vec<str> { collect_private_secrets_from_runtime(rt) },
+    )
+    let h_secs = handle.redaction_secrets()
+    for i in 0u64..h_secs.len() {
+        push_unique_secret(mut secrets, h_secs[i])
+    }
+    if handle.root_process.launch_nonce != 0u64 {
+        push_unique_secret(mut secrets, "${handle.root_process.launch_nonce}")
+    }
+    if handle.log_writer_process.launch_nonce != 0u64 {
+        push_unique_secret(mut secrets, "${handle.log_writer_process.launch_nonce}")
+    }
+    secrets
+}
+
+priv fn effective_runtime_event_cursor(rt: RuntimeState) -> u64 {
+    rt.store.event_cursor()
+}
+
+/// Splits raw bytes into at most `limit` lines with `?` for every invalid byte, returning `(lines, consumed_bytes, hit_limit)`
+/// so cursor pagination advances to the exact byte immediately after the last returned line.
+priv fn slice_lines_exact_bytes(raw: [u8], limit: u64) -> (Vec<str>, u64, bool) {
+    let lines: Vec<str> = []
+    let pos: u64 = 0u64
+    let n = raw.len
+    while pos < n && lines.len() < limit {
+        let start = pos
+        while pos < n && raw[pos] != '\n' {
+            pos += 1u64
+        }
+        let line_end = if pos > start && raw[pos - 1u64] == '\r' { pos - 1u64 } else { pos }
+        if pos < n && raw[pos] == '\n' {
+            pos += 1u64
+        }
+        lines.push(bdev.runtime.bytes_to_lossy_utf8(raw[start..line_end]))
+    }
+    let hit_limit = pos < n
+    (lines, pos, hit_limit)
+}

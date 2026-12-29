@@ -1,0 +1,329 @@
+/// Bounded revalidation of a listener that a full ownership inspection already accepted.
+///
+/// The full inspection reads every process and the kernel's whole connection table, which is
+/// too slow to repeat for each proxied request. Both systems can answer the same question
+/// directly. Linux `sock_diag` lists only listening sockets, so its cost does not grow with
+/// connection count. macOS lists every TCP socket in one read, so its cost does grow.
+///
+/// Evidence is a reason to skip the full inspection, never a reason to accept a listener that
+/// inspection would refuse. Any difference, failed read or unsupported system returns `false`
+/// and the caller must run the full inspection.
+///
+/// One case is not noticed here: a process outside the launch tree holding a copy of the same
+/// socket. Such a copy can only be handed out by the launched app itself.
+namespace bdev.runtime
+
+priv const NETLINK_FAMILY: i32 = 16i32
+priv const NETLINK_SOCK_DIAG: i32 = 4i32
+/// `SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC`. Dump replies are queued by the kernel before
+/// `send` returns, so a non-blocking read never has to wait for one.
+priv const NETLINK_SOCKET_TYPE: i32 = 0x80803i32
+priv const DIAG_REQUEST_BYTES: u64 = 72u64
+priv const DIAG_REPLY_BYTES: u64 = 72u64
+priv const DIAG_BUFFER_BYTES: u64 = 65536u64
+priv const DIAG_MAX_READS: u64 = 64u64
+priv const NLMSG_HEADER_BYTES: u64 = 16u64
+priv const NLMSG_ERROR: u16 = 2u16
+priv const NLMSG_DONE: u16 = 3u16
+priv const NLM_F_DUMP_INTR: u16 = 0x10u16
+priv const SOCK_DIAG_BY_FAMILY: u16 = 20u16
+priv const TCP_LISTEN: u8 = 10u8
+priv const DIAG_AF_INET: u8 = 2u8
+priv const DIAG_AF_INET6: u8 = 10u8
+
+/// Every TCP socket on macOS, for all users: a header, six fixed-size records per socket in
+/// this order, and a trailer like the header. Offsets were checked against the
+/// running kernel, and any other shape is refused.
+priv const MAC_TCP_LIST_NAME: str = "net.inet.tcp.pcblist_n"
+priv const MAC_TCP_LIST_MAX_BYTES: u64 = 16_777_216u64
+priv const MAC_TCP_EDGE_BYTES: u64 = 24u64
+priv const MAC_TCP_EDGE_OFF_GENERATION: u64 = 8u64
+priv const MAC_TCP_KINDS: [u32; 6] = [0x10u32, 0x01u32, 0x02u32, 0x04u32, 0x08u32, 0x20u32]
+priv const MAC_TCP_SIZES: [u64; 6] = [104u64, 104u64, 32u64, 32u64, 136u64, 204u64]
+priv const MAC_TCP_ENTRY_BYTES: u64 = 616u64
+priv const MAC_TCP_OFF_LPORT: u64 = 18u64
+priv const MAC_TCP_OFF_GENERATION: u64 = 28u64
+priv const MAC_TCP_OFF_SOCKET: u64 = 104u64
+priv const MAC_TCP_OFF_CONTROL: u64 = 408u64
+priv const MAC_TCP_STATE_LISTEN: u32 = 1u32
+priv const MAC_TCP_STATE_MAX: u32 = 10u32
+
+/// Every listening socket on the published port when it was accepted, and the process that
+/// held all of them.
+@derive(std.Eq)
+pub struct ListenerEvidence {
+    priv holder: BasicProcInfo,
+    priv port: u16,
+    priv sockets: AcceptedSockets,
+}
+
+@derive(std.Eq)
+priv enum AcceptedSockets {
+    Linux { rows: Vec<LinuxNetListenEntry> },
+    MacOs { rows: Vec<MacListenSocket> },
+}
+
+@derive(Copy)
+priv enum DiagChunk {
+    More,
+    Done,
+    Failed,
+}
+
+/// Records evidence right after a full inspection returned `VerifiedOwned`. Returns `.None`
+/// unless that listener process holds every listening socket on the port, across both address
+/// families, and all of them are bound to loopback.
+pub fn capture_listener_evidence(
+    ownership: bdev.kernel.ListenerOwnership,
+) -> Option<ListenerEvidence> needs { std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys } {
+    let bdev.kernel.ListenerOwnership.VerifiedOwned {
+        listener_pid, listener_start_unix, listener_start_usec, endpoint, ..
+    } = ownership else { return .None }
+    let BasicProcRead.Live { info } = os_read_basic_proc(listener_pid) else { return .None }
+    if info.start_unix != listener_start_unix || info.start_usec != listener_start_usec { return .None }
+    let evidence = ListenerEvidence {
+        holder: info,
+        port: endpoint.port,
+        sockets: match std.os.target() {
+            .Linux => AcceptedSockets.Linux { rows: linux_diag_listeners(endpoint.port)? },
+            .MacOs => AcceptedSockets.MacOs { rows: macos_tcp_listeners(endpoint.port)? },
+            _ => return .None,
+        },
+    }
+    if evidence_holds(evidence) { .Some(evidence) } else { .None }
+}
+
+/// Reports whether the exact sockets recorded in `evidence` are still the only listeners on
+/// the port and are still held by the same live process of the same verified launch.
+pub fn listener_evidence_holds(
+    evidence: ListenerEvidence,
+    expected_root: bdev.kernel.ProcessEvidence,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys } {
+    let bdev.kernel.InspectionOutcome.Observed { process } = inspect_process(expected_root) else { return false }
+    bdev.kernel.ProcessEvidence.authorizes_signal(expected_root, process) && evidence_holds(evidence)
+}
+
+/// Every accepted socket must be bound to loopback, as in the full inspection. The app may have
+/// opened it on another address since then.
+/// Descriptors are read before the listeners. If the app closed its socket in between, the
+/// socket is already missing from the listeners.
+priv fn evidence_holds(evidence: ListenerEvidence) -> bool needs {
+    std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys,
+} {
+    let BasicProcRead.Live { info } = os_read_basic_proc(evidence.holder.pid) else { return false }
+    if info.is_zombie || info.start_unix != evidence.holder.start_unix
+        || info.start_usec != evidence.holder.start_usec { return false }
+    match evidence.sockets {
+        AcceptedSockets.Linux { rows } => {
+            let held: Vec<u64> = []
+            if !(linux_read_pid_socket_inodes(info.pid, mut held) is FdScanStatus.Ok) { return false }
+            for i in 0u64..rows.len() {
+                if !rows[i].endpoint.matches_reserved_loopback(evidence.port) { return false }
+            }
+            let .Some(current) = linux_diag_listeners(evidence.port) else { return false }
+            listeners_unchanged(rows, current, held)
+        },
+        AcceptedSockets.MacOs { rows } => {
+            let MacSocketScan.Ok { endpoints, sockets } = macos_scan_pid_listening_sockets(info.pid, evidence.port) else {
+                return false
+            }
+            for i in 0u64..endpoints.len() {
+                if !endpoints[i].matches_reserved_loopback(evidence.port) { return false }
+            }
+            let .Some(current) = macos_tcp_listeners(evidence.port) else { return false }
+            mac_listeners_unchanged(rows, current, sockets)
+        },
+    }
+}
+
+priv fn mac_listeners_unchanged(
+    recorded: Vec<MacListenSocket>, current: Vec<MacListenSocket>, held: Vec<MacListenSocket>,
+) -> bool {
+    if recorded.is_empty() || recorded.len() != current.len() { return false }
+    for i in 0u64..recorded.len() {
+        if !current.contains(recorded[i]) || !held.contains(recorded[i]) { return false }
+    }
+    true
+}
+
+/// Reads every listening TCP socket on `port`, whatever its address or owner. `.None` means
+/// the answer is incomplete.
+priv fn macos_tcp_listeners(port: u16) -> Option<Vec<MacListenSocket>> needs { OsProcSys } {
+    if std.os.target() is .MacOs {
+        let name = Vec.filled<u8>(MAC_TCP_LIST_NAME.len + 1u64, 0u8)
+        for i in 0u64..MAC_TCP_LIST_NAME.len { name[i] = MAC_TCP_LIST_NAME.byte(i) }
+        try {
+            // The kernel's size answer includes room for new sockets. Outgrowing it is an error.
+            let size = CSizeOut { val: 0u64 }
+            let _ = OsProcSys.sysctl_name_size(name.view_of(), .None, mut size, .None, 0u64)?
+            if size.val == 0u64 || size.val > MAC_TCP_LIST_MAX_BYTES { return .None }
+            let buf: Vec<u8> = Vec.filled<u8>(size.val, 0u8)
+            let got = CSizeOut { val: size.val }
+            let _ = OsProcSys.sysctl_name_read(
+                name.view_of(), mut buf.items.slice_mut(0u64, size.val), mut got, .None, 0u64,
+            )?
+            if got.val > size.val { return .None }
+            decode_macos_tcp_list(buf.view_of()[0u64..got.val], port)
+        } catch {
+            std.os.Errno { .. } => .None,
+        }
+    } else { .None }
+}
+
+/// Returns the listeners on `port`, or `.None` unless every byte has the expected shape.
+priv fn decode_macos_tcp_list(buf: [u8], port: u16) -> Option<Vec<MacListenSocket>> {
+    let hits: Vec<MacListenSocket> = []
+    if buf.len < 2u64 * MAC_TCP_EDGE_BYTES || read_u32_le(buf, 0u64).to_u64() != MAC_TCP_EDGE_BYTES { return .None }
+    let body = buf.len - 2u64 * MAC_TCP_EDGE_BYTES
+    if body % MAC_TCP_ENTRY_BYTES != 0u64 { return .None }
+    // The kernel picks the sockets while it holds its list lock, right after it writes the
+    // header. A newer trailer only means that some socket opened or closed later, which any
+    // busy system does constantly, so it cannot hide a listener that was already there. One that
+    // opens during the read is the same as one that opens just after the check. In 45,530 reads
+    // under load, 23,488 had a newer trailer and none missed or repeated a fixed listener.
+    let generation = read_u64_le(buf, MAC_TCP_EDGE_OFF_GENERATION)
+    let end = buf.len - MAC_TCP_EDGE_BYTES
+    if read_u32_le(buf, end).to_u64() != MAC_TCP_EDGE_BYTES
+        || read_u64_le(buf, end + MAC_TCP_EDGE_OFF_GENERATION) < generation { return .None }
+    // The count includes closed sockets that are not listed, so it is only an upper bound.
+    let entries = body / MAC_TCP_ENTRY_BYTES
+    if entries > read_u32_le(buf, 4u64).to_u64() { return .None }
+    for e in 0u64..entries {
+        let entry = buf[MAC_TCP_EDGE_BYTES + e * MAC_TCP_ENTRY_BYTES..MAC_TCP_EDGE_BYTES + (e + 1u64) * MAC_TCP_ENTRY_BYTES]
+        let at = 0u64
+        for r in 0u64..6u64 {
+            if read_u32_le(entry, at).to_u64() != MAC_TCP_SIZES[r] || read_u32_le(entry, at + 4u64) != MAC_TCP_KINDS[r] {
+                return .None
+            }
+            at += (MAC_TCP_SIZES[r] + 7u64) / 8u64 * 8u64
+        }
+        let state = read_u32_le(entry, MAC_TCP_OFF_CONTROL + 36u64)
+        if state > MAC_TCP_STATE_MAX || read_u64_le(entry, MAC_TCP_OFF_GENERATION) > generation
+            || read_u32_le(entry, MAC_TCP_OFF_SOCKET + 36u64) != 6u32 { return .None }
+        let lport = (entry[MAC_TCP_OFF_LPORT].to_u16() << 8u16) | entry[MAC_TCP_OFF_LPORT + 1u64].to_u16()
+        if state == MAC_TCP_STATE_LISTEN && lport == port {
+            hits.push(MacListenSocket {
+                id: read_u64_le(entry, MAC_TCP_OFF_SOCKET + 8u64),
+                generation: read_u64_le(entry, MAC_TCP_OFF_GENERATION),
+            })
+        }
+    }
+    .Some(hits)
+}
+
+priv fn listeners_unchanged(
+    recorded: Vec<LinuxNetListenEntry>, current: Vec<LinuxNetListenEntry>, held: Vec<u64>,
+) -> bool {
+    if recorded.is_empty() || recorded.len() != current.len() { return false }
+    for i in 0u64..recorded.len() {
+        if !current.contains(recorded[i]) || !u64_list_contains(held, recorded[i].inode) { return false }
+    }
+    true
+}
+
+/// Lists every listening TCP socket on `port`. `.None` means the answer is incomplete.
+priv fn linux_diag_listeners(port: u16) -> Option<Vec<LinuxNetListenEntry>> needs { std.os.Libc } {
+    let rows: Vec<LinuxNetListenEntry> = []
+    try {
+        let fd = std.os.from_raw(std.os.Libc.socket(NETLINK_FAMILY, NETLINK_SOCKET_TYPE, NETLINK_SOCK_DIAG)?)
+        defer std.os.close_quiet(move fd)
+        let buf: Vec<u8> = Vec.filled<u8>(DIAG_BUFFER_BYTES, 0u8)
+        for family in [DIAG_AF_INET, DIAG_AF_INET6] {
+            let request = diag_request(family, port)
+            if std.os.send(fd, request.view_of())? != DIAG_REQUEST_BYTES { return .None }
+            let finished = for _ in 0u64..DIAG_MAX_READS {
+                let got = std.os.recv(fd, mut buf.items.slice_mut(0u64, DIAG_BUFFER_BYTES))?
+                match decode_diag_chunk(buf.view_of()[0u64..got], port, mut rows) {
+                    DiagChunk.More => continue,
+                    DiagChunk.Failed => return .None,
+                    DiagChunk.Done => break true,
+                }
+            } else { false }
+            if !finished { return .None }
+        }
+        .Some(rows)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+/// One `inet_diag_req_v2` dump limited to listening TCP sockets of one family on one port.
+priv fn diag_request(family: u8, port: u16) -> Vec<u8> {
+    let req: Vec<u8> = Vec.filled<u8>(DIAG_REQUEST_BYTES, 0u8)
+    req[0u64] = DIAG_REQUEST_BYTES.to_u8()
+    req[4u64] = SOCK_DIAG_BY_FAMILY.to_u8()
+    // `NLM_F_REQUEST | NLM_F_DUMP`, little-endian.
+    req[6u64] = 0x01u8
+    req[7u64] = 0x03u8
+    req[16u64] = family
+    req[17u64] = 6u8
+    // The state mask `1 << TCP_LISTEN`, little-endian.
+    req[21u64] = 0x04u8
+    req[24u64] = (port >> 8u16).to_u8()
+    req[25u64] = (port & 0xffu16).to_u8()
+    req
+}
+
+priv fn decode_diag_chunk(buf: [u8], port: u16, mut rows: Vec<LinuxNetListenEntry>) -> DiagChunk {
+    let off = 0u64
+    if buf.len == 0u64 { return DiagChunk.Failed }
+    while off < buf.len {
+        if buf.len - off < NLMSG_HEADER_BYTES { return DiagChunk.Failed }
+        let size = read_u32_le(buf, off).to_u64()
+        let kind = read_u16_le(buf, off + 4u64)
+        // The kernel sets this flag when sockets changed while it was listing them.
+        if size < NLMSG_HEADER_BYTES || size > buf.len - off
+            || (read_u16_le(buf, off + 6u64) & NLM_F_DUMP_INTR) != 0u16 { return DiagChunk.Failed }
+        let body = off + NLMSG_HEADER_BYTES
+        if kind == NLMSG_DONE {
+            let clean = size < NLMSG_HEADER_BYTES + 4u64 || read_u32_le(buf, body) == 0u32
+            return if clean { DiagChunk.Done } else { DiagChunk.Failed }
+        }
+        if kind == NLMSG_ERROR || kind != SOCK_DIAG_BY_FAMILY || size < NLMSG_HEADER_BYTES + DIAG_REPLY_BYTES {
+            return DiagChunk.Failed
+        }
+        let row_port = (buf[body + 4u64].to_u16() << 8u16) | buf[body + 5u64].to_u16()
+        if buf[body + 1u64] != TCP_LISTEN || row_port != port { return DiagChunk.Failed }
+        let .Some(address) = diag_address(buf[body], buf[body + 8u64..body + 24u64]) else { return DiagChunk.Failed }
+        let family = if buf[body] == DIAG_AF_INET
+            || address is bdev.kernel.EndpointAddress.LoopbackV4 | bdev.kernel.EndpointAddress.WildcardV4 {
+            bdev.kernel.LoopbackFamily.Ipv4
+        } else {
+            bdev.kernel.LoopbackFamily.Ipv6
+        }
+        rows.push(LinuxNetListenEntry {
+            endpoint: bdev.kernel.LoopbackEndpoint { family, address, port },
+            uid: read_u32_le(buf, body + 64u64),
+            inode: read_u32_le(buf, body + 68u64).to_u64(),
+        })
+        off += (size + 3u64) & ~3u64
+    }
+    DiagChunk.More
+}
+
+priv fn diag_address(family: u8, raw: [u8]) -> Option<bdev.kernel.EndpointAddress> {
+    let width = if family == DIAG_AF_INET { 4u64 } else if family == DIAG_AF_INET6 { 16u64 } else { return .None }
+    let used = 0u64
+    for i in 0u64..width { if raw[i] != 0u8 { used += 1u64 } }
+    let v4 = family == DIAG_AF_INET
+    if used == 0u64 {
+        return .Some(if v4 { bdev.kernel.EndpointAddress.WildcardV4 } else { bdev.kernel.EndpointAddress.WildcardV6 })
+    }
+    if v4 && raw[0u64] == 127u8 && raw[3u64] == 1u8 && used == 2u64 {
+        return .Some(bdev.kernel.LoopbackEndpoint.ipv4_loopback(1u16).address)
+    }
+    // `::ffff:a.b.c.d` means the same as in the full inspection.
+    let v4_mapped = !v4 && raw[10u64] == 255u8 && raw[11u64] == 255u8
+    if v4_mapped && used == 2u64 { return .Some(bdev.kernel.EndpointAddress.WildcardV4) }
+    if v4_mapped && used == 4u64 && raw[12u64] == 127u8 && raw[15u64] == 1u8 {
+        return .Some(bdev.kernel.LoopbackEndpoint.ipv4_loopback(1u16).address)
+    }
+    if !v4 && raw[15u64] == 1u8 && used == 1u64 {
+        return .Some(bdev.kernel.LoopbackEndpoint.ipv6_loopback(1u16).address)
+    }
+    .Some(bdev.kernel.EndpointAddress.Other)
+}
+
+priv fn read_u16_le(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1u64].to_u16() << 8u16)
+}

@@ -1,0 +1,132 @@
+namespace bdev.runtime
+
+// Ending a launch whose root was started but never identified.
+//
+// Such a root has no recorded start time, so its PID alone would prove nothing. But as long as it is
+// our own child and we have not collected its exit status, the kernel cannot give its PID to another
+// process, nor its group ID to another group. Until then the group `-pid` is certain to be the one
+// this launch started. The status is therefore collected last, and the group is never signaled after.
+
+@derive(Copy)
+priv enum OwnChild { Running, Exited, NotOurs }
+
+/// `SA_NOCLDWAIT`: exited children are collected by the kernel.
+priv fn sa_nocldwait() -> i32 {
+    if std.os.target() is .MacOs { 0x20i32 } else { 0x2i32 }
+}
+
+/// Whether an exited child keeps its PID until we collect it. A process started with `SIGCHLD`
+/// ignored gets no such promise.
+priv fn exited_children_keep_pid() -> bool needs { std.sys.ProcSys } {
+    try {
+        let (handler, flags) = if std.os.target() is .MacOs {
+            let now = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
+            let _ = std.sys.ProcSys.darwin_sigaction(std.os.SIGCHLD, .None, mut now)?
+            (now.handler, now.flags)
+        } else {
+            let now = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+            let _ = std.sys.ProcSys.linux_sigaction(std.os.SIGCHLD, .None, mut now)?
+            (now.handler, now.flags)
+        }
+        handler != std.os.SIG_IGN && (flags & sa_nocldwait()) == 0i32
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// Asks the kernel about the root without collecting its status.
+priv fn peek_own_root(handle: SupervisedLaunch) -> OwnChild needs { std.sys.ProcSys } {
+    let pid = handle.root_process.pid
+    if !handle.root_is_direct_child || handle.root_reaped || pid <= 1u32 || pid > 0x7fff_ffffu32
+        || handle.root_process.pgid != pid || !exited_children_keep_pid() { return OwnChild.NotOurs }
+    let info = std.sys.WaitSigInfo.zero()
+    try {
+        let _ = std.sys.ProcSys.waitid(std.sys.P_PID, pid, mut info,
+            std.sys.WEXITED | std.sys.WNOHANG | std.sys.WNOWAIT)?
+        // `signo` stays zero while the child runs.
+        if info.signo == 0i32 { OwnChild.Running } else { OwnChild.Exited }
+    } catch { std.os.Errno { .. } => OwnChild.NotOurs }
+}
+
+/// True for a launch whose root was never identified and is still held by us as an uncollected child.
+pub fn SupervisedLaunch.holds_unidentified_root(handle: SupervisedLaunch) -> bool needs { std.sys.ProcSys } {
+    handle.root_process.start_unix == 0i64 && !handle.root_process.control_capable && !handle.orphaned
+        && !(peek_own_root(handle) is OwnChild.NotOurs)
+}
+
+/// Remembers every process of the launch, so that one that leaves the group is still found after
+/// the root is gone. Returns whether the group still has a running member.
+priv fn track_unidentified_group(mut handle: SupervisedLaunch, search_nonce: bool) -> bool needs {
+    std.sys.Fs, std.sys.Process, OsProcSys,
+} {
+    let root = handle.root_process
+    let scan = os_enumerate_basic_procs()
+    let owned: Vec<BasicProcInfo> = []
+    let with_nonce: Vec<u32> = []
+    let group_runs = scan.scan_incomplete
+    for i in 0u64..scan.procs.len() {
+        let cand = scan.procs[i]
+        if cand.is_zombie || cand.pid == 0u32 || cand.pid == handle.log_writer_process.pid { continue }
+        let in_group = cand.pgid == root.pid
+        if in_group || cand.pid == root.pid { group_runs = true }
+        let has_nonce = (in_group || search_nonce) && cand.pid != root.pid && root.launch_nonce != 0u64
+            && os_read_candidate_launch_nonce(cand.pid) == (NonceReadOutcome.Found { nonce: root.launch_nonce })
+        if has_nonce { with_nonce.push(cand.pid) }
+        if in_group || has_nonce || cand.pid == root.pid
+            || matches_known_descendant_pid_start(handle.known_descendants, cand) { owned.push(cand) }
+    }
+    let _ = expand_ancestor_chain_bounded(mut owned, root, scan.procs, MAX_TREE_WALK_ITERS)
+    for i in 0u64..owned.len() {
+        let node = owned[i]
+        if node.pid == root.pid || node.pid == handle.log_writer_process.pid { continue }
+        remember_descendant(mut handle.known_descendants, TrackedDescendant {
+            pid: node.pid, ppid: node.ppid, pgid: node.pgid,
+            start_unix: node.start_unix, start_usec: node.start_usec,
+            nonce_verified: u32_list_contains(with_nonce, node.pid),
+        }, true)
+    }
+    group_runs
+}
+
+/// Signals the group. A root that moved to another group is signaled by its own PID as well, also
+/// when a child stayed behind. One in its own group gets the signal only once.
+priv fn signal_unidentified_group(handle: SupervisedLaunch, sig: i32) needs {
+    std.sys.Fs, std.sys.Process, std.sys.ProcSys, OsProcSys,
+} {
+    let pid = handle.root_process.pid
+    if peek_own_root(handle) is OwnChild.NotOurs { return }
+    // Read before the signal, because the root may react to it by moving.
+    let moved = os_read_basic_proc(pid) is BasicProcRead.Live { info } && info.pgid != pid
+    let reached = std.sys.ProcSys.kill(0i32 - pid.to_i32(), sig) == 0i32
+    if (moved || !reached) && peek_own_root(handle) is OwnChild.Running {
+        let _ = std.sys.ProcSys.kill(pid.to_i32(), sig)
+    }
+}
+
+/// Ends the root and its group and then collects the root. Returns `.None` when we no longer hold
+/// the root, else whether SIGKILL was needed. If the root is not collected, it did not end in time.
+priv fn end_unidentified_root(
+    mut handle: SupervisedLaunch, grace_ms: u64, kill_reap_ms: u64, poll_ms: u64,
+) -> Option<bool> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.ProcSys, OsProcSys } {
+    if !handle.holds_unidentified_root() { return .None }
+    let _ = track_unidentified_group(mut handle, true)
+    let killed = false
+    signal_unidentified_group(handle, std.os.SIGTERM)
+    let deadline = std.sys.Clock.now() + grace_ms * 1_000_000u64
+    loop {
+        let runs = track_unidentified_group(mut handle, false)
+        match peek_own_root(handle) {
+            OwnChild.NotOurs => return .None,
+            OwnChild.Exited => { if !runs { break } },
+            OwnChild.Running => (),
+        }
+        if std.sys.Clock.now() >= deadline {
+            if killed { return .Some(true) }
+            killed = true
+            deadline = std.sys.Clock.now() + kill_reap_ms * 1_000_000u64
+        }
+        // Again on each round, for a member that was started in the meantime.
+        if killed { signal_unidentified_group(handle, SIGKILL_NUM) }
+        std.sys.Clock.sleep(std.time.millis(poll_ms.to_i64()))
+    }
+    ensure_direct_root_reaped(mut handle, 500u64)
+    .Some(killed)
+}

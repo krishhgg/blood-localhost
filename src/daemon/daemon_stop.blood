@@ -1,0 +1,148 @@
+namespace bdev.daemon
+
+/// The daemon process and the launches that were on disk just before it was asked to stop.
+pub struct StopWatch {
+    priv state_dir: str,
+    priv daemon: Option<LockRecord>,
+    /// The daemon is asked to stop even when its state could not be read.
+    priv launches: Result<Vec<SavedLaunch>, Error>,
+}
+
+priv struct SavedLaunch {
+    host: str,
+    rec: bdev.identity.PersistedLaunchRecord,
+}
+
+/// How long `bdev daemon stop` waits: a base, plus the longest stop for each app, because the
+/// daemon stops them one after another. The total never exceeds the maximum.
+priv const STOP_WAIT_BASE_NS: u64 = 10_000_000_000u64
+priv const STOP_WAIT_PER_APP_NS: u64 = 6_000_000_000u64
+priv const STOP_WAIT_MAX_NS: u64 = 60_000_000_000u64
+
+pub fn StopWatch.begin(state_dir: str) -> StopWatch needs { std.os.Libc, bdev.identity.Store } fails { Error } {
+    let daemon: Option<LockRecord> = if probe_lock(state_dir)? is LockProbe.HeldByResident { record } { .Some(record) } else { .None }
+    let launches: Result<Vec<SavedLaunch>, Error> = try { Result.Ok(saved_launches(state_dir)?) } catch { err => Result.Err(err) }
+    StopWatch { state_dir: state_dir.clone(), daemon, launches }
+}
+
+/// Waits until the daemon process has ended, then checks that no app it kept a launch for still
+/// runs. Fails with the daemon and the apps that may still run.
+pub fn StopWatch.finish(watch: StopWatch, daemon_pid: u32) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, bdev.runtime.OsProcSys, bdev.identity.Store,
+} fails { Error } {
+    let (before, budget): (Vec<SavedLaunch>, u64) = match watch.launches {
+        Result.Ok(found) => (found.clone(), STOP_WAIT_BASE_NS + STOP_WAIT_PER_APP_NS * found.len()),
+        Result.Err(_) => ([], STOP_WAIT_MAX_NS),
+    }
+    if budget > STOP_WAIT_MAX_NS { budget = STOP_WAIT_MAX_NS }
+    let deadline = std.sys.Clock.now() + budget
+    while !daemon_ended(watch)? {
+        if std.sys.Clock.now() >= deadline {
+            let left = apps_that_may_run(before)
+            let apps = if left.is_empty() { "" } else { " Still running: ${std.text.join(left, ", ")}." }
+            fail Error.HttpRejected {
+                status: 503u16,
+                code: "DAEMON_STOP_TIMEOUT",
+                message: "The daemon (process ${daemon_pid}) was asked to stop but had not ended after ${budget / 1_000_000_000u64} seconds.${apps}",
+                hint: .Some("It may still finish. Check it with 'bdev daemon status' before you end a process yourself."),
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(15i64))
+    }
+    // Another command may have started the next daemon already. Its own apps are not leftovers.
+    let replaced = !(probe_lock(watch.state_dir)? is LockProbe.NotHeld)
+    if replaced && watch.launches is Result.Err(err) {
+        fail Error.HttpRejected {
+            status: 503u16,
+            code: "DAEMON_STOP_INCOMPLETE",
+            message: "The daemon (process ${daemon_pid}) has ended, but its apps could not be checked. Its saved launches could not be read before the stop (${err.message()}), and another daemon has already taken over.",
+            hint: .Some("Look for apps that still run with 'bdev list' and end those you do not need yourself."),
+        }
+    }
+    let kept: Vec<SavedLaunch> = []
+    for now in saved_launches(watch.state_dir)? {
+        let known = for old in before {
+            if old.rec.service_id == now.rec.service_id && old.rec.incarnation == now.rec.incarnation { break true }
+        } else { false }
+        if known || !replaced { kept.push(now.clone()) }
+    }
+    let left = apps_that_may_run(kept)
+    if !left.is_empty() {
+        fail Error.HttpRejected {
+            status: 503u16,
+            code: "DAEMON_STOP_INCOMPLETE",
+            message: "The daemon (process ${daemon_pid}) has ended, but apps may still be running: ${std.text.join(left, ", ")}.",
+            hint: .Some("bdev could not confirm that they ended. Check the listed processes and end them yourself."),
+        }
+    }
+}
+
+priv fn saved_launches(state_dir: str) -> Vec<SavedLaunch> needs { bdev.identity.Store } fails { Error } {
+    let loaded = try { bdev.identity.load_state(state_dir)? } catch {
+        err => fail Error.IdentityFailed { error: err },
+    }
+    let found: Vec<SavedLaunch> = []
+    for rec in loaded.state.launch_records {
+        let host = for entry in loaded.state.entries {
+            if entry.service_id == rec.service_id { break entry.host.clone() }
+        } else { rec.service_id.clone() }
+        found.push(SavedLaunch { host, rec: rec.clone() })
+    }
+    found
+}
+
+priv fn daemon_ended(watch: StopWatch) -> bool needs {
+    std.sys.Fs, std.sys.Process, std.os.Libc, bdev.runtime.OsProcSys,
+} fails { Error } {
+    let .Some(old) = watch.daemon else { return probe_lock(watch.state_dir)? is LockProbe.NotHeld }
+    let released = match probe_lock(watch.state_dir)? {
+        LockProbe.NotHeld => true,
+        LockProbe.HeldTransient => false,
+        LockProbe.HeldByResident { record } => record.pid != old.pid || record.start_unix != old.start_unix || record.start_usec != old.start_usec,
+    }
+    released && bdev.runtime.is_process_identity_alive(old.pid, old.start_unix, old.start_usec) == .Some(false)
+}
+
+/// One entry for each launch that still has a process, or that cannot be checked.
+priv fn apps_that_may_run(launches: Vec<SavedLaunch>) -> Vec<str> needs {
+    std.sys.Fs, std.sys.Process, std.os.Libc, bdev.runtime.OsProcSys,
+} {
+    let left: Vec<str> = []
+    for saved in launches {
+        let rec = saved.rec
+        let pids: Vec<str> = []
+        let checked = true
+        if rec.root_pid > 0u32 && rec.root_start_unix == 0i64 {
+            // This root was never identified. Nothing tells it from another process with its number,
+            // so everything with this PID or group counts.
+            match bdev.runtime.processes_with_pid_or_group(rec.root_pid) {
+                .Some(found) => { for pid in found { pids.push("${pid}") } },
+                .None => { checked = false },
+            }
+        } else if bdev.runtime.is_process_identity_alive(rec.root_pid, rec.root_start_unix, rec.root_start_usec) != .Some(false) {
+            pids.push("${rec.root_pid}")
+        }
+        for d in rec.known_descendants {
+            if bdev.runtime.is_process_identity_alive(d.pid, d.start_unix, d.start_usec) != .Some(false)
+                && !pids.contains("${d.pid}") { pids.push("${d.pid}") }
+        }
+        let scan = match bdev.runtime.parse_launch_nonce_value(rec.app_nonce_hex) {
+            .Some(nonce) => bdev.runtime.scan_processes_by_launch_nonce(nonce),
+            .None => bdev.runtime.NonceProcessScan.ScanUnavailable,
+        }
+        let complete = checked && scan is bdev.runtime.NonceProcessScan.Found { .. }
+        if scan is bdev.runtime.NonceProcessScan.Found { roots, descendants } {
+            for root in roots { if !pids.contains("${root.pid}") { pids.push("${root.pid}") } }
+            for d in descendants { if !pids.contains("${d.pid}") { pids.push("${d.pid}") } }
+        }
+        let name = saved.host
+        if pids.len() == 1u64 {
+            left.push("${name} (process ${pids[0u64]})")
+        } else if !pids.is_empty() {
+            left.push("${name} (processes ${std.text.join(pids, " ")})")
+        } else if !complete {
+            left.push("${name} (could not be checked)")
+        }
+    }
+    left
+}
