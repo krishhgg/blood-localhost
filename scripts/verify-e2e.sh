@@ -1353,34 +1353,35 @@ PY
 record_scenario "drive-12-live-proxy-tls-diag-cli" "bdev tls init/renew/trust/untrust (curl 60 + Node cert code + direct ca.pem positive control) + daemon start --tls + bdev run/logs/inspect/stop/start/remove + HTTP/SSE/WS/HTTPS/WSS + IPv4/IPv6 + CSRF negative/positive + zero orphans" 0 "passed" \
   "37-tls-before-init.stderr.json" "38-tls-init.json" "39-tls-renew.json" "40-tls-trust-1.json" "41-tls-status.json" "42-live-daemon-start.json" "42-live-discovery.json" "43-live-run-v4.json" "44-live-run-v6.json" "45-curl-https-strict.json" "46-live-proxy-matrix.txt" "47-live-logs.json" "48-live-inspect.json" "49-tls-untrust-1.json" "49-node-after-untrust.txt" "49-curl-positive-control.json" "50-live-stop.json" "51-live-start.json" "53-live-remove.json" "54-live-daemon-stop.json"
 
+# These scripts also print to the terminal, because a failed case is named only in their output.
 PORT_REPO="${SCRATCH_DIR}/repos/port-main"
 init_repo "${PORT_REPO}" main
 python3 "${REPO_ROOT}/scripts/verify-linked-ports.py" "${BDEV_BIN}" "${LIVE_PROXY_STATE_DIR}" "${PORT_REPO}" \
-  >"${EVIDENCE_DIR}/49-linked-ports.txt"
+  | tee "${EVIDENCE_DIR}/49-linked-ports.txt"
 record_scenario "drive-12-linked-ports" "Concurrent linked previews with an occupied preferred port and reuse on restart" 0 "passed" \
   "49-linked-ports.txt"
 
-python3 "${REPO_ROOT}/scripts/verify-cli-worktrees.py" "${BDEV_BIN}" >"${EVIDENCE_DIR}/49-cli-worktrees.txt"
+python3 "${REPO_ROOT}/scripts/verify-cli-worktrees.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-cli-worktrees.txt"
 record_scenario "drive-12-cli-worktrees" "Caller-relative run, guarded offline removal and read-only targeted queries" 0 "passed" \
   "49-cli-worktrees.txt"
 
-python3 "${REPO_ROOT}/scripts/verify-daemon-stop.py" "${BDEV_BIN}" >"${EVIDENCE_DIR}/49-daemon-stop.txt"
+python3 "${REPO_ROOT}/scripts/verify-daemon-stop.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-daemon-stop.txt"
 record_scenario "drive-12-daemon-stop" "Stop answers checked against the processes that still run, slow apps, and a crash during a stop" 0 "passed" \
   "49-daemon-stop.txt"
 
-python3 "${REPO_ROOT}/scripts/verify-checkout-offline.py" "${BDEV_BIN}" >"${EVIDENCE_DIR}/49-checkout-offline.txt"
+python3 "${REPO_ROOT}/scripts/verify-checkout-offline.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-checkout-offline.txt"
 record_scenario "drive-12-checkout-offline" "Checkouts deleted, replaced, moved, unmounted, unreadable or renumbered while no daemon ran" 0 "passed" \
   "49-checkout-offline.txt"
 
 # Uses a throwaway HOME for each case. Without certutil it says that it skipped the NSS cases.
-python3 "${REPO_ROOT}/scripts/verify-tls-trust.py" "${BDEV_BIN}" >"${EVIDENCE_DIR}/49-tls-user-trust.txt"
+python3 "${REPO_ROOT}/scripts/verify-tls-trust.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-tls-user-trust.txt"
 record_scenario "drive-12-tls-user-trust" "Exported, installed and trusted told apart, and trust and untrust after failed or interrupted steps" 0 "passed" \
   "49-tls-user-trust.txt"
 
 CHECKOUT_REPO="${SCRATCH_DIR}/repos/admission-main"
 init_repo "${CHECKOUT_REPO}" main
 python3 "${REPO_ROOT}/scripts/verify-checkout-admission.py" "${BDEV_BIN}" "${LIVE_PROXY_STATE_DIR}" "${CHECKOUT_REPO}" \
-  >"${EVIDENCE_DIR}/49-checkout-admission.txt"
+  | tee "${EVIDENCE_DIR}/49-checkout-admission.txt"
 record_scenario "drive-12-checkout-admission" "Live metadata recovery, linked moves, replacement before CLI, zero stale upstream hits and crash recovery" 0 "passed" \
   "49-checkout-admission.txt"
 
