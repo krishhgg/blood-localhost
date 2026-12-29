@@ -3098,3 +3098,136 @@ test "BoundProxy.run_with_local handles local control, structured Respond, and U
         assert stripped == 1u64
     }
 }
+
+/// Refuses every request that carries `X-Refuse`, by its head, and counts the ones it is handed.
+priv struct JudgingHandler {
+    pub handed: std.sync.Shared<std.sync.Mutex<u64>>,
+}
+
+impl LocalHttpHandler for JudgingHandler {
+    fn judge_local_head(mut _h: JudgingHandler, req: LocalHttpRequest) -> Option<LocalHttpResponse> {
+        for i in 0u64..req.headers.len() {
+            if ascii_lower_owned(req.headers[i].0) == "x-refuse" {
+                return .Some(LocalHttpResponse {
+                    status: 403u16, content_type: "application/json", extra_headers: [], body: "refused by the head\n",
+                })
+            }
+        }
+        .None
+    }
+
+    fn submit_local(mut h: JudgingHandler, _idx: u32, _gen: u32, req: LocalHttpRequest) -> LocalDispatchOutcome {
+        std.sync.Shared.with_mutex<u64, ()>(h.handed, |mut n: u64| { n += 1u64 })
+        LocalDispatchOutcome.Immediate(LocalHttpResponse {
+            status: 200u16, content_type: "application/json", extra_headers: [], body: "handed ${req.body}\n",
+        })
+    }
+
+    fn drain_local_completions(mut _h: JudgingHandler) -> Vec<LocalHttpCompletion> { [] }
+}
+
+priv fn answers_within(fd: std.os.Fd, ms: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut poller, mut ready, .Some(ms * 1_000_000u64))?
+    !ready.is_empty()
+}
+
+/// Sends the head, with the control host if it names none, then every part of the body with `gap_ms` before it, and reads to the end.
+/// Returns the status, the body and how long it took, or the first thing that went wrong.
+priv fn ask_local(port: u16, head: str, parts: Vec<str>, gap_ms: i64) -> (str, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    let got = try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let host = if head.contains("\r\nHost: ") { "" } else { "Host: bdev.localhost:${port}\r\n" }
+        send_all(fd, "${head}\r\n${host}\r\n")?
+        for part in parts {
+            if gap_ms > 0i64 { std.sys.Clock.sleep(std.time.millis(gap_ms)) }
+            send_all(fd, part)?
+        }
+        if !answers_within(fd, 5_000u64)? { return ("no answer", 5_000u64) }
+        let text = read_until_eof(fd)?.to_str() ?? "not UTF-8"
+        let cut = text.find("\r\n\r\n") ?? 0u64
+        "${text[9u64..12u64]} ${text[(cut + 4u64)..text.len()].trim()}"
+    } catch {
+        std.sys.IoError { .. } => "the connection broke",
+    }
+    (got, (std.sys.Clock.now() - began) / 1_000_000u64)
+}
+
+test "a local request is judged by its head, its body has a deadline, and a refusal arrives during an upload" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+        let handed = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex<u64>(move handed)
+        let mib = "0123456789abcdef"
+        while mib.len() < 1_048_576u64 { mib = "${mib}${mib}" }
+        let seen: Vec<str> = []
+        let (quick, slow) = (99_999u64, 0u64)
+
+        scope {
+            let proxy_task = fork {
+                let no_tls: Option<tls.TlsServer> = .None
+                let (proxy, ctrl) = BoundProxy.bind(ProxyConfig {
+                    bind_port: 0u16, bind_ipv6: false, local_body_timeout_ms: 400u64,
+                }, move no_tls)?
+                match ctrl_ch.try_send(move ctrl) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { item.stop(); item.release() },
+                }
+                let res = LocalOrRespondResolver { upstream_port: 1u16 }
+                let loc = JudgingHandler { handed: handed.share() }
+                let obs = NoopObserver {}
+                let run_res: Result<(), std.sys.IoError> = try {
+                    proxy.run_with_local<LocalOrRespondResolver, JudgingHandler, NoopObserver>(mut res, mut loc, mut obs)?
+                    Result.Ok(())
+                } catch { err => Result.Err(err) }
+                let JudgingHandler { handed: h } = move loc
+                std.sync.Shared.release_mutex<u64>(move h)
+                assert run_res.is_ok()
+            }
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let port = control.port()
+                    // The body never comes, so only the head can have decided.
+                    let (got, ms) = ask_local(port, "POST /v1/a HTTP/1.1\r\nX-Refuse: 1\r\nContent-Length: 60000", [], 0i64)
+                    seen.push("no body: $got")
+                    quick = ms
+                    seen.push("large: ${ask_local(port, "POST /v1/a HTTP/1.1\r\nX-Refuse: 1\r\nContent-Length: ${mib.len()}", [mib.clone()], 0i64).0}")
+                    seen.push("chunked: ${ask_local(port, "POST /v1/a HTTP/1.1\r\nX-Refuse: 1\r\nTransfer-Encoding: chunked", ["2\r\nhi\r\n0\r\n\r\n"], 0i64).0}")
+                    seen.push("too large: ${ask_local(port, "POST /v1/a HTTP/1.1\r\nContent-Length: ${mib.len()}", [mib.clone()], 0i64).0.contains("413 {")}")
+                    seen.push("in time: ${ask_local(port, "POST /v1/a HTTP/1.1\r\nContent-Length: 4", ["ab", "cd"], 60i64).0}")
+                    // A byte now and then does not extend the deadline.
+                    let (late, late_ms) = ask_local(port, "POST /v1/a HTTP/1.1\r\nContent-Length: 50", ["a", "b", "c"], 100i64)
+                    seen.push("late: ${late.starts_with("408 {")} ${late.contains("REQUEST_BODY_TIMEOUT")}")
+                    slow = late_ms
+                    seen.push("head: ${ask_local(port, "HEAD /v1/a HTTP/1.1", [], 0i64).0}")
+                    seen.push("head without an app: ${ask_local(port, "HEAD / HTTP/1.1\r\nHost: p-abcd1234.bdev.localhost", [], 0i64).0}")
+                    seen.push("head of a refusal: ${ask_local(port, "HEAD /v1/a HTTP/1.1\r\nX-Refuse: 1", [], 0i64).0}")
+                },
+            }
+            let _ = std.tasks.Task.join(move proxy_task)
+        }
+        assert std.text.join(seen, "\n") == std.text.join([
+            "no body: 403 refused by the head",
+            "large: 403 refused by the head",
+            "chunked: 403 refused by the head",
+            "too large: true",
+            "in time: 200 handed abcd",
+            "late: true true",
+            "head: 200 ",
+            "head without an app: 502 ",
+            "head of a refusal: 403 ",
+        ], "\n")
+        assert quick < 350u64
+        assert slow >= 400u64 && slow < 2_000u64
+        assert std.sync.Shared.with_mutex<u64, u64>(handed, |mut n: u64| -> u64 { n }) == 2u64
+    }
+}

@@ -346,6 +346,8 @@ priv struct ProxyConn {
     local_req_hostname: str,
     local_req_headers: Vec<(str, str)>,
     local_body_expected: u64,
+    /// Announced body bytes that a refused request has not sent yet. Closing reads and drops them.
+    local_body_unread: u64,
     local_tx: std.bytes.Bytes,
     local_tx_off: u64,
     req_rx: std.bytes.Bytes,
@@ -792,6 +794,19 @@ priv fn engine_sweep_deadlines<O: RequestObserver + ?Discard>(
         } else if conn.local_wait_deadline_ns > 0u64 && now_ns >= conn.local_wait_deadline_ns {
             conn.local_wait_deadline_ns = 0u64
             let req_id = conn.request_id.clone()
+            if conn.stage is ExchangeStage.ReadingLocalBody {
+                let unread = conn.local_body_expected - conn.req_rx.len()
+                refuse_local_request<O>(
+                    mut eng,
+                    move conn,
+                    now_ns,
+                    unread,
+                    local_error_response(408u16, "REQUEST_BODY_TIMEOUT", "The request body did not arrive in time."),
+                    TerminalOutcome.TimedOut,
+                    mut observer,
+                )
+                continue
+            }
             queue_local_response_and_drain<O>(
                 mut eng,
                 move conn,
@@ -917,6 +932,7 @@ priv fn engine_accept_all<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Di
             local_req_hostname: "",
             local_req_headers: [],
             local_body_expected: 0u64,
+            local_body_unread: 0u64,
             local_tx: std.bytes.Bytes.new(),
             local_tx_off: 0u64,
             req_rx: std.bytes.Bytes.new(),
@@ -1053,6 +1069,10 @@ priv fn engine_drive_rescheduled<R: RouteResolver + ?Discard, L: LocalHttpHandle
         ExchangeStage.DrainingLocalResponse => {
             drive_draining_local_response<O>(mut eng, move conn, now_ns, mut observer)
         },
+        ExchangeStage.Closing => {
+            let out = conn.pending_outcome
+            begin_graceful_client_close<O>(mut eng, move conn, now_ns, out, mut observer)
+        },
         _ => put_conn(mut eng, move conn),
     }
 }
@@ -1144,6 +1164,8 @@ priv fn drive_reading_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?D
     mut local_handler: L,
     mut observer: O,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    // What cannot be read as a request is not known to be a HEAD, even if the one before it was.
+    conn.req_is_head = false
     let max_head_buf = eng.config.max_head_bytes + 4u64
     let old_client = std.mem.replace<ClientSide>(mut conn.client, ClientSide.Closed)
     let read_status = match move old_client {
@@ -1394,42 +1416,32 @@ priv fn route_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, 
             return
         },
         RouteDecision.HandleLocal { max_body_bytes } => {
-            if parsed.head.chunked {
-                queue_local_response_and_drain<O>(
-                    mut eng,
-                    move conn,
-                    now_ns,
-                    400u16,
-                    "application/json",
-                    request_id,
-                    [],
-                    "{\"schema\":\"blood-localhost/v1\",\"error\":{\"code\":\"UNSUPPORTED_TRANSFER_ENCODING\",\"message\":\"Chunked request bodies are not supported on the local control API; send Content-Length.\",\"http_status\":400,\"hint\":null,\"candidates\":[]}}\n",
-                    TerminalOutcome.Aborted,
-                    mut observer,
-                )
-                return
-            }
-            if parsed.head.content_length > max_body_bytes {
-                queue_local_response_and_drain<O>(
-                    mut eng,
-                    move conn,
-                    now_ns,
-                    413u16,
-                    "application/json",
-                    request_id,
-                    [],
-                    "{\"schema\":\"blood-localhost/v1\",\"error\":{\"code\":\"PAYLOAD_TOO_LARGE\",\"message\":\"Request body exceeds maximum local control API payload size.\",\"http_status\":413,\"hint\":null,\"candidates\":[]}}\n",
-                    TerminalOutcome.Aborted,
-                    mut observer,
-                )
-                return
-            }
             conn.local_req_method = http.method_name(parsed.head.method)
             conn.local_req_hostname = parsed.hostname.clone()
             conn.local_req_headers = extract_request_headers(conn.req_rx.view_of(), parsed.head)
             conn.local_body_expected = parsed.head.content_length
             conn.req_rx.consume(head_end)
             conn.req_scan = 0u64
+            // Whoever may not ask learns that first, and none of their body is kept.
+            let refusal: Option<LocalHttpResponse> = if local_handler.judge_local_head(local_request(eng, conn, "")) is .Some(resp) {
+                .Some(resp.clone())
+            } else if parsed.head.chunked {
+                .Some(local_error_response(400u16, "UNSUPPORTED_TRANSFER_ENCODING", "Chunked request bodies are not supported on the local control API; send Content-Length."))
+            } else if parsed.head.content_length > max_body_bytes {
+                .Some(local_error_response(413u16, "PAYLOAD_TOO_LARGE", "Request body exceeds maximum local control API payload size."))
+            } else { .None }
+            if refusal is .Some(resp) {
+                let got = conn.req_rx.len()
+                // The length of a chunked body is not known, so its end is the end of the connection.
+                let unread = if parsed.head.chunked {
+                    std.u64.MAX
+                } else if got < conn.local_body_expected {
+                    conn.local_body_expected - got
+                } else { 0u64 }
+                refuse_local_request<O>(mut eng, move conn, now_ns, unread, resp, TerminalOutcome.Aborted, mut observer)
+                return
+            }
+            conn.local_wait_deadline_ns = now_ns + eng.config.local_body_timeout_ms * NS_PER_MS
             conn.stage = ExchangeStage.ReadingLocalBody
             drive_reading_local_body<L, O>(mut eng, move conn, now_ns, mut local_handler, mut observer)
             return
@@ -1646,6 +1658,110 @@ priv fn route_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, 
 // Stage 2b: Local HTTP/1.1 request body read & local response drain
 // ---------------------------------------------------------------------------
 
+priv fn local_request(eng: Engine, conn: ProxyConn, body: str) -> LocalHttpRequest {
+    LocalHttpRequest {
+        request_id: conn.request_id.clone(),
+        method: conn.local_req_method.clone(),
+        target: conn.req_target.clone(),
+        host: conn.req_host.clone(),
+        hostname: conn.local_req_hostname.clone(),
+        scheme: if conn.is_tls { "https" } else { "http" },
+        public_port: eng.public_port,
+        headers: conn.local_req_headers.clone(),
+        body: body.clone(),
+    }
+}
+
+/// `code` and `message` are fixed texts that need no JSON escape.
+priv fn local_error_response(status: u16, code: str, message: str) -> LocalHttpResponse {
+    LocalHttpResponse {
+        status,
+        content_type: "application/json",
+        extra_headers: [],
+        body: "{\"schema\":\"blood-localhost/v1\",\"error\":{\"code\":\"$code\",\"message\":\"$message\",\"http_status\":$status,\"hint\":null,\"candidates\":[]}}\n",
+    }
+}
+
+/// Answers a request while `unread` bytes of its body may still arrive. Closing on them would reset
+/// the connection and could destroy the answer, so they are read and dropped, within the close timeout.
+priv fn refuse_local_request<O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    move conn: ProxyConn,
+    now_ns: u64,
+    unread: u64,
+    resp: LocalHttpResponse,
+    outcome: TerminalOutcome,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll } {
+    conn.req_rx.clear()
+    conn.local_body_unread = unread
+    if unread > 0u64 { conn.closing_deadline_ns = now_ns + eng.config.tls_close_timeout_ms * NS_PER_MS }
+    let req_id = conn.request_id.clone()
+    queue_local_response_and_drain<O>(
+        mut eng, move conn, now_ns, resp.status, resp.content_type, req_id, resp.extra_headers, resp.body, outcome, mut observer,
+    )
+}
+
+/// Runs in `ExchangeStage.Closing`, after the answer was written. A client without TLS is told first
+/// that the answer is complete. TLS cannot close one direction here, so it only waits for the body.
+priv fn drop_refused_body<O: RequestObserver + ?Discard>(
+    mut eng: Engine,
+    move conn: ProxyConn,
+    now_ns: u64,
+    outcome: TerminalOutcome,
+    mut observer: O,
+) needs { std.sys.Net, std.sys.Poll } {
+    conn.stage = ExchangeStage.Closing
+    let old_cl = std.mem.replace<ClientSide>(mut conn.client, ClientSide.Closed)
+    match move old_cl {
+        ClientSide.Open { duplex } => {
+            let first = if duplex.is_tls() || conn.client_write_shutdown { move duplex } else {
+                conn.client_write_shutdown = true
+                duplex_plain_half_close(move duplex)
+            }
+            let steps: u64 = 0u64
+            let blocked = false
+            let left = loop (d: http.Duplex = move first) {
+                if conn.local_body_unread == 0u64 || steps >= MAX_MICRO_STEPS { break move d }
+                steps += 1u64
+                conn.req_rx.clear()
+                let (d2, flow) = d.read(mut conn.req_rx, 16384u64)
+                match flow {
+                    http.DuplexFlow.Moved { n } => {
+                        conn.local_body_unread = if n < conn.local_body_unread { conn.local_body_unread - n } else { 0u64 }
+                        if n == 0u64 && d2.needs_recv() {
+                            blocked = true
+                            break move d2
+                        }
+                        continue(move d2)
+                    },
+                    http.DuplexFlow.Blocked => {
+                        blocked = true
+                        break move d2
+                    },
+                    http.DuplexFlow.Ended | http.DuplexFlow.Failed { .. } => {
+                        conn.local_body_unread = 0u64
+                        break move d2
+                    },
+                }
+            }
+            conn.req_rx.clear()
+            set_client_side(mut conn, ClientSide.Open { duplex: move left })
+            if conn.local_body_unread == 0u64 {
+                begin_graceful_client_close<O>(mut eng, move conn, now_ns, outcome, mut observer)
+                return
+            }
+            if !blocked { schedule_reschedule(mut eng, conn.conn_idx, conn.conn_id.gen) }
+            sync_interests(mut eng, conn)
+            put_conn(mut eng, move conn)
+        },
+        other => {
+            set_client_side(mut conn, move other)
+            teardown_conn<O>(mut eng, move conn, true, outcome, mut observer)
+        },
+    }
+}
+
 priv fn drive_reading_local_body<L: LocalHttpHandler + ?Discard, O: RequestObserver + ?Discard>(
     mut eng: Engine,
     move conn: ProxyConn,
@@ -1700,6 +1816,7 @@ priv fn drive_reading_local_body<L: LocalHttpHandler + ?Discard, O: RequestObser
         }
     }
 
+    conn.local_wait_deadline_ns = 0u64
     let body_len = conn.local_body_expected
     let body_opt: Option<str> = if body_len == 0u64 {
         .Some("")
@@ -1730,18 +1847,7 @@ priv fn drive_reading_local_body<L: LocalHttpHandler + ?Discard, O: RequestObser
         conn.req_rx.consume(body_len)
     }
 
-    let local_req = LocalHttpRequest {
-        request_id: req_id.clone(),
-        method: conn.local_req_method.clone(),
-        target: conn.req_target.clone(),
-        host: conn.req_host.clone(),
-        hostname: conn.local_req_hostname.clone(),
-        scheme: if conn.is_tls { "https" } else { "http" },
-        public_port: eng.public_port,
-        headers: conn.local_req_headers.clone(),
-        body: body_str,
-    }
-    match local_handler.submit_local(conn.conn_idx, conn.conn_id.gen, local_req) {
+    match local_handler.submit_local(conn.conn_idx, conn.conn_id.gen, local_request(eng, conn, body_str)) {
         LocalDispatchOutcome.Immediate(resp) => {
             let outcome = if resp.status < 400u16 { TerminalOutcome.Clean } else { TerminalOutcome.Aborted }
             queue_local_response_and_drain<O>(
@@ -1815,7 +1921,7 @@ priv fn queue_local_response_and_drain<O: RequestObserver + ?Discard>(
     conn.local_tx.clear()
     conn.local_tx_off = 0u64
     conn.pending_outcome = outcome
-    write_local_http_response(status, content_type, request_id, extra_headers, body, mut conn.local_tx)
+    write_local_http_response(status, content_type, request_id, extra_headers, body, !conn.req_is_head, mut conn.local_tx)
     conn.stage = ExchangeStage.DrainingLocalResponse
     drive_draining_local_response<O>(mut eng, move conn, now_ns, mut observer)
 }
@@ -3172,7 +3278,7 @@ priv fn queue_error_and_drain<O: RequestObserver + ?Discard>(
     conn.u2c.clear()
     conn.pending_outcome = outcome
     let err_buf = std.bytes.Bytes.new()
-    write_proxy_error_response(meta, code, detail, mut err_buf)
+    write_proxy_error_response(meta, code, detail, !conn.req_is_head, mut err_buf)
     let pushed = conn.u2c.try_push_head(err_buf.view_of())
     if !pushed {
         // Error responses are compact JSON payloads; if a caller sets an unusually tiny
@@ -3264,6 +3370,12 @@ priv fn begin_graceful_client_close<O: RequestObserver + ?Discard>(
                 http.DuplexFlush.Done => (),
             }
 
+            if conn.local_body_unread > 0u64 {
+                set_client_side(mut conn, ClientSide.Open { duplex: move d1 })
+                drop_refused_body<O>(mut eng, move conn, now_ns, outcome, mut observer)
+                return
+            }
+
             // Drain any unread buffered plaintext before invoking `shutdown_write`.
             let drained_plain = std.bytes.Bytes.new()
             let (d2, _) = duplex_drain_buffered_plaintext(move d1, mut drained_plain, 65536u64)
@@ -3316,7 +3428,8 @@ priv fn sync_interests(mut eng: Engine, conn: ProxyConn) needs { std.sys.Poll } 
                             && !conn.upstream_write_shutdown
                             && conn.c2u.available() > 0u64
                     },
-                    ExchangeStage.DrainingError | ExchangeStage.DrainingLocalResponse | ExchangeStage.Closing => false,
+                    ExchangeStage.DrainingError | ExchangeStage.DrainingLocalResponse => false,
+                    ExchangeStage.Closing => conn.local_body_unread > 0u64,
                 }
                 let want_write = match conn.stage {
                     ExchangeStage.DrainingLocalResponse => {
