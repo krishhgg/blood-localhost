@@ -51,6 +51,8 @@ check_path() {
     reason="compiled root binary (bdev)"
   elif [[ "$path" =~ \.(pid|sock|log)$ ]]; then
     reason="runtime artifact (*.pid, *.sock, or *.log)"
+  elif [[ "$path" =~ (^|/)__pycache__/ || "$path" =~ \.pyc$ ]]; then
+    reason="Python bytecode (__pycache__/ or *.pyc)"
   elif [[ "$path" =~ (^|/)\.DS_Store$ ]]; then
     reason="macOS metadata file (.DS_Store)"
   fi
