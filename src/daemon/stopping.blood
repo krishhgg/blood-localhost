@@ -20,6 +20,14 @@ priv struct FailedStart {
     failure: Option<bdev.contract.FailureDetail>,
 }
 
+/// A launch that runs although its record could not be written after its spawn. The write may have
+/// reached the disk all the same.
+priv struct UnrecordedLaunch {
+    /// `Stopping`, or `Orphaned` once it was given up.
+    record: bdev.identity.PersistedLaunchRecord,
+    failure: Option<bdev.contract.FailureDetail>,
+}
+
 priv struct StopResult {
     job: StopJob,
     handle: bdev.runtime.SupervisedLaunch,
@@ -98,6 +106,149 @@ priv fn stop_unconfirmed_error(service_id: str, handle: bdev.runtime.SupervisedL
     }
 }
 
+/// The answer when a launch was announced and bdev does not know whether its app was started. The
+/// daemon resolves every intent when it starts, and those of its own starts.
+priv fn unresolved_launch_error(service_id: str) -> Error {
+    Error.Conflict {
+        code: "SERVICE_LAUNCH_UNRESOLVED",
+        message: "An earlier start of service '${service_id}' was interrupted, and bdev does not know whether its app runs.",
+        hint: .Some("Run 'bdev daemon stop'. The next daemon looks for the app when it starts."),
+    }
+}
+
+/// Call this when a start failed before its app was spawned. Its intent may still be on disk.
+priv fn remember_unused_intent(mut rt: RuntimeState, service_id: str) needs { std.sys.Clock } {
+    if !rt.store.needs_reconcile() && !rt.store.has_launch_intent(service_id) { return }
+    rt.unused_intents.push(service_id.clone())
+    schedule_store_recovery_backoff(mut rt)
+}
+
+/// A start is refused while an intent is left, so all that a service has are of its last start.
+priv fn clear_unused_intents_with_store(mut rt: RuntimeState) needs { bdev.identity.Store } fails { Error } {
+    let intents = rt.store.snapshot().launch_intents
+    for i in 0u64..intents.len() {
+        if !rt.unused_intents.contains(intents[i].service_id) { continue }
+        rt.store.clear_launch_intent_with_store(intents[i].service_id, intents[i].incarnation, intents[i].attempt)?
+    }
+    rt.unused_intents = []
+}
+
+/// Takes over a launch that could not be recorded after its spawn. Its app is stopped, and until
+/// the exit is confirmed the handle and the port are kept. Returns the answer for the start.
+priv fn keep_unrecorded_launch_with_store(
+    mut rt: RuntimeState, handle: bdev.runtime.SupervisedLaunch, lost: UnwrittenRecord,
+) -> Error needs {
+    std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, bdev.runtime.OsProcSys,
+    bdev.identity.Store,
+} fails { Error } {
+    rt.store_sync_degraded = true
+    schedule_store_recovery_backoff(mut rt)
+    let sid = lost.record.service_id
+    let orphaned = lost.record.phase is bdev.identity.PersistedLaunchPhase.Orphaned
+    if orphaned {
+        rt.unrecorded_launches.push(UnrecordedLaunch { record: lost.record.clone(), failure: lost.failure.clone() })
+    } else {
+        let failure = launch_failure("LAUNCH_NOT_RECORDED", "spawn", "The launch could not be recorded after its start.")
+        // Once it can be saved, a later daemon must stop this app and not serve it.
+        rt.unrecorded_launches.push(UnrecordedLaunch {
+            record: bdev.identity.PersistedLaunchRecord {
+                phase: bdev.identity.PersistedLaunchPhase.Stopping, ..lost.record.clone()
+            },
+            failure: .Some(failure.clone()),
+        })
+        // A refused registration changes nothing here: the job keeps the handle.
+        let _: Result<(), bdev.runtime.SupervisorError> = try {
+            rt.supervisor.register_launch(handle.clone())?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        let job = StopJob {
+            claim: sid.clone(), service: .Some(sid.clone()), handle: handle.clone(), config: rt.sup_cfg.clone(),
+            final_state: bdev.contract.LifecycleState.Failed, failure: .Some(failure),
+        }
+        rt.retiring.push(job.clone())
+        queue_stop_with_store(mut rt, job)?
+    }
+    let next = if orphaned { "bdev cannot tell that this process is its own, so it does not stop it and keeps the port." }
+        else { "bdev stops the app and keeps its port until the app has ended." }
+    Error.HttpRejected {
+        status: 503u16, code: "LAUNCH_NOT_RECORDED",
+        message: "Service '${sid}' was started (process ${handle.unstopped_pid()}), but the launch could not be recorded. ${next} Cause: ${lost.error.message()}",
+        hint: .Some("Check that the state directory is writable and has free space. Then start the service again."),
+    }
+}
+
+priv fn unrecorded_launch_of(rt: RuntimeState, handle: bdev.runtime.SupervisedLaunch) -> Option<UnrecordedLaunch> {
+    for i in 0u64..rt.unrecorded_launches.len() {
+        if matches_launch_record(rt.unrecorded_launches[i].record, handle) { return .Some(rt.unrecorded_launches[i].clone()) }
+    }
+    .None
+}
+
+/// Whether nothing in the store describes the launch of this stop.
+priv fn is_unrecorded_stop(rt: RuntimeState, job: StopJob) -> bool {
+    job.service.is_none() || unrecorded_launch_of(rt, job.handle).is_some()
+}
+
+/// Saves the launches that could not be recorded at their start. From then on each is like any other
+/// launch that has to stop or was given up.
+priv fn record_unrecorded_launches_with_store(mut rt: RuntimeState) needs { bdev.identity.Store } fails { Error } {
+    while !rt.unrecorded_launches.is_empty() {
+        let open = rt.unrecorded_launches[0u64].clone()
+        rt.store.persist_launch_started_with_store(open.record, open.failure)?
+        forget_unrecorded_launch(mut rt, open.record)
+    }
+}
+
+priv fn forget_unrecorded_launch(mut rt: RuntimeState, rec: bdev.identity.PersistedLaunchRecord) {
+    let kept: Vec<UnrecordedLaunch> = []
+    for i in 0u64..rt.unrecorded_launches.len() {
+        let other = rt.unrecorded_launches[i].record
+        if other.service_id != rec.service_id || other.incarnation != rec.incarnation { kept.push(rt.unrecorded_launches[i].clone()) }
+    }
+    rt.unrecorded_launches = kept
+}
+
+/// Takes in the result of a stop while the store still cannot record the launch.
+priv fn finish_unrecorded_stop(
+    mut rt: RuntimeState, started: UnrecordedLaunch, done: StopResult,
+) -> Option<Error> needs { std.sys.Clock } {
+    let handle = done.handle.clone()
+    let rec = bdev.identity.PersistedLaunchRecord {
+        known_descendants: to_persisted_descendants(handle.known_descendants), ..started.record.clone()
+    }
+    forget_unrecorded_launch(mut rt, rec)
+    match done.outcome {
+        bdev.runtime.ShutdownOutcome.Unconfirmed { reason } => {
+            rt.next_stop_retry_ns = std.sys.Clock.now() + STOP_RETRY_NS
+            rt.unconfirmed_stops.push(StopJob { handle: handle.clone(), ..done.job.clone() })
+            rt.unrecorded_launches.push(UnrecordedLaunch { record: rec.clone(), ..started.clone() })
+            .Some(stop_unconfirmed_error(rec.service_id, handle, reason))
+        },
+        bdev.runtime.ShutdownOutcome.Orphaned { .. } => {
+            rt.ports.quarantine(handle.service_id, handle.incarnation, handle.port)
+            rt.unrecorded_launches.push(UnrecordedLaunch {
+                record: bdev.identity.PersistedLaunchRecord {
+                    phase: bdev.identity.PersistedLaunchPhase.Orphaned, quarantined_port: .Some(rec.port), ..rec
+                },
+                ..started.clone()
+            })
+            .None
+        },
+        _ => {
+            // The port stays taken until the store says that the launch has ended.
+            let removed = is_service_removed_in_store(rt.store, rec.service_id)
+            record_pending_port_release(mut rt, PendingPortRelease {
+                service_id: rec.service_id.clone(), numeric_service_id: rec.numeric_service_id,
+                incarnation: rec.incarnation, attempt: rec.attempt, generation: rt.store.generation_for(rec.service_id),
+                port: rec.port,
+                final_state: if removed { bdev.contract.LifecycleState.Removed } else { bdev.contract.LifecycleState.Failed },
+                failure: started.failure.clone(),
+            })
+            .None
+        },
+    }
+}
+
 priv fn claim_stop_with_store(
     mut rt: RuntimeState, rec: bdev.identity.PersistedLaunchRecord, handle: bdev.runtime.SupervisedLaunch,
     generation: u64, final_state: bdev.contract.LifecycleState, failure: Option<bdev.contract.FailureDetail>,
@@ -153,6 +304,7 @@ priv fn finish_stop_with_store(mut rt: RuntimeState, done: StopResult) -> Option
     // vouches any more for what is at the other end.
     if !exited { end_streams_of(mut rt, handle.service_id, handle.incarnation) }
     forget_unconfirmed_stop(mut rt, handle)
+    if unrecorded_launch_of(rt, handle) is .Some(started) { return finish_unrecorded_stop(mut rt, started, done) }
     // A confirmed exit is kept in its pending port release until it is saved, and a launch that was
     // given up is kept here, so that no one finds it again through its record.
     let given_up = done.outcome is bdev.runtime.ShutdownOutcome.Orphaned { .. }
@@ -222,8 +374,18 @@ priv fn forget_unconfirmed_stop(mut rt: RuntimeState, handle: bdev.runtime.Super
 }
 
 /// Queues every stop that has not been confirmed and that no one is working on, including those
-/// an earlier daemon left behind.
+/// an earlier daemon left behind. While the store is out of order, only the launches that it does not
+/// describe can go on.
 priv fn queue_unconfirmed_stops(mut rt: RuntimeState) needs { std.sys.Clock, bdev.identity.Store } {
+    if rt.needs_store_recovery() {
+        let waiting = rt.unconfirmed_stops.clone()
+        for i in 0u64..waiting.len() {
+            if unrecorded_launch_of(rt, waiting[i].handle).is_none() || running_stop(rt, waiting[i].claim).is_some() { continue }
+            rt.retiring.push(waiting[i].clone())
+            rt.queued_stops.push(waiting[i].clone())
+        }
+        return
+    }
     // Only one launch of a service is stopped at a time. One without an attempt comes first, then the
     // one that has waited longest, so a launch that can never be read does not keep the other waiting.
     let records = rt.store.snapshot().launch_records
@@ -285,6 +447,7 @@ priv fn begin_service_stop_with_store(
 } fails { Error } {
     let .Some(rec) = record_to_stop(rt, service_id) else {
         if rt.store.has_orphaned_launch(service_id) { fail orphaned_service_error(service_id) }
+        if rt.store.has_launch_intent(service_id) { fail unresolved_launch_error(service_id) }
         return .None
     }
     if running_stop(rt, service_id).is_some() { fail stop_in_progress_error(service_id, pid_being_stopped(rt, rec)) }
@@ -436,7 +599,8 @@ priv fn begin_stop_request_with_store(mut rt: RuntimeState, req: ControlRequest)
         parsed.expected_process_id)?
     // Removal tombstones the checkout even when the launch must remain
     // quarantined. Only a non-orphaned launch can enter Stopping.
-    let job: Option<StopJob> = if removal.is_some() && record_to_stop(rt, current.service_id).is_none() { .None } else {
+    let job: Option<StopJob> = if removal.is_some() && record_to_stop(rt, current.service_id).is_none()
+        && rt.store.has_orphaned_launch(current.service_id) { .None } else {
         begin_service_stop_with_store(mut rt, current.service_id, current.generation, bdev.contract.LifecycleState.Stopped)?
     }
     StopRequest { service_id: current.service_id.clone(), preview_id: current.preview_id.clone(), removal, job }
@@ -544,14 +708,14 @@ priv fn take_over_stops(mut rt: RuntimeState) {
     rt.retiring = []
 }
 
-/// Stops the launches that have no durable record. No later daemon would find them.
+/// Stops the launches that nothing in the store describes. A later daemon might not find them.
 priv fn stop_unrecorded_launches(mut rt: RuntimeState) needs {
     std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, bdev.runtime.OsProcSys,
     bdev.identity.Store,
 } {
     let jobs = rt.unconfirmed_stops.clone()
     for i in 0u64..jobs.len() {
-        if jobs[i].service.is_some() { continue }
+        if !is_unrecorded_stop(rt, jobs[i]) { continue }
         // An exit that is not confirmed is kept for the next round.
         let _ = finish_stop_with_store(mut rt, run_stop(jobs[i])) ?? .None
     }
@@ -579,7 +743,7 @@ priv fn run_stop_shared(
 /// The next stop that no request waits for, or an unresolved cleanup that is due again.
 priv fn next_stop_work(mut rt: RuntimeState) -> Option<StopWork> needs { std.sys.Clock, bdev.identity.Store } {
     let now = std.sys.Clock.now()
-    if !rt.needs_store_recovery() && now >= rt.next_stop_retry_ns {
+    if now >= rt.next_stop_retry_ns {
         rt.next_stop_retry_ns = now + STOP_RETRY_NS
         queue_unconfirmed_stops(mut rt)
     }
