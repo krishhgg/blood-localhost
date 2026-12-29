@@ -1422,6 +1422,10 @@ python3 "${REPO_ROOT}/scripts/verify-slow-launches.py" "${BDEV_BIN}" | tee "${EV
 record_scenario "drive-12-slow-launches" "Other previews, status, stop and daemon stop during six slow starts and six slow stops, and a client that leaves" 0 "passed" \
   "49-slow-launches.txt"
 
+python3 "${REPO_ROOT}/scripts/verify-early-answer.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-early-answer.txt"
+record_scenario "drive-12-early-answer" "Answers that come before the upload has ended reach Python, curl and Node.js, and a stop does not wait for the upload" 0 "passed" \
+  "49-early-answer.txt"
+
 python3 "${REPO_ROOT}/scripts/verify-checkout-offline.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-checkout-offline.txt"
 record_scenario "drive-12-checkout-offline" "Checkouts deleted, replaced, moved, unmounted, unreadable or renumbered while no daemon ran" 0 "passed" \
   "49-checkout-offline.txt"
