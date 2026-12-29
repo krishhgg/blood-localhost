@@ -46,7 +46,9 @@ async function bench(adapter, overrides = {}) {
   const result = await runScenario({
     adapter, browser, count: 2, mode: 'awake', options, rules, monitor: fakeMonitor(), emit: (record) => records.push(record), ...overrides,
   })
-  assert.deepEqual(await taggedProcesses(result.run), [], 'the run left processes behind')
+  const left = await taggedProcesses(result.run)
+  await killTagged(result.run) // they would keep this file from ending
+  assert.deepEqual(left, [], 'the run left processes behind')
   return { result, records }
 }
 
@@ -421,21 +423,53 @@ test('the teardown time does not contain the wait for processes that end a littl
   assert.ok(value < 500, `${value} ms`)
 })
 
-test('a process table that cannot be read leaves no teardown time behind', async (t) => {
+// Makes the next readings of the process table fail.
+function unreadable(t) {
   const { mock } = t.mock.method(fs, 'readdir')
   syncBuiltinESMExports()
   t.after(() => {
     mock.restore()
     syncBuiltinESMExports()
   })
+  return (times) => {
+    for (let i = 0; i < times; i++) mock.mockImplementationOnce(() => Promise.reject(new Error('no /proc')), mock.callCount() + i)
+  }
+}
+
+test('a process table that cannot be read once: the servers are still removed, and the run is repeated', async (t) => {
+  const failNext = unreadable(t)
+  // `bench` checks that nothing is left.
+  const { result, records } = await bench(broken(() => ({ teardown: async () => failNext(1) })), { count: 1 })
+  assert.deepEqual([result.status, result.valid, result.stop], ['cut-short', false, undefined])
+  assert.deepEqual(result.invalid_because, ['process table: no /proc'])
+  assert.deepEqual(result.problems.map(({ text }) => text), ['process table: no /proc'])
+  assert.equal(historyOf([{ type: 'run', ...result }]).length, 1, '--resume would lose count')
+  assert.deepEqual(teardownTimes(records), [])
+})
+
+test('a cleanup that cannot read the process table either is reported', async (t) => {
+  const failNext = unreadable(t)
   const { result, records } = await bench(broken((tool) => ({
     async teardown(failed) {
       await tool.teardown(failed)
-      mock.mockImplementationOnce(() => Promise.reject(new Error('no /proc')))
+      failNext(2)
     },
   })), { count: 1 })
-  assert.deepEqual([result.status, result.reason], ['failed', 'process table: no /proc'])
+  assert.deepEqual([result.status, result.valid], ['cut-short', false])
+  assert.deepEqual(result.problems.map(({ text }) => text), ['process table: no /proc', 'kill: no /proc'])
   assert.deepEqual(teardownTimes(records), [])
+})
+
+test('a run that had failed keeps its result if the process table cannot be read', async (t) => {
+  const failNext = unreadable(t)
+  const { result } = await bench(broken(() => ({
+    async teardown(failed) {
+      failed(new Error('no'))
+      failNext(1)
+    },
+  })), { count: 1 })
+  assert.deepEqual([result.status, result.valid, result.reason], ['failed', true, 'teardown: no'])
+  assert.deepEqual(result.problems.map(({ text }) => text), ['teardown: no', 'process table: no /proc'])
 })
 
 test('Ctrl-C before the end of teardown means not measured, whatever the teardown then does', async () => {
@@ -464,6 +498,20 @@ test('Ctrl-C while a leftover is waited for does not hide it', async () => {
   const { result, records } = await bench(broken(() => ({ teardown })), { count: 1, signal: abort.signal })
   assert.deepEqual([result.status, result.stop], ['not-measured', 'Ctrl-C'])
   assert.match(result.problems.map(({ text }) => text).join(), /left running/)
+  assert.deepEqual(teardownTimes(records), [])
+})
+
+test('Ctrl-C while a process is waited for leaves no teardown time, also if that process then ends by itself', async () => {
+  const abort = new AbortController()
+  let stopped
+  const { result, records } = await bench(broken((tool) => ({
+    async teardown() {
+      setTimeout(() => abort.abort(new Error('Ctrl-C')), 300)
+      stopped = delay(1000).then(() => tool.teardown())
+    },
+  })), { count: 1, signal: abort.signal })
+  await stopped
+  assert.deepEqual([result.status, result.stop, result.problems], ['not-measured', 'Ctrl-C', []])
   assert.deepEqual(teardownTimes(records), [])
 })
 

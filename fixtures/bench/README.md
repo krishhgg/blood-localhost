@@ -68,6 +68,7 @@ Every run waits for its own quiet moment. The whole measurement has 24 hours, in
 | A changed file took more than 5 ms to be reported, before or after the steps | The edit times would describe the machine. It is normally 0.2 to 0.4 ms |
 | Chromium dropped a request because a network interface appeared or disappeared (`ERR_NETWORK_CHANGED`) | Someone started or stopped a container, for example. The page can stay empty, and that is not the tool's fault |
 | More than 3 seconds without a reading of the machine | Nobody knows what happened |
+| The process table could not be read after the teardown, in a run that had not failed | Nobody knows whether the teardown was clean. Whatever is left is still removed |
 
 The runner reads the machine once a second. None of the rules looks at how fast or small the tool was.
 
@@ -130,6 +131,7 @@ The measurement of 29 December 2026 used the code before these changes. Its raw 
 | Change | Why it is fair to every tool |
 | --- | --- |
 | A run in which Chromium dropped a request with `ERR_NETWORK_CHANGED` is invalid | The browser and the machine cause this, never the tool. The rule is the same for all and does not look at a time or a size |
+| A run that had not failed is invalid if the process table could not be read after its teardown | The machine causes this, never the tool. The rule is the same for all |
 | `pwt` stops all its servers at once in the teardown | `direct` and `portless` already did. Changes `teardown_ms` of `pwt` |
 | Every tool is asked for the address before `start_ms` begins | `pwt` answers with a command of about 50 ms, `portless` has a fixed name, and `direct` looks for a free port. None of that is starting a server |
 | `pwt` gets free ports instead of always the same ones | The other two already got free ports. The dev command is the same |

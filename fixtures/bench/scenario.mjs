@@ -249,16 +249,23 @@ export async function runScenario({
     if (allWorked && !failures.length) teardownMs = ms
   }
   let left // stays empty if the process table cannot be read
-  await attempt([['process table', async () => (left = await waitUntilGone(tag, 5000))]])
+  const unread = await runEach([['process table', async () => (left = await waitUntilGone(tag, 5000))]])
+  for (const text of unread) problems.push({ phase, text })
   // The teardown ends here. Ctrl-C before this point disturbed it, so a run that had not failed yet
   // starts again. One that had failed keeps that result.
   if (signal?.aborted && status === 'passed') [status, error, stop] = ['not-measured', signal.reason, signal.reason.message]
   // The time is that of the tool's own commands. It counts only if they are known to have left nothing.
   if (teardownMs !== undefined && left?.length === 0 && !signal?.aborted) sample('teardown_ms', teardownMs)
+  // Not the tool's fault, and nobody knows whether the teardown was clean. So a run that had not
+  // failed is invalid and is repeated. `stop` would end the whole measurement.
+  const unknown = left === undefined && status === 'passed' ? unread : []
+  if (unknown.length) [status, error] = ['cut-short', new Error(unknown[0])]
   if (left?.length) {
     // Counted before the cleanup, so cleaning up never hides a leak.
     const count = (role) => left.filter((entry) => entry.role === role).length
     fail(new Error(`left running: ${count('supervisor')} supervisor, ${count('workload')} workload processes`))
+  }
+  if (left === undefined || left.length) {
     await attempt([['kill', async () => {
       const survivors = await killTagged(tag)
       if (survivors.length) throw new Error(`could not kill ${survivors.length} processes`)
@@ -269,7 +276,7 @@ export async function runScenario({
   // Readings come once a second, so the one after the end still belongs to the run.
   await Promise.all([from && monitor.next(), attempt([['temporary folder', async () => workspace?.remove()]])])
   const readings = from ? monitor.between(from, to + 1500) : []
-  const invalid = stop ? [stop] : reasonsInvalid({ readings, from, to, fileEvents, networkChanges }, rules)
+  const invalid = stop ? [stop] : [...unknown, ...reasonsInvalid({ readings, from, to, fileEvents, networkChanges }, rules)]
   const clean = (text) => {
     let cleaned = stripVTControlCharacters(String(text))
     if (workspace) cleaned = cleaned.replaceAll(workspace.root, '<workspace>')
