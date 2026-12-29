@@ -27,6 +27,7 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 
 - `bdev` picks a free port before it starts the app. If another process takes that port first, the start fails and `bdev` does not try another port. An app that exits on a busy port fails at once with `PROCESS_EXITED_BEFORE_READY`. An app that keeps running without the port fails at the readiness deadline with `READINESS_TIMEOUT`. Run the command again.
 - `--adapter raw` does not pass a port to your command, so the port in the command must match `--port`. If that port is busy, the start fails in the same two ways, and the message does not say that the port is the cause.
+- With `npm`, `pnpm`, `yarn` or `bun`, `bdev` finds Vite and Next.js through `package.json`. If that file is a symbolic link, it is not read and the app counts as `custom`. Pass `--adapter vite` or `--adapter next`.
 - The command must stay running as long as its server does. If a wrapper exits before the server is ready, the start fails. If it exits later, previews answer `503 SERVICE_ORPHANED` and `bdev stop` refuses to stop the server that is left. End that process yourself.
 - On macOS, `bdev` cannot start an app through a shell that keeps running. macOS hides the environment of its own programs, such as `/bin/sh`, `/bin/bash` and `/bin/zsh`, so `bdev` cannot confirm that the process is the one it started.
   - This fails: a `#!/bin/sh` script or a `sh -c "…"` command that starts the server without `exec`, or that first runs something for longer than about half a second, for example `sh -c "npm install && exec node server.js"`. The start ends with `LAUNCH_SPAWN_FAILED` and the message `supervised launch failed before LaunchRecorded`, and what was started is stopped.
@@ -47,12 +48,18 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 - Slow starts, runs and stops share four places. While four of them take their time, all previews answer 503 until one ends.
 - Each request opens a new connection to the app, even when the browser reuses its own.
 - If a disk hangs without an error, `bdev list`, `status`, `inspect`, `logs` and the state and diagnostics requests can block all previews until it answers.
+- Control requests over HTTP cannot use chunked transfer encoding, and their body can be at most 1 MiB.
 - Over HTTP, `/v1/events` sends the saved events and then ends. Following new events works only on the control socket.
 - On macOS, an app that listens on `::ffff:127.0.0.1` is not accepted. Java programs that bind to `127.0.0.1` may listen in this form.
 - If a disk is unmounted and another disk without the checkout takes its place at the same path, the system can give it the same device number. `bdev` then treats the worktree as deleted, and its preview answers 410 from then on.
 
+**Diagnostics**
+
+- `bdev inspect` looks for hardcoded addresses only in the top folder of the checkout, and only in the first 128 KiB of a file.
+
 **Local HTTPS on Linux**
 
+- With an NSS certificate database, `bdev tls trust` and `untrust` need `certutil` (package `libnss3-tools` on Debian and Ubuntu). If the database has a password, run `trust` in a terminal, where `certutil` asks for it. Without a terminal it fails.
 - Without an NSS certificate database, `bdev tls trust` only copies the certificate to a folder. No browser trusts it from there.
 
 **Local HTTPS on macOS**
