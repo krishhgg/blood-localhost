@@ -295,10 +295,18 @@ def crowd(at):
 def silent(at):
     """Clients that say nothing take all places of the control socket. The next one waits, at no cost, and gets the first free one."""
     path = json.loads((at.state / "discovery.json").read_text())["control_socket"]
-    for _ in range(130):
+    until = time.monotonic() + 10
+    while len(at.conns) < 130:
         conn = socket.socket(socket.AF_UNIX)
+        conn.settimeout(5)
+        try:
+            conn.connect(path)
+        except ConnectionRefusedError:  # macOS turns clients away that come faster than the daemon takes them.
+            conn.close()
+            assert time.monotonic() < until, len(at.conns)
+            time.sleep(.01)
+            continue
         at.conns.append(conn)
-        conn.connect(path)
     late = at.send("/v1/health")
     used = at.daemon_cpu(1.5)
     began = time.monotonic()
