@@ -8,15 +8,18 @@ Usage: verify-control-requests.py <bdev> [case ...]
 
 import _ssl
 import ctypes
+import fcntl
 import json
 import os
 import select
 import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -117,6 +120,10 @@ class Tls:
                 self.said += room.raw[:n]
             self.done = bool(self.ssl.SSL_get_shutdown(self.tls) & 2)
         return self.said.decode()
+
+    def unread(self):
+        """How many bytes from the daemon wait in the client's receive buffer."""
+        return struct.unpack("i", fcntl.ioctl(self.conn, termios.FIONREAD, bytes(4)))[0]
 
     def ask_100(self):
         """The daemon ends a connection that asks for new keys more than 32 times in a row, so a space follows every 16.
@@ -317,10 +324,17 @@ def main(bdev, state):
                         taken = client.flood(MIB - 100, 6, ready)
                         took, grown = time.monotonic() - began, resident_mib(daemon_pid()) - before
                         print(f"     {stage}: {taken} key updates taken in {took:.1f} s, {grown:.1f} MiB more memory", flush=True)
-                        assert taken is not None, f"the daemon still took key updates after {took:.1f} s"
+                        assert taken is not None, f"the daemon still took key updates when the {took:.1f} s of the flood were over"
+                        assert len(first) + client.spaces < 60_000, f"{client.spaces} bytes sent, so a size limit may have stopped it"
+                        unread = client.unread()
+                        assert unread > 1000, f"the daemon stopped, but only {unread} bytes of its replies wait to be read"
                         assert grown < 8, f"{grown:.1f} MiB more memory"
                         quiet(f"{stage}, no reply read")
+                        # Nothing moved in that time, and the time limits of the body and the start were still running.
+                        assert not client.step(0, False) and client.out and client.unread() == unread, "the connection was not stuck"
+                        assert time.monotonic() - began < 10, "too slow: the time limit of the request was over"
                         client.talk(0.5)
+                        assert not client.said, f"answered before the request was over: {client.said[:200]}"
                         quiet(f"{stage}, replies read")
                         client.write(b" " * (rest - client.spaces) if isinstance(rest, int) else rest)
                         client.write(b"\r\n0\r\n\r\n" if stage == "chunked" else b"")
