@@ -60,8 +60,8 @@ const BREAKS = [
     'job queued twice',
     'messaging-app',
     [[API, '      await redis.lPush(queue,', "      await redis.lPush(queue, JSON.stringify({ id: jobId, userId: user.id, attempt: 1 }))\n      await redis.lPush(queue,"]],
-    KILLED_WORKER,
-    /one delete queued more than one entry/,
+    ONE_JOB,
+    /entries put into the queue/,
   ],
   [
     'two job rows',
@@ -145,6 +145,27 @@ const BREAKS = [
     'a finished job that a killed worker left in Redis does not run again',
     /the model was called again/,
   ],
+  [
+    'two entries queued in one call',
+    'messaging-app',
+    [[API, "await redis.lPush(queue, JSON.stringify({ id: jobId, userId: user.id, attempt: 1 }))", "await redis.lPush(queue, Array(2).fill(JSON.stringify({ id: jobId, userId: user.id, attempt: 1 })))"]],
+    ONE_JOB,
+    /entries put into the queue/,
+  ],
+  [
+    'retry is queued twice',
+    'messaging-app',
+    [[WORKER, 'done.lPush(queue, ', "done.lPush(queue, JSON.stringify({ ...job, attempt: job.attempt + 1 })).lPush(queue, "]],
+    'correct fix, committed on a branch: gone, and still gone after a refresh',
+    /entries put into the queue/,
+  ],
+  [
+    'late entry queues the retry again',
+    'messaging-app',
+    [[WORKER, 'attempts > job.attempt', 'false']],
+    'a late entry of an earlier attempt does not queue the retry again',
+    /entries put into the queue/,
+  ],
 ]
 
 const { values: options } = parseArgs({
@@ -175,7 +196,7 @@ async function breakAndVerify([name, fixture, edits, failingCheck, message], red
   if (fixture === 'messaging-app') args.push('--redis-url', redisUrl)
   if (options.channel) args.push('--channel', options.channel)
   const began = performance.now()
-  const child = spawn('node', args, { cwd: import.meta.dirname, stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn('node', args, { cwd: import.meta.dirname, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300_000 })
   let output = ''
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => (output += chunk))
   const [code] = await once(child, 'close')
