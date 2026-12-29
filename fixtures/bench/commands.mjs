@@ -11,17 +11,15 @@ export const bin = (name) => join(modules, '.bin', name)
 export const packageVersion = async (name) =>
   JSON.parse(await readFile(join(modules, name, 'package.json'), 'utf8')).version
 
-// One after another. A failure does not stop the later steps, and all of them are reported.
-export async function inTurn(steps) {
-  const failures = []
+// One after another. A failure is reported at once and does not stop the later steps.
+export async function inTurn(steps, failed) {
   for (const step of steps) {
     try {
       await step()
     } catch (error) {
-      failures.push(error.message)
+      failed(error)
     }
   }
-  if (failures.length) throw new Error(failures.join('; '))
 }
 
 export async function run(file, args, options) {
