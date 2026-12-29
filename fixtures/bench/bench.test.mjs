@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { cpus } from 'node:os'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { cpus, tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright'
@@ -9,8 +11,9 @@ import { direct } from './adapters/direct.mjs'
 import { inTurn } from './commands.mjs'
 import { ownTicks, startMonitor } from './monitor.mjs'
 import { killTagged, taggedProcesses } from './processes.mjs'
-import { measureAll, reasonsInvalid, reasonsToWait, RULES, shuffler, spread } from './rules.mjs'
+import { chanceOfSplit, measureAll, reasonsInvalid, reasonsToWait, RULES, shuffler, spread } from './rules.mjs'
 import { runScenario } from './scenario.mjs'
+import { historyOf, readForResume, reasonsNotToResume } from './session.mjs'
 import { median, p95 } from './stats.mjs'
 import { summarize } from './summary.mjs'
 
@@ -107,34 +110,104 @@ test('a run waits until ten readings in a row are fine on average', () => {
   assert.match(reasonsToWait([...Array(9).fill(QUIET), { ...QUIET, memory_available_mb: 16_383 }])[0], /16383 MB/)
 })
 
-test('invalid runs are repeated in place, valid failures are not, and five repeats are the limit', async () => {
-  const cells = ['a', 'b'].map((tool) => ({ tool, worktrees: 1, mode: 'awake' }))
-  const three = { ...RULES, valid_runs: 3 }
-  const attempts = []
-  const script = (answer) => async (place) => {
-    attempts.push(place)
-    return answer(place)
-  }
-  // `a` needs three attempts in round 2. `b` always fails on a quiet machine.
+const two = ['a', 'b'].map((tool) => ({ tool, worktrees: 1, mode: 'awake' }))
+const threeRounds = { ...RULES, valid_runs: 3 }
+
+// Runs a plan with made-up answers and keeps what was asked for.
+async function plan(answer, more = {}) {
+  const log = []
   const end = await measureAll({
-    cells, rules: three,
-    attempt: script(({ tool, round, attempt }) => ({ status: tool === 'b' ? 'failed' : 'passed', valid: !(tool === 'a' && round === 2 && attempt < 3) })),
+    cells: two, rules: threeRounds, ...more,
+    async attempt(place, { afterInvalid }) {
+      const result = { type: 'run', status: 'passed', ...place, ...answer(place, log.length) }
+      log.push({ ...result, afterInvalid })
+      return result
+    },
   })
+  return { end, log }
+}
+
+test('an invalid run waits for a new quiet moment and is repeated, a valid failure is not', async () => {
+  // `a` needs three attempts in round 2. `b` always fails on a quiet machine.
+  const { end, log } = await plan(({ tool, round, attempt }) => ({
+    status: tool === 'b' ? 'failed' : 'passed', valid: !(tool === 'a' && round === 2 && attempt < 3),
+  }))
   assert.deepEqual(end, { complete: true })
-  assert.deepEqual(attempts.filter(({ tool }) => tool === 'a').map(({ round, attempt }) => [round, attempt]), [[1, 1], [2, 1], [2, 2], [2, 3], [3, 1]])
-  const second = attempts.findIndex(({ tool, round }) => tool === 'a' && round === 2)
-  assert.deepEqual(attempts.slice(second, second + 3).map(({ tool }) => tool), ['a', 'a', 'a'])
-  assert.equal(attempts.filter(({ tool }) => tool === 'b').length, 3)
+  const a = log.filter(({ tool }) => tool === 'a')
+  assert.deepEqual(a.map(({ round, attempt }) => [round, attempt]), [[1, 1], [2, 1], [2, 2], [2, 3], [3, 1]])
+  assert.deepEqual(a.map(({ afterInvalid }) => afterInvalid), [false, false, true, true, false])
+  assert.equal(log.filter(({ tool }) => tool === 'b').length, 3)
+})
 
-  attempts.length = 0
-  const never = await measureAll({ cells, rules: three, attempt: script(() => ({ valid: false })) })
-  assert.equal(never.complete, false)
-  assert.match(never.reason, /invalid 6 times in round 1/)
-  assert.equal(attempts.length, 6)
+test('after five invalid runs in a row a cell goes to the end of its round', async () => {
+  const { tool: first } = (await plan(() => ({ valid: true }))).log[0]
+  const second = first === 'a' ? 'b' : 'a'
+  const { end, log } = await plan(({ tool, round, attempt }) => ({ valid: !(tool === first && round === 1 && attempt <= 7) }))
+  assert.deepEqual(end, { complete: true })
+  const round = log.filter((run) => run.round === 1).map(({ tool }) => tool)
+  assert.deepEqual(round, [...Array(5).fill(first), second, ...Array(3).fill(first)])
+  assert.deepEqual(log.filter((run) => run.round === 1 && run.tool === first).map(({ attempt }) => attempt), [1, 2, 3, 4, 5, 6, 7, 8])
+})
 
-  attempts.length = 0
-  const stopped = await measureAll({ cells, rules: three, attempt: script(() => ({ valid: false, stop: 'Ctrl-C' })) })
-  assert.deepEqual([stopped, attempts.length], [{ complete: false, reason: 'Ctrl-C' }, 1])
+test('no run starts after the time limit, and Ctrl-C ends the plan', async () => {
+  const late = await plan(() => ({ valid: true }), { deadline: Date.now() - 1 })
+  assert.deepEqual([late.end, late.log.length], [{ complete: false, reason: 'not finished within 24 hours' }, 0])
+  const stopped = await plan(() => ({ valid: false, stop: 'Ctrl-C' }))
+  assert.deepEqual([stopped.end, stopped.log.length], [{ complete: false, reason: 'Ctrl-C' }, 1])
+})
+
+test('a plan that is interrupted anywhere goes on exactly as if it had not been', async () => {
+  const spoiled = ({ tool, round, attempt }) => ({ valid: (tool.charCodeAt(0) + round * 3 + attempt) % 4 === 0 })
+  const whole = (await plan(spoiled)).log
+  assert.ok(whole.length > 12)
+  for (let cut = 0; cut <= whole.length; cut++) {
+    const { end, log } = await plan(spoiled, { history: whole.slice(0, cut) })
+    assert.deepEqual(end, { complete: true })
+    assert.deepEqual(log, whole.slice(cut))
+  }
+  await assert.rejects(plan(spoiled, { history: whole.slice(1) }), /do not follow this plan/)
+})
+
+test('a measurement continues only with the same code, rules, versions and machine', async () => {
+  const session = { type: 'session', pid: 0, trial: false, machine: { cores: 4 }, versions: { node: '1', direct: undefined }, rules: { ...RULES }, options: {}, rules_commit: 'c', code: { bench: 'x' } }
+  const records = JSON.parse(JSON.stringify([session, { type: 'run', run: 'a', status: 'passed' }]))
+  assert.deepEqual(reasonsNotToResume(records, { ...session, id: 'new', started: 'later' }), [])
+  for (const [name, value] of Object.entries({
+    trial: true, machine: { cores: 8 }, versions: { node: '2' }, rules: { ...RULES, valid_runs: 9 }, options: { warm: 1 }, rules_commit: 'd', code: { bench: 'y' },
+  })) {
+    assert.deepEqual(reasonsNotToResume(records, { ...session, [name]: value }), [`${name} is different`])
+  }
+  assert.deepEqual(reasonsNotToResume([...records, { type: 'end', complete: false }], session), [])
+  assert.match(reasonsNotToResume([...records, { type: 'end', complete: true }], session)[0], /is complete/)
+  assert.match(reasonsNotToResume([], session)[0], /does not begin/)
+  assert.deepEqual(historyOf([...records, { type: 'run', status: 'not-measured' }, { type: 'run', status: 'unsupported' }, { type: 'sample' }]), [records[1]])
+})
+
+test('half a line from a crash is cut off, and nothing else', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'bench-test-'))
+  try {
+    const file = join(dir, 'raw.jsonl')
+    await writeFile(file, '{"a":1}\n{"b":"ü"}\n{"c":')
+    assert.deepEqual(readForResume(file), { records: [{ a: 1 }, { b: 'ü' }], cut: 5 })
+    assert.equal(await readFile(file, 'utf8'), '{"a":1}\n{"b":"ü"}\n')
+    assert.equal(readForResume(file).cut, 0)
+  } finally {
+    await rm(dir, { recursive: true })
+  }
+})
+
+test('a tool that lost clearly more runs than the others is named', () => {
+  assert.ok(Math.abs(chanceOfSplit(3, 4, 1, 4) - 0.4857) < 0.001) // Fisher's tea
+  assert.equal(chanceOfSplit(0, 10, 0, 20), 1)
+  const runs = (tool, valid, invalid, mode = 'awake') => [
+    ...Array(valid).fill({ type: 'run', tool, mode, valid: true, status: 'passed' }),
+    ...Array(invalid).fill({ type: 'run', tool, mode, valid: false, status: 'cut-short' }),
+  ]
+  const unsupported = { type: 'run', tool: 'a', mode: 'sleep', valid: true, status: 'unsupported' }
+  const named = (records) => summarize([unsupported, ...records]).selection.filter(({ clearlyMore }) => clearlyMore).map(({ tool }) => tool)
+  assert.deepEqual(named([...runs('a', 20, 2), ...runs('b', 20, 3), ...runs('c', 20, 20)]), ['c'])
+  assert.deepEqual(named([...runs('a', 20, 5), ...runs('b', 20, 3), ...runs('c', 20, 7)]), [])
+  assert.deepEqual(named([...runs('a', 20, 2), ...runs('b', 20, 3), ...runs('c', 20, 2), ...runs('c', 20, 60, 'sleep')]), [])
 })
 
 test('the order is the same for the same seed, differs between rounds and loses no cell', () => {
@@ -211,6 +284,10 @@ test('the summary uses valid runs that passed and shows all others', () => {
   assert.match(notAResult, /did not end/)
   assert.equal(summarize([...records, { type: 'end', complete: true }]).notAResult, null)
   assert.equal(summarize([...records, { type: 'end', complete: false, reason: 'x' }]).notAResult, 'x')
+  const continued = [...records, { type: 'end', complete: false, reason: 'x' }, { type: 'resume' }, sample('lost', 1)]
+  assert.match(summarize(continued).notAResult, /did not end/)
+  assert.deepEqual([summarize(continued).resumed, summarize(continued).unfinished], [1, 1])
+  assert.equal(summarize([...continued, { type: 'end', complete: true }]).notAResult, null)
   assert.match(summarize([{ type: 'session', trial: true }, { type: 'end', complete: true }]).notAResult, /trial/)
 })
 
@@ -259,6 +336,20 @@ test('a run on a machine that gets busy is cut short, recorded and invalid', asy
   assert.equal(records.at(-1).run, result.run)
 })
 
+test('after an invalid run, readings from before do not count as quiet', async () => {
+  const monitor = fakeMonitor()
+  let asked = 0
+  monitor.next = async () => {
+    asked += 1
+    monitor.readings.push(QUIET)
+    await delay(1)
+  }
+  const seen = []
+  const measuring = (on) => seen.push([on, asked])
+  await bench(direct, { monitor, afterInvalid: true, measuring, adapter: broken(() => ({ start: async () => { throw new Error('no') } })) })
+  assert.deepEqual(seen, [[true, 10], [false, 10]])
+})
+
 test('a tool that fails on a quiet machine has a valid run', async () => {
   const { result } = await bench(broken(() => ({ start: async () => { throw new Error('no') } })))
   assert.deepEqual([result.status, result.valid], ['failed', true])
@@ -266,9 +357,9 @@ test('a tool that fails on a quiet machine has a valid run', async () => {
 
 test('a machine that never gets quiet, and a preparation that fails, are not held against the tool', async () => {
   const busy = { ...fakeMonitor(), readings: Array(10).fill({ ...QUIET, others_cpu: 0.9 }) }
-  const waited = await bench(direct, { monitor: busy, rules: { ...rules, max_wait_minutes: 0.001 } })
+  const waited = await bench(direct, { monitor: busy, deadline: Date.now() - 1 })
   assert.deepEqual([waited.result.status, waited.result.valid], ['not-measured', false])
-  assert.match(waited.result.stop, /not quiet/)
+  assert.match(waited.result.stop, /no quiet moment/)
   const unprepared = await bench(direct, { options: { ...options, fixture: 'no-such-app' } })
   assert.equal(unprepared.result.status, 'not-measured')
   assert.ok(unprepared.result.stop)

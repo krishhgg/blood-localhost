@@ -1,0 +1,71 @@
+// What identifies a measurement, so that a continued one is the same measurement.
+import { createHash } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import { readFileSync, truncateSync } from 'node:fs'
+import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+
+const bench = import.meta.dirname
+const git = (...args) => execFileSync('git', ['-C', bench, ...args], { encoding: 'utf8' }).trim()
+
+// Everything that decides how a run goes. Text, tests and the summary can change during a measurement.
+const MEASURING = [
+  'rules.mjs', 'run.mjs', 'scenario.mjs', 'session.mjs', 'monitor.mjs', 'machine.mjs', 'page.mjs',
+  'processes.mjs', 'commands.mjs', 'stats.mjs', 'adapters', 'package-lock.json',
+]
+const HELPERS = ['cleanup.mjs', 'environment.mjs', 'processes.mjs', 'workspace.mjs'].map((file) => `../verify/${file}`)
+
+function hash(paths) {
+  const all = createHash('sha256')
+  for (const file of git('ls-files', '--full-name', ...paths).split('\n').sort()) {
+    all.update(`${file}\0`).update(readFileSync(join(git('rev-parse', '--show-toplevel'), file)))
+  }
+  return all.digest('hex').slice(0, 16)
+}
+
+// The commit that last changed the rules or the code that applies them, and what these files contain.
+// The hashes stay the same when a commit is rebased.
+export function describeCode(fixture) {
+  const paths = [...MEASURING, ...HELPERS, `../${fixture}`]
+  return {
+    rules_commit: git('log', '-1', '--format=%H', '--', ...paths),
+    code: { bench: hash(MEASURING), helpers: hash(HELPERS), fixture: hash([`../${fixture}`]) },
+    uncommitted: git('status', '--porcelain', '--', ...paths) !== '',
+  }
+}
+
+const IDENTITY = ['trial', 'machine', 'versions', 'rules', 'options', 'rules_commit', 'code']
+
+function stillRuns(pid) {
+  try {
+    return readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes('run.mjs')
+  } catch {
+    return false
+  }
+}
+
+// Why these records cannot be continued by this session. Empty means they can.
+export function reasonsNotToResume(records, session) {
+  const [old] = records
+  if (old?.type !== 'session') return ['the file does not begin with a session']
+  const now = JSON.parse(JSON.stringify(session)) // the file holds JSON, which has no `undefined`
+  const reasons = IDENTITY.filter((name) => !isDeepStrictEqual(old[name], now[name])).map((name) => `${name} is different`)
+  // Two at once would write into one file and stop each other's servers.
+  const { pid } = records.findLast(({ type }) => type === 'session' || type === 'resume')
+  if (stillRuns(pid)) reasons.push('it is still running')
+  if (records.findLast(({ type }) => type === 'end')?.complete) reasons.push('the measurement is complete')
+  return reasons
+}
+
+// The runs that count for the plan. One that was stopped from outside starts again.
+export const historyOf = (records) =>
+  records.filter(({ type, status }) => type === 'run' && !['unsupported', 'not-measured'].includes(status))
+
+// A crash can leave half a line at the end. Returns the records before it and how much was cut off.
+export function readForResume(file) {
+  const bytes = readFileSync(file)
+  const whole = bytes.lastIndexOf('\n') + 1
+  if (whole < bytes.length) truncateSync(file, whole)
+  const records = bytes.subarray(0, whole).toString().split('\n').filter(Boolean).map((line) => JSON.parse(line))
+  return { records, cut: bytes.length - whole }
+}

@@ -30,7 +30,7 @@ async function readProcess(pid) {
   }
 }
 
-export async function taggedProcesses(tag) {
+export async function taggedProcesses(tag, variable = 'BENCH_TAG') {
   const pids = (await readdir('/proc')).filter((name) => /^\d+$/.test(name))
   const table = (await Promise.all(pids.map((pid) => readProcess(Number(pid))))).filter(Boolean)
   const byPid = new Map(table.map((entry) => [entry.pid, entry]))
@@ -43,7 +43,7 @@ export async function taggedProcesses(tag) {
     return false
   }
   return table
-    .filter((entry) => has(entry, `BENCH_TAG=${tag}`))
+    .filter((entry) => has(entry, `${variable}=${tag}`))
     .map((entry) => ({ ...entry, role: has(entry, 'BENCH_ROLE=workload') ? 'workload' : 'supervisor' }))
 }
 
@@ -97,9 +97,9 @@ export async function waitUntilGone(tag, timeoutMs) {
 
 // Only processes that carry this run's own tag. Each one is read again right before its signal, and
 // the signal is repeated, because a process can start another one while it is being killed.
-export async function killTagged(tag, timeoutMs = 5000) {
+export async function killTagged(tag, variable = 'BENCH_TAG', timeoutMs = 5000) {
   const deadline = performance.now() + timeoutMs
-  let left = await taggedProcesses(tag)
+  let left = await taggedProcesses(tag, variable)
   while (left.length && performance.now() < deadline) {
     for (const { pid, key } of left) {
       if ((await readProcess(pid))?.key !== key) continue
@@ -110,7 +110,7 @@ export async function killTagged(tag, timeoutMs = 5000) {
       }
     }
     await delay(50)
-    left = await taggedProcesses(tag)
+    left = await taggedProcesses(tag, variable)
   }
   return left
 }

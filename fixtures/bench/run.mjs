@@ -1,7 +1,7 @@
 // Measures dev-server tools side by side on this repository's fixtures. See README.md.
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -12,8 +12,10 @@ import { portless } from './adapters/portless.mjs'
 import { pwt } from './adapters/pwt.mjs'
 import { describeMachine } from './machine.mjs'
 import { startMonitor } from './monitor.mjs'
+import { killTagged } from './processes.mjs'
 import { measureAll, RULES } from './rules.mjs'
 import { FIXTURES, runScenario } from './scenario.mjs'
+import { describeCode, historyOf, readForResume, reasonsNotToResume } from './session.mjs'
 
 const ADAPTERS = { direct, portless, pwt }
 
@@ -28,6 +30,8 @@ const { values } = parseArgs({
     fixture: { type: 'string', default: 'vite-app' },
     channel: { type: 'string' },
     out: { type: 'string', default: `results/${new Date().toISOString().replaceAll(':', '-')}.jsonl` },
+    resume: { type: 'string' },
+    'busy-file': { type: 'string' },
     trial: { type: 'boolean', default: false },
     rounds: { type: 'string' },
     ...Object.fromEntries(Object.keys(STEPS).map((name) => [name, { type: 'string' }])),
@@ -58,13 +62,11 @@ for (const name of ['rounds', ...Object.keys(STEPS)]) {
   else options[name] = whole(name)
 }
 // A trial shows that everything works. It starts on a busy machine too, never cuts a run short and
-// repeats nothing.
-if (values.trial) Object.assign(rules, { start_others_cpu: 1, start_memory_mb: 0, burst_others_cpu: 1, run_memory_mb: 0, repeats: 0 })
+// counts every run.
+if (values.trial) Object.assign(rules, { start_others_cpu: 1, start_memory_mb: 0, burst_others_cpu: 1, run_memory_mb: 0 })
 
-const session = randomUUID()
-await mkdir(dirname(values.out), { recursive: true })
-writeFileSync(values.out, '', { flag: 'wx' }) // never mixes two sessions or overwrites one
-const emit = (record) => appendFileSync(values.out, `${JSON.stringify(record)}\n`)
+const { uncommitted, ...code } = describeCode(fixture)
+if (uncommitted && !values.trial) throw new Error('commit the rules and the code first, so that the results can name them')
 
 const abort = new AbortController()
 const browser = await chromium.launch({ channel: values.channel, handleSIGINT: false, handleSIGTERM: false })
@@ -79,9 +81,13 @@ for (const name of ['SIGINT', 'SIGTERM']) {
 // includes other people's. With a Node.js file of our own, their servers cannot make ours look smaller.
 const nodeDir = await mkdtemp(join(tmpdir(), 'bench-node-'))
 await copyFile(process.execPath, join(nodeDir, 'node'))
-const env = { PATH: `${nodeDir}:${process.env.PATH}`, BENCH_SESSION: session }
 
-const text = (file, ...args) => execFileSync(file, args, { encoding: 'utf8' }).trim()
+async function cleanUp() {
+  await browser.close()
+  await rm(nodeDir, { recursive: true, force: true })
+}
+
+const text = (program, ...args) => execFileSync(program, args, { encoding: 'utf8' }).trim()
 const { framework } = FIXTURES[fixture]
 const lock = JSON.parse(readFileSync(join(import.meta.dirname, '..', fixture, 'package-lock.json'), 'utf8'))
 const versions = {
@@ -92,44 +98,79 @@ const versions = {
   [framework]: lock.packages[`node_modules/${framework}`].version,
 }
 for (const tool of tools) versions[tool] = await ADAPTERS[tool].version()
-emit({
-  type: 'session', format: 2, trial: values.trial, started: new Date().toISOString(),
-  machine: describeMachine(), versions, rules, options: { ...options, tools, modes, worktrees: counts },
-})
+const session = {
+  type: 'session', format: 2, id: randomUUID(), pid: process.pid, trial: values.trial, started: new Date().toISOString(),
+  machine: describeMachine(), versions, rules, options: { ...options, tools, modes, worktrees: counts }, ...code,
+}
+
+const file = values.resume ?? values.out
+const emit = (record) => appendFileSync(file, `${JSON.stringify({ ...record, rules_commit: code.rules_commit })}\n`)
+let history = []
+if (values.resume) {
+  const { records, cut } = readForResume(file)
+  const reasons = reasonsNotToResume(records, session)
+  if (reasons.length) {
+    await cleanUp()
+    throw new Error(`cannot continue ${file}: ${reasons.join('; ')}`)
+  }
+  history = historyOf(records)
+  Object.assign(session, { id: records[0].id, started: records[0].started })
+  // Only if the bench was killed outright. Nobody else has this ID.
+  await killTagged(session.id, 'BENCH_SESSION')
+  emit({ type: 'resume', pid: process.pid, at: new Date().toISOString(), finished_runs: history.length, cut_bytes: cut })
+  console.log(`continuing after ${history.length} finished runs`)
+} else {
+  await mkdir(dirname(file), { recursive: true })
+  writeFileSync(file, '', { flag: 'wx' }) // never mixes two sessions or overwrites one
+  emit(session)
+}
+const env = { PATH: `${nodeDir}:${process.env.PATH}`, BENCH_SESSION: session.id }
+const deadline = Date.parse(session.started) + rules.max_hours * 3_600_000
+
+// Exists only while a run is measured, so that others on the machine can hold back heavy work.
+const measuring = (on) => {
+  if (!values['busy-file']) return
+  if (on) writeFileSync(values['busy-file'], `${process.pid}\n`)
+  else rmSync(values['busy-file'], { force: true })
+}
+measuring(false) // left by a bench that was killed
+process.on('exit', () => measuring(false))
 
 const cells = counts.flatMap((worktrees) => modes.flatMap((mode) => tools.map((tool) => ({ tool, worktrees, mode }))))
 const can = ({ tool, mode }) => mode !== 'sleep' || !ADAPTERS[tool].unsupported.sleep
 const scenario = ({ tool, worktrees, ...rest }) =>
   runScenario({
     adapter: ADAPTERS[tool], browser, count: worktrees, ...rest,
-    options, emit, signal: abort.signal, monitor, rules, env, log: console.log,
+    options, emit, signal: abort.signal, monitor, rules, env, deadline, measuring, log: console.log,
   })
 
-const monitor = startMonitor(session)
-let failed = 0
+const monitor = startMonitor(session.id)
+let failed = history.filter(({ valid, status }) => valid && status !== 'passed').length
 let end = { complete: false, reason: 'the bench itself failed' }
 try {
-  for (const cell of cells) if (!can(cell)) await scenario(cell) // only records that it cannot
+  if (!values.resume) for (const cell of cells) if (!can(cell)) await scenario(cell) // only records that it cannot
   end = await measureAll({
     cells: cells.filter(can),
     rules,
-    async attempt(place) {
-      const result = await scenario(place)
+    // A trial counts every run, so its history does too.
+    history: values.trial ? history.map((run) => ({ ...run, valid: true })) : history,
+    deadline,
+    async attempt(place, { afterInvalid }) {
+      const result = await scenario({ ...place, afterInvalid })
       if (result.valid && result.status !== 'passed') failed += 1
-      const notes = [result.reason, ...result.invalid_because.map((why) => `INVALID: ${why}`)].filter(Boolean)
+      const notes = [result.status !== 'cut-short' && result.reason, ...result.invalid_because.map((why) => `INVALID: ${why}`)].filter(Boolean)
       const about = `round ${place.round}  ${place.tool} x${place.worktrees} ${place.mode}`
-      console.log(`${about}: ${result.status} ${result.took_seconds}s${notes.length ? ` (${notes.join('; ')})` : ''}`)
-      // A trial has one attempt per place. Its records still say which runs were invalid.
+      console.log(`${about}: ${result.status} ${result.took_seconds}s after waiting ${result.waited_seconds}s${notes.length ? ` (${notes.join('; ')})` : ''}`)
+      // The records of a trial still say which runs were invalid.
       return values.trial && !result.stop ? { valid: true } : result
     },
   })
 } finally {
   emit({ type: 'end', ended: new Date().toISOString(), ...end })
   monitor.stop()
-  await browser.close()
-  await rm(nodeDir, { recursive: true, force: true })
+  await cleanUp()
 }
-console.log(`raw results: ${values.out}`)
+console.log(`raw results: ${file}`)
 if (!end.complete) console.error(`INCOMPLETE, not a result: ${end.reason}`)
 if (failed) console.error(`${failed} valid run(s) failed`)
 if (!end.complete || failed) process.exitCode = 1

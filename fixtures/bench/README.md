@@ -22,7 +22,7 @@ node run.mjs
 node summary.mjs results/<file>.jsonl
 ```
 
-This compares all tools with 1 and 8 worktrees on `vite-app`. On a quiet machine it takes about an hour. Nothing else should be started on the machine during that time.
+This compares all tools with 1 and 8 worktrees on `vite-app`. On a quiet machine it takes about an hour. On a shared one it uses the quiet moments and may need up to a day.
 
 | Option | Default | |
 | --- | --- | --- |
@@ -32,13 +32,17 @@ This compares all tools with 1 and 8 worktrees on `vite-app`. On a quiet machine
 | `--fixture` | `vite-app` | or `next-app/16.0`, `next-app/16.5` |
 | `--channel` | | `chrome` uses an installed Chrome |
 | `--out` | `results/<time>.jsonl` | must not exist yet |
-| `--trial` | | allows `--rounds`, `--warm`, `--edits` and `--idle-seconds`, starts on a busy machine, repeats nothing |
+| `--resume` | | the raw file of a measurement that was interrupted. Repeat its other options |
+| `--busy-file` | | a file that exists only while a run is measured, so that others can hold back heavy work |
+| `--trial` | | allows `--rounds`, `--warm`, `--edits` and `--idle-seconds`, starts on a busy machine and counts every run |
 
 A trial shows that everything works. Its summary says that it is not a result. The exit code is 1 if a valid run failed or the measurement is incomplete. Ctrl-C stops the servers first.
 
 ## The rules
 
 They are in [`rules.mjs`](rules.mjs), and the runner applies them by itself. They were written down and committed before the first real measurement. A pilot helped to choose the limits, and none of its numbers are published. If a rule has to change, all cells start again. There is no option to change a rule, except in a trial.
+
+A first start was stopped after one valid run, because the machine was too busy to finish in one go. Only waiting, repeating and resuming changed after that. The limits did not. That run does not count, and nobody looked at its values. All cells started again from zero.
 
 A cell is one tool with one number of worktrees in one mode. "Others" is everything on the machine that does not belong to the run: not the tool, its servers, Chromium or the bench. A tool can therefore never make its own run invalid by using a lot of CPU.
 
@@ -47,7 +51,7 @@ A cell is one tool with one number of worktrees in one mode. "Others" is everyth
 - others use at most 25% of all CPU cores on average
 - at least 16 GB of memory is available
 
-The runner waits up to 4 hours for this. After that the measurement ends as incomplete.
+Every run waits for its own quiet moment. The whole measurement has 24 hours, including all waiting and interruptions. After that it ends as incomplete.
 
 **A run is invalid** if any of these is true between setup and the end of teardown:
 
@@ -62,7 +66,9 @@ The runner waits up to 4 hours for this. After that the measurement ends as inco
 
 The runner reads the machine once a second. None of the rules looks at how fast or small the tool was.
 
-**Repeats.** An invalid run is repeated at once, up to 5 times. If the sixth attempt is invalid too, the measurement ends as incomplete. A run that has already broken a rule is cut short. A tool that fails in a valid run is not repeated: that is a result, and it is counted.
+**Repeats.** After an invalid run the runner waits for 10 new quiet seconds and repeats the run. After 5 invalid runs in a row the cell goes to the end of its round, so that the others can go on. A run that has already broken a rule is cut short. A tool that fails in a valid run is not repeated: that is a result, and it is counted.
+
+**Interruptions.** `--resume` goes on with the same plan and keeps the finished runs. The run that was interrupted starts again. The runner refuses if the machine, a version, an option, a rule, the measuring code or its commit is different. Every record holds that commit.
 
 **Rounds.** Every cell needs 10 valid runs. Each round holds every cell once, so a slow hour affects all tools alike. The order inside each round is shuffled with the fixed seed 1.
 
@@ -71,6 +77,8 @@ The runner reads the machine once a second. None of the rules looks at how fast 
 - the likely range, from the second lowest to the second highest run. It holds the true median with 98% confidence, whatever the distribution looks like
 - the lowest and the highest run
 - the p95 of all single samples, if there are at least 20
+
+The summary also shows how long each cell waited and how many runs of each tool were invalid. Fast tools have shorter runs, and a short run is less likely to be disturbed. If a tool lost clearly more runs than the others (Fisher's exact test, below 5%, counting only modes that every tool can do), the summary says so, because its valid runs are then a selected set.
 
 One tool is called better than another only if their likely ranges do not overlap. For times, the medians also have to be at least 5 ms apart, because the page is checked about every 4 ms.
 
@@ -106,7 +114,7 @@ Only one thing is measured at a time.
 Both come from `/proc` and are counted the same way for every tool. Each process inherits the run's ID from its environment, and the dev command also marks its own processes as `workload`. The rest of the run's processes are the tool, reported as `supervisor` in the raw file and `tool` in the summary. `whole` is both together. The browser and the bench are not counted.
 
 - Memory is PSS plus swapped-out PSS. Shared pages are divided between the processes that use them, and swapping does not look like a saving. RSS is in the raw file.
-- PSS also divides a program file between strangers. If another project runs the same `node` file, every server here looks up to 25 MB smaller. The bench therefore gives its runs a copy of Node.js of their own.
+- PSS also divides a program file between strangers. If another project runs the same `node` file, every server here looks up to 25 MB smaller. The bench therefore gives its runs a copy of Node.js of their own. The pilot did not, which is a second reason not to use its memory numbers.
 - CPU is a share of one core over the quiet window. A process that starts and exits inside the window is missed.
 
 ## Limits
@@ -125,6 +133,7 @@ One JSON object per line:
 - `session`: machine, tool versions, rules and options. No host name, user name or path.
 - `sample`: one timing. `command_ms` and `healthy_ms` split up a start. `waiting_pages` counts the pages a tool showed before the app, such as pwt's boot page.
 - `processes`: memory and CPU for one window.
+- `resume`: a continued measurement.
 - `run`: what the tool did (`status`), whether the run counts (`valid`, `invalid_because`), restarts nobody asked for, page errors, and every reading of the machine.
 - `end`: whether the measurement is complete.
 
@@ -138,4 +147,4 @@ Write an adapter in `adapters/` and add it to `ADAPTERS` in `run.mjs`. It has a 
 
 Visits, edits, measurements and rules are shared, so an adapter cannot change them.
 
-`npm test` checks the bench itself. It feeds the rules made-up readings on both sides of every limit, and checks that a wrong branch, a leftover process and a sleep that does nothing each fail a run.
+`npm test` checks the bench itself. It feeds the rules made-up readings on both sides of every limit, checks that an interrupted plan goes on exactly as it would have, and that a wrong branch, a leftover process and a sleep that does nothing each fail a run.

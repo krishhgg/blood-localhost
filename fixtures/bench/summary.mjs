@@ -2,10 +2,27 @@
 import { readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { gunzipSync } from 'node:zlib'
-import { spread } from './rules.mjs'
+import { chanceOfSplit, RULES, spread } from './rules.mjs'
 import { median, p95 } from './stats.mjs'
 
 const cellOf = ({ fixture, worktrees, mode, tool }) => ({ fixture, worktrees, mode, tool })
+
+// How many runs of each tool the machine spoiled. Only modes that every tool can do are compared,
+// because a longer run is easier to spoil. If one tool lost clearly more, its valid runs are a
+// selected set.
+function selection(runs) {
+  const measured = runs.filter(({ status }) => !['unsupported', 'not-measured'].includes(status))
+  const tools = [...new Set(runs.map(({ tool }) => tool))].sort()
+  const cannot = new Set(runs.filter(({ status }) => status === 'unsupported').map(({ mode }) => mode))
+  const shared = measured.filter(({ mode }) => !cannot.has(mode))
+  const count = (list) => [list.filter(({ valid }) => !valid).length, list.length]
+  return tools.map((tool) => {
+    const [invalid, total] = count(shared.filter((run) => run.tool === tool))
+    const [othersInvalid, othersTotal] = count(shared.filter((run) => run.tool !== tool))
+    const more = invalid * othersTotal > othersInvalid * total
+    return { tool, invalid, total, clearlyMore: more && chanceOfSplit(invalid, total, othersInvalid, othersTotal) < RULES.selection_chance }
+  })
+}
 
 export function summarize(records) {
   const runs = records.filter(({ type }) => type === 'run')
@@ -42,9 +59,10 @@ export function summarize(records) {
   const outcomes = new Map()
   for (const run of runs) {
     const key = JSON.stringify(cellOf(run))
-    const outcome = outcomes.get(key) ?? { ...cellOf(run), valid: {}, invalid: {}, restarts: 0, problems: 0 }
+    const outcome = outcomes.get(key) ?? { ...cellOf(run), valid: {}, invalid: {}, waited_seconds: 0, restarts: 0, problems: 0 }
     const counts = run.valid ? outcome.valid : outcome.invalid
     counts[run.status] = (counts[run.status] ?? 0) + 1
+    outcome.waited_seconds += run.waited_seconds ?? 0
     if (run.valid) {
       outcome.restarts += run.restarts ?? 0
       outcome.problems += run.problems?.length ?? 0
@@ -56,12 +74,18 @@ export function summarize(records) {
   }))
 
   const session = records.find(({ type }) => type === 'session')
-  const end = records.find(({ type }) => type === 'end')
+  // A continued measurement has an end for every time it was stopped. Only the last one counts.
+  const last = records.findLast(({ type }) => ['session', 'resume', 'end'].includes(type))
+  const end = last?.type === 'end' ? last : null
+  const known = new Set(runs.map(({ run }) => run))
+  // The bench was killed in the middle of these.
+  const unfinished = new Set(records.filter(({ run }) => run && !known.has(run)).map(({ run }) => run)).size
+  const resumed = records.filter(({ type }) => type === 'resume').length
   let not = null
   if (session?.trial) not = 'this was a trial'
   else if (!end) not = 'the measurement did not end'
   else if (!end.complete) not = end.reason
-  return { rows, outcomes: [...outcomes.values()], invalid, session, notAResult: not }
+  return { rows, outcomes: [...outcomes.values()], invalid, selection: selection(runs), unfinished, resumed, session, notAResult: not }
 }
 
 const table = (head, rows) =>
@@ -74,7 +98,7 @@ export function readRecords(file) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const { rows, outcomes, invalid, session, notAResult } = summarize(readRecords(process.argv[2]))
+  const { rows, outcomes, invalid, selection, unfinished, resumed, session, notAResult } = summarize(readRecords(process.argv[2]))
   const order = (a, b) => a.worktrees - b.worktrees || a.mode.localeCompare(b.mode)
   const byTool = (a, b) => order(a, b) || a.tool.localeCompare(b.tool)
   const counted = (counts) => Object.entries(counts).map(([name, n]) => `${n} ${name}`).join(', ') || '0'
@@ -83,12 +107,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (notAResult) console.log(`**NOT A RESULT: ${notAResult}.**\n`)
   const { machine, versions } = session
   console.log(table(['', ''], [
-    ...Object.entries(machine), ...Object.entries(versions).filter(([, version]) => version), ['started', session.started],
+    ...Object.entries(machine), ...Object.entries(versions).filter(([, version]) => version),
+    ['rules commit', session.rules_commit], ['started', session.started], ['continued', `${resumed} times`],
   ]))
   console.log(`\n${table(
-    ['worktrees', 'mode', 'tool', 'valid runs', 'invalid runs', 'unasked restarts', 'page errors'],
-    outcomes.sort(byTool).map((o) => [o.worktrees, o.mode, o.tool, counted(o.valid), counted(o.invalid), o.restarts, o.problems]),
+    ['worktrees', 'mode', 'tool', 'valid runs', 'invalid runs', 'minutes waited', 'unasked restarts', 'page errors'],
+    outcomes.sort(byTool).map((o) => [o.worktrees, o.mode, o.tool, counted(o.valid), counted(o.invalid), (o.waited_seconds / 60).toFixed(1), o.restarts, o.problems]),
   )}`)
+  for (const { tool, invalid, total, clearlyMore } of selection) {
+    console.log(`\n${tool}: ${invalid} of ${total} runs invalid, counting only modes that every tool can do.${clearlyMore ? ' **Clearly more than the others, so its valid runs are a selected set.**' : ''}`)
+  }
+  if (unfinished) console.log(`\n${unfinished} runs have no end, because the bench was killed.`)
   if (invalid.length) {
     console.log(`\n${table(
       ['invalid run', 'round', 'attempt', 'outcome', 'because'],

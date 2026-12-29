@@ -27,6 +27,7 @@ class NoLongerValid extends Error {}
 //   stop:   set if the whole measurement cannot go on. This is never about the tool.
 export async function runScenario({
   adapter, browser, count, mode, round = 1, attempt: attemptNumber = 1, options, emit, signal, monitor, rules = RULES, env: extra, log = () => {},
+  afterInvalid = false, deadline = Infinity, measuring = () => {},
 }) {
   const tag = randomUUID()
   const about = { run: tag, tool: adapter.name, fixture: options.fixture, worktrees: count, mode, round, attempt: attemptNumber }
@@ -67,13 +68,14 @@ export async function runScenario({
   async function waitForQuiet() {
     const start = performance.now()
     let logged = start
-    for (let reasons; (reasons = reasonsToWait(monitor.readings, rules)).length; ) {
+    // After an invalid run the old readings do not count, so the next one waits for a new quiet moment.
+    const skip = afterInvalid ? monitor.readings.length : 0
+    for (let reasons; (reasons = reasonsToWait(monitor.readings.slice(skip), rules)).length; ) {
+      waited = performance.now() - start
       signal?.throwIfAborted()
       const now = performance.now()
-      if (now - start > rules.max_wait_minutes * 60_000) {
-        throw new Error(`the machine was not quiet for ${rules.max_wait_minutes} minutes: ${reasons.join('; ')}`)
-      }
-      if (now - logged > 60_000) {
+      if (Date.now() > deadline) throw new Error(`no quiet moment before the limit of ${rules.max_hours} hours: ${reasons.join('; ')}`)
+      if (now - logged > 600_000) {
         logged = now
         log(`waiting for a quiet machine: ${reasons.join('; ')}`)
       }
@@ -88,6 +90,7 @@ export async function runScenario({
     workspace = await createWorkspace(join(import.meta.dirname, '..', options.fixture), { branches, hotEditFile })
     const apps = workspace.worktrees.slice(1) // the main checkout is not served
     await waitForQuiet()
+    measuring(true)
     from = Date.now()
     fileEvents.before = await fileEventDelay(workspace.root)
 
@@ -202,8 +205,9 @@ export async function runScenario({
     status = 'failed'
     if (caught instanceof WrongBranchError) status = 'wrong-branch'
     if (caught instanceof NoLongerValid) status = 'cut-short'
-    // Nothing the tool did: the preparation failed, the machine never got quiet, or Ctrl-C.
+    // Nothing the tool did: the preparation failed, the machine never got quiet, Ctrl-C, or no browser.
     if (phase === 'prepare' || signal?.aborted) [status, stop] = ['not-measured', String(error.message)]
+    else if (!browser.isConnected()) [status, stop] = ['not-measured', 'the browser ended']
   }
 
   const failedIn = error && phase
@@ -235,6 +239,7 @@ export async function runScenario({
     }]])
   }
   const to = Date.now()
+  measuring(false)
   // Readings come once a second, so the one after the end still belongs to the run.
   await Promise.all([from && monitor.next(), attempt([['temporary folder', async () => workspace?.remove()]])])
   const readings = from ? monitor.between(from, to + 1500) : []
@@ -255,7 +260,7 @@ export async function runScenario({
     problems: problems.map(({ phase, text }) => ({ phase, text: clean(text) })),
     file_event_ms: fileEvents,
     waited_seconds: Math.round(waited / 1000),
-    took_seconds: Math.round((performance.now() - began) / 1000),
+    took_seconds: Math.round((performance.now() - began - waited) / 1000),
     machine: Object.fromEntries(['others_cpu', 'own_cpu', 'memory_available_mb', 'swapped_mb'].map((name) => [
       name, readings.map((reading) => Number(reading[name].toFixed(3))),
     ])),

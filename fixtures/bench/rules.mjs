@@ -5,8 +5,10 @@ import { median } from './stats.mjs'
 export const RULES = {
   // Every cell (one tool, one number of worktrees, one mode) needs this many valid runs.
   valid_runs: 10,
-  // An invalid run is repeated at once, at most this many times. Then the measurement ends incomplete.
-  repeats: 5,
+  // After this many invalid runs in a row, a cell goes to the end of its round.
+  in_a_row: 5,
+  // The whole measurement, with all waiting and interruptions. Then it ends as incomplete.
+  max_hours: 24,
   // Each round holds every cell once, in an order shuffled with this seed.
   seed: 1,
 
@@ -14,7 +16,8 @@ export const RULES = {
   quiet_readings: 10,
   start_others_cpu: 0.25, // CPU used by everything that is not part of the run, as a share of all cores
   start_memory_mb: 16 * 1024, // available memory
-  max_wait_minutes: 240,
+  // One tool has clearly more invalid runs than the others if chance explains it less often than this.
+  selection_chance: 0.05,
 
   // During a run, from setup to the end of teardown.
   run_others_cpu: 0.25, // on average over the run
@@ -96,24 +99,57 @@ export function shuffler(seed) {
 }
 
 // Runs every cell once per round. `attempt` performs one run and returns its record.
-//   invalid: repeated, up to rules.repeats times. Out of repeats: the measurement ends there.
+//   invalid: repeated after a new quiet moment. After rules.in_a_row invalid runs in a row the cell goes
+//            to the end of its round, so that the others can go on.
 //   valid:   counts, also when the tool failed. A failure on a quiet machine is a result.
-export async function measureAll({ cells, attempt, rules = RULES }) {
+//   history: the records of runs that an interrupted measurement has already made. They are not run
+//            again. The plan depends only on the seed and on these, so it continues where it was.
+//   deadline: in milliseconds since 1970. No run starts after it.
+export async function measureAll({ cells, attempt, rules = RULES, history = [], deadline = Infinity }) {
   const shuffle = shuffler(rules.seed)
+  const recorded = [...history]
   for (let round = 1; round <= rules.valid_runs; round++) {
-    for (const cell of shuffle(cells)) {
-      let valid = false
-      for (let n = 1; !valid; n++) {
-        if (n > rules.repeats + 1) {
-          return { complete: false, reason: `${cell.tool} x${cell.worktrees} ${cell.mode} was invalid ${n - 1} times in round ${round}` }
-        }
-        const result = await attempt({ ...cell, round, attempt: n })
-        if (result.stop) return { complete: false, reason: result.stop }
-        valid = result.valid
+    const attempts = new Map()
+    const queue = shuffle(cells)
+    let inARow = 0
+    let afterInvalid = false
+    while (queue.length) {
+      const [cell] = queue
+      const place = { ...cell, round, attempt: (attempts.get(cell) ?? 0) + 1 }
+      attempts.set(cell, place.attempt)
+      let result = recorded.shift()
+      if (result) {
+        const other = Object.keys(place).find((name) => result[name] !== place[name])
+        if (other) throw new Error(`the recorded runs do not follow this plan: ${JSON.stringify(place)}, but ${other} is ${result[other]}`)
+      } else {
+        if (Date.now() > deadline) return { complete: false, reason: `not finished within ${rules.max_hours} hours` }
+        result = await attempt(place, { afterInvalid })
+      }
+      if (result.stop) return { complete: false, reason: result.stop }
+      afterInvalid = !result.valid
+      inARow = result.valid ? 0 : inARow + 1
+      if (result.valid) queue.shift()
+      else if (inARow === rules.in_a_row) {
+        queue.push(queue.shift())
+        inARow = 0
       }
     }
   }
   return { complete: true }
+}
+
+// Chance of a split at least this uneven if both groups had the same share of invalid runs (Fisher).
+export function chanceOfSplit(invalidA, totalA, invalidB, totalB) {
+  const logs = [0]
+  for (let i = 1; i <= totalA + totalB; i++) logs.push(logs[i - 1] + Math.log(i))
+  const choose = (n, k) => logs[n] - logs[k] - logs[n - k]
+  const invalid = invalidA + invalidB
+  const chance = (a) => Math.exp(choose(totalA, a) + choose(totalB, invalid - a) - choose(totalA + totalB, invalid))
+  let sum = 0
+  for (let a = Math.max(0, invalid - totalB); a <= Math.min(invalid, totalA); a++) {
+    if (chance(a) <= chance(invalidA) * (1 + 1e-9)) sum += chance(a)
+  }
+  return Math.min(1, sum)
 }
 
 // The reported number for one cell. Samples from one run are alike, so each run counts once, with its
