@@ -501,9 +501,13 @@ def checked(bdev, base, case):
 
 
 def main(bdev, base):
-    cases = [case for case in (starts, cancel, daemon_stop, stops, overtaken, crowd, silent, hang_up, slow_checkout, endless_checkout) if len(sys.argv) < 3 or case.__name__ in sys.argv[2:]]
-    with ThreadPoolExecutor() as pool:
-        return 0 if all(list(pool.map(lambda case: checked(bdev, base, case), cases))) else 1
+    passed = True
+    # The apps of the crowd are killed 3 s after their stop, and it has to be done by then, so it runs alone.
+    for together in ((starts, cancel, daemon_stop, stops, overtaken, silent, hang_up, slow_checkout, endless_checkout), (crowd,)):
+        cases = [case for case in together if len(sys.argv) < 3 or case.__name__ in sys.argv[2:]]
+        with ThreadPoolExecutor() as pool:
+            passed = all(list(pool.map(lambda case: checked(bdev, base, case), cases))) and passed
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
