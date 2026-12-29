@@ -77,6 +77,7 @@ MUTANTS = [
     ("mutant_budget_report_with_nothing_to_say", "MemMutant.ReportWithNothingToSay", "check_roomy_budget", "ConformOutput"),
     ("mutant_budget_evicts_unmeasured_service", "EvictMutant.EvictsUnmeasuredService", "budget_tick", "ConformDrift"),
     ("mutant_orphan_reported_after_exit", "MemMutant.OrphanReportedAfterExit", "check_roomy_budget", "ConformOutput"),
+    ("mutant_given_up_launch_takes_no_place", "ComposedMutant.GivenUpLaunchTakesNoPlace", "s0_arrive_under_saturation", "ConformRefused"),
 ]
 
 AGGREGATE = f"formal_mutants_all_{len(MUTANTS)}: verify.assert_all_break catches all {len(MUTANTS)} pinned mutants"

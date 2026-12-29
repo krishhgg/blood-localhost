@@ -241,7 +241,8 @@ required_tests = [
     "bdev.kernel.formal_mutant_61: mutant_budget_report_with_nothing_to_say",
     "bdev.kernel.formal_mutant_62: mutant_budget_evicts_unmeasured_service",
     "bdev.kernel.formal_mutant_63: mutant_orphan_reported_after_exit",
-    "bdev.kernel.formal_mutants_all_63: verify.assert_all_break catches all 63 pinned mutants",
+    "bdev.kernel.formal_mutant_64: mutant_given_up_launch_takes_no_place",
+    "bdev.kernel.formal_mutants_all_64: verify.assert_all_break catches all 64 pinned mutants",
 ]
 
 for key in ("executed", "passed", "cached", "failed", "skipped", "refused", "omitted"):
