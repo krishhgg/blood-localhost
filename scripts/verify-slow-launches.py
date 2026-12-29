@@ -3,7 +3,7 @@
 that a stop or removal wins over a start or run that is still waiting, that a crowd of clients locks nobody out, and that
 a client that gives up its HTTP start leaves no connection behind.
 
-Usage: verify-slow-launches.py <bdev>
+Usage: verify-slow-launches.py <bdev> [case ...]
 """
 
 import http.client

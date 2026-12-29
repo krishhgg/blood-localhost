@@ -3417,3 +3417,119 @@ test "a client that leaves while its control request runs is let go at once" {
         assert stayed.starts_with("HTTP/1.1 50")
     }
 }
+
+/// Where a test holds the daemon: 0 not yet, 1 it has the body in TLS, 2 the app has sent its early reply. `held` is how
+/// many more writes to the client find no room.
+priv struct HeldWrites {
+    moment: std.sync.Atomic<u64>,
+    held: std.sync.Atomic<u64>,
+}
+
+priv fn wait_for_moment(state: std.sync.Shared<HeldWrites>, want: u64) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..2_000u64 {
+        let now = std.sync.Shared.with<HeldWrites, u64>(state, |s: HeldWrites| -> u64 { s.moment.load(std.sync.Ordering.Acquire) })
+        if now >= want { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+/// The real network, but once a record of the body is read the app's early reply is there too, and writes of TLS then fail
+/// `held` times as if the client had taken nothing.
+priv layer HoldingNet(move state: std.sync.Shared<HeldWrites>): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        let first = n > 4_000u64 && std.sync.Shared.with<HeldWrites, bool>(state, |s: HeldWrites| -> bool {
+            s.moment.compare_exchange(0u64, 1u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire).1
+        })
+        if first { let _ = wait_for_moment(state, 2u64) }
+        n
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let hold = std.sync.Shared.with<HeldWrites, bool>(state, |s: HeldWrites| -> bool {
+            let left = s.held.load(std.sync.Ordering.Acquire)
+            if left > 0u64 { s.held.store(left - 1u64, std.sync.Ordering.Release) }
+            left > 0u64
+        })
+        if hold { fail std.sys.io(std.sys.IoKind.WouldBlock, "held") }
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    ..
+}
+
+test "an HTTPS upload goes on when its client takes a waiting reply between two looks at it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let bundle = mint_default_tls_bundle()?
+        let body = std.text.repeat("x", 12_000u64)
+        let got: Vec<str> = []
+        // It depends on the number of writes that find no room at which point of the loop the client takes the reply.
+        for held in 0u64..8u64 {
+            let (up_listener, up_port) = bind_test_upstream()?
+            defer std.sys.Net.close_quiet(move up_listener)
+            let obs_store = new_event_store()
+            defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+            let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+            defer close_ctrl_channel(move ctrl_ch)
+            let state = std.sync.Shared.new<HeldWrites>(HeldWrites {
+                moment: std.sync.Atomic.new<u64>(0u64), held: std.sync.Atomic.new<u64>(0u64),
+            })
+            defer std.sync.Shared.release<HeldWrites>(move state)
+            // The buffer is smaller than the body, so most of the body stays in TLS.
+            let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false, leg_buffer_bytes: 1024u64 }
+            let target = RouteTarget {
+                addr: std.sys.SocketAddr.localhost(up_port), linkage: TraceLinkage { preview_id: "web-4c91e0b2", generation: 1u64 },
+            }
+            scope {
+                let proxy_task = fork {
+                    provide { HoldingNet(state.share()) } { run_tls_proxy_worker(cfg, bundle, target, ctrl_ch, obs_store)? }
+                }
+                let up_task = fork {
+                    let conn = std.sys.Net.accept(up_listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    let rx = std.bytes.Bytes.new()
+                    let head = read_head_from_fd(conn, mut rx)?
+                    assert wait_for_moment(state, 1u64)
+                    send_all(conn, "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n")?
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    std.sync.Shared.with<HeldWrites, ()>(state, |s: HeldWrites| {
+                        s.held.store(held, std.sync.Ordering.Release)
+                        s.moment.store(2u64, std.sync.Ordering.Release)
+                    })
+                    while rx.len() < head + body.len() && answers_within(conn, 1_000u64)? {
+                        if std.sys.Net.recv_upto(conn, mut rx, 65_536u64)? == 0u64 { break }
+                    }
+                    send_all(conn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                    rx.len() - head
+                }
+                let ctrl_opt = recv_control_opt(ctrl_ch)
+                let status = match move ctrl_opt {
+                    .None => "no proxy",
+                    .Some(control) => {
+                        defer stop_and_release_control(move control)
+                        try {
+                            let host = "web-4c91e0b2.bdev.localhost"
+                            let conn = connect_tls_client(std.sys.SocketAddr.localhost(control.port()), host, bundle)?
+                            conn = tls_write_all(move conn, "POST /up HTTP/1.1\r\nHost: $host\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")?
+                            conn = tls_write_all(move conn, body)?
+                            let said = std.bytes.Bytes.new()
+                            conn = loop (cur: tls.io.Stream = move conn) {
+                                let (next, alive) = tls_read_some(move cur, mut said)?
+                                if !alive { break move next }
+                                continue(move next)
+                            }
+                            conn.close()
+                            said.to_str() ?? "not UTF-8"
+                        } catch { _ => "the connection broke" }
+                    },
+                }
+                let up_res = std.tasks.Task.join(move up_task)
+                let proxy_res = std.tasks.Task.join(move proxy_task)
+                assert proxy_res is Result.Ok(_)
+                let n = match up_res { Result.Ok(n) => n, Result.Err(_) => 0u64 }
+                got.push("$n ${status.contains("HTTP/1.1 200 OK")}")
+            }
+        }
+        assert std.text.join(got, ", ") == std.text.join(Vec.filled<str>(8u64, "12000 true"), ", ")
+        bundle.wipe_key()
+    }
+}
