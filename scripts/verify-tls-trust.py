@@ -286,6 +286,12 @@ def isolated(fx):
     copy.unlink()
     fx.shows(False, False, "missing")
     assert fx.tls("trust", "--trust-store-dir", str(store))["trusted"]
+    # Ended after the files were written and before that was saved.
+    saved = fx.state / "tls/tls-state.json"
+    state = json.loads(saved.read_text())
+    assert state["trusted"]
+    saved.write_text(json.dumps({**state, "trusted": False}))
+    fx.shows(True, True)
     shutil.rmtree(store)
     fx.shows(False, False, "missing")
 
