@@ -4,8 +4,9 @@
 /// processes known to be its own from an earlier look, and the living descendants of all of these.
 /// A value that is not certain is `.None`, never zero and never a partial sum.
 ///
-/// Known limit: a process without a readable marker that is outside every app's process group, and
-/// whose parent ended before a scan saw it, cannot be linked to an app, so it is not counted.
+/// Known limits: a process without a readable marker that is outside every app's process group, and
+/// whose parent ended before a scan saw it, cannot be linked to an app, so it is not counted. Nor is
+/// a new process that the scan cannot read, if neither its marker nor its parent can be read.
 namespace bdev.runtime
 
 /// CPU time comes in clock ticks of up to 10 ms, rounded once for each process.
@@ -60,12 +61,23 @@ priv enum CpuStep {
     Unsettled,
 }
 
+/// CPU time of ended children that has not arrived in this process's `waited_ns`.
+@derive(Copy, Eq)
+priv struct LateCpu {
+    parent: MemberCpu,
+    ns: u64,
+}
+
 priv struct LaunchHistory {
     service_id: bdev.kernel.ServiceId,
     incarnation: bdev.kernel.Incarnation,
     launch_nonce: u64,
     members: Vec<TrackedMemberIdentity>,
     baseline: Option<CpuSample>,
+    /// The last scan was `Unsettled`.
+    waiting: bool = false,
+    /// What `next_percent` stopped waiting for, at most one entry for each process.
+    late: Vec<LateCpu> = [],
 }
 
 /// What earlier scans saw. Belongs to the worker that measures.
@@ -128,6 +140,42 @@ priv fn surviving_ancestor(old: CpuSample, new: CpuSample, ended: MemberCpu) -> 
     .None
 }
 
+/// The time of processes that ended since `old` and did not arrive in the nearest process above them
+/// that still runs. `.None` if nobody is left who could have it.
+priv fn missing_cpu(old: CpuSample, new: CpuSample, slack: u64) -> Option<Vec<LateCpu>> fails { std.Overflow } {
+    let owed: Vec<LateCpu> = []
+    for i in 0u64..old.members.len() {
+        let m = old.members[i]
+        if find_same_member(new.members, m) is .Some(_) { continue }
+        let .Some(heir) = surviving_ancestor(old, new, m) else { return .None }
+        let used = m.own_ns.checked_add(m.waited_ns)?
+        for j in 0u64..owed.len() {
+            if owed[j].parent.pid == heir.pid {
+                owed[j].ns = owed[j].ns.checked_add(used)?
+                break
+            }
+        } else { owed.push(LateCpu { parent: heir, ns: used }) }
+    }
+    let missing: Vec<LateCpu> = []
+    for i in 0u64..owed.len() {
+        let .Some(now) = find_same_member(new.members, owed[i].parent) else { return .None }
+        let expected = owed[i].parent.waited_ns.checked_add(owed[i].ns)?
+        if now.waited_ns.checked_add(slack)? < expected {
+            missing.push(LateCpu { parent: now, ns: expected - now.waited_ns })
+        }
+    }
+    .Some(missing)
+}
+
+/// How far the ticks of `processes` can be off.
+priv fn cpu_rounding(processes: u64) -> u64 fails { std.Overflow } { CPU_ROUNDING_NS.checked_mul(processes.checked_add(1u64)?)? }
+
+priv fn ended_members(old: CpuSample, new: CpuSample) -> u64 {
+    let ended = 0u64
+    for i in 0u64..old.members.len() { if find_same_member(new.members, old.members[i]) is .None { ended += 1u64 } }
+    ended
+}
+
 /// CPU use between two complete samples of one launch. 100 is one full core.
 ///
 /// The time of a process that ended moves into its parent's `waited_ns` when the parent collects it,
@@ -135,41 +183,86 @@ priv fn surviving_ancestor(old: CpuSample, new: CpuSample, ended: MemberCpu) -> 
 /// `zombies_seen` says that a scan also shows ended processes that nobody has collected yet. Then
 /// time that has not arrived never will.
 priv fn cpu_between(old: CpuSample, new: CpuSample, zombies_seen: bool, cores: u64) -> CpuStep {
+    try { checked_cpu_between(old, new, zombies_seen, cores)? } catch { std.Overflow {} => CpuStep.Restart }
+}
+
+priv fn checked_cpu_between(
+    old: CpuSample, new: CpuSample, zombies_seen: bool, cores: u64,
+) -> CpuStep fails { std.Overflow } {
     if new.at_ns <= old.at_ns { return CpuStep.Restart }
     let elapsed = new.at_ns - old.at_ns
     for i in 0u64..new.members.len() {
         let m = new.members[i]
-        if find_same_member(old.members, m) is .None
-            && !start_time_not_before(m.start_unix, m.start_usec, old.youngest_unix, old.youngest_usec) {
+        if find_same_member(old.members, m) is .Some(before) {
+            // A counter never goes back.
+            if m.own_ns < before.own_ns || m.waited_ns < before.waited_ns { return CpuStep.Restart }
+        } else if start_time_not_before(old.youngest_unix, old.youngest_usec, m.start_unix, m.start_usec) {
+            // It may have run before the older sample, which did not see it.
             return CpuStep.Restart
         }
     }
-    let owed: Map<u32, u64> = Map.new<u32, u64>()
-    let ended = 0u64
-    for i in 0u64..old.members.len() {
-        let m = old.members[i]
-        if find_same_member(new.members, m) is .Some(_) { continue }
-        let .Some(heir) = surviving_ancestor(old, new, m) else { return CpuStep.Restart }
-        owed.insert(heir.pid, (owed.lookup(heir.pid) ?? 0u64) + m.own_ns + m.waited_ns)
-        ended += 1u64
-    }
-    let slack = CPU_ROUNDING_NS * (ended + 1u64)
-    let missing = false
-    owed.for_each(|pid: u32, ns: u64| {
-        let before = find_member(old.members, pid)
-        let after = find_member(new.members, pid)
-        if before is .Some(b) && after is .Some(a) && a.waited_ns + slack >= b.waited_ns + ns { return }
-        missing = true
-    })
-    if missing { return if zombies_seen { CpuStep.Restart } else { CpuStep.Unsettled } }
+    let slack = cpu_rounding(ended_members(old, new))?
+    let .Some(missing) = missing_cpu(old, new, slack)? else { return CpuStep.Restart }
+    if !missing.is_empty() { return if zombies_seen { CpuStep.Restart } else { CpuStep.Unsettled } }
     let .Some(was) = total_cpu(old.members) else { return CpuStep.Restart }
     let .Some(is_now) = total_cpu(new.members) else { return CpuStep.Restart }
-    if is_now + slack < was { return CpuStep.Restart }
+    if is_now.checked_add(slack)? < was { return CpuStep.Restart }
     let used = if is_now > was { is_now - was } else { 0u64 }
-    let rounding = CPU_ROUNDING_NS * (new.members.len() + old.members.len() + 1u64)
-    if used / cores > elapsed + rounding { return CpuStep.Restart }
+    let rounding = cpu_rounding(new.members.len() + old.members.len())?
+    if used / (if cores == 0u64 { 1u64 } else { cores }) > elapsed.checked_add(rounding)? { return CpuStep.Restart }
     // Two decimals are more than the clock ticks can tell.
     CpuStep.Percent { value: (used.to_f64() * 10_000.0 / elapsed.to_f64()).to_u64().to_f64() / 100.0 }
+}
+
+/// Whether time that was given up on may have arrived in this interval. Forgets it then.
+priv fn late_cpu_arrived(mut past: LaunchHistory, old: CpuSample, new: CpuSample) -> bool {
+    let arrived = false
+    let left: Vec<LateCpu> = []
+    for i in 0u64..past.late.len() {
+        let late = past.late[i]
+        let .Some(before) = find_same_member(old.members, late.parent) else { continue }
+        let .Some(now) = find_same_member(new.members, late.parent) else { continue }
+        // `late.ns` is more than the rounding, or it would not have been missed.
+        if now.waited_ns > before.waited_ns && now.waited_ns - before.waited_ns >= late.ns - CPU_ROUNDING_NS {
+            arrived = true
+        } else { left.push(late) }
+    }
+    past.late = left
+    arrived
+}
+
+/// The CPU use up to `sample`, which becomes the start of the next interval. Time that is missing gets
+/// one more scan to arrive. After that it counts as lost.
+priv fn next_percent(mut past: LaunchHistory, move sample: CpuSample, zombies_seen: bool, cores: u64) -> Option<f64> {
+    let waited = past.waiting
+    past.waiting = false
+    let .Some(old) = past.baseline else {
+        past.baseline = .Some(sample)
+        return .None
+    }
+    let arrived = late_cpu_arrived(mut past, old, sample)
+    let step = cpu_between(old, sample, zombies_seen, cores)
+    if step is CpuStep.Unsettled {
+        if !waited {
+            past.waiting = true
+            return .None
+        }
+        let missing: Option<Vec<LateCpu>> = try {
+            missing_cpu(old, sample, cpu_rounding(ended_members(old, sample))?)?
+        } catch { std.Overflow {} => .None }
+        if missing is .Some(entries) {
+            for i in 0u64..entries.len() {
+                for j in 0u64..past.late.len() {
+                    if past.late[j].parent.pid == entries[i].parent.pid {
+                        if entries[i].ns < past.late[j].ns { past.late[j] = entries[i] }
+                        break
+                    }
+                } else { past.late.push(entries[i]) }
+            }
+        }
+    }
+    past.baseline = .Some(sample)
+    if step is CpuStep.Percent { value } && !arrived { .Some(value) } else { .None }
 }
 
 /// Which target each process belongs to, and for which targets the answer is not certain.
@@ -182,6 +275,57 @@ priv fn started_with(info: BasicProcInfo, root: bdev.kernel.ProcessEvidence) -> 
     start_time_not_before(info.start_unix, info.start_usec, root.start_unix, root.start_usec)
 }
 
+/// The scan with each PID once. If a PID was reused during the scan, the younger process has it.
+priv fn one_per_pid(procs: Vec<BasicProcInfo>) -> Vec<BasicProcInfo> {
+    let at: Map<u32, u64> = Map.new<u32, u64>()
+    let out: Vec<BasicProcInfo> = []
+    for i in 0u64..procs.len() {
+        let p = procs[i]
+        if at.lookup(p.pid) is .Some(k) {
+            if start_time_not_before(p.start_unix, p.start_usec, out[k].start_unix, out[k].start_usec) { out[k] = p }
+        } else {
+            at.insert(p.pid, out.len())
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// A living process whose start time and state the scan could not read.
+@derive(Copy, Eq)
+priv struct UnreadableProc {
+    pid: u32,
+    nonce: Option<u64>,
+    parent: Option<u32>,
+}
+
+/// The unreadable processes that belong to a target, each with that target. On macOS every process of
+/// another user is unreadable, so one that nothing links to an app says nothing about any app.
+priv fn link_unreadable(
+    procs: Vec<UnreadableProc>, owner: Map<u32, u64>, by_nonce: Map<u64, u64>, last_seen: Map<u32, u64>,
+) -> Vec<(u32, u64)> {
+    let linked: Map<u32, u64> = Map.new<u32, u64>()
+    let out: Vec<(u32, u64)> = []
+    let grew = true
+    while grew {
+        grew = false
+        for i in 0u64..procs.len() {
+            let p = procs[i]
+            if linked.contains(p.pid) { continue }
+            let target: Option<u64> = if p.nonce is .Some(n) { by_nonce.lookup(n) } else { .None }
+            if target is .None && p.parent is .Some(parent) {
+                target = if owner.lookup(parent) is .Some(t) { .Some(t) } else { linked.lookup(parent) }
+            }
+            if target is .None { target = last_seen.lookup(p.pid) }
+            let .Some(t) = target else { continue }
+            linked.insert(p.pid, t)
+            out.push((p.pid, t))
+            grew = true
+        }
+    }
+    out
+}
+
 /// Assigns every process to at most one launch. The marker decides first, so an app that was
 /// started from inside another app's tree is never counted twice.
 priv fn claim_processes(
@@ -190,12 +334,22 @@ priv fn claim_processes(
     let claims = TreeClaims { owner: Map.new<u32, u64>(), uncertain: [] }
     let by_nonce: Map<u64, u64> = Map.new<u64, u64>()
     let by_group: Map<u32, u64> = Map.new<u32, u64>()
-    let known: Map<u32, (u64, TrackedMemberIdentity)> = Map.new<u32, (u64, TrackedMemberIdentity)>()
+    // By PID and start time: the launches also remember processes that ended long ago.
+    let known: Map<TrackedMemberIdentity, u64> = Map.new<TrackedMemberIdentity, u64>()
+    let last_seen: Map<u32, u64> = Map.new<u32, u64>()
+    let by_pid: Map<u32, BasicProcInfo> = Map.new<u32, BasicProcInfo>()
+    for i in 0u64..snapshot.procs.len() { by_pid.insert(snapshot.procs[i].pid, snapshot.procs[i]) }
     for t in 0u64..targets.len() {
         let target = targets[t]
         let unsure = false
         match inspect_process(target.root) {
-            bdev.kernel.InspectionOutcome.Observed { .. } => claims.owner.insert(target.root.pid, t),
+            // It lives, so without it in the scan the sum would lack the root.
+            bdev.kernel.InspectionOutcome.Observed { .. } => {
+                if by_pid.lookup(target.root.pid) is .Some(p) && !p.is_zombie
+                    && p.start_unix == target.root.start_unix && p.start_usec == target.root.start_usec {
+                    claims.owner.insert(target.root.pid, t)
+                } else { unsure = true }
+            },
             // Its children may live on. Without a living member the launch has no value.
             bdev.kernel.InspectionOutcome.ConfirmedExited { .. } => (),
             _ => { unsure = true },
@@ -203,14 +357,18 @@ priv fn claim_processes(
         claims.uncertain.push(unsure)
         by_nonce.insert(target.root.launch_nonce, t)
         by_group.insert(target.root.pgid, t)
-        for i in 0u64..target.known.len() { known.insert(target.known[i].pid, (t, target.known[i])) }
+        for i in 0u64..target.known.len() { known.insert(target.known[i], t) }
+        let scanned = false
         for h in 0u64..history.launches.len() {
             if !same_target(history.launches[h], target) { continue }
+            scanned = !history.launches[h].members.is_empty()
             for i in 0u64..history.launches[h].members.len() {
                 let m = history.launches[h].members[i]
-                known.insert(m.pid, (t, m))
+                known.insert(m, t)
+                last_seen.insert(m.pid, t)
             }
         }
+        if !scanned { for i in 0u64..target.known.len() { last_seen.insert(target.known[i].pid, t) } }
     }
     let unlinked: Vec<(u32, u64)> = []
     for i in 0u64..snapshot.procs.len() {
@@ -235,9 +393,8 @@ priv fn claim_processes(
                 }
             },
         }
-        if known.lookup(p.pid) is .Some((t, id)) && id.start_unix == p.start_unix && id.start_usec == p.start_usec {
-            claims.owner.insert(p.pid, t)
-        }
+        let id = TrackedMemberIdentity { pid: p.pid, start_unix: p.start_unix, start_usec: p.start_usec }
+        if known.lookup(id) is .Some(t) { claims.owner.insert(p.pid, t) }
     }
     // A zombie belongs to its parent's tree: its CPU time is not in the parent's counter yet.
     let grew = true
@@ -247,6 +404,9 @@ priv fn claim_processes(
             let p = snapshot.procs[i]
             if p.pid == 0u32 || claims.owner.contains(p.pid) { continue }
             let .Some(t) = claims.owner.lookup(p.ppid) else { continue }
+            // The parent's PID may have been reused during the scan. A child is never older.
+            let .Some(parent) = by_pid.lookup(p.ppid) else { continue }
+            if !start_time_not_before(p.start_unix, p.start_usec, parent.start_unix, parent.start_usec) { continue }
             if !started_with(p, targets[t].root) { continue }
             claims.owner.insert(p.pid, t)
             grew = true
@@ -256,9 +416,16 @@ priv fn claim_processes(
         let (pid, t) = unlinked[i]
         if !claims.owner.contains(pid) && !pid_confirmed_exited_or_zombie(pid) { claims.uncertain[t] = true }
     }
+    let unreadable: Vec<UnreadableProc> = []
     for i in 0u64..snapshot.unreadable_pids.len() {
         let pid = snapshot.unreadable_pids[i]
-        if known.lookup(pid) is .Some((t, _)) && !pid_confirmed_exited_or_zombie(pid) { claims.uncertain[t] = true }
+        let nonce: Option<u64> = if os_read_candidate_launch_nonce(pid) is NonceReadOutcome.Found { nonce: n } { .Some(n) } else { .None }
+        unreadable.push(UnreadableProc { pid, nonce, parent: os_read_parent_of_unreadable(pid) })
+    }
+    let links = link_unreadable(unreadable, claims.owner, by_nonce, last_seen)
+    for i in 0u64..links.len() {
+        let (pid, t) = links[i]
+        if !pid_confirmed_exited_or_zombie(pid) { claims.uncertain[t] = true }
     }
     claims
 }
@@ -338,13 +505,21 @@ priv fn take_history(mut history: TreeHistory, target: TreeTarget) -> LaunchHist
 pub fn read_launch_trees(mut history: TreeHistory, targets: Vec<TreeTarget>) -> Vec<TreeReading> needs {
     std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys,
 } {
+    if targets.is_empty() {
+        history.launches = []
+        return []
+    }
+    measure_trees(mut history, targets, os_enumerate_basic_procs())
+}
+
+priv fn measure_trees(
+    mut history: TreeHistory, targets: Vec<TreeTarget>, move snapshot: ProcEnumSnapshot,
+) -> Vec<TreeReading> needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys,
+} {
     let out: Vec<TreeReading> = []
     let kept: Vec<LaunchHistory> = []
-    if targets.is_empty() {
-        history.launches = kept
-        return out
-    }
-    let snapshot = os_enumerate_basic_procs()
+    snapshot.procs = one_per_pid(snapshot.procs)
     let claims = claim_processes(snapshot, targets, history)
     let youngest_unix = 0i64
     let youngest_usec = 0u32
@@ -369,11 +544,7 @@ pub fn read_launch_trees(mut history: TreeHistory, targets: Vec<TreeTarget>) -> 
             if sums.cpu is .Some(members) {
                 reading.cpu_ns = total_cpu(members)
                 let sample = CpuSample { at_ns: now, youngest_unix, youngest_usec, members }
-                let step = if past.baseline is .Some(old) {
-                    cpu_between(old, sample, std.os.target() is .Linux, cores)
-                } else { CpuStep.Restart }
-                if step is CpuStep.Percent { value } { reading.cpu_percent = .Some(value) }
-                if !(step is CpuStep.Unsettled) { past.baseline = .Some(sample) }
+                reading.cpu_percent = next_percent(mut past, move sample, std.os.target() is .Linux, cores)
             }
         }
         out.push(reading)
