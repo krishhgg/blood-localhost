@@ -47,6 +47,8 @@ pub struct RuntimeState {
     priv checkout_answers: Vec<CheckoutAnswer> = [],
     /// Stops that ended without a confirmed exit. The records stay `Stopping`.
     priv unconfirmed_stops: Vec<StopJob> = [],
+    /// Stops and removals that came after a launch that still waited.
+    priv stop_marks: Vec<StopMark> = [],
     priv next_stop_retry_ns: u64 = 0u64,
     priv cleaning: bool = false,
     priv next_cleanup_ns: u64 = 0u64,
@@ -506,6 +508,7 @@ priv fn dispatch_control_request_inner(
         if req.method != "POST" {
             return (method_not_allowed_response("POST"), .None)
         }
+        if rt.shutdown_requested { return (error_json_response(shutting_down_error()), .None) }
         if !try_recover_store_sync_with_store(mut rt) {
             return (error_json_response(store_sync_degraded_error(rt)), .None)
         }
@@ -682,6 +685,10 @@ pub fn publish_daemon_event_with_store(
     }
     let cursor = rt.store.advance_event_cursor_with_store(rt.store.event_cursor() + 1u64)?
     rt.events.push(cursor, event_type, data_json)?
+}
+
+priv fn shutting_down_error() -> Error {
+    Error.Busy { state_dir: "", reason: "daemon is shutting down" }
 }
 
 priv fn store_sync_degraded_error(rt: RuntimeState) -> Error {
@@ -2245,6 +2252,7 @@ priv fn run_server_with_barrier(
     let next_token: u64 = TOKEN_CONN_BASE
     let ready_events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64u64)
     let shutdown_draining = false
+    let listening = true
     let shutdown_grace_until_ns: u64 = 0u64
     let http_shutdown_grace_until_ns: u64 = 0u64
     let last_fanned_cursor: u64 = init_fanned_cursor
@@ -2254,6 +2262,8 @@ priv fn run_server_with_barrier(
     let https_revoked = std.sync.Shared.new_mutex<Vec<str>>([])
     let (http_proxy, http_waker) = with_shared_waker(move http_proxy)
     let (https_proxy, https_waker) = with_shared_waker(move https_proxy)
+    let answer_within_ms = CONTROL_BRIDGE_TIMEOUT_MS
+    if test_barrier is .Some(b) && b.answer_within_ms is .Some(ms) { answer_within_ms = ms }
     let http_start_ch = std.sync.Channel.new<ProxyWorkerBundle>(1u64)
     let https_start_ch = std.sync.Channel.new<ProxyWorkerBundle>(1u64)
     let inspection_ch = std.sync.Channel.new<ReadyInspection>(1u64)
@@ -2271,6 +2281,7 @@ priv fn run_server_with_barrier(
             bound_port: http_port,
             is_tls: false,
             control_token: control_token.clone(),
+            answer_within_ms,
         },
     )
     send_proxy_worker_bundle(
@@ -2281,6 +2292,7 @@ priv fn run_server_with_barrier(
             bound_port: https_port_opt ?? 0u16,
             is_tls: true,
             control_token,
+            answer_within_ms,
         },
     )
 
@@ -2294,6 +2306,7 @@ priv fn run_server_with_barrier(
                     shared_rt.share(),
                     queues.share(),
                     bridge_closed.share(),
+                    share_opt_waker(main_waker_opt),
                 )
             }
         }
@@ -2306,21 +2319,22 @@ priv fn run_server_with_barrier(
                     shared_rt.share(),
                     queues.share(),
                     bridge_closed.share(),
+                    share_opt_waker(main_waker_opt),
                 )
             }
         }
         let control_workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         for _ in 0u64..CONTROL_WORKERS_PER_KIND {
             control_workers.push(fork {
-                run_control_worker(shared_rt.share(), queues.quick.share(), bridge_closed.share(), unix_reply_sink.share(),
+                run_control_worker(shared_rt.share(), queues.quick.share(), queues.arrivals.share(), bridge_closed.share(), unix_reply_sink.share(),
                     share_opt_waker(main_waker_opt), share_opt_barrier(test_barrier))
             })
             control_workers.push(fork {
-                run_control_worker(shared_rt.share(), queues.launches.share(), bridge_closed.share(), unix_reply_sink.share(),
+                run_control_worker(shared_rt.share(), queues.launches.share(), queues.arrivals.share(), bridge_closed.share(), unix_reply_sink.share(),
                     share_opt_waker(main_waker_opt), share_opt_barrier(test_barrier))
             })
             control_workers.push(fork {
-                run_control_worker(shared_rt.share(), queues.stops.share(), bridge_closed.share(), unix_reply_sink.share(),
+                run_control_worker(shared_rt.share(), queues.stops.share(), queues.arrivals.share(), bridge_closed.share(), unix_reply_sink.share(),
                     share_opt_waker(main_waker_opt), share_opt_barrier(test_barrier))
             })
         }
@@ -2358,37 +2372,31 @@ priv fn run_server_with_barrier(
         loop {
             // Answered here, so the daemon ends on request whatever keeps its workers busy.
             while queues.waiting_shutdown() is .Some(item) {
-                let over_http = !item.is_unix
-                if answer_control_item(shared_rt, move item, unix_reply_sink) && over_http {
-                    shutdown_draining = true
-                    let now = std.sys.Clock.now()
-                    if shutdown_grace_until_ns == 0u64 { shutdown_grace_until_ns = now + 500_000_000u64 }
-                    if http_shutdown_grace_until_ns == 0u64 { http_shutdown_grace_until_ns = now + 120_000_000u64 }
-                }
+                // Also when its client is gone or can get no answer.
+                if answer_control_item(shared_rt, move item, unix_reply_sink) { shutdown_draining = true }
             }
 
             // Drain asynchronous Unix IPC control replies first so an in-flight shutdown
             // response is written to its client before checking loop exit conditions.
-            let unix_triggered_shut = drain_unix_control_completions(
-                unix_reply_sink,
-                mut poller,
-                mut conns,
-            )
-            if unix_triggered_shut {
-                shutdown_draining = true
-                if shutdown_grace_until_ns == 0u64 {
-                    shutdown_grace_until_ns = std.sys.Clock.now() + 500_000_000u64
-                }
-            }
+            drain_unix_control_completions(unix_reply_sink, mut poller, mut conns)
 
             if is_stop_flag_set(stop_flag) {
                 std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
                     rt.shutdown_requested = true
                 })
                 shutdown_draining = true
-                if shutdown_grace_until_ns == 0u64 {
-                    shutdown_grace_until_ns = std.sys.Clock.now() + 500_000_000u64
-                }
+            }
+
+            // From here on nothing new begins. Whoever still waits is told so while the proxies can deliver it.
+            if shutdown_draining && shutdown_grace_until_ns == 0u64 {
+                queues.close(unix_reply_sink)
+                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(bridge_closed, |f: std.sync.Atomic<bool>| {
+                    f.store(true, std.sync.Ordering.Release)
+                })
+                drain_unix_control_completions(unix_reply_sink, mut poller, mut conns)
+                let now = std.sys.Clock.now()
+                shutdown_grace_until_ns = now + 500_000_000u64
+                http_shutdown_grace_until_ns = now + 120_000_000u64
             }
 
             // Fan out any newly pushed SSE events produced by workers or revalidations.
@@ -2425,6 +2433,14 @@ priv fn run_server_with_barrier(
             let wait_ns = std.sync.Shared.with_mutex<RuntimeState, u64>(shared_rt, |mut rt: RuntimeState| -> u64 {
                 compute_daemon_poll_wait_ns(shutdown_draining, rt.needs_store_recovery(), rt.next_store_recovery_ns, adopted_tasks, std.sys.Clock.now())
             })
+            // A connection that cannot be taken now would only wake this loop again and again.
+            let takes_clients = !shutdown_draining && conns.len() < MAX_CLIENTS
+            if takes_clients != listening {
+                listening = if takes_clients { register_listener(mut poller, listener) } else {
+                    std.sys.Poll.deregister(mut poller, listener.borrow().raw_fd()) ?? ()
+                    false
+                }
+            }
             let _ = try {
                 std.sys.Poll.wait(mut poller, mut ready_events, .Some(wait_ns))?
             } catch {
@@ -2448,9 +2464,6 @@ priv fn run_server_with_barrier(
                                 rt.shutdown_requested = true
                             })
                             shutdown_draining = true
-                            if shutdown_grace_until_ns == 0u64 {
-                                shutdown_grace_until_ns = std.sys.Clock.now() + 500_000_000u64
-                            }
                         }
                     }
                     continue
@@ -2536,17 +2549,8 @@ priv fn run_server_with_barrier(
                         std.sys.Poll.deregister(mut poller, listener.borrow().raw_fd()) ?? ()
                         std.os.close_quiet(move listener)
                         listener = move new_listener
-                        let _ = try {
-                            std.sys.Poll.register(
-                                mut poller,
-                                listener.borrow().raw_fd(),
-                                std.sys.Token { raw: TOKEN_LISTENER },
-                                std.sys.Interest.of(std.sys.InterestFlag.Readable),
-                            )?
-                            true
-                        } catch {
-                            std.sys.IoError { .. } => false,
-                        }
+                        // Registered again before the next wait.
+                        listening = false
                         let (did, ui, hp, hsp): (str, str, u16, Option<u16>) = std.sync.Shared.with_mutex<RuntimeState, (str, str, u16, Option<u16>)>(
                             shared_rt,
                             |mut rt: RuntimeState| -> (str, str, u16, Option<u16>) {
@@ -2585,11 +2589,7 @@ priv fn run_server_with_barrier(
         }
 
         // Ordered teardown:
-        // 1. Mark bridge closed and close the queues so idle workers exit and new submits fail fast.
-        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(bridge_closed, |f: std.sync.Atomic<bool>| {
-            f.store(true, std.sync.Ordering.Release)
-        })
-        queues.close()
+        // 1. The queues were closed when the end began, so idle workers have ended and new submits fail fast.
         // 2. Stop & join dual-stack HTTP/HTTPS proxies first so no new proxy work arrives.
         stop_and_release_opt_proxy_ctrl(move http_proxy_ctrl)
         stop_and_release_opt_proxy_ctrl(move https_proxy_ctrl)
@@ -4063,10 +4063,11 @@ priv linear struct ProxyWorkerBundle {
     pub bound_port: u16,
     pub is_tls: bool,
     pub control_token: str,
+    pub answer_within_ms: u64,
 }
 
 priv fn close_proxy_worker_bundle(move bundle: ProxyWorkerBundle) needs { std.sys.Net, std.sys.Poll } {
-    let ProxyWorkerBundle { proxy_opt, revoked_runs, bound_port: _, is_tls: _, control_token: _ } = move bundle
+    let ProxyWorkerBundle { proxy_opt, revoked_runs, bound_port: _, is_tls: _, control_token: _, answer_within_ms: _ } = move bundle
     std.sync.Shared.release_mutex<Vec<str>>(move revoked_runs)
     close_opt_proxy(move proxy_opt)
 }
@@ -4152,8 +4153,9 @@ priv fn run_optional_proxy_worker(
     move rt_obs: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
     move queues: ControlQueues,
     move bridge_closed: std.sync.Shared<std.sync.Atomic<bool>>,
+    move main_waker: Option<std.sync.Shared<std.sys.Waker>>,
 ) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let ProxyWorkerBundle { proxy_opt, revoked_runs, bound_port, is_tls, control_token } = move bundle
+    let ProxyWorkerBundle { proxy_opt, revoked_runs, bound_port, is_tls, control_token, answer_within_ms } = move bundle
     match move proxy_opt {
         .Some(proxy) => {
             let pw_res: Result<std.sys.Waker, std.sys.IoError> = try {
@@ -4173,10 +4175,13 @@ priv fn run_optional_proxy_worker(
                     }
                     let local_handler = LocalControlHandler {
                         control_token,
+                        answer_within_ms,
                         queues: move queues,
                         bridge_closed: move bridge_closed,
                         completion_sink: std.sync.Shared.new_mutex<Vec<bdev.transport.LocalHttpCompletion>>([]),
                         proxy_waker: move shared_waker,
+                        main_waker: move main_waker,
+                        waiting: std.sync.Shared.new_mutex<Vec<(u32, u32)>>([]),
                         bound_port,
                         is_tls,
                     }
@@ -4204,6 +4209,7 @@ priv fn run_optional_proxy_worker(
                     std.sync.Shared.release_mutex<RuntimeState>(move rt_obs)
                     queues.release()
                     std.sync.Shared.release_atomic<bool>(move bridge_closed)
+                    release_opt_waker(move main_waker)
                 },
             }
         },
@@ -4213,12 +4219,14 @@ priv fn run_optional_proxy_worker(
             std.sync.Shared.release_mutex<RuntimeState>(move rt_obs)
             queues.release()
             std.sync.Shared.release_atomic<bool>(move bridge_closed)
+            release_opt_waker(move main_waker)
         },
     }
 }
 
 priv fn close_control_work_channel_and_reject_pending(
     work_ch: std.sync.Shared<std.sync.Channel<ControlWorkItem>>,
+    unix_reply_sink: std.sync.Shared<std.sync.Mutex<Vec<UnixControlCompletion>>>,
 ) {
     std.sync.Shared.with<std.sync.Channel<ControlWorkItem>, ()>(
         work_ch,
@@ -4227,13 +4235,10 @@ priv fn close_control_work_channel_and_reject_pending(
             loop {
                 match ch.try_recv() {
                     .Ok(item) => {
-                        deliver_http_control_completion(
-                            move item,
-                            bridge_error_local_response(Error.Busy {
-                                state_dir: "",
-                                reason: "daemon is shutting down",
-                            }),
-                        )
+                        if item.is_unix {
+                            push_unix_completion(unix_reply_sink, item.unix_conn_token, error_json_response(shutting_down_error()))
+                        }
+                        deliver_http_control_completion(move item, bridge_error_local_response(shutting_down_error()))
                     },
                     .Err(_) => break,
                 }
@@ -4242,19 +4247,34 @@ priv fn close_control_work_channel_and_reject_pending(
     )
 }
 
+priv fn push_unix_completion(
+    unix_reply_sink: std.sync.Shared<std.sync.Mutex<Vec<UnixControlCompletion>>>, conn_token: u64, response: ControlResponse,
+) {
+    std.sync.Shared.with_mutex<Vec<UnixControlCompletion>, ()>(unix_reply_sink, |mut out: Vec<UnixControlCompletion>| {
+        out.push(UnixControlCompletion { conn_token, response: response.clone() })
+    })
+}
+
+priv const ANY_BARRIER_PATH: str = "*"
+
 priv fn maybe_wait_on_control_test_barrier(
     barrier_opt: Option<ControlTestBarrier>,
     req: ControlRequest,
     bridge_closed: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { std.sys.Clock } {
     let .Some(b) = barrier_opt else { return }
-    if req.path != b.target_path {
+    if req.path != b.target_path && b.target_path != ANY_BARRIER_PATH {
         return
     }
     let is_http_hold = req.query == "hold=http"
     let is_https_hold = req.query == "hold=https"
     if !is_http_hold && !is_https_hold {
         return
+    }
+    if b.held is .Some(count) {
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(count, |c: std.sync.Atomic<u64>| {
+            let _ = c.fetch_add(1u64, std.sync.Ordering.SeqCst)
+        })
     }
     if is_http_hold {
         std.sync.Shared.with<std.sync.WaitFlag, ()>(b.http_entered, |wf: std.sync.WaitFlag| {
@@ -4292,6 +4312,7 @@ priv fn maybe_wait_on_control_test_barrier(
 priv fn run_control_worker(
     move shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
     move work_ch: std.sync.Shared<std.sync.Channel<ControlWorkItem>>,
+    move arrivals: std.sync.Shared<std.sync.Mutex<Arrivals>>,
     move bridge_closed: std.sync.Shared<std.sync.Atomic<bool>>,
     move unix_reply_sink: std.sync.Shared<std.sync.Mutex<Vec<UnixControlCompletion>>>,
     move main_waker_opt: Option<std.sync.Shared<std.sys.Waker>>,
@@ -4325,6 +4346,13 @@ priv fn run_control_worker(
             release_control_work_item(move item)
             continue
         }
+        if !item.begin() {
+            release_control_work_item(move item)
+            continue
+        }
+        let arrival = item.arrival
+        let is_launch = control_work_for(item.req.path) == ControlWork.Launch
+        item.req.arrival = arrival
         let req = item.req.clone()
 
         if test_barrier is .Some(b) && b.locked {
@@ -4335,7 +4363,9 @@ priv fn run_control_worker(
             maybe_wait_on_control_test_barrier(test_barrier, req, bridge_closed)
         }
 
+        item.req.oldest_launch = oldest_launch(arrivals)
         let _ = answer_control_item(shared_rt, move item, unix_reply_sink)
+        if is_launch { launch_left(arrivals, arrival) }
         wake_opt_waker(main_waker_opt)
     }
 
@@ -4344,6 +4374,7 @@ priv fn run_control_worker(
     std.sync.Shared.release_mutex<Vec<UnixControlCompletion>>(move unix_reply_sink)
     std.sync.Shared.release_atomic<bool>(move bridge_closed)
     release_shared_control_channel(move work_ch)
+    std.sync.Shared.release_mutex<Arrivals>(move arrivals)
     std.sync.Shared.release_mutex<RuntimeState>(move shared_rt)
 }
 
@@ -4369,9 +4400,7 @@ priv fn answer_control_item(
     if item.is_unix {
         let conn_token = item.unix_conn_token
         release_control_work_item(move item)
-        std.sync.Shared.with_mutex<Vec<UnixControlCompletion>, ()>(unix_reply_sink, |mut out: Vec<UnixControlCompletion>| {
-            out.push(UnixControlCompletion { conn_token, response: resp.clone() })
-        })
+        push_unix_completion(unix_reply_sink, conn_token, resp)
         return ends
     }
     let local_reply = match resp {
@@ -4399,7 +4428,7 @@ priv fn drain_unix_control_completions(
     unix_reply_sink: std.sync.Shared<std.sync.Mutex<Vec<UnixControlCompletion>>>,
     mut poller: std.sys.Poller,
     mut conns: Vec<ClientConn>,
-) -> bool needs { std.os.Libc, std.sys.Poll } {
+) needs { std.os.Libc, std.sys.Poll } {
     let batch = std.sync.Shared.with_mutex<Vec<UnixControlCompletion>, Vec<UnixControlCompletion>>(
         unix_reply_sink,
         |mut q: Vec<UnixControlCompletion>| -> Vec<UnixControlCompletion> {
@@ -4410,7 +4439,6 @@ priv fn drain_unix_control_completions(
             }
         },
     )
-    let triggered_shutdown = false
     for i in 0u64..batch.len() {
         let comp = batch[i]
         let .Some(c_idx) = find_conn_index(conns, comp.conn_token) else { continue }
@@ -4434,9 +4462,6 @@ priv fn drain_unix_control_completions(
         }
         match comp.response {
             ControlResponse.Json { status, reason, body, triggers_shutdown } => {
-                if triggers_shutdown {
-                    triggered_shutdown = true
-                }
                 let formatted = format_http1_json_response(status, reason, body)
                 conns[c_idx].tx.clear()
                 conns[c_idx].tx.push_str(formatted)
@@ -4454,7 +4479,6 @@ priv fn drain_unix_control_completions(
             },
         }
     }
-    triggered_shutdown
 }
 
 /// Shared control-API executor handling 3-phase non-blocking service lifecycle operations
@@ -4490,7 +4514,7 @@ pub fn execute_control_request_shared(
                 })
             },
         }
-        return match execute_run_service_shared(shared_rt, parsed) {
+        return match execute_run_service_shared(shared_rt, parsed, req.arrival) {
             Result.Ok((snap, became_ready)) => encode_launch_snapshot_response(shared_rt, snap, became_ready),
             Result.Err(err) => error_json_response(err),
         }
@@ -4510,7 +4534,7 @@ pub fn execute_control_request_shared(
                 })
             },
         }
-        return match execute_start_service_shared(shared_rt, parsed) {
+        return match execute_start_service_shared(shared_rt, parsed, req.arrival) {
             Result.Ok((snap, became_ready)) => encode_launch_snapshot_response(shared_rt, snap, became_ready),
             Result.Err(err) => error_json_response(err),
         }
@@ -4590,6 +4614,14 @@ priv fn fanout_new_events_from_shared(
         }
         fanout_sse_event(mut poller, mut conns, ev)
     }
+}
+
+priv fn register_listener(mut poller: std.sys.Poller, listener: std.os.Fd) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.register(mut poller, listener.borrow().raw_fd(), std.sys.Token { raw: TOKEN_LISTENER },
+            std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn accept_pending_clients(
@@ -4851,7 +4883,7 @@ priv fn drive_client_conn(
                 if !queued {
                     let busy = error_json_response(Error.Busy {
                         state_dir: "",
-                        reason: "daemon control queue is full or shutting down",
+                        reason: if shutdown_draining { "daemon is shutting down" } else { "daemon control queue is full" },
                     })
                     if busy is ControlResponse.Json { status, reason, body, .. } {
                         conns[idx].tx.clear()
@@ -5195,9 +5227,10 @@ pub fn Client.run_service(
     client: Client,
     req: RunServiceRequest,
 ) -> bdev.contract.ServiceSnapshot needs { std.os.Libc, std.sys.Poll, std.sys.Clock, PeerAuth } fails { Error } {
-    let wait_budget = validated_run_timeout_ms(req.ready_timeout_ms)? + LAUNCH_REPLY_GRACE_MS
+    validated_run_timeout_ms(req.ready_timeout_ms)?
     let body = std.json.encode(req)
-    let reply = send_unix_http_request(client.control_socket, "POST", "/v1/services/run", [], body, wait_budget)?
+    // No limit of its own, as for a start: the run may first wait for other launches, and its time counts only from then on.
+    let reply = send_unix_http_request(client.control_socket, "POST", "/v1/services/run", [], body, MAX_LAUNCH_WAIT_MS)?
     decode_launch_reply_or_error(client.control_socket, reply)?
 }
 
