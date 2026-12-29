@@ -111,7 +111,7 @@ export function shuffler(seed) {
 //   history: the records of runs that an interrupted measurement has already made. They are not run
 //            again. The plan depends only on the seed and on these, so it continues where it was.
 //   deadline: in milliseconds since 1970. No run starts after it.
-export async function measureAll({ cells, attempt, rules = RULES, history = [], deadline = Infinity }) {
+export async function measureAll({ cells, attempt, rules = RULES, history = [], deadline = Infinity, signal }) {
   const shuffle = shuffler(rules.seed)
   const recorded = [...history]
   for (let round = 1; round <= rules.valid_runs; round++) {
@@ -128,6 +128,7 @@ export async function measureAll({ cells, attempt, rules = RULES, history = [], 
         const other = Object.keys(place).find((name) => result[name] !== place[name])
         if (other) throw new Error(`the recorded runs do not follow this plan: ${JSON.stringify(place)}, but ${other} is ${result[other]}`)
       } else {
+        if (signal?.aborted) return { complete: false, reason: signal.reason.message }
         if (Date.now() > deadline) return { complete: false, reason: `not finished within ${rules.max_hours} hours` }
         result = await attempt(place, { afterInvalid })
       }
@@ -141,7 +142,8 @@ export async function measureAll({ cells, attempt, rules = RULES, history = [], 
       }
     }
   }
-  return { complete: true }
+  // Every run is recorded. `--resume` measures nothing again, but it still makes all its checks first.
+  return signal?.aborted ? { complete: false, reason: signal.reason.message } : { complete: true }
 }
 
 // Chance of a split at least this uneven if both groups had the same share of invalid runs (Fisher).

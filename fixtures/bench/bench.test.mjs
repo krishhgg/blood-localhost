@@ -10,12 +10,12 @@ import { after, before, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright'
 import { direct } from './adapters/direct.mjs'
-import { inTurn } from './commands.mjs'
+import { inTurn, run } from './commands.mjs'
 import { ownTicks, startMonitor } from './monitor.mjs'
 import { killTagged, taggedProcesses } from './processes.mjs'
 import { chanceOfSplit, measureAll, reasonsInvalid, reasonsToStop, reasonsToWait, RULES, shuffler, spread, TRIAL } from './rules.mjs'
 import { runScenario } from './scenario.mjs'
-import { failedRuns, historyOf, reasonsNotToResume, resumeFile } from './session.mjs'
+import { claim, failedRuns, historyOf, reasonsNotToResume, resumeFile } from './session.mjs'
 import { median, p95 } from './stats.mjs'
 import { summarize } from './summary.mjs'
 
@@ -174,6 +174,15 @@ test('no run starts after the time limit, and Ctrl-C ends the plan', async () =>
   assert.deepEqual([late.end, late.log.length], [{ complete: false, reason: 'not finished within 24 hours' }, 0])
   const stopped = await plan(() => ({ valid: false, stop: 'Ctrl-C' }))
   assert.deepEqual([stopped.end, stopped.log.length], [{ complete: false, reason: 'Ctrl-C' }, 1])
+  // While a run finishes: no other run starts, and the plan does not end as complete after the last one.
+  const { log } = await plan(() => ({ valid: true }))
+  for (const last of [1, log.length]) {
+    const abort = new AbortController()
+    let runs = 0
+    const attempt = () => (++runs === last && abort.abort(new Error('Ctrl-C')), { valid: true })
+    const { end } = await plan(attempt, { signal: abort.signal })
+    assert.deepEqual([end, runs], [{ complete: false, reason: 'Ctrl-C' }, last])
+  }
 })
 
 test('a plan that is interrupted anywhere goes on exactly as if it had not been', async () => {
@@ -234,7 +243,7 @@ test('a file that cannot be continued stays as it is, to the byte', async () => 
     ]) {
       await writeFile(file, text)
       const child = spawn(process.execPath, ['run.mjs', '--trial', ...channel, '--resume', file], {
-        cwd: import.meta.dirname, stdio: ['ignore', 'ignore', 'pipe'],
+        cwd: import.meta.dirname, stdio: ['ignore', 'ignore', 'pipe'], timeout: 60_000,
       })
       let errors = ''
       child.stderr.on('data', (chunk) => (errors += chunk))
@@ -382,6 +391,50 @@ test('processes that outlive teardown fail the run and are then removed', async 
   assert.match(result.reason, /left running: 0 supervisor, [2-9]\d* workload/)
 })
 
+test('Ctrl-C before the end of teardown means not measured, whatever the teardown then does', async () => {
+  for (const dies of [true, false]) {
+    const abort = new AbortController()
+    const { result } = await bench(broken((tool) => ({
+      async teardown() {
+        abort.abort(new Error('Ctrl-C'))
+        // The terminal sends the signal to the command of the tool too.
+        if (dies) await run('sh', ['-c', 'kill -INT $$'])
+        await tool.teardown()
+      },
+    })), { count: 1, signal: abort.signal })
+    assert.deepEqual([result.status, result.valid, result.stop, result.failed_in], ['not-measured', false, 'Ctrl-C', 'teardown'])
+    assert.deepEqual(historyOf([{ type: 'run', ...result }]), [], '--resume would keep it')
+    const problems = result.problems.map(({ text }) => text).join('\n')
+    if (dies) assert.match(problems, /failed \(SIGINT\)[^]*left running: 0 supervisor, [1-9]\d* workload/)
+    else assert.equal(problems, '')
+  }
+})
+
+test('Ctrl-C does not change what was settled before it', async () => {
+  // The tool failed, and then Ctrl-C comes during a teardown that fails as well.
+  const abort = new AbortController()
+  const { result: failed } = await bench(broken((tool) => ({
+    async start(worktree) {
+      await tool.start(worktree)
+      throw new Error('no')
+    },
+    async teardown() {
+      abort.abort(new Error('Ctrl-C'))
+      throw new Error('stopped too')
+    },
+  })), { count: 1, signal: abort.signal })
+  assert.deepEqual([failed.status, failed.valid, failed.stop, failed.reason], ['failed', true, undefined, 'no'])
+  assert.match(failed.problems.map(({ text }) => text).join('\n'), /stopped too[^]*left running/)
+
+  // The teardown is over, with and without something left running.
+  for (const [adapter, status] of [[direct, 'passed'], [broken(() => ({ teardown: async () => {} })), 'failed']]) {
+    const late = new AbortController()
+    const measuring = (on) => on || late.abort(new Error('Ctrl-C'))
+    const { result } = await bench(adapter, { count: 1, signal: late.signal, measuring })
+    assert.deepEqual([result.status, result.valid, result.stop], [status, true, undefined])
+  }
+})
+
 test('a sleep that stops nothing fails the run', async () => {
   const lazy = { ...broken(() => ({ sleep: async () => {} })), unsupported: {} }
   const { result } = await bench(lazy, { mode: 'sleep' })
@@ -452,12 +505,13 @@ test('Ctrl-C during the install ends npm at once and removes the folder', async 
   const saved = Object.fromEntries(Object.keys(changed).map((name) => [name, process.env[name]]))
   const installs = () => execFileSync('ps', ['-eo', 'ppid=,args='], { encoding: 'utf8' }).split('\n')
     .filter((line) => Number(line.trim().split(' ')[0]) === process.pid && line.includes('npm ci'))
+  const abort = new AbortController()
+  let running
   try {
     await mkdir(changed.FIXTURE_TMPDIR)
     Object.assign(process.env, changed)
-    const abort = new AbortController()
-    const running = bench(direct, { signal: abort.signal })
-    await once(registry, 'connection')
+    running = bench(direct, { signal: abort.signal })
+    await once(registry, 'connection', { signal: AbortSignal.timeout(30_000) })
     assert.ok(installs().length > 0)
     const began = performance.now()
     abort.abort(new Error('Ctrl-C'))
@@ -470,10 +524,73 @@ test('Ctrl-C during the install ends npm at once and removes the folder', async 
     assert.deepEqual(installs(), [])
     assert.deepEqual(await readdir(changed.FIXTURE_TMPDIR), [])
   } finally {
+    abort.abort(new Error('the test is over'))
+    await running?.catch(() => {})
     for (const [name, value] of Object.entries(saved)) value === undefined ? delete process.env[name] : (process.env[name] = value)
     registry.close()
     for (const socket of sockets) socket.destroy()
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  }
+})
+
+test('after Ctrl-C no new workspace is built, and another error of the preparation is still recorded', async () => {
+  const saved = process.env.FIXTURE_TMPDIR
+  process.env.FIXTURE_TMPDIR = join(tmpdir(), 'bench-test-no-such-folder')
+  try {
+    const { result } = await bench(direct, { signal: AbortSignal.abort(new Error('Ctrl-C')) })
+    assert.deepEqual([result.status, result.stop, result.problems], ['not-measured', 'Ctrl-C', []])
+    // Ctrl-C comes after the first look at the signal, and then the folder cannot be made.
+    const abort = new AbortController()
+    const running = bench(direct, { signal: abort.signal })
+    abort.abort(new Error('Ctrl-C'))
+    const late = (await running).result
+    assert.deepEqual([late.status, late.stop], ['not-measured', 'Ctrl-C'])
+    assert.match(late.problems[0].text, /ENOENT/)
+  } finally {
+    saved === undefined ? delete process.env.FIXTURE_TMPDIR : (process.env.FIXTURE_TMPDIR = saved)
+  }
+})
+
+test('one failed install ends the other one', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'bench-test-'))
+  // Stands in for npm: it fails in the second worktree and waits in every other one.
+  const npm = join(dir, 'bin', 'npm')
+  const { FIXTURE_TMPDIR, PATH } = process.env
+  try {
+    await mkdir(join(dir, 'bin'))
+    await writeFile(npm, `#!/bin/sh\necho $$ >> ${dir}/started\ncase $PWD in */wt1) sleep 1; echo broken >&2; exit 7;; esac\nexec sleep 60\n`, { mode: 0o755 })
+    Object.assign(process.env, { FIXTURE_TMPDIR: dir, PATH: `${join(dir, 'bin')}:${PATH}` })
+    const began = performance.now()
+    const { result } = await bench(direct)
+    assert.ok(performance.now() - began < 20_000, 'it waited for the other install')
+    assert.equal(result.status, 'not-measured')
+    assert.match(result.stop, /npm ci failed \(7\):\s+broken/)
+    const pids = (await readFile(join(dir, 'started'), 'utf8')).trim().split('\n')
+    assert.equal(pids.length, 3)
+    for (const pid of pids) assert.throws(() => process.kill(Number(pid), 0), { code: 'ESRCH' })
+    assert.deepEqual((await readdir(dir)).sort(), ['bin', 'started'])
+  } finally {
+    process.env.PATH = PATH
+    FIXTURE_TMPDIR === undefined ? delete process.env.FIXTURE_TMPDIR : (process.env.FIXTURE_TMPDIR = FIXTURE_TMPDIR)
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('only one process at a time can continue a file', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'bench-test-'))
+  try {
+    const [one, two] = ['one', 'two'].map((name) => join(dir, name))
+    await writeFile(one, '')
+    await writeFile(two, '')
+    const outcomes = await Promise.allSettled([claim(one), claim(one), claim(two)])
+    assert.deepEqual(outcomes.map(({ status }) => status), ['fulfilled', 'rejected', 'fulfilled'])
+    assert.match(outcomes[1].reason.message, /another bench is continuing it/)
+    outcomes[0].value.close()
+    outcomes[2].value.close()
+    const again = await claim(one)
+    again.close()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
   }
 })
 
@@ -483,7 +600,7 @@ test('a finished install no longer listens for Ctrl-C', async () => {
   assert.equal(getEventListeners(signal, 'abort').length, 0)
 })
 
-test('an error or a signal before the first run leaves nothing in the temporary folder', async () => {
+test('an error or a signal before the first run leaves nothing in the temporary folder', { timeout: 300_000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'bench-test-'))
   const [old, TMPDIR] = [join(dir, 'old.jsonl'), join(dir, 'tmp')]
   const channel = process.env.BENCH_CHANNEL ? ['--channel', process.env.BENCH_CHANNEL] : []
@@ -494,9 +611,11 @@ test('an error or a signal before the first run leaves nothing in the temporary 
     let errors = ''
     child.stderr.on('data', (chunk) => (errors += chunk))
     const closed = once(child, 'close')
+    const tooLong = setTimeout(() => child.kill('SIGKILL'), 60_000)
     await meanwhile(child)
-    const [code] = await closed
-    assert.equal(code, 1, errors)
+    const [code, signal] = await closed
+    clearTimeout(tooLong)
+    assert.deepEqual([code, signal], [1, null], errors)
     assert.match(errors, reason)
     assert.deepEqual(await readdir(TMPDIR), [], args[0])
   }
@@ -506,13 +625,26 @@ test('an error or a signal before the first run leaves nothing in the temporary 
     await start(['--out', old], /EEXIST/)
     await start(['--resume', old], /JSON/)
     assert.equal(await readFile(old, 'utf8'), 'half a session\n')
-    // The first folder appears when the browser is about to start.
+    const held = await claim(old)
+    await start(['--resume', old], /another bench is continuing it/)
+    held.close()
+    assert.equal(await readFile(old, 'utf8'), 'half a session\n')
+    // The first folder appears when the browser is about to start, and the one for Node.js after that.
     const unused = join(dir, 'new.jsonl')
-    await start(['--out', unused], /stopped by SIGINT/, async (child) => {
-      while (!(await readdir(TMPDIR)).length && child.exitCode === null) await delay(2)
-      child.kill('SIGINT')
-    })
-    assert.equal(existsSync(unused), false)
+    for (const [signal, folder] of [['SIGINT', ''], ['SIGINT', 'bench-node-'], ['SIGTERM', 'bench-node-']]) {
+      await start(['--out', unused], new RegExp(`stopped by ${signal}`), async (child) => {
+        const running = () => child.exitCode === null && child.signalCode === null
+        while (running() && !(await readdir(TMPDIR)).some((name) => name.startsWith(folder))) await delay(2)
+        child.kill(signal)
+      })
+      assert.equal(existsSync(unused), false, `${signal} ${folder}`)
+    }
+    // The busy file cannot be removed, because it is a folder. The session has begun, so it gets an end.
+    const begun = join(dir, 'begun.jsonl')
+    await start(['--out', begun, '--busy-file', dir], /EISDIR|is a directory/i)
+    const records = (await readFile(begun, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    assert.deepEqual(records.map(({ type }) => type), ['session', 'end'])
+    assert.deepEqual([records[1].complete, records[1].reason], [false, 'the bench itself failed'])
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

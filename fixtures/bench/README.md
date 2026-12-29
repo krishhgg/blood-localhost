@@ -72,7 +72,7 @@ The runner reads the machine once a second. None of the rules looks at how fast 
 
 **Repeats.** After an invalid run the runner waits for 10 new quiet seconds and repeats the run. After 5 invalid runs in a row the cell goes to the end of its round, so that the others can go on. A run that has already broken a rule is cut short. A tool that fails in a valid run is not repeated: that is a result, and it is counted.
 
-**Interruptions.** `--resume` goes on with the same plan and keeps the finished runs. The run that was interrupted starts again. The runner refuses if the machine, a version, an option, a rule, the measuring code or its commit is different. Every record holds that commit.
+**Interruptions.** `--resume` goes on with the same plan and keeps the finished runs. The run that was interrupted starts again, also if Ctrl-C came during its teardown. A run that had already failed keeps that result, and so does one whose teardown was over. The runner refuses if the machine, a version, an option, a rule, the measuring code or its commit is different. Every record holds that commit.
 
 **Rounds.** Every cell needs 10 valid runs. Each round holds every cell once, so a slow hour affects all tools alike. The order inside each round is shuffled with the fixed seed 1.
 
