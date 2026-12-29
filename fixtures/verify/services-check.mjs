@@ -114,7 +114,8 @@ async function unchanged(body) {
 }
 
 async function run(command, args, options) {
-  const child = spawn(command, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] })
+  // After the limit it gets SIGTERM, on which verify.mjs still cleans up.
+  const child = spawn(command, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300_000 })
   let output = ''
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => (output += chunk))
   const [code] = await once(child, 'close')
@@ -503,6 +504,7 @@ for (const [signal, exit, moment, ready] of [
         cwd: import.meta.dirname,
         env: { ...process.env, FIXTURE_TMPDIR: tmp },
         stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 300_000,
       })
       try {
         let output = ''

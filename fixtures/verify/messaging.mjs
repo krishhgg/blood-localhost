@@ -48,8 +48,11 @@ async function setJob({ dir, env }, marker, values) {
 
 // How many entries a line of MONITOR shows being put into a list. One command can add several.
 //   1700000000.123456 [0 127.0.0.1:51234] "LPUSH" "list" "first" "second"
+// Other commands that can add entries, such as LMOVE and LINSERT, are not counted.
 export function entriesPushed(line, database, list) {
-  const [, number, command] = /^[\d.]+ \[(\d+) \S+\] (".*")$/.exec(line) ?? []
+  assert.ok(Number.isInteger(database), `${database} is not the number of a Redis database`)
+  // The client is an address, `lua`, or the path of a socket, which can hold spaces.
+  const [, number, command] = /^[\d.]+ \[(\d+) [^"]+\] (".*")$/.exec(line) ?? []
   if (Number(number) !== database) return 0
   const [name, key, ...entries] = [...command.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map(([, word]) => word)
   return /^[lr]pushx?$/i.test(name) && key === list ? entries.length : 0
@@ -102,7 +105,7 @@ export async function messagingChecks({ check, start, openPage, browser, worktre
       // Everything before this command has been reported once the command itself is.
       await redis((other) => other.exists(last))
       await waitFor('the report of Redis', () => seen.some((line) => line.includes(`"${last}"`)))
-      const database = Number(new URL(redisUrl).pathname.slice(1))
+      const database = client.options.database ?? 0
       const pushes = seen.filter((line) => entriesPushed(line, database, queue))
       const entries = pushes.reduce((sum, line) => sum + entriesPushed(line, database, queue), 0)
       assert.equal(entries, expected, `entries put into the queue:\n${pushes.join('\n')}`)

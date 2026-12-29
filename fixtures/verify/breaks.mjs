@@ -196,7 +196,7 @@ async function breakAndVerify([name, fixture, edits, failingCheck, message], red
   if (fixture === 'messaging-app') args.push('--redis-url', redisUrl)
   if (options.channel) args.push('--channel', options.channel)
   const began = performance.now()
-  const child = spawn('node', args, { cwd: import.meta.dirname, stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn('node', args, { cwd: import.meta.dirname, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300_000 })
   let output = ''
   for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => (output += chunk))
   const [code] = await once(child, 'close')

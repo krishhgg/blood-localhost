@@ -10,10 +10,13 @@ test('entries put into a list are counted from the lines of MONITOR', () => {
   assert.equal(count(String.raw`"LPUSH" "run:jobs" "{\"id\":\"1\"} \\" "[0 x] \"LPUSH\" \"run:jobs\""`), 2)
   assert.equal(count('"LPUSH" "run:jobs" "a"', '0 [::1]:51234'), 1)
   assert.equal(count('"LPUSH" "run:jobs" "a"', '0 lua'), 1)
+  assert.equal(count('"LPUSH" "run:jobs" "a" "b"', '0 unix:/run/my redis [1]/redis.sock'), 2)
   // Another list, another database, and commands that only name the list.
   assert.equal(count('"LPUSH" "run:jobs:processing" "run:jobs"'), 0)
   assert.equal(count('"LPUSH" "run:jobs" "a"', '1 127.0.0.1:51234'), 0)
   assert.equal(count('"LREM" "run:jobs" "1" "LPUSH"'), 0)
   assert.equal(count('"SET" "LPUSH" "run:jobs"'), 0)
   assert.equal(entriesPushed('OK', 0, 'run:jobs'), 0)
+  // Without a database number every line would count as 0, and a check for 0 would always pass.
+  for (const none of [NaN, undefined]) assert.throws(() => entriesPushed('OK', none, 'run:jobs'), /not the number of a Redis database/)
 })

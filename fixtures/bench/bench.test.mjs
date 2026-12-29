@@ -10,7 +10,7 @@ import { after, before, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright'
 import { direct } from './adapters/direct.mjs'
-import { inTurn } from './commands.mjs'
+import { inTurn, run } from './commands.mjs'
 import { ownTicks, startMonitor } from './monitor.mjs'
 import { killTagged, taggedProcesses } from './processes.mjs'
 import { chanceOfSplit, measureAll, reasonsInvalid, reasonsToStop, reasonsToWait, RULES, shuffler, spread, TRIAL } from './rules.mjs'
@@ -243,7 +243,7 @@ test('a file that cannot be continued stays as it is, to the byte', async () => 
     ]) {
       await writeFile(file, text)
       const child = spawn(process.execPath, ['run.mjs', '--trial', ...channel, '--resume', file], {
-        cwd: import.meta.dirname, stdio: ['ignore', 'ignore', 'pipe'],
+        cwd: import.meta.dirname, stdio: ['ignore', 'ignore', 'pipe'], timeout: 60_000,
       })
       let errors = ''
       child.stderr.on('data', (chunk) => (errors += chunk))
@@ -389,6 +389,50 @@ test('processes that outlive teardown fail the run and are then removed', async 
   assert.equal(result.status, 'failed')
   assert.equal(result.failed_in, 'teardown')
   assert.match(result.reason, /left running: 0 supervisor, [2-9]\d* workload/)
+})
+
+test('Ctrl-C before the end of teardown means not measured, whatever the teardown then does', async () => {
+  for (const dies of [true, false]) {
+    const abort = new AbortController()
+    const { result } = await bench(broken((tool) => ({
+      async teardown() {
+        abort.abort(new Error('Ctrl-C'))
+        // The terminal sends the signal to the command of the tool too.
+        if (dies) await run('sh', ['-c', 'kill -INT $$'])
+        await tool.teardown()
+      },
+    })), { count: 1, signal: abort.signal })
+    assert.deepEqual([result.status, result.valid, result.stop, result.failed_in], ['not-measured', false, 'Ctrl-C', 'teardown'])
+    assert.deepEqual(historyOf([{ type: 'run', ...result }]), [], '--resume would keep it')
+    const problems = result.problems.map(({ text }) => text).join('\n')
+    if (dies) assert.match(problems, /failed \(SIGINT\)[^]*left running: 0 supervisor, [1-9]\d* workload/)
+    else assert.equal(problems, '')
+  }
+})
+
+test('Ctrl-C does not change what was settled before it', async () => {
+  // The tool failed, and then Ctrl-C comes during a teardown that fails as well.
+  const abort = new AbortController()
+  const { result: failed } = await bench(broken((tool) => ({
+    async start(worktree) {
+      await tool.start(worktree)
+      throw new Error('no')
+    },
+    async teardown() {
+      abort.abort(new Error('Ctrl-C'))
+      throw new Error('stopped too')
+    },
+  })), { count: 1, signal: abort.signal })
+  assert.deepEqual([failed.status, failed.valid, failed.stop, failed.reason], ['failed', true, undefined, 'no'])
+  assert.match(failed.problems.map(({ text }) => text).join('\n'), /stopped too[^]*left running/)
+
+  // The teardown is over, with and without something left running.
+  for (const [adapter, status] of [[direct, 'passed'], [broken(() => ({ teardown: async () => {} })), 'failed']]) {
+    const late = new AbortController()
+    const measuring = (on) => on || late.abort(new Error('Ctrl-C'))
+    const { result } = await bench(adapter, { count: 1, signal: late.signal, measuring })
+    assert.deepEqual([result.status, result.valid, result.stop], [status, true, undefined])
+  }
 })
 
 test('a sleep that stops nothing fails the run', async () => {

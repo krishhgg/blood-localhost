@@ -156,8 +156,8 @@ try {
       const result = await scenario({ ...place, afterInvalid })
       if (!result.stop) failed += failedRuns([result], values.trial).length
       const notes = [result.status !== 'cut-short' && result.reason, ...result.invalid_because.map((why) => `INVALID: ${why}`)].filter(Boolean)
-      // What went wrong besides the interruption is not in the reason.
-      if (result.stop) notes.push(...result.problems.map(({ text }) => text))
+      // After an interruption, also what is not in the reason, such as servers that were left running.
+      if (abort.signal.aborted || result.stop) notes.push(...result.problems.map(({ text }) => text).filter((text) => text !== result.reason))
       const about = `round ${place.round}  ${place.tool} x${place.worktrees} ${place.mode}`
       console.log(`${about}: ${result.status} ${result.took_seconds}s after waiting ${result.waited_seconds}s${notes.length ? ` (${notes.join('; ')})` : ''}`)
       // The records of a trial still say which runs were invalid.

@@ -68,7 +68,8 @@ export const historyOf = (records) =>
 export const failedRuns = (runs, trial) => runs.filter(({ valid, status }) => (valid || trial) && status !== 'passed')
 
 // Lets one process at a time continue a file. Two that start together would both find it stopped. The
-// kernel frees the name when the process ends, however it ends, so nothing stale can be left.
+// kernel frees the name when the process ends, however it ends, so nothing stale can be left. Names
+// like this one exist only on Linux, like the bench.
 export async function claim(file) {
   const { dev, ino } = statSync(file, { bigint: true })
   const server = createServer((socket) => socket.destroy()).listen(`\0blood-localhost-bench-${dev}-${ino}`)

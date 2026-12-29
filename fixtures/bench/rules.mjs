@@ -142,7 +142,7 @@ export async function measureAll({ cells, attempt, rules = RULES, history = [], 
       }
     }
   }
-  // The last run is recorded, so `--resume` has nothing left to measure and only ends the file.
+  // Every run is recorded. `--resume` measures nothing again, but it still makes all its checks first.
   return signal?.aborted ? { complete: false, reason: signal.reason.message } : { complete: true }
 }
 
