@@ -141,6 +141,9 @@ priv fn finish_stop_with_store(mut rt: RuntimeState, done: StopResult) -> Option
     // vouches any more for what is at the other end.
     if !exited { end_streams_of(mut rt, handle.service_id, handle.incarnation) }
     forget_unconfirmed_stop(mut rt, handle)
+    // A confirmed exit is kept in its pending port release until it is saved, and a launch that was
+    // given up is kept here, so that no one finds it again through its record.
+    let given_up = done.outcome is bdev.runtime.ShutdownOutcome.Orphaned { .. }
     let unconfirmed: Option<Error> = if done.outcome is bdev.runtime.ShutdownOutcome.Unconfirmed { reason } {
         rt.next_stop_retry_ns = std.sys.Clock.now() + STOP_RETRY_NS
         .Some(stop_unconfirmed_error(done.job.claim, handle, reason))
@@ -175,16 +178,23 @@ priv fn finish_stop_with_store(mut rt: RuntimeState, done: StopResult) -> Option
         }
         return unconfirmed
     }
+    if given_up {
+        handle.orphaned = true
+        rt.unconfirmed_stops.push(StopJob { handle: handle.clone(), ..done.job.clone() })
+    }
     if done.job.failure is .Some(detail) && !removed {
         if exited {
             let _ = record_unexpected_exit(mut rt, rec.service_id, handle, detail)
         } else {
             let _ = quarantine_launch_with_store(mut rt, rec.service_id, mut handle, detail)
+            if rt.needs_store_recovery() { return .None }
+            forget_unconfirmed_stop(mut rt, handle)
         }
         return .None
     }
     finalize_shutdown_for_runtime_with_store(mut rt, rec.service_id, handle, done.outcome, rec.generation,
         if removed { bdev.contract.LifecycleState.Removed } else { done.job.final_state })?
+    if given_up { forget_unconfirmed_stop(mut rt, handle) }
     .None
 }
 
@@ -267,16 +277,66 @@ priv fn begin_service_stop_with_store(
     claim_record_with_store(mut rt, rec, generation + 1u64, final_state)?
 }
 
-/// Takes in a launch that only the store knew. A newer launch keeps its place in the supervisor,
-/// and this one then has only the job of its stop.
+/// Takes in a launch that only the store knew and that has to stop. If the supervisor holds another
+/// launch of the service, that one keeps its place, and this one waits with the stops.
 priv fn hold_recorded_launch(
     mut rt: RuntimeState, rec: bdev.identity.PersistedLaunchRecord, handle: bdev.runtime.SupervisedLaunch,
 ) {
     if rec.port > 0u16 { let _ = rt.ports.adopt_port(handle.service_id, handle.incarnation, rec.port) }
-    let _: Result<(), bdev.runtime.SupervisorError> = try {
-        rt.supervisor.register_launch(handle.clone())?
-        Result.Ok(())
+    let held = rt.supervisor.launches_snapshot()
+    let taken = for i in 0u64..held.len() {
+        if held[i].service_id == handle.service_id && !held[i].confirmed_exited { break true }
+    } else { false }
+    let registered: Result<bool, bdev.runtime.SupervisorError> = try {
+        if !taken { rt.supervisor.register_launch(handle.clone())? }
+        Result.Ok(!taken)
     } catch { err => Result.Err(err) }
+    if !(registered is Result.Ok(true)) { keep_stop_apart(mut rt, rec, handle) }
+}
+
+/// Keeps a launch that has to stop and that the supervisor does not hold.
+priv fn keep_stop_apart(
+    mut rt: RuntimeState, rec: bdev.identity.PersistedLaunchRecord, handle: bdev.runtime.SupervisedLaunch,
+) {
+    rt.unconfirmed_stops.push(StopJob {
+        claim: rec.service_id.clone(), service: .Some(rec.service_id.clone()), handle: handle.clone(),
+        config: rt.sup_cfg.clone(), final_state: bdev.contract.LifecycleState.Stopped,
+    })
+}
+
+/// Takes over the stops that the recovery of the state could not confirm.
+priv fn keep_unheld_stops(mut rt: RuntimeState) {
+    let unheld = rt.recovery_report.unheld_stops.clone()
+    for i in 0u64..unheld.len() {
+        if launch_record_of(rt.store, unheld[i]) is .Some(rec) { keep_stop_apart(mut rt, rec, unheld[i]) }
+    }
+}
+
+/// Records that a launch nobody held had already ended.
+priv fn clear_exited_launch_with_store(
+    mut rt: RuntimeState, rec: bdev.identity.PersistedLaunchRecord, final_state: bdev.contract.LifecycleState,
+    generation: u64,
+) needs { bdev.identity.Store } fails { Error } {
+    record_pending_port_release(mut rt, PendingPortRelease {
+        service_id: rec.service_id.clone(), numeric_service_id: rec.numeric_service_id, incarnation: rec.incarnation,
+        attempt: rec.attempt, generation, port: rec.port, final_state,
+    })
+    rt.store.clear_launch_record_with_store(rec.service_id, rec.incarnation, final_state, generation, .None)?
+    release_exited_port(mut rt.ports, bdev.kernel.ServiceId { value: rec.numeric_service_id },
+        bdev.kernel.Incarnation { value: rec.incarnation }, rec.port)?
+    clear_pending_port_release(mut rt, rec.service_id, rec.incarnation, rec.port)
+}
+
+/// Records that a launch nobody held is not ours any more. Its port stays quarantined.
+priv fn orphan_lost_launch_with_store(
+    mut rt: RuntimeState, rec: bdev.identity.PersistedLaunchRecord, generation: u64,
+) needs { bdev.identity.Store } fails { Error } {
+    let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
+    let inc = bdev.kernel.Incarnation { value: rec.incarnation }
+    end_streams_of(mut rt, sid, inc)
+    if rec.port > 0u16 { rt.ports.quarantine(sid, inc, rec.port) }
+    rt.store.persist_launch_phase_with_store(rec.service_id, rec.incarnation, bdev.identity.PersistedLaunchPhase.Orphaned,
+        generation, if rec.port > 0u16 { .Some(rec.port) } else { .None }, rec.known_descendants, .None)?
 }
 
 /// Claims the launch of one record. A launch that nobody holds is found again through its record.
@@ -288,18 +348,22 @@ priv fn claim_record_with_store(
     std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.ProcSys, bdev.runtime.OsProcSys,
     bdev.identity.Store,
 } fails { Error } {
-    let held = held_launch(rt, rec)
-    if held.is_none() {
-        if bdev.runtime.adopt_persisted_launch(to_runtime_persisted_handle(rec)) is bdev.runtime.AdoptOutcome.Adopted { handle, .. } {
-            hold_recorded_launch(mut rt, rec, handle)
-            held = .Some(handle)
-        }
-    }
-    let .Some(handle) = held else {
-        rt.store.persist_launch_phase_with_store(rec.service_id, rec.incarnation,
-            bdev.identity.PersistedLaunchPhase.Stopping, rec.generation, rec.quarantined_port, rec.known_descendants, .None)?
-        reconcile_live_launches_against_store_with_store(mut rt)?
-        return .None
+    let handle = match held_launch(rt, rec) {
+        .Some(held) => held,
+        .None => match bdev.runtime.adopt_persisted_launch(to_runtime_persisted_handle(rec)) {
+            bdev.runtime.AdoptOutcome.Adopted { handle: found, .. } => {
+                hold_recorded_launch(mut rt, rec, found)
+                found
+            },
+            bdev.runtime.AdoptOutcome.AlreadyExited => {
+                clear_exited_launch_with_store(mut rt, rec, final_state, generation)?
+                return .None
+            },
+            bdev.runtime.AdoptOutcome.Orphaned { .. } => {
+                orphan_lost_launch_with_store(mut rt, rec, generation)?
+                return .None
+            },
+        },
     }
     if handle.orphaned || !matches_launch_record(rec, handle) { fail orphaned_service_error(rec.service_id) }
     .Some(claim_stop_with_store(mut rt, rec, handle, generation, final_state, .None)?)
@@ -313,8 +377,15 @@ priv fn stop_recorded_launch_with_store(
 } fails { Error } {
     let .Some(rec) = rt.store.find_launch(seen.service_id, seen.incarnation) else { return }
     if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned { return }
+    let earlier = unconfirmed_stop_of(rt, rec)
     let claimed = claim_record_with_store(mut rt, rec, rec.generation + 1u64, bdev.contract.LifecycleState.Stopped)?
-    if claimed is .Some(job) && finish_stop_with_store(mut rt, run_stop(job))? is .Some(err) { fail err }
+    let .Some(claim) = claimed else { return }
+    let job = claim.clone()
+    if earlier is .Some(e) {
+        job.final_state = e.final_state
+        job.failure = e.failure.clone()
+    }
+    if finish_stop_with_store(mut rt, run_stop(job))? is .Some(err) { fail err }
 }
 
 /// A stop or removal request between its claim and its answer.
