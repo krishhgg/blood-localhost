@@ -1405,7 +1405,7 @@ python3 "${REPO_ROOT}/scripts/verify-checkout-offline.py" "${BDEV_BIN}" | tee "$
 record_scenario "drive-12-checkout-offline" "Checkouts deleted, replaced, moved, unmounted, unreadable or renumbered while no daemon ran" 0 "passed" \
   "49-checkout-offline.txt"
 
-# Uses a throwaway HOME for each case. Without certutil it says that it skipped the NSS cases.
+# Uses a throwaway HOME for each case. Without certutil it skips the NSS cases and says so. CI fails then.
 python3 "${REPO_ROOT}/scripts/verify-tls-trust.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-tls-user-trust.txt"
 record_scenario "drive-12-tls-user-trust" "Exported, installed and trusted told apart, and trust and untrust after failed or interrupted steps" 0 "passed" \
   "49-tls-user-trust.txt"

@@ -1,7 +1,7 @@
 """Check what `bdev tls trust`, `status` and `untrust` say about the user's own trust store.
 
 Every case uses its own throwaway HOME, so no real keychain or database is read or changed. On Linux
-the NSS cases need `certutil` on PATH. On macOS a stand-in replaces the `security` command.
+the NSS cases need `certutil` on PATH, and CI fails without it. On macOS a stand-in replaces the `security` command.
 
 `--real-keychain` checks the search, the status and the removal of a certificate that is not
 trusted in the real login keychain. It adds certificates there, so it runs only on a GitHub-hosted
@@ -542,6 +542,8 @@ def main():
                       linux_nss_crash, linux_nss_broken, linux_nss_password]
         else:
             print("SKIP the NSS cases, because certutil is not on PATH", flush=True)
+            if os.environ.get("CI") == "true":
+                sys.exit("FAIL: in CI these cases must run")
     failed = 0
     for case in cases:
         with tempfile.TemporaryDirectory(prefix="bdev-trust-", dir="/tmp") as home:
