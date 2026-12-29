@@ -9,7 +9,7 @@ REDIS_URL=redis://127.0.0.1:6379 PORT=4100 npm run dev
 
 This uses SQLite. Set `DATABASE_URL` to use PostgreSQL. Tables and seed data are created on first start. `npm run reset` restores them and clears this app's Redis keys. Stop the app before running it.
 
-The app marks a database and a Redis namespace as its own when it first uses them. It refuses to start on a database or namespace that already holds something else, and `reset` only touches ones that carry this worktree's mark.
+The app marks an empty database and an empty Redis namespace as its own when it first uses them. After that, the API, the worker and `reset` only accept ones with exactly this worktree's mark, and refuse anything else before writing to it or taking a job from it. An existing but empty database counts as new. That includes a SQLite file of 0 bytes, which gets the app's tables.
 
 ## Processes
 
@@ -36,7 +36,7 @@ Each process answers `/healthz` and `/__bdev_marker`. The web marker also lists 
 | `REDIS_URL` | None. The app does not start without it. |
 | `FIXTURE_RUN` | `<marker>`. The mark that `reset` looks for. |
 | `REDIS_NAMESPACE` | `messaging:<marker>` |
-| `QUEUE_NAME` | `<namespace>:jobs` |
+| `QUEUE_NAME` | `<namespace>:jobs`. Has to start with `<namespace>:`. |
 | `DELETE_MODE` | `deleteMode` in `fixture.config.json` |
 | `MODEL_FAIL_FIRST` | Unset. `1` fails the first attempt of every job, so the worker retries. |
 

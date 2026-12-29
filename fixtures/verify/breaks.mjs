@@ -94,6 +94,13 @@ const BREAKS = [
     'an edit appears without a page load, in one worktree only',
     /competing edit-1/,
   ],
+  [
+    'writes fail in the second worktree',
+    'vite-app',
+    [['vite.config.js', 'await recordWrite(dir)]', "await (dir.endsWith('/competing') ? Promise.reject(new Error('broken')) : recordWrite(dir))]"]],
+    'POST /api/writes counts each write once, per worktree',
+    /POST .* returned 500/,
+  ],
   ['web on 0.0.0.0', 'vite-app', [['vite.config.js', HOST, "host: '0.0.0.0'"]], LOOPBACK, /web is reachable/],
   ...['api', 'worker', 'model-stub'].map((name) => [
     `${name} on 0.0.0.0`,

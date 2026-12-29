@@ -1,56 +1,61 @@
 // One small interface over SQLite and PostgreSQL. Statements use $1 parameters. `batch` is atomic.
-import { mkdir } from 'node:fs/promises'
+import { existsSync, mkdirSync } from 'node:fs'
 import { basename, dirname } from 'node:path'
 
 const SCHEMA = [
-  'create table if not exists users (id integer primary key, name text not null, email text not null)',
-  `create table if not exists conversations (
+  'create table users (id integer primary key, name text not null, email text not null)',
+  `create table conversations (
      id integer primary key, user_id integer not null references users (id), title text not null)`,
-  `create table if not exists messages (
+  `create table messages (
      id text primary key, conversation_id integer not null references conversations (id),
      author text not null, body text not null, position integer not null)`,
-  `create table if not exists jobs (
+  `create table jobs (
      id text primary key, user_id integer not null, status text not null, attempts integer not null,
      summary text, input_tokens integer, output_tokens integer, cost_microusd integer,
      position integer not null)`,
-  'create table if not exists writes (id text primary key)',
+  'create table writes (id text primary key)',
+  'create table fixture_owner (owner text primary key)',
 ]
 
 export async function openDatabase({ databaseUrl, sqlitePath }) {
   const database = databaseUrl ? await openPostgres(databaseUrl) : await openSqlite(sqlitePath)
   const query = async (sql, params = []) => (await database.batch([[sql, params]]))[0]
-  const hasOwner = async () => (await database.tables()).includes('fixture_owner')
   return {
     ...database,
     query,
-    owner: async () => ((await hasOwner()) ? (await query('select owner from fixture_owner'))[0]?.owner : undefined),
-    // Creates the tables in an empty database and marks it as created by this fixture. Refuses a
-    // database that holds anything else.
-    async claim(owner) {
-      const statements = SCHEMA.map((sql) => [sql, []])
-      if (!(await hasOwner())) {
-        if ((await database.tables()).length) {
-          throw new Error(`${database.name} holds tables that this fixture did not create`)
-        }
-        statements.push(
-          ['create table fixture_owner (owner text primary key)', []],
-          ['insert into fixture_owner (owner) values ($1)', [owner]],
-        )
-      }
-      await database.batch(statements)
+    // 'ours' takes exactly one mark with this owner's name. 'empty' takes a database with nothing in it.
+    async state(owner) {
+      const relations = await database.relations()
+      if (!relations.length) return 'empty'
+      if (!relations.includes('fixture_owner')) return 'foreign'
+      const marks = await query('select owner from fixture_owner')
+      return marks.length === 1 && marks[0].owner === owner ? 'ours' : 'foreign'
     },
+    // Tables and mark appear together or not at all. Fails if any of the tables exists by now.
+    create: (owner) =>
+      database.batch([
+        ...SCHEMA.map((sql) => [sql, []]),
+        ['insert into fixture_owner (owner) values ($1)', [owner]],
+      ]),
   }
 }
 
 async function openSqlite(path) {
   const { DatabaseSync } = await import('node:sqlite')
-  await mkdir(dirname(path), { recursive: true })
-  const db = new DatabaseSync(path, { timeout: 5000 })
+  // Opened on first use, because opening a file that does not exist creates it.
+  let db
+  const open = () => {
+    if (!db) mkdirSync(dirname(path), { recursive: true })
+    return (db ??= new DatabaseSync(path, { timeout: 5000 }))
+  }
   return {
     name: `sqlite:${basename(path)}`,
-    tables: async () => db.prepare('select name from sqlite_master').all().map(({ name }) => name),
+    relations: async () => {
+      if (!existsSync(path)) return []
+      return open().prepare('select name from sqlite_master').all().map(({ name }) => name)
+    },
     async batch(statements) {
-      db.exec('begin immediate')
+      open().exec('begin immediate')
       try {
         const rows = statements.map(([sql, params]) => {
           // Plain `?`, because some Node.js 22 releases do not bind numbered parameters by position.
@@ -65,7 +70,7 @@ async function openSqlite(path) {
         throw error
       }
     },
-    close: async () => db.close(),
+    close: async () => db?.close(),
   }
 }
 
@@ -76,9 +81,10 @@ async function openPostgres(connectionString) {
   const { rows } = await pool.query('select current_database() as name')
   return {
     name: `postgres:${rows[0].name}`,
-    tables: async () => {
+    relations: async () => {
       const { rows } = await pool.query(
-        "select tablename as name from pg_tables where schemaname not in ('pg_catalog', 'information_schema')",
+        `select c.relname as name from pg_class c join pg_namespace n on n.oid = c.relnamespace
+         where n.nspname not like 'pg\\_%' and n.nspname <> 'information_schema'`,
       )
       return rows.map(({ name }) => name)
     },

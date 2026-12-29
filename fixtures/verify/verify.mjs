@@ -78,6 +78,7 @@ const env = childEnvironment({ NEXT_TELEMETRY_DISABLED: '1', BASE_PATH: basePath
 async function start(worktree, portFrom, { env: extraEnv = {}, script = 'dev' } = {}) {
   const serverEnv = { ...env, ...worktree.env, ...extraEnv }
   const port = await freePort()
+  if (interrupted) throw new Error('interrupted')
   const server =
     portFrom === 'PORT'
       ? startProcess('npm', ['run', script], { cwd: worktree.dir, env: { ...serverEnv, PORT: String(port) } })
@@ -148,13 +149,69 @@ const running = []
 let workspace
 let browser
 let services
+let interrupted = false
+let settingUp
+let cleaning
+
+// A setup step can create things until it ends, so an interrupted run waits for it and starts no other.
+function setUp(step) {
+  if (interrupted) throw new Error('interrupted')
+  return (settingUp = step())
+}
+
+async function stopServer(server) {
+  try {
+    const left = await server.owned()
+    if (!left.length) return
+    if (!interrupted) {
+      // Reported before the kill, so cleanup never hides a leak.
+      console.error('still running at the end', left)
+      process.exitCode = 1
+    }
+    await server.kill()
+  } catch (error) {
+    server.killGroup()
+    throw error
+  }
+}
+
+// Runs once, whatever happened before, and one failure does not stop the rest.
+const cleanUp = () => (cleaning ??= removeEverything())
+async function removeEverything() {
+  const notRemoved = [
+    ...(await runEach([['the setup step', () => Promise.allSettled([settingUp])]])),
+    ...(await runEach([
+      ['the browser', async () => browser?.close()],
+      ...running.map((server) => [`process group ${server.pid}`, () => stopServer(server)]),
+    ])),
+    ...(await runEach([...(services?.removals() ?? []), ['the temporary folder', async () => workspace?.remove()]])),
+  ]
+  if (workspace && (await access(workspace.root).then(() => true, () => false))) {
+    console.error(`left behind: ${workspace.root}`)
+    process.exitCode = 1
+  }
+  for (const failure of notRemoved) {
+    console.error(`NOT REMOVED ${failure}`)
+    process.exitCode = 1
+  }
+  return notRemoved
+}
+
+process.on('SIGINT', async () => {
+  if (interrupted) process.exit(130)
+  interrupted = true
+  console.error('Cleaning up. Press Ctrl-C again to exit without it.')
+  await cleanUp()
+  process.exit(130)
+})
+
 try {
-  workspace = await createWorkspace(fixtureDir, { branches: ['competing'], hotEditFile: hotEdit })
+  workspace = await setUp(() => createWorkspace(fixtureDir, { branches: ['competing'], hotEditFile: hotEdit }))
   if (messaging) {
     services = messagingServices({ redisUrl: options['redis-url'], postgresUrl: options['postgres-url'] })
-    await services.create(workspace.worktrees)
+    await setUp(() => services.create(workspace.worktrees))
   }
-  browser = await chromium.launch({ channel: options.channel })
+  browser = await setUp(() => chromium.launch({ channel: options.channel, handleSIGINT: false }))
   const apps = await Promise.all([start(workspace.worktrees[0], 'PORT'), start(workspace.worktrees[1], 'flag')])
 
   await check('GET /healthz returns 200 with PORT and with the port flag', () => apps.map(({ port }) => port))
@@ -217,10 +274,12 @@ try {
   })
 
   await check('POST /api/writes counts each write once, per worktree', async () => {
-    const url = `${apps[0].app}/api/writes`
-    for (const expected of [1, 2]) assert.equal((await getJson(url, { method: 'POST' })).count, expected)
-    assert.equal((await getJson(url)).count, 2)
-    assert.equal((await getJson(`${apps[1].app}/api/writes`)).count, 0)
+    const write = async ({ app }) => (await getJson(`${app}/api/writes`, { method: 'POST' })).count
+    const counts = () => Promise.all(apps.map(async ({ app }) => (await getJson(`${app}/api/writes`)).count))
+    for (const expected of [1, 2]) assert.equal(await write(apps[0]), expected)
+    assert.deepEqual(await counts(), [2, 0])
+    assert.equal(await write(apps[1]), 1)
+    assert.deepEqual(await counts(), [2, 1])
   })
 
   const pages = await Promise.all(apps.map((app) => openPage(browser, app)))
@@ -311,6 +370,7 @@ try {
     for (const { dir } of workspace.worktrees) assert.equal(await git(dir, 'status', '--porcelain'), '')
   })
 } catch (error) {
+  if (interrupted) await new Promise(() => {}) // the signal handler ends the process
   process.exitCode = 1
   results.push({ name: 'failed', check: failed, detail: String(error) })
   console.error(`FAIL ${failed}`)
@@ -318,35 +378,7 @@ try {
   for (const server of running) console.error(server.output())
 }
 
-// Everything below runs whatever happened above, and one failure does not stop the rest.
-const stopServer = async (server) => {
-  try {
-    const left = await server.owned()
-    if (!left.length) return
-    // Reported before the kill, so cleanup never hides a leak.
-    console.error('still running at the end', left)
-    process.exitCode = 1
-    await server.kill()
-  } catch (error) {
-    server.killGroup()
-    throw error
-  }
-}
-const notRemoved = [
-  ...(await runEach([
-    ['the browser', async () => browser?.close()],
-    ...running.map((server) => [`process group ${server.pid}`, () => stopServer(server)]),
-  ])),
-  ...(await runEach([...(services?.removals() ?? []), ['the temporary folder', async () => workspace?.remove()]])),
-]
-if (workspace && (await access(workspace.root).then(() => true, () => false))) {
-  console.error(`left behind: ${workspace.root}`)
-  process.exitCode = 1
-}
-for (const failure of notRemoved) {
-  console.error(`NOT REMOVED ${failure}`)
-  process.exitCode = 1
-}
+const notRemoved = await cleanUp()
 if (options.evidence) {
   const lock = JSON.parse(await readFile(join(fixtureDir, 'package-lock.json'), 'utf8'))
   const framework = fixture.startsWith('next') ? 'next' : 'vite'

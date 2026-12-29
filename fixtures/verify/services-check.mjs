@@ -11,6 +11,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, before, test } from 'node:test'
 import { childEnvironment } from './environment.mjs'
+import { waitFor } from './processes.mjs'
 import { keysIn, messagingServices, randomName, withPostgres, withRedis } from './services.mjs'
 import { createWorkspace } from './workspace.mjs'
 
@@ -18,13 +19,31 @@ const { CHECK_REDIS_URL: redisUrl, CHECK_POSTGRES_URL: postgresUrl, CHECK_CHANNE
 if (!redisUrl || !postgresUrl) throw new Error('CHECK_REDIS_URL and CHECK_POSTGRES_URL are required')
 
 const keep = randomName().replace('fixture', 'keep')
-const keepUrl = Object.assign(new URL(postgresUrl), { pathname: `/${keep}` }).href
+const databaseUrl = (name) => Object.assign(new URL(postgresUrl), { pathname: `/${name}` }).href
+const keepUrl = databaseUrl(keep)
 const worktrees = () => [{ branch: 'main' }, { branch: 'competing' }]
 let dir
 let workspace
 
 // Someone's real data, in tables and keys with the same names as the fixture's.
 const TABLES = ['create table users (id integer primary key, name text)', "insert into users values (1, 'keep me')"]
+const marked = (...owners) => [
+  ...TABLES,
+  'create table fixture_owner (owner text)',
+  ...owners.map((owner) => `insert into fixture_owner values ('${owner}')`),
+]
+const DATABASES = {
+  [keep]: TABLES,
+  [`${keep}_empty_mark`]: marked(),
+  [`${keep}_other_mark`]: marked('someone-else'),
+  [`${keep}_two_marks`]: marked(keep, 'someone-else'),
+}
+const NAMESPACES = {
+  [keep]: undefined,
+  [`${keep}-empty-mark`]: '',
+  [`${keep}-other-mark`]: 'someone-else',
+}
+const sqliteFile = (name) => join(dir, `${name}.sqlite`)
 
 before(async () => {
   dir = await mkdtemp(join(tmpdir(), 'bdev-fixture-services-'))
@@ -32,45 +51,60 @@ before(async () => {
     branches: [],
     hotEditFile: 'packages/web/src/hot-edit.jsx',
   })
-  await withPostgres(postgresUrl, (client) => client.query(`create database ${keep}`))
-  await withPostgres(keepUrl, async (client) => {
-    for (const sql of TABLES) await client.query(sql)
-  })
-  const sqlite = new DatabaseSync(join(dir, 'keep.sqlite'))
-  for (const sql of TABLES) sqlite.exec(sql)
-  sqlite.close()
+  for (const [name, statements] of Object.entries(DATABASES)) {
+    await withPostgres(postgresUrl, (client) => client.query(`create database ${name}`))
+    await withPostgres(databaseUrl(name), async (client) => {
+      for (const sql of statements) await client.query(sql)
+    })
+    const sqlite = new DatabaseSync(sqliteFile(name))
+    for (const sql of statements) sqlite.exec(sql)
+    sqlite.close()
+  }
   await withRedis(redisUrl, async (client) => {
-    await client.set(`${keep}:sidebar:1`, 'keep me')
-    await client.lPush(`${keep}:jobs`, ['keep me', 'and me'])
+    for (const [name, mark] of Object.entries(NAMESPACES)) {
+      if (mark !== undefined) await client.set(`${name}:owner`, mark)
+      await client.set(`${name}:sidebar:1`, 'keep me')
+      await client.lPush(`${name}:jobs`, ['keep me', 'and me'])
+    }
   })
 })
 
 after(async () => {
   await workspace?.remove()
-  await withPostgres(postgresUrl, (client) => client.query(`drop database if exists ${keep}`))
-  await withRedis(redisUrl, (client) => client.del([`${keep}:sidebar:1`, `${keep}:jobs`]))
+  for (const name of Object.keys(DATABASES)) {
+    await withPostgres(postgresUrl, (client) => client.query(`drop database if exists ${name} with (force)`))
+  }
+  await withRedis(redisUrl, async (client) => {
+    const keys = await client.keys(`${keep}*`)
+    if (keys.length) await client.del(keys)
+  })
   await rm(dir, { recursive: true, force: true })
 })
 
 // All that existed before a test, and every fixture database and key on the servers.
 async function everything() {
-  return {
-    databases: await withPostgres(postgresUrl, async (client) => {
-      return (await client.query('select datname from pg_database order by 1')).rows.map(({ datname }) => datname)
-    }),
-    tables: await withPostgres(keepUrl, async (client) => {
-      return (await client.query("select tablename from pg_tables where schemaname = 'public'")).rows
-    }),
-    users: await withPostgres(keepUrl, async (client) => (await client.query('select * from users')).rows),
-    sqlite: (await readFile(join(dir, 'keep.sqlite'))).toString('base64'),
-    files: (await readdir(dir)).sort(),
-    redis: await withRedis(redisUrl, async (client) => [
-      await client.get(`${keep}:sidebar:1`),
-      await client.lRange(`${keep}:jobs`, 0, -1),
-      await keysIn(client, keep),
-      (await client.keys('fixture_*')).sort(),
-    ]),
+  const databases = await withPostgres(postgresUrl, async (client) => {
+    return (await client.query('select datname from pg_database order by 1')).rows.map(({ datname }) => datname)
+  })
+  const rows = {}
+  for (const name of Object.keys(DATABASES)) {
+    await withPostgres(databaseUrl(name), async (client) => {
+      const tables = await client.query("select tablename from pg_tables where schemaname = 'public' order by 1")
+      for (const { tablename } of tables.rows) {
+        rows[`${name}.${tablename}`] = (await client.query(`select * from ${tablename}`)).rows
+      }
+    })
   }
+  const files = {}
+  for (const name of (await readdir(dir)).sort()) files[name] = (await readFile(join(dir, name))).toString('base64')
+  const redis = await withRedis(redisUrl, async (client) => {
+    const entries = {}
+    for (const key of [...(await client.keys(`${keep}*`)), ...(await client.keys('fixture_*'))].sort()) {
+      entries[key] = (await client.type(key)) === 'list' ? await client.lRange(key, 0, -1) : await client.get(key)
+    }
+    return entries
+  })
+  return { databases, rows, files, redis }
 }
 
 async function unchanged(body) {
@@ -89,7 +123,7 @@ async function run(command, args, options) {
 
 const hostile = () => ({
   DATABASE_URL: keepUrl,
-  SQLITE_PATH: join(dir, 'keep.sqlite'),
+  SQLITE_PATH: sqliteFile(keep),
   REDIS_URL: redisUrl,
   REDIS_NAMESPACE: keep,
   QUEUE_NAME: `${keep}:jobs`,
@@ -103,6 +137,8 @@ const hostile = () => ({
   API_PORT: '9',
   WORKER_PORT: '9',
   MODEL_PORT: '9',
+  PGSSLMODE: 'require',
+  PGOPTIONS: '-c default_transaction_read_only=on',
 })
 
 async function verify(args, env) {
@@ -135,30 +171,164 @@ test('an address in the shell is not used', () =>
     assert.match(output, /needs --redis-url/)
   }))
 
-test('the app and its reset refuse data they did not create', () =>
-  unchanged(async () => {
-    const [{ dir: cwd }] = workspace.worktrees
-    const own = { FIXTURE_RUN: keep, REDIS_URL: redisUrl, REDIS_NAMESPACE: `${keep}-own` }
-    const refused = async (command, env, message) => {
-      const { code, output } = await run(...command, { cwd, env: childEnvironment({ ...own, ...env }) })
-      assert.notEqual(code, 0, output)
-      assert.match(output, message)
+const PROGRAMS = { api: 'packages/api/server.mjs', worker: 'packages/worker/server.mjs', reset: 'packages/api/reset.mjs' }
+
+// Runs one program of the app directly, without the launcher. A server that starts is stopped again.
+async function runProgram(program, env) {
+  const child = spawn('node', [PROGRAMS[program]], {
+    cwd: workspace.worktrees[0].dir,
+    env: childEnvironment({ FIXTURE_RUN: keep, REDIS_URL: redisUrl, MODEL_URL: 'http://127.0.0.1:9', ...env }),
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const closed = once(child, 'close')
+  let output = ''
+  let started = false
+  const tooLong = setTimeout(() => child.kill('SIGKILL'), 20_000)
+  for (const stream of [child.stdout, child.stderr]) {
+    stream.on('data', (chunk) => {
+      output += chunk
+      if (started || !/^(api|worker) http/m.test(output)) return
+      started = true
+      setTimeout(() => child.kill('SIGTERM'), 300) // long enough to take a job it should not take
+      setTimeout(() => child.kill('SIGKILL'), 3000).unref()
+    })
+  }
+  const [code] = await closed
+  clearTimeout(tooLong)
+  return { code, output, started }
+}
+
+// Accepts connections, passes everything on, and calls `onData` with each request first.
+async function redisProxy(onData = () => {}) {
+  const { hostname, port } = new URL(redisUrl)
+  const sockets = new Set()
+  const proxy = createServer((socket) => {
+    const upstream = connect({ host: hostname, port: Number(port || 6379) })
+    for (const end of [socket, upstream]) sockets.add(end.on('error', () => {}))
+    socket.on('data', async (chunk) => {
+      socket.pause()
+      await onData(chunk)
+      upstream.write(chunk)
+      socket.resume()
+    })
+    socket.on('close', () => upstream.destroy())
+    upstream.pipe(socket)
+  }).listen(0, '127.0.0.1')
+  await once(proxy, 'listening')
+  const url = Object.assign(new URL(redisUrl), { hostname: '127.0.0.1', port: String(proxy.address().port) }).href
+  const close = () => {
+    for (const socket of sockets) socket.destroy()
+    proxy.close()
+  }
+  return { url, close }
+}
+
+// Someone else marks the namespace between the check that it is empty and our own mark.
+const raceFor = (namespace) =>
+  redisProxy(async (chunk) => {
+    if (!chunk.includes('\r\nNX\r\n')) return
+    await withRedis(redisUrl, (client) => client.set(`${namespace}:owner`, 'someone-else'))
+  })
+
+test('api, worker and reset, started directly, refuse data they did not create', async () => {
+  const own = { SQLITE_PATH: sqliteFile(`${keep}-own`), REDIS_NAMESPACE: `${keep}-own` }
+  // First that they do run on their own data, so that a refusal below is about the data.
+  for (const program of ['api', 'worker', 'api']) {
+    const { started, output } = await runProgram(program, own)
+    assert.ok(started, output)
+  }
+  const reset = await runProgram('reset', own)
+  assert.equal(reset.code, 0, reset.output)
+
+  // A server gets names that do not exist yet, which it must not create. A reset gets its own data.
+  const fresh = { SQLITE_PATH: sqliteFile(`${keep}-new`), REDIS_NAMESPACE: `${keep}-new` }
+  const cases = [
+    ['queue outside the namespace', { QUEUE_NAME: `${keep}:jobs` }, /QUEUE_NAME must start with/],
+    ['queue that only shares the first letters', { QUEUE_NAME: `${keep}-newer:jobs` }, /QUEUE_NAME must start with/],
+    ...Object.keys(DATABASES).flatMap((name) => [
+      [`PostgreSQL ${name}`, { DATABASE_URL: databaseUrl(name) }, new RegExp(`postgres:${name}\\b.* did not create`)],
+      [`SQLite ${name}`, { SQLITE_PATH: sqliteFile(name) }, new RegExp(`sqlite:${name}\\b.* did not create`)],
+    ]),
+    ...Object.keys(NAMESPACES).map((name) => [
+      `Redis ${name}`, { REDIS_NAMESPACE: name }, new RegExp(`Redis namespace ${name}\\b.* did not create`),
+    ]),
+  ]
+  const runs = cases.flatMap(([name, env, message]) =>
+    Object.keys(PROGRAMS).map((program) => [
+      `${program}, ${name}`, program, { ...(program === 'reset' ? own : fresh), ...env }, message,
+    ]),
+  )
+  runs.push(
+    ['reset, missing SQLite file', 'reset', { ...own, SQLITE_PATH: fresh.SQLITE_PATH }, /sqlite:.* did not create/],
+    ['reset, other owner', 'reset', { ...own, FIXTURE_RUN: 'someone-else' }, /someone-else did not create/],
+    ['reset, no Redis address', 'reset', { ...own, REDIS_URL: '' }, /REDIS_URL is required/],
+  )
+  const accepted = []
+  await unchanged(async () => {
+    const next = runs.values()
+    const lane = async () => {
+      for (const [name, program, env, message] of next) {
+        const { code, output, started } = await runProgram(program, env)
+        if (started || code !== 1 || !message.test(output)) accepted.push(`${name}: exit ${code}, started ${started}`)
+      }
     }
-    const reset = ['npm', ['run', 'reset']]
-    const api = ['node', ['packages/api/server.mjs']]
-    const sqlite = join(dir, 'keep.sqlite')
-    await refused(reset, { DATABASE_URL: keepUrl }, /refusing to reset postgres:keep_/)
-    await refused(api, { DATABASE_URL: keepUrl }, /did not create/)
-    await refused(reset, { SQLITE_PATH: sqlite }, /refusing to reset sqlite:keep/)
-    await refused(api, { SQLITE_PATH: sqlite }, /did not create/)
-    await refused(reset, { SQLITE_PATH: join(dir, 'missing.sqlite') }, /ENOENT/)
-    await refused(reset, { QUEUE_NAME: `${keep}:jobs` }, /refusing to reset the queue/)
-    await refused(reset, { REDIS_URL: '' }, /REDIS_URL is required/)
-    // Its own database this time, so that only the namespace is wrong.
-    await refused(api, { REDIS_NAMESPACE: keep }, /holds keys that this fixture did not create/)
-    await refused(reset, { REDIS_NAMESPACE: keep }, /refusing to reset the Redis namespace/)
-    await refused(reset, { FIXTURE_RUN: 'someone-else' }, /someone-else did not create/)
-  }))
+    await Promise.all(Array.from({ length: 8 }, lane))
+    assert.deepEqual(accepted, [])
+  })
+})
+
+test('api and worker refuse a namespace that someone else marks first', async () => {
+  for (const program of ['api', 'worker']) {
+    const namespace = `${keep}-race-${program}`
+    const proxy = await raceFor(namespace)
+    const before = await everything()
+    try {
+      const env = { REDIS_URL: proxy.url, REDIS_NAMESPACE: namespace, SQLITE_PATH: sqliteFile(namespace) }
+      const { code, output, started } = await runProgram(program, env)
+      assert.deepEqual([code, started], [1, false], output)
+      assert.match(output, /did not create/)
+    } finally {
+      proxy.close()
+    }
+    before.redis[`${namespace}:owner`] = 'someone-else'
+    assert.deepEqual(await everything(), before)
+  }
+})
+
+test('a run refuses a namespace that already holds keys, and does not delete them', async () => {
+  const services = messagingServices({ redisUrl, run: `${keep}-used` })
+  await withRedis(redisUrl, (client) => client.set(`${keep}-used:main:jobs`, 'keep me'))
+  await unchanged(async () => {
+    await assert.rejects(services.create(worktrees()), /already holds keys/)
+    assert.deepEqual(services.removals(), [])
+    assert.deepEqual(await services.remove(), [])
+  })
+})
+
+test('a run refuses a namespace that someone else marks first', async () => {
+  const run = `${keep}-lost`
+  const proxy = await raceFor(`${run}:main`)
+  const before = await everything()
+  try {
+    const services = messagingServices({ redisUrl: proxy.url, run })
+    await assert.rejects(services.create(worktrees()), /already marked/)
+    assert.deepEqual(services.removals(), [])
+    assert.deepEqual(await services.remove(), [])
+  } finally {
+    proxy.close()
+  }
+  before.redis[`${run}:main:owner`] = 'someone-else'
+  assert.deepEqual(await everything(), before)
+})
+
+test('pattern characters in a name do not reach other keys', async () => {
+  await withRedis(redisUrl, (client) => client.set(`${keep}-other:main:sidebar:1`, 'keep me'))
+  await unchanged(async () => {
+    const services = messagingServices({ redisUrl, run: `${keep}-*` })
+    await services.create(worktrees())
+    assert.deepEqual(await services.remove(), [])
+  })
+})
 
 test('a failure on the second database removes the first and keeps the one that was in the way', () =>
   unchanged(async () => {
@@ -212,20 +382,9 @@ test('an unusable Redis or PostgreSQL address fails in bounded time and leaves n
 
 test('databases are still dropped when Redis goes away, and the keys are reported', () =>
   unchanged(async () => {
-    const { hostname, port } = new URL(redisUrl)
-    const sockets = new Set()
-    const proxy = createServer((socket) => {
-      const upstream = connect({ host: hostname, port: Number(port || 6379) })
-      for (const end of [socket, upstream]) sockets.add(end.on('error', () => {}))
-      socket.pipe(upstream).pipe(socket)
-    }).listen(0, '127.0.0.1')
-    await once(proxy, 'listening')
-    const through = new URL(redisUrl)
-    through.hostname = '127.0.0.1'
-    through.port = String(proxy.address().port)
-    const services = messagingServices({ redisUrl: through.href, postgresUrl })
+    const proxy = await redisProxy()
+    const services = messagingServices({ redisUrl: proxy.url, postgresUrl })
     await services.create(worktrees())
-    for (const socket of sockets) socket.destroy()
     proxy.close()
     const { databases } = await everything()
     assert.equal(databases.filter((name) => name.startsWith('fixture_')).length, 2)
@@ -248,3 +407,34 @@ test('a run whose Redis is unreachable fails quickly and leaves no database or f
     assert.doesNotMatch(output, /NOT REMOVED/)
     assert.deepEqual(left, [])
   }))
+
+for (const [moment, ready] of [['the setup', /^/], ['the checks', /^ok   GET \/__bdev_marker/m]]) {
+  test(`Ctrl-C during ${moment} removes everything`, () =>
+    unchanged(async () => {
+      const tmp = await mkdtemp(join(tmpdir(), 'bdev-fixture-run-'))
+      const args = ['verify.mjs', 'messaging-app', '--redis-url', redisUrl, '--postgres-url', postgresUrl]
+      if (channel) args.push('--channel', channel)
+      const child = spawn('node', args, {
+        cwd: import.meta.dirname,
+        env: { ...process.env, FIXTURE_TMPDIR: tmp },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      try {
+        let output = ''
+        for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => (output += chunk))
+        const closed = once(child, 'close')
+        await waitFor(moment, async () => ready.test(output) && (await readdir(tmp)).length)
+        child.kill('SIGINT')
+        const [code] = await closed
+        assert.equal(code, 130, output)
+        assert.doesNotMatch(output, /NOT REMOVED/)
+        assert.deepEqual(await readdir(tmp), [])
+        // Every server of a run has the folder in its command line or was started by one that has.
+        const { output: processes } = await run('ps', ['-A', '-o', 'args='])
+        assert.ok(!processes.includes(tmp), processes)
+      } finally {
+        child.kill('SIGKILL')
+        await rm(tmp, { recursive: true, force: true })
+      }
+    }))
+}

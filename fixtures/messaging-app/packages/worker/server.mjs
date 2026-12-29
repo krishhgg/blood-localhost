@@ -1,7 +1,7 @@
 // Takes one job at a time from Redis, asks the model for a summary of what is left, and stores it.
 // A job stays in the processing list until it is finished, so a killed worker does not lose it.
-import { openDatabase } from '@fixture/shared/database.mjs'
 import { openRedis } from '@fixture/shared/redis.mjs'
+import { openResources } from '@fixture/shared/resources.mjs'
 import { serve } from '@fixture/shared/service.mjs'
 import { readSettings } from '@fixture/shared/settings.mjs'
 
@@ -12,9 +12,7 @@ if (!modelUrl) throw new Error('MODEL_URL is required')
 const settings = await readSettings()
 const { redisNamespace, queue } = settings
 const processing = `${queue}:processing`
-const db = await openDatabase(settings)
-await db.claim(settings.owner)
-const redis = await openRedis(settings.redisUrl)
+const { db, redis } = await openResources(settings)
 const blocking = await openRedis(settings.redisUrl)
 
 async function summarize({ userId, attempt }) {

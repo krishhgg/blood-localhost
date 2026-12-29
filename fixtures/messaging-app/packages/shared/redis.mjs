@@ -34,12 +34,15 @@ export async function keysIn(client, namespace) {
   return keys
 }
 
-// Marks an empty namespace as created by this fixture, and refuses one that holds other data.
+export async function namespaceState(client, { redisNamespace, owner }) {
+  const mark = await client.get(ownerKey(redisNamespace))
+  if (mark === owner) return 'ours'
+  return mark === null && !(await keysIn(client, redisNamespace)).length ? 'empty' : 'foreign'
+}
+
+// Marks an empty namespace. Fails if someone else has marked it since it was checked.
 export async function claimNamespace(client, { redisNamespace, owner }) {
-  const key = ownerKey(redisNamespace)
-  if (await client.exists(key)) return
-  if ((await keysIn(client, redisNamespace)).length) {
-    throw new Error(`Redis namespace ${redisNamespace} holds keys that this fixture did not create`)
+  if ((await client.set(ownerKey(redisNamespace), owner, { NX: true })) !== 'OK') {
+    throw new Error(`Redis namespace ${redisNamespace} was just marked by a process that ${owner} did not create`)
   }
-  await client.set(key, owner, { NX: true })
 }

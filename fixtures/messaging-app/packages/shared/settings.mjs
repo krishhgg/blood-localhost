@@ -12,6 +12,8 @@ export async function readSettings(env = process.env) {
   const { marker } = await readIdentity(appDir)
   if (!env.REDIS_URL) throw new Error('REDIS_URL is required')
   const redisNamespace = env.REDIS_NAMESPACE || `messaging:${marker}`
+  const queue = env.QUEUE_NAME || `${redisNamespace}:jobs`
+  if (!queue.startsWith(`${redisNamespace}:`)) throw new Error(`QUEUE_NAME must start with ${redisNamespace}:`)
   return {
     // Written into the database and the namespace when they are created. A reset needs the same one.
     owner: env.FIXTURE_RUN || marker,
@@ -19,7 +21,7 @@ export async function readSettings(env = process.env) {
     sqlitePath: env.SQLITE_PATH || join(appDir, '.fixture-data', `messaging-${marker}.sqlite`),
     redisUrl: env.REDIS_URL,
     redisNamespace,
-    queue: env.QUEUE_NAME || `${redisNamespace}:jobs`,
+    queue,
   }
 }
 

@@ -16,6 +16,8 @@ export function parseUrl(option, text) {
 }
 
 export async function withPostgres(url, use) {
+  // `pg` fills in whatever the address leaves out from PGSSLMODE, PGOPTIONS and similar variables.
+  for (const name of Object.keys(process.env)) if (name.startsWith('PG')) delete process.env[name]
   const client = new pg.Client({
     connectionString: url,
     connectionTimeoutMillis: TIMEOUT_MS,
@@ -47,7 +49,8 @@ export async function withRedis(url, use) {
 
 export async function keysIn(client, namespace) {
   const keys = []
-  for await (const batch of client.scanIterator({ MATCH: `${namespace}:*` })) keys.push(...batch)
+  const pattern = `${namespace.replace(/[\\*?[\]]/g, '\\$&')}:*`
+  for await (const batch of client.scanIterator({ MATCH: pattern })) keys.push(...batch)
   return keys.sort()
 }
 
@@ -94,8 +97,12 @@ export function messagingServices({ redisUrl, postgresUrl, run = randomName(), d
           worktree.env.DATABASE_URL = url.href
         }
         await withRedis(redisUrl, async (client) => {
+          if ((await keysIn(client, namespace)).length) throw new Error(`Redis namespace ${namespace} already holds keys`)
           namespaces.push(namespace)
-          await client.set(`${namespace}:owner`, run, { NX: true })
+          if ((await client.set(`${namespace}:owner`, run, { NX: true })) !== 'OK') {
+            namespaces.pop() // it exists, so it is not ours
+            throw new Error(`Redis namespace ${namespace} is already marked`)
+          }
         })
       }
     },
