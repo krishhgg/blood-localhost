@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Checks that an app gets ready and stays ready beside a child whose open files nobody may read, and that such a
-child alone never makes it ready. On Linux a sandboxed browser that a dev server starts is such a child. Other
-systems have no call that hides a process of the same user, so there is nothing to check there.
+child alone never makes it ready. On Linux that is a process with PR_SET_DUMPABLE 0, and a Chrome that a dev server
+starts and that uses its setuid sandbox. A Chrome that uses user namespaces instead hides nothing. Then the two
+browser cases check nothing, and a NOTE line says so. Other systems have no call that hides a process of the same
+user, so there is nothing to check there.
 
 Usage: verify-hidden-child.py <bdev> [<chrome>]
 
-<chrome> is a Chrome or Chromium with a working sandbox. Without it, `google-chrome` is used if it is installed.
+<chrome> is a Chrome or Chromium. Without it, `google-chrome` is used if it is installed.
 """
 
 import json
@@ -20,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 LIMIT_MS = 20_000
+HIDES_NOTHING = "this Chrome hides nothing, so this case did not check what it is for. The app was ready beside it:"
 # HOW: "early" starts the child before the app listens, "late" when `go` exists. "apart" puts it into its own
 # session. "only" leaves the socket to the child alone. "browser" starts a real browser, as Puppeteer does it.
 APP = r'''import ctypes, http.server, os, pathlib, socket, subprocess, sys, threading, time
@@ -107,6 +110,28 @@ def is_renderer(pid):
         return False  # It has ended.
 
 
+def describe(pids):
+    """One line for each process, with what tells the kinds of sandbox apart."""
+    lines = []
+    for pid in pids:
+        try:
+            # A child of Chrome joins its words with spaces.
+            command = Path(f"/proc/{pid}/cmdline").read_text().replace("\0", " ").split()
+            facts = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines() if ":" in line)
+        except OSError:
+            continue  # It has ended.
+        try:
+            os.listdir(f"/proc/{pid}/fd")
+            files = "readable"
+        except OSError as err:
+            files = type(err).__name__
+        kind = next((word[7:] for word in command if word.startswith("--type=")), "-")
+        shown = " ".join(f"{name}={'/'.join(facts.get(name, '?').split())}" for name in
+                         ("PPid", "State", "Seccomp", "NoNewPrivs", "NSpid"))
+        lines.append(f"  {pid} {facts.get('Name', '?').strip()} type={kind} files={files} {shown}")
+    return "\n".join(lines) or "  no process"
+
+
 def reason(snap):
     return "{code}: {message}".format(**snap["failure"]) if snap["failure"] else "no failure given"
 
@@ -132,8 +157,7 @@ def check(bdev, tmp, chrome, how):
     def service():
         return json.loads(cli("list").stdout)["services"][0]
 
-    # The page of a browser runs in its sandbox. Its helpers alone would not show that it works.
-    wanted = is_renderer if "browser" in how else bool
+    browser = "browser" in how
     try:
         ran = cli("run", "--cwd", repo, "--adapter", "custom", "--ready-timeout-ms", LIMIT_MS if "only" not in how else 4000,
                   tail=("--", sys.executable, "app.py", how, home, chrome or "-"))
@@ -147,7 +171,14 @@ def check(bdev, tmp, chrome, how):
         assert ran.returncode == 0 and snap["ready"], (snap["state"], reason(snap))
         root = snap["process"]["pid"]
         (home / "go").touch()
-        wait_for("child with unreadable files", lambda: any(map(wanted, below(root)[1])))
+        try:
+            # The page of a browser runs in its sandbox. Its helpers alone would not show that it works.
+            if browser:
+                wait_for("renderer", lambda: any(map(is_renderer, below(root)[0])))
+            else:
+                wait_for("child with unreadable files", lambda: below(root)[1])
+        except AssertionError as err:
+            raise AssertionError(f"{err}. Below the app:\n{describe(below(root)[0])}") from None
         # A daemon that refuses the port because of the child gives up readiness within this time.
         end = time.monotonic() + 5
         while time.monotonic() < end:
@@ -155,7 +186,10 @@ def check(bdev, tmp, chrome, how):
             assert now["ready"] and now["process"]["pid"] == root, (now["state"], reason(now))
             time.sleep(.2)
         children, hidden = below(root)
-        assert any(map(wanted, hidden)), "the hidden child has ended"
+        if browser and any(map(is_renderer, children)) and not hidden:
+            return f"{HIDES_NOTHING}\n{describe(children)}"
+        assert any(map(is_renderer, hidden)) if browser else hidden, \
+            f"the hidden child has ended. Below the app:\n{describe(children)}"
         return f"ready for 5s with {len(hidden)} unreadable of {len(children)} children"
     finally:
         cli("daemon", "stop")
@@ -177,7 +211,8 @@ def main(bdev, chrome, tmp):
 
     def run(how):
         try:
-            return f"PASS {how}: {check(bdev, tmp, chrome, how)}", True
+            said = check(bdev, tmp, chrome, how)
+            return f"{'NOTE' if said.startswith(HIDES_NOTHING) else 'PASS'} {how}: {said}", True
         except Exception as err:  # Report every case before failing.
             return f"FAIL {how}: {type(err).__name__} {err}", False
 
