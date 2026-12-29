@@ -106,7 +106,7 @@ Every run builds a new repository with one worktree per app and installs the dep
 | Close the pages and wait | `idle` | Memory and CPU over 10 seconds |
 | Sleep and wait | `sleep_ms`, `asleep` | The tool's command; memory and CPU |
 | Open the sleeping page | `wake_ms` | Navigation, usable page |
-| Tear down | `teardown_ms` | The tool's own commands, until they return |
+| Tear down | `teardown_ms` | The tool's own commands, until they return. Only written if every step worked within 90 seconds, no process was left, and Ctrl-C had not come |
 
 In the `awake` control, everything stays up for a second window (`left awake`) and the pages are then opened again (`revisit_ms`). Compare `wake_ms` with that.
 

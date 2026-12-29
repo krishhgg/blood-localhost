@@ -3,7 +3,8 @@ import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { getEventListeners, once } from 'node:events'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import fs, { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { createServer } from 'node:net'
 import { cpus, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -383,6 +384,7 @@ test('an ordinary run passes and tells the workload from the tool', async () => 
   const idle = records.find(({ type, phase }) => type === 'processes' && phase === 'idle')
   assert.equal(idle.supervisor.processes, 0)
   assert.ok(idle.workload.processes >= 2 && idle.workload.memory_mb > 10, JSON.stringify(idle))
+  assert.equal(teardownTimes(records).length, 1)
 })
 
 test('a page from the wrong branch fails the run', async () => {
@@ -401,10 +403,39 @@ test('a page from the wrong branch fails the run', async () => {
 })
 
 test('processes that outlive teardown fail the run and are then removed', async () => {
-  const { result } = await bench(broken(() => ({ teardown: async () => {} })))
+  const { result, records } = await bench(broken(() => ({ teardown: async () => {} })))
   assert.equal(result.status, 'failed')
   assert.equal(result.failed_in, 'teardown')
   assert.match(result.reason, /left running: 0 supervisor, [2-9]\d* workload/)
+  assert.deepEqual(teardownTimes(records), [])
+})
+
+test('the teardown time does not contain the wait for processes that end a little later', async () => {
+  let stopped
+  const { result, records } = await bench(broken((tool) => ({
+    teardown: async () => void (stopped = delay(1000).then(() => tool.teardown())),
+  })), { count: 1 })
+  await stopped
+  assert.equal(result.status, 'passed', result.reason)
+  const [{ value }] = teardownTimes(records)
+  assert.ok(value < 500, `${value} ms`)
+})
+
+test('a process table that cannot be read leaves no teardown time behind', async (t) => {
+  const { mock } = t.mock.method(fs, 'readdir')
+  syncBuiltinESMExports()
+  t.after(() => {
+    mock.restore()
+    syncBuiltinESMExports()
+  })
+  const { result, records } = await bench(broken((tool) => ({
+    async teardown(failed) {
+      await tool.teardown(failed)
+      mock.mockImplementationOnce(() => Promise.reject(new Error('no /proc')))
+    },
+  })), { count: 1 })
+  assert.deepEqual([result.status, result.reason], ['failed', 'process table: no /proc'])
+  assert.deepEqual(teardownTimes(records), [])
 })
 
 test('Ctrl-C before the end of teardown means not measured, whatever the teardown then does', async () => {
@@ -430,9 +461,10 @@ test('Ctrl-C before the end of teardown means not measured, whatever the teardow
 test('Ctrl-C while a leftover is waited for does not hide it', async () => {
   const abort = new AbortController()
   const teardown = async () => void setTimeout(() => abort.abort(new Error('Ctrl-C')), 1000)
-  const { result } = await bench(broken(() => ({ teardown })), { count: 1, signal: abort.signal })
+  const { result, records } = await bench(broken(() => ({ teardown })), { count: 1, signal: abort.signal })
   assert.deepEqual([result.status, result.stop], ['not-measured', 'Ctrl-C'])
   assert.match(result.problems.map(({ text }) => text).join(), /left running/)
+  assert.deepEqual(teardownTimes(records), [])
 })
 
 test('a teardown with a failed step leaves no time behind', async () => {

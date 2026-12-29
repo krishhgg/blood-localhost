@@ -232,6 +232,7 @@ export async function runScenario({
     for (const failure of await runEach(steps)) fail(new Error(failure))
   }
   await attempt(contexts.map((context, i) => [`browser context ${i + 1}`, () => context.close()]))
+  let teardownMs // stays empty without a teardown, after a failed step and over the time limit
   if (tool) {
     // pwt 0.4.0 refuses to stop a server within about half a second of a wake. Every tool gets the
     // same pause, and it is not part of the measurement.
@@ -244,16 +245,17 @@ export async function runScenario({
     let ms
     const failures = await runEach([['teardown', async () => (ms = await timed(() => tool.teardown(failed)))]], teardownLimitMs)
     for (const failure of failures) fail(new Error(failure))
-    // Only for a teardown that worked and that Ctrl-C did not disturb. Not inside the step: over the
-    // limit, it can still finish when the run has already ended.
-    if (allWorked && !failures.length && !signal?.aborted) sample('teardown_ms', ms)
+    // Not inside the step: over the limit, it can still finish when the run has already ended.
+    if (allWorked && !failures.length) teardownMs = ms
   }
-  let left = []
+  let left // stays empty if the process table cannot be read
   await attempt([['process table', async () => (left = await waitUntilGone(tag, 5000))]])
   // The teardown ends here. Ctrl-C before this point disturbed it, so a run that had not failed yet
   // starts again. One that had failed keeps that result.
   if (signal?.aborted && status === 'passed') [status, error, stop] = ['not-measured', signal.reason, signal.reason.message]
-  if (left.length) {
+  // The time is that of the tool's own commands. It counts only if they are known to have left nothing.
+  if (teardownMs !== undefined && left?.length === 0 && !signal?.aborted) sample('teardown_ms', teardownMs)
+  if (left?.length) {
     // Counted before the cleanup, so cleaning up never hides a leak.
     const count = (role) => left.filter((entry) => entry.role === role).length
     fail(new Error(`left running: ${count('supervisor')} supervisor, ${count('workload')} workload processes`))
