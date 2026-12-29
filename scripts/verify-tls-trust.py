@@ -31,22 +31,31 @@ exit $code
 """
 
 # Knows one certificate and, apart from it, its trust settings. `refuse` is a user who cancels.
+# Like macOS it goes by the certificate in the file it is given, and `kill` ends bdev at that step.
 SECURITY = """#!/bin/sh
-chain="$HOME/chain"
+chain="$HOME/chain" step=$1
+for last; do :; done
+[ "$(cat "$HOME/kill" 2>/dev/null)" = "$step" ] && kill -9 $PPID && exit 1
 refused() { [ -e "$HOME/refuse" ] && echo "cancelled by the user" >&2; }
-case $1 in
+fp_of() { openssl x509 -in "$1" -noout -fingerprint -sha256 2>/dev/null | sed 's/.*=//; s/://g'; }
+trusts() { fp=$(fp_of "$1") && [ -n "$fp" ] && [ "$fp" = "$(cat "$chain.trusted" 2>/dev/null)" ]; }
+case $step in
   find-certificate) [ -e "$HOME/locked" ] && exit 36
-    [ -e "$chain" ] && printf 'SHA-256 hash: %s\\nSHA-1 hash: AB\\n' "$(tr a-f A-F <"$chain")"; exit 0 ;;
-  verify-cert) [ -e "$chain.trusted" ] ;;
-  add-trusted-cert) [ -e "$HOME/err" ] && cp "$HOME/err" "$HOME/err-seen"; cp "$HOME/fp" "$chain"; refused && exit 1; touch "$chain.trusted" ;;
+    [ -e "$chain" ] || exit 0
+    case " $* " in *" -p "*) cat "$HOME/unrelated.pem" "$chain" ;;
+      *) printf 'SHA-256 hash: %s\nSHA-1 hash: AB\n' "$(fp_of "$chain")" ;; esac ;;
+  verify-cert) trusts "$last" ;;
+  add-trusted-cert) [ -e "$HOME/err" ] && cp "$HOME/err" "$HOME/err-seen"
+    cp "$last" "$chain"; refused && exit 1; fp_of "$last" >"$chain.trusted" ;;
   delete-certificate)
     case " $* " in *" -t "*)
       refused && exit 1
-      [ -e "$chain.trusted" ] || { echo "no trust settings" >&2; exit 1; }
+      trusts "$chain" || { echo "no trust settings" >&2; exit 1; }
       rm "$chain.trusted" ;;
     esac
     rm "$chain" ;;
-  remove-trusted-cert) refused && exit 1; rm "$chain.trusted" ;;
+  remove-trusted-cert) refused && exit 1; trusts "$last" || { echo "no trust settings" >&2; exit 1; }
+    rm "$chain.trusted" ;;
   *) exit 2 ;;
 esac
 """
@@ -61,7 +70,6 @@ class Fixture:
         self.env = {"HOME": str(home), "PATH": f"{self.tools}:/usr/bin:/bin", "REAL_CERTUTIL": str(REAL),
                     **{key: os.environ[key] for key in ("LD_LIBRARY_PATH", "TMPDIR") if key in os.environ}}
         self.fp = self.tls("init")["ca_fingerprint_sha256"]
-        (home / "fp").write_text(self.fp)
         self.nick = f"Blood Localhost Dev CA ({self.fp[:16]})"
 
     def tool(self, name, text):
@@ -105,6 +113,12 @@ class Fixture:
         self.certutil("-N", "--empty-password")
         self.certutil("-A", "-t", "C,,", "-n", "unrelated", "-i", self.other())
         return self
+
+    def stand_in(self):
+        """Replaces `security`. Gives its certificate, its trust settings and the user's refusal."""
+        shutil.copy(self.other(), self.home / "unrelated.pem")
+        self.tool("security", SECURITY)
+        return self.home / "chain", self.home / "chain.trusted", self.home / "refuse"
 
     def other(self, name="other"):
         """The CA of another state folder. NSS sees the same subject name as in ours."""
@@ -289,8 +303,7 @@ def linux_nss_password(fx):
 
 
 def macos_stand_in(fx):
-    fx.tool("security", SECURITY)
-    chain, trusted, refuse = fx.home / "chain", fx.home / "chain.trusted", fx.home / "refuse"
+    chain, trusted, refuse = fx.stand_in()
     done = fx.tls("trust")
     assert done["action"] == "trusted", fx.brief(done)
     fx.shows(True, True)
@@ -330,11 +343,16 @@ def macos_stand_in(fx):
     # Deleted by hand. Its trust settings stay behind and must go as well.
     fx.tls("trust")
     chain.unlink()
-    fx.shows(False, False, "no longer")
+    fx.shows(False, False, "no longer", "still trusts it", "bdev tls untrust")
     refuse.touch()
     assert fx.refused("untrust")[0] == "TLS_UNTRUST_FAILED" and trusted.exists()
     refuse.unlink()
     assert fx.tls("untrust")["action"] == "untrusted" and not trusted.exists()
+    fx.tls("trust")
+    chain.unlink()
+    trusted.unlink()
+    fx.shows(False, False, "no longer", "bdev tls trust")
+    assert fx.tls("untrust")["action"] == "already_untrusted"
 
     # Installed, but the trust settings were never written.
     refuse.touch()
@@ -342,6 +360,106 @@ def macos_stand_in(fx):
     refuse.unlink()
     fx.shows(True, False, "does not trust")
     assert fx.tls("untrust")["action"] == "untrusted" and not chain.exists()
+
+
+def macos_own_copy(fx):
+    """`untrust` removes exactly the certificate that was trusted, whatever happened to `ca.pem` since."""
+    chain, trusted, refuse = fx.stand_in()
+    tls = fx.state / "tls"
+    current, copy, saved = tls / "ca.pem", tls / "trusted-ca.pem", tls / "tls-state.json"
+    good = current.read_bytes()
+
+    def damage():
+        current.write_text("damaged")
+
+    def rotate():
+        assert fx.tls("init", "--rotate-ca")["action"] == "rotated_ca"
+        fx.shows(False, False, "earlier CA", "bdev tls untrust")
+        assert fx.refused("trust")[0] == "TLS_TRUST_CONFLICT"
+
+    def install(complete):
+        """`complete` is false for a user who cancels the window: installed, without trust settings."""
+        refuse.touch()
+        if complete:
+            refuse.unlink()
+            assert fx.tls("trust")["action"] == "trusted"
+        else:
+            assert fx.refused("trust")[0] == "TLS_TRUST_FAILED"
+            refuse.unlink()
+        assert copy.read_bytes() == current.read_bytes() and chain.exists() and trusted.exists() == complete
+        assert "PRIVATE" not in copy.read_text()
+
+    def removed(action="untrusted"):
+        done = fx.tls("untrust")
+        assert done["action"] == action and done["trust_problem"] is None, fx.brief(done)
+        assert not chain.exists() and not trusted.exists() and not copy.exists()
+        assert json.loads(saved.read_text())["trusted_ca_fingerprint"] is None
+
+    # With full trust, after a cancelled window, and after the certificate was deleted by hand.
+    # Without the copy, an unchanged ca.pem has the same certificate.
+    for change in (damage, current.unlink, rotate, copy.unlink):
+        for complete, by_hand in ((True, False), (False, False), (True, True)):
+            install(complete)
+            if by_hand:
+                chain.unlink()
+            change()
+            removed()
+            if change is not rotate:
+                current.write_bytes(good)
+            good = current.read_bytes()
+
+    # Without both, the certificate is read back from the keychain.
+    for change in (damage, current.unlink, rotate):
+        for lose in (copy.unlink, lambda: copy.write_bytes(fx.other().read_bytes())):
+            for complete in (True, False):
+                install(complete)
+                lose()
+                change()
+                if change is not rotate:
+                    fx.shows(True, False, "no copy", "bdev tls untrust")
+                if complete:
+                    refuse.touch()
+                    assert fx.refused("untrust")[0] == "TLS_UNTRUST_FAILED" and chain.exists() and trusted.exists()
+                    refuse.unlink()
+                removed()
+                if change is not rotate:
+                    current.write_bytes(good)
+                good = current.read_bytes()
+
+    # Nothing is left to ask macOS with. That is no clean removal, but it does not hold the user either.
+    install(True)
+    fp = fx.tls("status")["ca_fingerprint_sha256"]
+    for lost in (chain, copy, current):
+        lost.unlink()
+    fx.shows(False, False, "no copy", "bdev tls untrust")
+    done = fx.tls("untrust")
+    assert (done["action"], done["trust_installed"], done["trusted"]) == ("untracked", None, False), fx.brief(done)
+    assert all(word in done["trust_problem"] for word in (fp, "Blood Localhost", "could not check", "Keychain Access"))
+    assert trusted.exists() and fx.tls("untrust")["action"] == "already_untrusted"
+    current.write_bytes(good)
+    trusted.unlink()
+
+    # Ended after the copy was written, before and after the state named it.
+    before = saved.read_bytes()
+    (fx.home / "kill").write_text("add-trusted-cert")
+    fx.killed("trust")
+    (fx.home / "kill").unlink()
+    assert copy.read_bytes() == good and not chain.exists()
+    fx.shows(False, False, "no longer")
+    removed("already_untrusted")
+    copy.write_bytes(good)
+    saved.write_bytes(before)
+    fx.shows(False, False)
+    assert fx.tls("untrust")["action"] == "already_untrusted"
+    assert fx.tls("init", "--rotate-ca")["action"] == "rotated_ca"
+    install(True)
+    removed()
+
+    # A copy that cannot be written stops `trust` before it touches the state or the keychain.
+    before = saved.read_bytes()
+    copy.symlink_to(fx.home / "elsewhere")
+    fx.refused("trust")
+    assert saved.read_bytes() == before and not chain.exists()
 
 
 def macos_real_keychain(fx):
@@ -382,6 +500,9 @@ def macos_real_keychain(fx):
         assert added.returncode == 0 and there(fx.fp), added.stderr
     fx.shows(True, False, "does not trust")
 
+    # The certificate to remove is then only in the keychain, and `untrust` has to read it from there.
+    assert fx.tls("init", "--rotate-ca")["action"] == "rotated_ca"
+    (fx.state / "tls/trusted-ca.pem").unlink()
     # Nothing was trusted, so this needs no password. With real trust settings macOS may ask for one.
     assert fx.tls("untrust")["action"] == "untrusted"
     assert not there(fx.fp), "the certificate is still in the keychain"
@@ -397,7 +518,7 @@ def main():
             sys.exit("refused: --real-keychain runs only on a GitHub-hosted Mac")
         cases = [macos_real_keychain]
     elif sys.platform == "darwin":
-        cases.append(macos_stand_in)
+        cases += [macos_stand_in, macos_own_copy]
     else:
         cases.append(linux_export_only)
         if REAL:
