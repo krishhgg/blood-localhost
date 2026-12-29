@@ -1,0 +1,284 @@
+namespace bdev.runtime
+
+// A stop or a start must not give up on one reading of a process that is ours. The apps here change
+// what their own environment shows, so each case is made on purpose and does not wait for a race:
+// `hide` cannot be read, `bare` has an environment without our nonce, `blank` looks like a process
+// inside `exec` (an empty environment on Linux), and `other` carries the nonce of another launch.
+
+priv const NONCE_APP: str = "import ctypes, os, sys, time\nd, kids = sys.argv[1], sys.argv[2]\nwho = 'root'\nif kids == 'child' and os.fork() == 0: who = 'child'\nlibc = ctypes.CDLL(None)\nlibc.getenv.restype = ctypes.c_void_p\nkey = b'BDEV_LAUNCH_NONCE='\nname = libc.getenv(key[:-1]) - len(key)\nstart, size = name, len(key) + 16\nif sys.platform == 'linux':\n    f = open('/proc/self/stat').read().rsplit(')', 1)[1].split()\n    start, size = int(f[47]), int(f[48]) - int(f[47])\nsaved = ctypes.string_at(start, size)\nfirst = ctypes.string_at(name + len(key), 1)\ndef show(mode):\n    ctypes.memmove(start, saved, size)\n    if mode == 'hide': ctypes.memmove(name + len(key), b'z', 1)\n    if mode == 'other': ctypes.memmove(name + len(key), b'2' if first == b'1' else b'1', 1)\n    if mode == 'bare' or (mode == 'blank' and sys.platform != 'linux'): ctypes.memmove(name, b'X', 1)\n    if mode == 'blank' and sys.platform == 'linux': ctypes.memset(start, 0, size)\ndef put(path, text):\n    with open(path + '.part', 'w') as f: f.write(text)\n    os.rename(path + '.part', path)\nput(d + '/' + who + '.pid', str(os.getpid()))\nlast, end = '', time.time() + 60\nwhile time.time() < end:\n    try: want = open(d + '/' + who).read()\n    except OSError: want = ''\n    if want and want != last:\n        last = want\n        if want == 'exit': os._exit(0)\n        if want == 'headless':\n            import threading\n            threading.Thread(target=lambda: (time.sleep(0.3), put(d + '/' + who + '.ack', want), time.sleep(60))).start()\n            libc.pthread_exit(None)\n        show('hide' if want == 'blink' else want)\n        put(d + '/' + who + '.ack', want)\n        if want == 'blink':\n            time.sleep(0.12)\n            show('ours')\n    time.sleep(0.005)\n"
+priv const LATE_NONCE_APP: str = "import ctypes, http.server, os, sys, threading, time\nlibc = ctypes.CDLL(None)\nlibc.getenv.restype = ctypes.c_void_p\nnonce = libc.getenv(b'BDEV_LAUNCH_NONCE')\nfirst = ctypes.string_at(nonce, 1)\ntime.sleep(0.6)\nctypes.memmove(nonce, b'z', 1)\nif sys.argv[2] == 'moment':\n    time.sleep(0.5)\n    ctypes.memmove(nonce, first, 1)\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n    def log_message(self, *a): pass\nhttp.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n"
+
+/// Puts the root or the child in one mode and waits until it is in it.
+priv fn show_nonce(dir: str, who: str, mode: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000u64
+    try {
+        std.sys.write_text(std.path.join(dir, "${who}.part"), mode)?
+        std.sys.Fs.rename(std.path.join(dir, "${who}.part"), std.path.join(dir, who))?
+        let ack = std.path.join(dir, "${who}.ack")
+        while std.sys.Clock.now() < deadline {
+            if std.sys.Fs.exists(ack)? && std.sys.Fs.read_text(ack)? == mode { return true }
+            wait_brief_ms(2u64)
+        }
+        false
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
+}
+
+priv fn start_nonce_app(dir: str, kids: str) -> Option<(SupervisedLaunch, Option<BasicProcInfo>)> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Poll, std.os.Libc, std.sys.ProcSys,
+    std.test.Asserts, OsProcSys,
+} {
+    try {
+        let spec = bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+            command: ["python3", "-u", "-c", NONCE_APP, dir.clone(), kids.clone()], cwd: dir.clone(),
+            expected_port: 49741u16, readiness: bdev.adapters.HttpReadinessContract { path: "/" },
+        })?
+        let handle = spawn_supervised_launch(bdev.kernel.ServiceId { value: 97u64 }, bdev.kernel.Incarnation { value: 1u64 },
+            spec, std.path.join(dir, "logs"), SupervisorConfig { log_writer: prepare_test_log_writer(dir)? })?
+        let _ = wait_until_file_exists(std.path.join(dir, "root.pid"), 10_000u64)
+        if kids != "child" { return .Some((handle, .None)) }
+        let file = std.path.join(dir, "child.pid")
+        let _ = wait_until_file_exists(file, 10_000u64)
+        let pid = parse_ascii_u64_strict(std.sys.Fs.read_text(file)?.trim()) ?? 0u64
+        .Some((handle, capture_fixture_basic_info(pid.to_u32())))
+    } catch { _ => { std.test.fail_msg("the nonce app did not start"); .None } }
+}
+
+test "a stop looks again when its first look cannot read the root" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-blink-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let .Some((handle, _)) = start_nonce_app(dir, "none") else { return }
+        let hidden = show_nonce(dir, "root", "blink")
+        let out = terminate_execution_tree(mut handle, 2_000u64, 2_000u64, 15u64)
+        let _ = show_nonce(dir, "root", "exit")
+        let _ = terminate_execution_tree(mut handle, 200u64, 500u64, 15u64)
+        assert hidden
+        assert_stopped("stop during a blink", out)
+    }
+}
+
+test "a stop whose root stays unreadable sends no signal and keeps the launch" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-hidden-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let .Some((handle, _)) = start_nonce_app(dir, "none") else { return }
+        let hidden = show_nonce(dir, "root", "hide")
+        let from = std.sys.Clock.now()
+        let refused = terminate_execution_tree(mut handle, 2_000u64, 2_000u64, 15u64)
+        let took_ms = (std.sys.Clock.now() - from) / 1_000_000u64
+        let lives = !pid_confirmed_exited_or_zombie(handle.root_process.pid)
+        let shown = show_nonce(dir, "root", "ours")
+        let stopped = terminate_execution_tree(mut handle, 2_000u64, 2_000u64, 15u64)
+        assert hidden && shown && lives
+        assert refused is ShutdownOutcome.Unconfirmed { .. }
+        // It looked again for its whole budget, but did not go on to wait for an exit.
+        assert took_ms >= 200u64 && took_ms < 1_900u64
+        assert_stopped("stop after it is readable", stopped)
+    }
+}
+
+/// Lets the root exit before its child was ever recorded, while the child shows `mode`. Returns what
+/// an inspection says, and whether a stop ends the child once it shows its nonce again.
+priv fn inspect_unrecorded_child(mode: str) -> str needs {
+    std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Poll, std.os.Libc,
+    std.sys.ProcSys, std.test.Asserts, OsProcSys,
+} fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("bdev-missed-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    let .Some((handle, child)) = start_nonce_app(dir, "child") else { return "no app" }
+    handle.known_descendants = []
+    let steered = show_nonce(dir, "child", mode)
+    std.sys.write_text(std.path.join(dir, "root"), "exit") ?? ()
+    ensure_direct_root_reaped(mut handle, 5_000u64)
+    let seen = inspect_execution_tree(mut handle)
+    let word = match seen {
+        TreeExitStatus.ConfirmedExited { .. } => "exited",
+        TreeExitStatus.Unavailable => "unavailable",
+        TreeExitStatus.Running { .. } => "running",
+        TreeExitStatus.IdentityMismatch { .. } => "mismatch",
+    }
+    let shown = show_nonce(dir, "child", "ours")
+    let _ = terminate_execution_tree(mut handle, 2_000u64, 2_000u64, 15u64)
+    let ended = child is .Some(c) && !fixture_runs(c)
+    kill_verified_fixture_proc(child)
+    if !steered || !shown || child.is_none() || !handle.root_reaped { return "bad fixture" }
+    "${word} ended=${ended}"
+}
+
+test "a child that cannot be read when its root has exited keeps the launch from counting as ended" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        assert inspect_unrecorded_child("blank")? == "unavailable ended=true"
+        assert inspect_unrecorded_child("hide")? == "unavailable ended=true"
+        // Linux shows a whole environment without our nonce, so that process is not ours. macOS hides
+        // the environment of its own programs, so there it only means that we cannot tell.
+        let bare = if std.os.linux() { "exited ended=true" } else { "unavailable ended=true" }
+        assert inspect_unrecorded_child("bare")? == bare
+        assert inspect_unrecorded_child("other")? == "exited ended=true"
+    }
+}
+
+test "a Linux app whose main thread ended still runs until its exit can be collected" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        if !std.os.linux() { return }
+        let tmp = std.r#test.TempDir.with_prefix("bdev-headless-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let .Some((handle, _)) = start_nonce_app(dir, "none") else { return }
+        // Linux shows such a process as a zombie, but its other threads go on.
+        let ready = show_nonce(dir, "root", "headless")
+        let shown = os_read_basic_proc(handle.root_process.pid) is BasicProcRead.Live { info } && info.is_zombie
+        let seen = inspect_execution_tree(mut handle)
+        let out = terminate_execution_tree(mut handle, 100u64, 100u64, 15u64)
+        let reaped = handle.root_reaped
+        let _ = std.sys.ProcSys.kill(handle.root_process.pid.to_i32(), SIGKILL_NUM)
+        ensure_direct_root_reaped(mut handle, 5_000u64)
+        let last = terminate_execution_tree(mut handle, 1_000u64, 1_000u64, 15u64)
+        assert ready && shown && !reaped
+        assert seen is TreeExitStatus.Unavailable
+        assert out is ShutdownOutcome.Unconfirmed { .. }
+        assert last is ShutdownOutcome.AlreadyExited { root_signal: .Some(9i32), .. }
+    }
+}
+
+test "a process group whose number was given out again holds no member of the old launch" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-reused-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let .Some((handle, child)) = start_nonce_app(dir, "child") else { return }
+        let hidden = show_nonce(dir, "child", "blank")
+        let .Some(c) = child else { std.test.fail_msg("no child"); return }
+        let root = handle.root_process
+        let leader = BasicProcInfo { pid: root.pid, ..c }
+        let alone = unproven_group_member(handle, [c])
+        let reused = unproven_group_member(handle, [c, leader])
+        let older = unproven_group_member(handle, [BasicProcInfo { start_unix: root.start_unix - 1i64, ..c }])
+        let elsewhere = unproven_group_member(handle, [BasicProcInfo { pgid: root.pgid + 1u32, ..c }])
+        let zombie = unproven_group_member(handle, [BasicProcInfo { is_zombie: true, ..c }])
+        kill_verified_fixture_proc(child)
+        let _ = terminate_execution_tree(mut handle, 1_000u64, 1_000u64, 15u64)
+        assert hidden && alone is .Some(m) && m.pid == c.pid
+        assert reused.is_none() && older.is_none() && elsewhere.is_none() && zombie.is_none()
+    }
+}
+
+/// A gap of the length that ends a stop, about `proc`.
+priv fn long_gap(pid: u32, start_unix: i64, start_usec: u32) -> NonceGap needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let gap = NonceGap {}
+    for i in 0u64..9u64 { gap.note(pid, start_unix, start_usec, now - (9u64 - i) * 1_500_000_000u64) }
+    gap
+}
+
+/// The root exits while its unrecorded child is in `mode`, and a gap is already long. A child that
+/// can be read stands for one whose signal is refused right after it was seen.
+priv fn stop_with_long_gap(about_root: bool, mode: str) -> str needs {
+    std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Poll, std.os.Libc,
+    std.sys.ProcSys, std.test.Asserts, OsProcSys,
+} fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("bdev-gap-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    let .Some((handle, child)) = start_nonce_app(dir, "child") else { return "no app" }
+    let .Some(c) = child else { return "no child" }
+    handle.known_descendants = []
+    let steered = show_nonce(dir, "child", mode)
+    std.sys.write_text(std.path.join(dir, "root"), "exit") ?? ()
+    ensure_direct_root_reaped(mut handle, 5_000u64)
+    let root = handle.root_process
+    handle.nonce_gap = if about_root { long_gap(root.pid, root.start_unix, root.start_usec) }
+        else { long_gap(c.pid, c.start_unix, c.start_usec) }
+    let out = if mode == "ours" {
+        let _ = inspect_execution_tree(mut handle)
+        exit_not_confirmed(mut handle, "refused")
+    } else { terminate_execution_tree(mut handle, 100u64, 100u64, 15u64) }
+    let lives = fixture_runs(c)
+    kill_verified_fixture_proc(child)
+    let _ = terminate_execution_tree(mut handle, 100u64, 500u64, 15u64)
+    let word = match out {
+        ShutdownOutcome.Unconfirmed { .. } => "unconfirmed",
+        ShutdownOutcome.Orphaned { .. } => "orphaned",
+        _ => "stopped",
+    }
+    "${word} steered=${steered} lives=${lives}"
+}
+
+test "a missing nonce of a root that has exited says nothing about its child" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        assert stop_with_long_gap(true, "ours")? == "unconfirmed steered=true lives=true"
+        assert stop_with_long_gap(true, "blank")? == "unconfirmed steered=true lives=true"
+        // The child's own gap does end the stop, so that it does not go on for ever.
+        assert stop_with_long_gap(false, "blank")? == "orphaned steered=true lives=true"
+    }
+}
+
+test "the log writer counts as finished once it is collected, also by someone else" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        for collected in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("bdev-writer-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path()
+            let .Some((handle, _)) = start_nonce_app(dir, "none") else { return }
+            if collected {
+                std.sys.write_text(std.path.join(dir, "root"), "exit")?
+                reap_pid_bounded(handle.log_writer_process.pid, 5_000u64)
+            }
+            let out = terminate_execution_tree(mut handle, 2_000u64, 2_000u64, 15u64)
+            let from = std.sys.Clock.now()
+            wait_for_log_writer_eof(mut handle, 3_000u64)
+            let took_ms = (std.sys.Clock.now() - from) / 1_000_000u64
+            assert out is ShutdownOutcome.GracefulExit { .. } | ShutdownOutcome.AlreadyExited { .. }
+            assert handle.log_writer_reaped != collected
+            assert took_ms < 1_000u64
+        }
+    }
+}
+
+/// Starts an app whose nonce cannot be read from 0.6 s on, for half a second or for good.
+priv fn start_with_late_nonce(how: str, timeout_ms: u64) -> str needs {
+    std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll,
+    std.os.Libc, std.sys.ProcSys, OsProcSys,
+} fails { std.sys.IoError, bdev.adapters.AdapterError, bdev.runtime.Error } {
+    let tmp = std.r#test.TempDir.with_prefix("bdev-late-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    let ports = PortAllocator.new(PortAllocatorConfig {})
+    let port = ports.reserve_port(bdev.kernel.ServiceId { value: 98u64 }, bdev.kernel.Incarnation { value: 1u64 }, 1u64)?
+    let spec = bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
+        command: ["python3", "-u", "-c", LATE_NONCE_APP, "${port}", how.clone()], cwd: dir.clone(), expected_port: port,
+        readiness: bdev.adapters.HttpReadinessContract { path: "/", startup_timeout_ms: timeout_ms, probe_timeout_ms: 1_000u64 },
+    })?
+    let cfg = SupervisorConfig {
+        log_writer: prepare_test_log_writer(dir)?, graceful_shutdown_ms: 1_000u64, kill_reap_timeout_ms: 1_000u64,
+    }
+    match launch_and_wait_ready(bdev.kernel.ServiceId { value: 98u64 }, bdev.kernel.Incarnation { value: 1u64 }, spec,
+        std.path.join(dir, "logs"), cfg) {
+        LaunchReadyOutcome.Ready { handle, .. } => {
+            let out = terminate_execution_tree(mut handle, 2_000u64, 2_000u64, 15u64)
+            "ready stopped=${out is ShutdownOutcome.GracefulExit { .. }}"
+        },
+        LaunchReadyOutcome.Failed { failure, unresolved_cleanup } => {
+            let kept = false
+            if unresolved_cleanup is .Some(rec) {
+                kept = rec.last_outcome is ShutdownOutcome.Unconfirmed { .. }
+                let root = rec.handle.root_process
+                kill_verified_fixture_proc(capture_fixture_basic_info(root.pid))
+                reap_pid_bounded(root.pid, 1_000u64)
+                reap_pid_bounded(rec.handle.log_writer_process.pid, 1_000u64)
+            }
+            "${failure.code}: ${failure.message} signal=${failure.signal} kept=${kept}"
+        },
+    }
+}
+
+test "a start goes on when its root cannot be read for a moment, and says so when that lasts" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        let moment = start_with_late_nonce("moment", 15_000u64)?
+        assert moment == "ready stopped=true"
+        let lasting = start_with_late_nonce("lasting", 2_500u64)?
+        assert lasting == "PROCESS_UNVERIFIABLE: process identity was still unavailable at the startup deadline signal=Option.None kept=true"
+    }
+}
