@@ -3499,14 +3499,11 @@ test "a request that is refused after its app was connected, or that waited in v
     }
 }
 
-/// Waits until a request has begun, or until one has ended. Returns whether that happened within ten seconds.
-priv fn saw_event(obs_store: std.sync.Shared<std.sync.Mutex<RecordedEvents>>, ended: bool) -> bool needs { std.sys.Clock } {
+/// Waits until a request has ended. Returns whether that happened within ten seconds.
+priv fn saw_end(obs_store: std.sync.Shared<std.sync.Mutex<RecordedEvents>>) -> bool needs { std.sys.Clock } {
     let deadline = std.sys.Clock.now() + 10_000_000_000u64
     loop {
-        let seen = std.sync.Shared.with_mutex<RecordedEvents, bool>(
-            obs_store, |mut st: RecordedEvents| -> bool { if ended { !st.closed_phases.is_empty() } else { !st.request_ids.is_empty() } },
-        )
-        if seen { return true }
+        if has_ended(obs_store) { return true }
         if std.sys.Clock.now() >= deadline { return false }
         std.sys.Clock.sleep(std.time.millis(10i64))
     }
@@ -3543,6 +3540,29 @@ priv fn fill_accept_queue(port: u16) -> Vec<std.os.TcpConnectStart> needs { std.
     move held
 }
 
+/// The real network, but `connects` tells how a connect to an app began: 1 is still on its way, 2 was there at once.
+priv layer MarkedConnectNet(move connects: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Net needs { std.sys.Net } {
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let started = std.sys.Net.connect_start(addr)?
+        let how: u64 = if started is std.os.TcpConnectStart.InProgress { .. } { 1u64 } else { 2u64 }
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(connects, |c: std.sync.Atomic<u64>| { c.store(how, std.sync.Ordering.SeqCst) })
+        move started
+    }
+    ..
+}
+
+/// Waits until the proxy connects to the app. Returns "" if that is on its way, and otherwise what is wrong.
+priv fn why_not_connecting(connects: std.sync.Shared<std.sync.Atomic<u64>>) -> str needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000u64
+    loop {
+        let how = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(connects, |c: std.sync.Atomic<u64>| -> u64 { c.load(std.sync.Ordering.SeqCst) })
+        if how == 1u64 { return "" }
+        if how == 2u64 { return "connected at once, the queue of the app was not full, " }
+        if std.sys.Clock.now() >= deadline { return "not connecting, " }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
 test "a request that ends before its first byte reaches the app reports FailedPreCommit" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let results: Vec<str> = []
@@ -3559,6 +3579,8 @@ test "a request that ends before its first byte reaches the app reports FailedPr
             defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
             let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
             defer close_ctrl_channel(move ctrl_ch)
+            let connects = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move connects)
             let client_leaves = how == "client left during the connect"
             // The proxy does not read from the client during the connect, so it notices only at its end that the client has
             // left. The limit leaves a slow machine time to look at the request between the two.
@@ -3572,7 +3594,9 @@ test "a request that ends before its first byte reaches the app reports FailedPr
             }
             let answer = "none"
             scope {
-                let proxy_task = fork { run_plain_proxy_worker(cfg, target, ctrl_ch, obs_store)? }
+                let proxy_task = fork {
+                    provide { MarkedConnectNet(connects.share()) } { run_plain_proxy_worker(cfg, target, ctrl_ch, obs_store)? }
+                }
                 let ctrl_opt = recv_control_opt(ctrl_ch)
                 match move ctrl_opt {
                     .None => (),
@@ -3582,24 +3606,28 @@ test "a request that ends before its first byte reaches the app reports FailedPr
                             let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(control.port()), .None)?
                             defer std.sys.Net.close_quiet(move cli)
                             send_all(cli, "POST /order HTTP/1.1\r\nHost: web.bdev.localhost\r\nContent-Length: 2\r\n\r\nhi")?
-                            if client_leaves {
-                                if saw_event(obs_store, false) { "" } else { "not begun" }
-                            } else if how == "proxy stopped" {
-                                let open = saw_event(obs_store, false) && !has_ended(obs_store)
+                            // Client or proxy go only once the connect is on its way.
+                            if client_leaves { why_not_connecting(connects) } else if how == "proxy stopped" {
+                                let wrong = why_not_connecting(connects)
+                                let open = !has_ended(obs_store)
                                 control.stop()
                                 // The client is still there, so only the stop can end the request.
-                                if !open { "not open before" } else if saw_event(obs_store, true) { "ended by the stop" } else { "still open" }
-                            } else { read_status(cli)? }
+                                "$wrong${if !open { "over before the stop" } else if saw_end(obs_store) { "ended by the stop" } else { "still open" }}"
+                            } else if how == "timeout" { "${why_not_connecting(connects)}${read_status(cli)?}" } else { read_status(cli)? }
                         } catch { std.sys.IoError { kind, .. } => "failed: $kind" }
                         if client_leaves { answer = "$answer${if has_ended(obs_store) { "over" } else { "still open" }} after the client had left" }
                         // The stop below ends every request, so the others have to be over before it.
-                        if !saw_event(obs_store, true) { answer = "$answer, never over" }
+                        if !saw_end(obs_store) { answer = "$answer, never over" }
                     },
                 }
                 answer = "$answer${how_it_ran(proxy_task.join())}"
             }
             let ended = std.sync.Shared.with_mutex<RecordedEvents, str>(obs_store, |mut st: RecordedEvents| -> str {
-                "${st.closed_phases} ${st.outcomes} ${st.phases.len()}"
+                // Most systems say "on its way" also for a connect that then succeeds at once.
+                let taken = if st.closed_phases.is_empty() || st.closed_phases[0u64] == bdev.kernel.WritePhase.FailedPreCommit { "" } else {
+                    "the app took the connection, its queue was not full: "
+                }
+                "$taken${st.closed_phases} ${st.outcomes} ${st.phases.len()}"
             })
             results.push("$how: $answer $ended")
             for started in move queue {
@@ -3675,7 +3703,7 @@ test "a request whose app answered without it and then broke off reports Respons
                         let status = read_status(cli)?
                         let _ = seen.try_send(true)
                         // Client and proxy are still there, so only the app can have ended the request.
-                        let over = saw_event(obs_store, true)
+                        let over = saw_end(obs_store)
                         "$status, ${if over { "over by itself" } else { "still open" }}"
                     } catch { std.sys.IoError { kind, .. } => "failed: $kind" }
                 },
