@@ -10,9 +10,11 @@ Usage: verify-hidden-child.py <bdev> [<chrome>]
 <chrome> is a Chrome or Chromium. Without it, `google-chrome` is used if it is installed.
 """
 
+import ctypes
 import http.client
 import json
 import os
+import select
 import shutil
 import signal
 import subprocess
@@ -85,15 +87,15 @@ Process = namedtuple("Process", "parent group session start")
 
 
 def processes():
-    """Every process that has not ended, by its PID. PID and start time together name one process."""
+    """Every process that has not ended, by its PID. A name may hold any bytes, so nothing here is read as text."""
     found = {}
     for entry in filter(str.isdigit, os.listdir("/proc")):
         try:
-            fields = Path(f"/proc/{entry}/stat").read_text().rsplit(")", 1)[1].split()
+            fields = Path(f"/proc/{entry}/stat").read_bytes().rsplit(b")", 1)[1].split()
         except OSError:
             continue  # It has ended.
         # Nobody may read the files of an ended process either, so it must not count as hidden.
-        if fields[0] not in "ZX":
+        if fields[0] not in (b"Z", b"X"):
             found[int(entry)] = Process(*map(int, fields[1:4]), int(fields[19]))
     return found
 
@@ -117,50 +119,26 @@ def below(root):
     return found[1:], list(filter(is_hidden, found[1:]))
 
 
-def started_by(home, known):
-    """Every living process of the case in `home`: those that name its folder, their descendants, and the members of
-    their groups and sessions, also when the leader has ended. `known` keeps what was found for the next call."""
-    now = processes()
-    for pid, process in now.items():
-        try:
-            if f"{home}/" in Path(f"/proc/{pid}/cmdline").read_text(errors="replace"):
-                known[pid] = process
-        except OSError:
-            pass  # It has ended.
-    while True:
-        # Another process that has one of our numbers now is not ours, and neither is its group.
-        numbers = {pid for pid, process in known.items() if pid not in now or now[pid].start == process.start}
-        living = {pid: now[pid] for pid in numbers if pid in now}
-        # We belong to none of the groups, because the daemon and the apps lead their own.
-        more = {pid: process for pid, process in now.items() if pid not in living and pid != os.getpid() and (
-            process.parent in living
-            or any(n in numbers and known[n].start <= process.start for n in (process.group, process.session)))}
-        if not more:
-            return living
-        known.update(more)
-
-
-def end_all(home, known):
-    """Ends every process of the case. Returns a description of those that are still there after ten seconds."""
+def end_children():
+    """Ends everything that this process has started, directly or not. Returns a description of what is still there
+    after ten seconds. When a child ends, its own children become ours, because of PR_SET_CHILD_SUBREAPER. A child keeps
+    its PID until we wait for it, so a signal cannot reach another process."""
     end = time.monotonic() + 10
-    while living := started_by(home, known):
+    while True:
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            return ""  # There are no children left.
         if time.monotonic() > end:
-            return describe(living)
-        for pid, process in living.items():
-            try:
-                handle = os.pidfd_open(pid)
-            except OSError:
-                continue  # It has ended.
-            try:
-                # The handle stays with one process. It is ours if the start time is still the same.
-                if (same := processes().get(pid)) and same.start == process.start:
-                    signal.pidfd_send_signal(handle, signal.SIGKILL)
-            except OSError:
-                pass  # It has ended, or it is still there at the end.
-            finally:
-                os.close(handle)
+            return describe(below(os.getpid())[0])
+        for pid, process in processes().items():
+            if process.parent == os.getpid():
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except PermissionError:
+                    pass  # Another user's process, such as a sandbox helper. It may end by itself.
         time.sleep(.05)
-    return ""
 
 
 def listening_on(port):
@@ -190,7 +168,7 @@ def answers_alone(home, how):
 
 def is_renderer(pid):
     try:
-        return "--type=renderer" in Path(f"/proc/{pid}/cmdline").read_text()
+        return b"--type=renderer" in Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
         return False  # It has ended.
 
@@ -201,8 +179,8 @@ def describe(pids):
     for pid in pids:
         try:
             # A child of Chrome joins its words with spaces.
-            command = Path(f"/proc/{pid}/cmdline").read_text().replace("\0", " ").split()
-            facts = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines() if ":" in line)
+            command = Path(f"/proc/{pid}/cmdline").read_text(errors="replace").replace("\0", " ").split()
+            facts = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text(errors="replace").splitlines() if ":" in line)
         except OSError:
             continue  # It has ended.
         try:
@@ -228,8 +206,7 @@ def wait_for(what, ok, seconds=20):
         time.sleep(.05)
 
 
-def check(bdev, tmp, chrome, how, known):
-    home = tmp / how.replace(" ", "-")
+def check(bdev, home, chrome, how):
     repo, state = home / "repo", home / "state"
     repo.mkdir(parents=True)
     (repo / "app.py").write_text(APP)
@@ -291,18 +268,46 @@ def check(bdev, tmp, chrome, how, known):
         return (f"ready for 5s with {len(hidden)} unreadable of {len(children)} children, {grouped} of them in the "
                 f"app's group, which has {len(strays)} readable processes that are not below the app")
     finally:
-        started_by(home, known)
         try:
             stopped = cli("daemon", "stop")
             unstopped = "" if stopped.returncode == 0 else f"{stopped.stdout} {stopped.stderr}"
         except (OSError, subprocess.TimeoutExpired) as err:
             unstopped = f"{type(err).__name__} {err}"
-        # A browser in its own session outlives the app, so it is always ended here.
-        left = end_all(home, known)
+        left = end_children()
         assert not unstopped and not left, f"daemon stop failed: {unstopped or 'no'}. Still running:\n{left or '  none'}"
 
 
-def main(bdev, chrome, tmp, seen):
+# Outlives every `daemon stop`: a process in its own session whose parents have ended. The clean-up has to find it.
+LEFTOVER = "import os, time\nif os.fork(): os._exit(0)\nos.setsid()\nif os.fork(): os._exit(0)\ntime.sleep(300)"
+
+
+def run_case(bdev, chrome, home, how):
+    """Runs one case in this process, which everything that the case starts stays below, also after a double fork or
+    setsid. The folder is removed when nothing of it is left."""
+    assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, "PR_SET_CHILD_SUBREAPER failed"
+    alive, held = os.pipe()
+    subprocess.run([sys.executable, "-c", LEFTOVER], pass_fds=[held], stdout=subprocess.DEVNULL, check=True)
+    os.close(held)
+    try:
+        said = check(bdev, home, chrome, how)
+        # The pipe ends with the last process that holds it.
+        assert select.select([alive], [], [], 0)[0], "the clean-up did not end a process whose parents had ended"
+        said, ok = f"{'NOTE' if said.startswith(HIDES_NOTHING) else 'PASS'} {how}: {said}", True
+    except Exception as err:
+        # A failed clean-up must not hide what failed before it.
+        first = f"\n  after {type(err.__context__).__name__} {err.__context__}" if err.__context__ and not err.__suppress_context__ else ""
+        said, ok = f"FAIL {how}: {type(err).__name__} {err}{first}", False
+    print(said, flush=True)
+    if not below(os.getpid())[0]:
+        shutil.rmtree(home)
+    return 0 if ok else 1
+
+
+# Not part of any case, but it names the folder of one, and its own name is not UTF-8. No case may touch it or stumble.
+BYSTANDER = r"import ctypes, sys; ctypes.CDLL(None).prctl(15, b'by\xff', 0, 0, 0); print(flush=True); sys.stdin.read()"
+
+
+def main(bdev, chrome, tmp):
     cases = ["early", "early apart", "late", "late apart", "only", "only apart"]
     if chrome:
         cases += ["early browser", "late browser", "early browser grouped", "late browser grouped"]
@@ -310,16 +315,24 @@ def main(bdev, chrome, tmp, seen):
         print("NOTE no Chrome found, so the browser cases did not run")
 
     def run(how):
-        try:
-            said = check(bdev, tmp, chrome, how, seen.setdefault(how, {}))
-            return f"{'NOTE' if said.startswith(HIDES_NOTHING) else 'PASS'} {how}: {said}", True
-        except Exception as err:  # Report every case before failing.
-            # A failed clean-up must not hide what failed before it.
-            first = f"\n  after {type(err.__context__).__name__} {err.__context__}" if err.__context__ and not err.__suppress_context__ else ""
-            return f"FAIL {how}: {type(err).__name__} {err}{first}", False
+        home = tmp / how.replace(" ", "-")
+        done = subprocess.run([sys.executable, __file__, bdev, chrome or "", home, how], text=True, stdout=subprocess.PIPE)
+        said = done.stdout.rstrip() or f"FAIL {how}: the case ended with {done.returncode} and said nothing"
+        if home.exists():
+            said += f"\nFAIL {how}: {home} was kept, because processes of this case may still be there"
+        return said, done.returncode == 0 and not home.exists()
 
-    with ThreadPoolExecutor(4) as pool:
-        results = list(pool.map(run, cases))
+    bystander = subprocess.Popen([sys.executable, "-c", BYSTANDER, f"{tmp}/early/log"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        bystander.stdout.readline()
+        assert b"by\xff" in Path(f"/proc/{bystander.pid}/stat").read_bytes(), "the bystander has no such name"
+        with ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(run, cases))
+        if bystander.poll() is not None:
+            results.append((f"FAIL a process that belongs to no case was ended: {bystander.returncode}", False))
+    finally:
+        bystander.kill()
+        bystander.communicate()
     for line, _ in results:
         print(line, flush=True)
     return 0 if all(ok for _, ok in results) else 1
@@ -330,14 +343,12 @@ if __name__ == "__main__":
     if sys.platform != "linux":
         print("SKIP nothing to check: only Linux lets a process hide its open files from its own user")
         sys.exit(0)
+    if len(sys.argv) == 5:  # One case, started by `main`.
+        sys.exit(run_case(sys.argv[1], sys.argv[2], Path(sys.argv[3]), sys.argv[4]))
     browser = sys.argv[2] if len(sys.argv) > 2 else shutil.which("google-chrome")
     scratch = Path(tempfile.mkdtemp(prefix="bdev-hidden-", dir="/tmp")).resolve()
-    seen = {}
     try:
-        sys.exit(main(str(Path(sys.argv[1]).resolve()), browser, scratch, seen))
+        sys.exit(main(str(Path(sys.argv[1]).resolve()), browser, scratch))
     finally:
-        # A case that could not end its processes has failed. Then the folder is kept.
-        if any(started_by(scratch, known) for known in [{}, *seen.values()]):
-            print(f"FAIL {scratch} was kept, because processes of this check are still there", flush=True)
-        else:
-            shutil.rmtree(scratch)
+        if not any(scratch.iterdir()):  # Otherwise a case has kept its folder and has failed.
+            scratch.rmdir()
