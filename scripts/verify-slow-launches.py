@@ -95,7 +95,7 @@ class Fixture:
 
     def done(self, job, limit=40):
         out, err = job.communicate(timeout=limit)
-        assert job.returncode == 0, (job.args[1:3], job.returncode, " ".join(err.split())[-300:])
+        assert job.returncode == 0, (job.args[1:3], job.returncode, " ".join(f"{out} {err}".split())[-600:])
         return out
 
     def repo(self, name, branch="main"):
@@ -421,6 +421,19 @@ def large_checkout(at, name, files):
     return made
 
 
+def switch_unread(at, name):
+    """Puts the checkout on the branch "unread". Only a reading that Git has finished since then can show that."""
+    git = ["git", "-C", at.root / name]
+    subprocess.run([*git, "branch", "unread"], check=True)
+    subprocess.run([*git, "symbolic-ref", "HEAD", "refs/heads/unread"], check=True)
+
+
+def assert_still_read(answer, preview_id):
+    """The checkout is there and nothing is wrong with it, but Git is not done, so its branch is still the old one."""
+    seen = [(one["revision"]["branch"], one["failure"], one["ready"]) for one in answer["services"] if one["preview_id"] == preview_id]
+    assert seen == [("main", None, True)], (seen, answer)
+
+
 def slow_checkout(at):
     """Git needs seconds for the revision of one checkout, because it has to read gigabytes of files again."""
     # Git would write down what it learns about a file with a new time. A small checkout is read at once.
@@ -436,20 +449,25 @@ def slow_checkout(at):
     assert (at.root / "small" / ".git" / "index").read_bytes() == untouched, "a look wrote the index of a small checkout"
     slow = large_checkout(at, "slow", LARGE)["preview_id"]
     index = at.root / "slow" / ".git" / "index"
+    switch_unread(at, "slow")
     before = index.read_bytes()
-    asked = [at.cli(*args) for args in (("list",), ("list",), ("status",), ("logs", slow))]
+    asked = [at.cli(*args) for args in (("list",), ("list",), ("status",))]
+    logs = at.cli("logs", slow)
     at.undisturbed(4, "four requests that look at a slow checkout")
     for job in asked:
         answer = json.loads(at.done(job, 9))
-        # It is there, so nothing is wrong with it, however long its revision takes.
-        assert all(one["failure"] is None and one["ready"] for one in answer.get("services", [])), answer
+        assert_still_read(answer, slow)
+        assert len(answer["services"]) == 3 and all(one["failure"] is None and one["ready"] for one in answer["services"]), answer
+    assert json.loads(at.done(logs, 9))["preview_id"] == slow
     assert index.read_bytes() == before, "the index was written"
 
 
 def endless_checkout(at):
     """Git needs minutes for one checkout. The daemon ends its apps and itself without waiting for that."""
-    app = large_checkout(at, "endless", 20 * LARGE)["process"]["pid"]
-    at.done(at.cli("list"), 9)
+    made = large_checkout(at, "endless", 20 * LARGE)
+    app = made["process"]["pid"]
+    switch_unread(at, "endless")
+    assert_still_read(json.loads(at.done(at.cli("list"), 9)), made["preview_id"])
     daemon = json.loads((at.state / "daemon.lock").read_text())["pid"]
     children = [(int(pid), name) for pid, parent, name in processes() if int(parent) == daemon]
     assert children and all("git" not in name for _, name in children), children
