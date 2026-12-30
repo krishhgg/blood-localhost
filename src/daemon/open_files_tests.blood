@@ -1,0 +1,114 @@
+namespace bdev.daemon
+
+test "connections, control clients and the daemon's own work share the open files" {
+    // The limit, the proxied connections and the control clients.
+    for (limit, proxied, clients) in [
+        (1024u64, 416u64, 128u64), (512u64, 160u64, 128u64), (256u64, 80u64, 32u64), (128u64, 40u64, 8u64),
+        (64u64, 12u64, 8u64), (40u64, 1u64, 8u64), (0u64, 1u64, 8u64),
+    ] {
+        assert most_proxied_conns(limit) == proxied
+        assert most_control_clients(limit) == clients
+    }
+    // From here on there is room for everything at the same time, and for 64 files of the daemon's own.
+    for limit in 192u64..3000u64 {
+        assert 2u64 * most_proxied_conns(limit) + most_control_clients(limit) + FILES_FOR_WORK <= limit
+    }
+    assert most_control_clients(std.u64.MAX) == MAX_CLIENTS
+    assert most_proxied_conns(std.u64.MAX) > 1_000_000u64
+}
+
+test "the shortage of files is told for a minute, in a form that an older bdev reads" {
+    let minute = 60_000_000_000u64
+    assert open_files_diagnostic(0u64, 5u64, 256u64) is .None
+    assert open_files_diagnostic(7u64, 7u64 + minute, 256u64) is .None
+    let .Some(item) = open_files_diagnostic(7u64, 6u64 + minute, 256u64) else { std.test.fail_msg("nothing is told"); return }
+    assert item.code == "OPEN_FILES_SHORT"
+    // A failed accept does not tell the user which of the two limits it was.
+    assert item.message.contains("256 files") && item.message.contains("all programs together")
+    assert item.service_id is .None && item.preview_id is .None
+    // These are all the fields that `bdev` has ever known here. It refuses an item with another one.
+    let text = std.json.encode(item)
+    for name in ["code", "severity", "category", "message", "source", "suggestion", "service_id", "preview_id"] {
+        assert text.contains("\"$name\":")
+    }
+    assert text.split("\":").len() == 9u64
+}
+
+test "clients of another user that keep coming to the control socket do not hold up the daemon" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, PeerAuth.Live } {
+        // A failed assertion skips what is deferred, so nothing is checked before the folders are gone.
+        let seen = turn_away_40_clients()?
+        if seen is Result.Err(problem) {
+            std.test.fail_msg(problem)
+            return
+        }
+        assert seen == Result.Ok(TurnedAway { still_open: [8u64, 0u64], kept: 0u64 })
+    }
+}
+
+@derive(std.Eq, std.Show)
+priv struct TurnedAway {
+    /// The clients whose connection was still open after each of the two rounds.
+    still_open: Vec<u64>,
+    /// The connections that the daemon took.
+    kept: u64,
+}
+
+/// Lets 40 clients of another user connect and gives the daemon two rounds. Returns the call that failed, if one did.
+priv fn turn_away_40_clients() -> Result<TurnedAway, str> needs {
+    std.sys.Fs, std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, std.sys.Poll, PeerAuth,
+} fails { Error, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("bdev-crowd-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    // As the daemon does it, because on macOS the path of a temporary folder is too long for a socket. Such a socket gets
+    // a folder of its own under /tmp, named after this state folder.
+    let state = ensure_verified_state_dir(std.path.join(tmp.path(), "state"))?
+    let spec = resolve_control_socket_spec(state)
+    let lock = Lock.acquire(state.path, "dmn_crowd", spec.socket_path)?
+    defer lock.release()
+    defer remove_fallback_socket_dir_quiet(spec, spec.euid)
+    let listener = try { bind_control_socket(lock, spec)? } catch { err => return Result.Err(err.message()) }
+    defer {
+        std.os.close_quiet(move listener)
+        unlink_control_socket_quiet(spec.socket_path, spec.euid)
+    }
+    let clients: Vec<std.os.Fd> = []
+    defer close_clients(move clients)
+    for _ in 0u64..40u64 {
+        clients.push(try { std.os.unix_connect(spec.socket_path)? } catch {
+            std.os.Errno { code } => {
+                return Result.Err("client ${clients.len()} could not connect to ${spec.socket_path} (errno $code)")
+            },
+        })
+    }
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let conns: Vec<ClientConn> = []
+    let next_token = 1u64
+    // To the daemon everybody here is another user.
+    let owner = (std.os.current_euid() ?? 0u32) + 1u32
+    let still_open: Vec<u64> = []
+    for _ in 0u64..2u64 {
+        if accept_pending_clients(listener, mut poller, mut conns, mut next_token, owner, 128u64) is .Some(errno) {
+            return Result.Err("the daemon could not accept a client (errno $errno)")
+        }
+        let waiting = 0u64
+        for i in 0u64..clients.len() { if !ended_already(clients[i])? { waiting += 1u64 } }
+        still_open.push(waiting)
+    }
+    Result.Ok(TurnedAway { still_open, kept: conns.len() })
+}
+
+priv fn close_clients(move clients: Vec<std.os.Fd>) needs { std.os.Libc } {
+    for fd in move clients { std.os.close_quiet(move fd) }
+}
+
+/// Whether the other side has closed this connection.
+priv fn ended_already(fd: std.os.Fd) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut poller, mut ready, .Some(0u64))?
+    !ready.is_empty()
+}

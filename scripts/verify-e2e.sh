@@ -1426,6 +1426,10 @@ python3 "${REPO_ROOT}/scripts/verify-early-answer.py" "${BDEV_BIN}" | tee "${EVI
 record_scenario "drive-12-early-answer" "Answers that come before the upload has ended reach Python, curl and Node.js, an app that stores the upload after its answer gets all of it, an error of the proxy itself arrives too, and a stop does not wait" 0 "passed" \
   "49-early-answer.txt"
 
+python3 "${REPO_ROOT}/scripts/verify-open-files.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-open-files.txt"
+record_scenario "drive-12-open-files" "The limit on open files: raised, reached with 80 and 416 connections, reused, refused with a reason, failing accepts and recovery" 0 "passed" \
+  "49-open-files.txt"
+
 python3 "${REPO_ROOT}/scripts/verify-checkout-offline.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-checkout-offline.txt"
 record_scenario "drive-12-checkout-offline" "Checkouts deleted, replaced, moved, unmounted, unreadable or renumbered while no daemon ran" 0 "passed" \
   "49-checkout-offline.txt"
