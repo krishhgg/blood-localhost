@@ -4,6 +4,49 @@ Open the branch you mean. Keep the rest of your projects available without runni
 
 Blood Localhost (`bdev`) is a native [Blood](https://github.com/anomalyco/blood) runtime in active development for managing multi-worktree local development environments.
 
+## Quick start
+
+There is no published release yet, so build `bdev` yourself with [Blood](https://github.com/anomalyco/blood) `0.0.23` and Clang 16 or newer:
+
+```sh
+git clone https://github.com/krishhgg/blood-localhost.git
+cd blood-localhost
+blood pkg fetch && blood build -o bdev
+mkdir -p ~/.local/bin && cp bdev ~/.local/bin/   # a folder in your PATH
+```
+
+Then go to any Git checkout with a dev server:
+
+```sh
+bdev daemon start            # once, it stays in the background
+bdev run -- npm run dev      # prints the url of this checkout, open it in your browser
+bdev list                    # every checkout and its state
+bdev stop <preview_id>       # stops this one, its address stays the same
+bdev daemon stop             # stops everything
+```
+
+Do the same in a second worktree, and both run side by side with an address of their own. Vite and Next.js get their port by themselves. Any other server must listen on `127.0.0.1` and the port in `PORT`.
+
+## Archives and install script
+
+The [Builds](.github/workflows/builds.yml) workflow packs `bdev` for three systems, and installs and uses each archive on a system without Blood and Clang. It runs by hand or for a version tag. It stores and publishes nothing yet.
+
+| Archive | Oldest system | CPU | Needs |
+| --- | --- | --- | --- |
+| `macos-arm64` | macOS 15 | Apple silicon | only the system library |
+| `linux-x86_64` | glibc 2.34, such as Ubuntu 22.04 or RHEL 9 | with AVX2, since about 2013 (Intel Haswell, AMD Zen) | only `libc.so.6` |
+| `linux-arm64` | glibc 2.34, such as Ubuntu 22.04 or RHEL 9 | ARMv8.2, such as AWS Graviton2 or Raspberry Pi 5 | only `libc.so.6` |
+
+`scripts/ci/build-archive-binary.sh` and `scripts/package.sh` make an archive on your own machine. With the archive and its `SHA256SUMS` in one folder, run:
+
+```sh
+./scripts/install.sh --from path/to/folder
+```
+
+The script picks the archive for your system, checks its SHA-256 sum and installs `~/.local/bin/bdev`. It never uses sudo, and at the end it says how to remove `bdev` again. On any other system it stops and installs nothing. The sum shows that a file is damaged. It does not prove who built it.
+
+The Mac binary is not signed with a developer certificate and not notarized.
+
 ## Development status
 
 Blood Localhost is being built in vertical milestones. Only the features listed under "Implemented today" work in the current `bdev` binary.
@@ -91,6 +134,8 @@ The items below are target architecture and are not implemented yet:
 
 ## Requirements
 
+To build and test:
+
 - [Blood](https://github.com/anomalyco/blood) `0.0.23` (`blood --version`)
 - Clang 16+ (Xcode Command Line Tools on macOS arm64, Clang on Linux x86-64 / arm64)
 - Git (for repository and worktree integration tests)
@@ -109,8 +154,9 @@ blood build -o bdev
 ./bdev contract --json
 python3 scripts/validate-contract.py --bdev ./bdev
 ./scripts/verify-e2e.sh
+python3 scripts/verify-install-script.py
 ```
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). A built `bdev` also contains library code of Blood and, on Linux, small start files of glibc and GCC. [THIRD-PARTY.md](THIRD-PARTY.md) names them and their licenses.
