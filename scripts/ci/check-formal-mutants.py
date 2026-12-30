@@ -78,6 +78,21 @@ MUTANTS = [
     ("mutant_budget_evicts_unmeasured_service", "EvictMutant.EvictsUnmeasuredService", "budget_tick", "ConformDrift"),
     ("mutant_orphan_reported_after_exit", "MemMutant.OrphanReportedAfterExit", "check_roomy_budget", "ConformOutput"),
     ("mutant_given_up_launch_takes_no_place", "ComposedMutant.GivenUpLaunchTakesNoPlace", "s0_arrive_under_saturation", "ConformRefused"),
+    ("mutant_root_exit_releases_port", "RexMutant.RootExitReleasesPort", "root_exit", "ConformDrift"),
+    ("mutant_root_exit_starts_next_run", "RexMutant.RootExitStartsNextRun", "root_exit", "ConformDrift"),
+    ("mutant_root_exit_keeps_route", "RexMutant.RootExitKeepsRoute", "root_exit", "ConformDrift"),
+    ("mutant_root_exit_orphans_child", "RexMutant.RootExitOrphansChild", "root_exit", "ConformDrift"),
+    ("mutant_old_root_exit_signals_new_launch", "RexMutant.OldRootExitSignalsNewLaunch", "stale_root_exit", "ConformDrift"),
+    ("mutant_root_exit_signals_twice", "RexMutant.RootExitSignalsTwice", "root_exit", "ConformDrift"),
+    ("mutant_removal_waits_for_ended_root", "RexMutant.RemovalWaitsForEndedRoot", "root_exit", "ConformDrift"),
+    ("mutant_unsent_child_signal_not_retried", "RexMutant.UnsentChildSignalNotRetried", "root_exit_again", "ConformDrift"),
+    ("mutant_reused_root_pid_orphans_child", "RexMutant.ReusedRootPidOrphansChild", "root_pid_reused", "ConformDrift"),
+    ("mutant_timed_out_launch_dropped_at_root_exit", "RexMutant.TimedOutLaunchDroppedAtRootExit", "late_root_exit", "ConformDrift"),
+    ("mutant_root_exited_kept_for_next_run", "RexMutant.RootExitedKeptForNextRun", "all_exited", "ConformDrift"),
+    ("mutant_surviving_child_memory_not_counted", "RexMutant.SurvivingChildMemoryNotCounted", "budget_tick", "ConformOutput"),
+    ("mutant_root_exit_signals_app", "RexMutant.RootExitSignalsApp", "root_exit", "ConformDrift"),
+    ("mutant_app_without_root_becomes_ready", "RexMutant.AppWithoutRootBecomesReady", "late_probe", "ConformDrift"),
+    ("mutant_stop_without_root_refused", "RexMutant.StopWithoutRootRefused", "stop", "ConformRefused"),
 ]
 
 AGGREGATE = f"formal_mutants_all_{len(MUTANTS)}: verify.assert_all_break catches all {len(MUTANTS)} pinned mutants"
@@ -102,6 +117,7 @@ SHORT_FORMS = {
     "DecMutant.WorkerMarkLostOnExit": r'dec_refine_not_registered\("\w+", {}\)',
     "NrMutant": r'nr_refine\("\w+", {}\)',
     "MemMutant": r'mem_refine\("\w+", {}\)',
+    "RexMutant": r'rex_refine\("\w+", {}\)',
 }
 
 
@@ -127,7 +143,7 @@ def dec_wrapper(head: str, restartable: str, as_worker: str) -> str:
     )
 
 
-SPACE_NAMES = {"dec": "formal_decisions", "nr": "formal_not_ready", "mem": "formal_memory_budget"}
+SPACE_NAMES = {"dec": "formal_decisions", "nr": "formal_not_ready", "mem": "formal_memory_budget", "rex": "formal_root_exited"}
 # A looser stutter bound or output check in a helper would weaken every test that calls it.
 REFINE_HELPERS = {
     "dec_refine_case": refine_helper(
@@ -135,6 +151,9 @@ REFINE_HELPERS = {
     ),
     "nr_refine": refine_helper("nr_refine", "name: str, mutant: NrMutant", "NrAct", "NotReadyModel", "NotReadyModel {}", "State", "nr", "mutant"),
     "mem_refine": refine_helper("mem_refine", "name: str, mutant: MemMutant", "MemAct", "MemoryModel", "MemoryModel {}", "State", "mem", "mutant"),
+    "rex_refine": refine_helper(
+        "rex_refine", "name: str, mutant: RexMutant", "RexAct", "RootExitedModel", "RootExitedModel {}", "State", "rex", "mutant"
+    ),
 }
 
 
@@ -152,6 +171,7 @@ OUTPUT_CHECKS = {
     "check_dec_out": output_check("dec", ", sut.case.restartable"),
     "check_nr_out": output_check("nr"),
     "check_mem_out": output_check("mem"),
+    "check_rex_out": output_check("rex"),
 }
 HELPERS = {
     **REFINE_HELPERS,
