@@ -211,6 +211,10 @@ test "the journal is not shortened during a shutdown or while the state must sti
         rt.shutdown_requested = true
         answers.push(look(mut rt))
         rt.shutdown_requested = false
+        // The intent of a start that failed may still be on disk.
+        rt.unused_intents.push("svc_long")
+        answers.push(look(mut rt))
+        rt.unused_intents = []
         // A change of which only a part reached the disk.
         let saved = rt.store.snapshot()
         let torn = provide { PartialWriteFailStore } {
@@ -220,12 +224,12 @@ test "the journal is not shortened during a shutdown or while the state must sti
         assert torn && rt.store.needs_reconcile()
         assert try_recover_store_sync(mut rt)
         answers.push(look(mut rt))
-        assert std.text.join(answers, " ") == "kept kept shortened"
+        assert std.text.join(answers, " ") == "kept kept kept shortened"
         assert rt.store.snapshot() == saved && state_after_restart(dir)? == saved
         // Nothing changed since, so the sizes are not even looked at.
         std.sys.write_text(journal, "x".repeat(5_000_000u64))?
         answers.push(look(mut rt))
-        assert answers[3u64] == "kept" && rt.health().store_problem.is_none()
+        assert answers[4u64] == "kept" && rt.health().store_problem.is_none()
     }
 }
 
@@ -277,6 +281,158 @@ test "daemon stop misses no launch when the journal is shortened during its read
             }
         }
         assert answer == "DAEMON_STOP_INCOMPLETE true"
+    }
+}
+
+/// A compaction that ignores that the daemon would wait. It fails with `fault`.
+priv fn compact_anyway(mut store: StateStore, fault: str) -> bool needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    provide { bdev.identity.Store.AlreadyLocked } { store.reconcile_from_disk_with_store()? }
+    provide { FaultyStore(fault) } {
+        try { store.compact_with_store()? is Result.Ok(_) } catch { Error.StoreIo { .. } => false, _ => ? }
+    }
+}
+
+/// A long journal, and an app whose start could not be recorded. `waits`: the launch is not recorded yet
+/// when the journal could be shortened. `half`: its app has ended, and only the first of the two entries
+/// for that is saved. `next daemon`: the same, and the next daemon starts after a compaction at that
+/// moment, which fails with `fault`.
+priv fn shorten_beside_an_open_launch(how: str, fault: str) -> str needs {
+    std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store,
+} {
+    let said: Vec<str> = []
+    try {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-shorten-open-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let pair = start_recorded_apps(tmp.path(), 0u64)?
+        let sid = pair.reg.service_id.clone()
+        let dir = pair.rt.store.state_dir()
+        for i in 0u64..6u64 { save_spec(mut pair.rt.store, "version ${i}", 900_000u64)? }
+        // An earlier try failed, and its minute is over.
+        provide { FaultyStore("state") } { shorten_long_journal(mut pair.rt) }
+        if pair.rt.health().store_problem.is_none() { said.push("NO PROBLEM") }
+        pair.rt.journal.next_try_ns = 0u64
+
+        let control = std.path.join(tmp.path(), "control")
+        std.sys.write_text(control, "serve")?
+        let port = try { pick_free_test_port()? } catch { _ => fail TestFail { msg: "port" } }
+        let spec = try { make_steerable_http_spec(pair.reg.worktree_path, port, control, 5_000u64)? } catch { _ => fail TestFail { msg: "launch spec" } }
+        let logs = std.path.join(tmp.path(), "logs")
+        said.push(provide { StartedRecordFailStore("record_launch_started") } {
+            try {
+                let _ = spawn_prepared_phase1_with_store(mut pair.rt, sid, pair.reg.preview_id, pair.reg.generation, 1u64, spec, logs, 1u64)?
+                "started"
+            } catch { err => status_and_code(error_json_response(err)) }
+        })
+        let launches = pair.rt.supervisor.launches_snapshot()
+        if launches.len() != 1u64 {
+            std.sys.write_text(control, "quit")?
+            wait_ms_helper(300i64)
+            fail TestFail { msg: "lost the app" }
+        }
+        let app = launches[0u64].clone()
+        defer kill_verified_handle_quiet(mut app)
+
+        if how != "waits" {
+            said.push(work_on_next_stop(mut pair.rt)?)
+            std.sys.write_text(std.path.join(dir, "skip-one"), "")?
+            if provide { StartedRecordFailStore("clear_launch_") } { try_recover_store_sync_with_store(mut pair.rt) } { said.push("NOT SPLIT") }
+        }
+        said.push(look(mut pair.rt))
+        // The open launch alone holds it back, also when the files are in order.
+        provide { bdev.identity.Store.AlreadyLocked } { pair.rt.store.reconcile_from_disk_with_store()? }
+        pair.rt.store_sync_degraded = false
+        said.push(look(mut pair.rt))
+        if how == "waits" {
+            // The same launch as a start that failed and still has to be stopped.
+            let open = pair.rt.unrecorded_launches.clone()
+            pair.rt.unrecorded_launches = []
+            pair.rt.failed_starts.push(FailedStart { record: open[0u64].record.clone(), failure: open[0u64].failure.clone() })
+            said.push(look(mut pair.rt))
+            pair.rt.failed_starts.clear()
+            pair.rt.unrecorded_launches = open
+        }
+        pair.rt.store_sync_degraded = true
+        said.push("ok=${compact_anyway(mut pair.rt.store, fault)?} ${tell_saved(dir, sid)?}")
+        if how == "next daemon" {
+            let (store, _) = StateStore.open(dir)?
+            let sup = bdev.runtime.ServiceSupervisor.new(pair.rt.sup_cfg)
+            let ports = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+            let _ = recover_state(mut store, mut sup, mut ports, pair.rt.sup_cfg)?
+            said.push("port=${ports.is_reserved_or_quarantined(port)} ${tell_saved(dir, sid)?}")
+            return std.text.join(said, ", ")
+        }
+        // The daemon still knows the launch and keeps its port.
+        said.push("port=${pair.rt.ports.is_reserved_or_quarantined(port)} running=${is_running(app)}")
+        said.push("recovered=${try_recover_store_sync_with_store(mut pair.rt)} ${tell_saved(dir, sid)?}")
+        for i in 0u64..6u64 { save_spec(mut pair.rt.store, "later ${i}", 900_000u64)? }
+        pair.rt.journal.next_try_ns = 0u64
+        said.push(look(mut pair.rt))
+        if how == "waits" { said.push(work_on_next_stop(mut pair.rt)?) }
+        said.push("port=${pair.rt.ports.is_reserved_or_quarantined(port)} running=${is_running(app)} ${tell_saved(dir, sid)?}")
+        if state_after_restart(dir)? != pair.rt.store.snapshot() { said.push("LOST") }
+    } catch {
+        std.sys.IoError { path, .. } => said.push("ERROR io error at ${path}"),
+        TestFail { msg } => said.push("ERROR ${msg}"),
+        Error.StoreCorrupt { reason, .. } => said.push("ERROR ${reason}"),
+        err => said.push("ERROR ${err.message()}"),
+    }
+    std.text.join(said, ", ")
+}
+
+test "shortening the journal waits for a launch that is not recorded, and a compaction at that moment loses nothing" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        let ended = "port=false running=false failed LAUNCH_NOT_RECORDED records=0 intents=0"
+        for (fault, ok) in [("none", true), ("state", false), ("journal", false), ("journal and sync", false)] {
+            assert shorten_beside_an_open_launch("waits", fault) == "503 LAUNCH_NOT_RECORDED, kept, kept, kept, ok=${ok} stopped no reason records=0 intents=1, port=true running=true, recovered=true draining LAUNCH_NOT_RECORDED records=1 intents=0, shortened, done, ${ended}"
+        }
+    }
+}
+
+test "a compaction between the two entries that end a launch without a record keeps their order and its reason" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        let half = "failed LAUNCH_NOT_RECORDED records=0 intents=1"
+        let ended = "failed LAUNCH_NOT_RECORDED records=0 intents=0"
+        for (fault, ok) in [("none", true), ("state", false), ("journal", false), ("journal and sync", false)] {
+            let begin = "503 LAUNCH_NOT_RECORDED, done, kept, kept, ok=${ok} ${half}"
+            assert shorten_beside_an_open_launch("half", fault) == "${begin}, port=true running=false, recovered=true ${ended}, shortened, port=false running=false ${ended}"
+            assert shorten_beside_an_open_launch("next daemon", fault) == "${begin}, port=false ${ended}"
+        }
+    }
+}
+
+/// What `bdev daemon stop` says about an app that has only an intent, if the daemon shortens its
+/// journal during the read.
+priv fn find_app_of_an_intent() -> str needs {
+    std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store,
+} fails { TestFail, Error, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("bdev-read-intent-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let pair = start_recorded_apps(tmp.path(), 1u64)?
+    defer end_apps(mut pair)
+    let app = pair.apps[0u64].clone()
+    let dir = pair.rt.store.state_dir()
+    // Then only the journal has the intent when the reader opens the old state.json.
+    pair.rt.store.compact()?
+    back_to_intent(mut pair.rt.store, app, pair.reg.service_id, true)?
+    std.sys.write_text("${dir}.turns", "s")?
+    provide { ShortenedInBetween } {
+        let watch = StopWatch { state_dir: dir.clone(), daemon: .None, launches: Result.Ok([]) }
+        try { watch.finish(77u32)?; "ended" } catch {
+            Error.HttpRejected { code, message, .. } => "${code} ${message.contains("${app.root_process.pid}")} ${std.sys.Fs.read_text("${dir}.turns") ?? "gone"}",
+            err => err.message(),
+        }
+    }
+}
+
+test "daemon stop finds an app that has only an intent when the journal is shortened during its read" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        assert find_app_of_an_intent()? == "DAEMON_STOP_INCOMPLETE true "
     }
 }
 
