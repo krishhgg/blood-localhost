@@ -129,7 +129,8 @@ def ignore_interrupts():
 
 def adopt_orphans():
     """From now on, a process below this one becomes our child when its parent ends."""
-    assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, "PR_SET_CHILD_SUBREAPER failed"
+    if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:
+        raise RuntimeError("PR_SET_CHILD_SUBREAPER failed")
 
 
 def end_children():
@@ -397,6 +398,8 @@ def interrupted(number, _):
 
 
 if __name__ == "__main__":
+    if sys.flags.optimize:
+        sys.exit("FAIL the checks are asserts, and Python leaves them out with -O or PYTHONOPTIMIZE")
     if sys.platform != "linux":
         print("SKIP nothing to check: only Linux lets a process hide its open files from its own user")
         sys.exit(0)
