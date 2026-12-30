@@ -712,6 +712,79 @@ def linux_nss_odd_names(fx):
         assert code == "TLS_TRUST_CONFLICT" and "'  ours'" in message, (command, code, message)
 
 
+def linux_nss_names_of_two_lines(fx):
+    """`certutil -L` prints some names so that no line shows them whole. Then bdev says that it cannot tell, and changes nothing."""
+    fx.tool("certutil", WRAPPER)
+    saved, ours = fx.state / "tls/tls-state.json", fx.state / "tls/ca.pem"
+    unknown, told = saved.read_bytes(), []
+
+    def database(*certificates):
+        fx.db.exists() and shutil.rmtree(fx.db)
+        fx.db.mkdir(parents=True)
+        fx.certutil("-N", "--empty-password")
+        for trust, name, file in certificates:
+            fx.certutil("-A", "-t", trust, "-n", name, "-i", file)
+        return fx.certutil("-L")
+
+    # An empty database, and one with a normal certificate, are not in the way.
+    for certificates in ([], [("C,,", "n" * 60, fx.made("whole"))]):
+        database(*certificates)
+        assert fx.tls("untrust")["action"] == "already_untrusted" and fx.tls("trust")["action"] == "trusted"
+        known = saved.read_bytes()
+        assert fx.tls("untrust")["action"] == "untrusted"
+        fx.shows(False, False)
+    # Each line of the fifth name looks like one of its own, and leads to another certificate.
+    plain = ("C,,", "plain", fx.made("plain"))
+    for name in ("manual\n", "\nmanual", "   ", "\n", "plain C,,\nplain"):
+        # bdev knows nothing of it, or has trusted ours under its own name, which is gone.
+        for record in (unknown, known):
+            before = database(plain, ("C,,", name, ours))
+            saved.write_bytes(record)
+            now = fx.tls("status")
+            seen = [now["trust_installed"], now["trusted"], "line break" in (now["trust_problem"] or "")]
+            for command in ("untrust", "trust"):
+                proc = fx.raw(command, "--json")
+                seen.append(json.loads(proc.stderr)["error"]["code"] if proc.returncode else json.loads(proc.stdout)["action"])
+                seen.append(fx.certutil("-L") == before and saved.read_bytes() == record)
+                saved.write_bytes(record)
+            if seen != [None, False, True, "TLS_CERTUTIL_FAILED", True, "TLS_CERTUTIL_FAILED", True]:
+                told.append((name, record == known, *seen))
+    assert not told, told
+
+
+def linux_nss_copy_under_our_name(fx):
+    """Somebody imported the exported certificate under the name that bdev uses. Whether it is trusted goes by the database."""
+    assert fx.tls("trust")["action"] == "exported"
+    copy = next(fx.export.glob("bdev-ca-*"))
+    fx.nss()
+    for trust in ("C,,", ",,"):
+        fx.certutil("-A", "-t", trust, "-n", fx.nick, "-i", copy)
+        before = fx.certutil("-L")
+        fx.shows(True, trust == "C,,", *([] if trust == "C,," else ["not trusted there", fx.nick]))
+        # Both say where it is, because `untrust` does not take away what bdev did not put there.
+        for command in ("trust", "untrust"):
+            code, message = fx.refused(command)
+            assert code == "TLS_TRUST_CONFLICT" and f"'{fx.nick}'" in message and "Delete it" in message, (command, code, message)
+            assert fx.certutil("-L") == before and copy.exists(), command
+        fx.certutil("-D", "-n", fx.nick)
+    # Without it there, the copy is what counts. If the database cannot be read, nobody knows.
+    fx.shows(True, False, "only copied")
+    fx.certutil("-A", "-t", "C,,", "-n", fx.nick, "-i", copy)
+    fx.plan("fail", "-L")
+    fx.shows(None, False, "copied", "cannot tell")
+    fx.go_on()
+    # An earlier CA of bdev that was copied says nothing about the one that is trusted now.
+    saved = fx.state / "tls/tls-state.json"
+    kept = saved.read_text()
+    saved.write_text(json.dumps({**json.loads(kept), "trusted_ca_fingerprint": "0" * 64}))
+    fx.shows(True, True, "earlier CA")
+    saved.write_text(kept)
+    # As the messages say.
+    fx.certutil("-D", "-n", fx.nick)
+    assert fx.refused("trust")[0] == "TLS_TRUST_CONFLICT"
+    assert fx.tls("untrust")["action"] == "untrusted" and fx.tls("trust")["action"] == "trusted" and fx.lines(fx.nick) == ["C,,"]
+
+
 def linux_nss_longer_name(fx):
     """A name that only begins with ours is another name."""
     fx.nss()
@@ -1087,8 +1160,9 @@ def main():
         if REAL:
             cases += [linux_certutil_missing, linux_nss, linux_nss_other_certificate, linux_nss_name_twice,
                       linux_nss_name_of_another, linux_nss_every_step, linux_nss_no_names, linux_nss_by_hand,
-                      linux_nss_by_hand_trusted, linux_nss_odd_names, linux_nss_longer_name, linux_nss_only_claimed, linux_nss_no_copy,
-                      linux_nss_failed_steps, linux_nss_crash, linux_nss_broken, linux_nss_password, *asking]
+                      linux_nss_by_hand_trusted, linux_nss_odd_names, linux_nss_names_of_two_lines,
+                      linux_nss_copy_under_our_name, linux_nss_longer_name, linux_nss_only_claimed,
+                      linux_nss_no_copy, linux_nss_failed_steps, linux_nss_crash, linux_nss_broken, linux_nss_password, *asking]
         else:
             print("SKIP the NSS cases, because certutil is not on PATH", flush=True)
             if os.environ.get("CI") == "true":
