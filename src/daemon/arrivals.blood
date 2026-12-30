@@ -1,0 +1,288 @@
+/// A stop or removal wins over every start and run that arrived before it, also over one that still waits for a worker.
+/// Each request gets a number when it arrives. A stop leaves a mark for its preview while an older launch is about, and a
+/// launch looks for a newer mark before it registers or starts anything. Marks are read and written only with the runtime
+/// state locked, so a launch either sees the mark or has its launch record before the stop looks for one.
+namespace bdev.daemon
+
+/// Names that belong to no preview yet. They are remembered only while a launch is about, and only a script sends that many.
+priv const MAX_MARKED_NAMES: u64 = 256u64
+/// A longer name can be neither a branch nor an ID.
+priv const MAX_MARKED_NAME_BYTES: u64 = 1_024u64
+
+/// The last number given out, and the numbers of the launches that wait or run.
+pub struct Arrivals {
+    priv last: u64 = 0u64,
+    priv launches: Vec<u64> = [],
+}
+
+priv fn number_arrival(arrivals: std.sync.Shared<std.sync.Mutex<Arrivals>>, is_launch: bool) -> u64 {
+    std.sync.Shared.with_mutex<Arrivals, u64>(arrivals, |mut a: Arrivals| -> u64 {
+        a.last += 1u64
+        if is_launch { a.launches.push(a.last) }
+        a.last
+    })
+}
+
+/// The launch has ended, or never got a place.
+priv fn launch_left(arrivals: std.sync.Shared<std.sync.Mutex<Arrivals>>, number: u64) {
+    std.sync.Shared.with_mutex<Arrivals, ()>(arrivals, |mut a: Arrivals| {
+        let left: Vec<u64> = []
+        for i in 0u64..a.launches.len() {
+            if a.launches[i] != number { left.push(a.launches[i]) }
+        }
+        a.launches = left
+    })
+}
+
+/// The number of the oldest launch that waits or runs. Without one, a number higher than all given out.
+priv fn oldest_launch(arrivals: std.sync.Shared<std.sync.Mutex<Arrivals>>) -> u64 {
+    std.sync.Shared.with_mutex<Arrivals, u64>(arrivals, |mut a: Arrivals| -> u64 {
+        // They are in order, because a number is given out and put here in one step.
+        if a.launches.is_empty() { a.last + 1u64 } else { a.launches[0u64] }
+    })
+}
+
+/// The service that a stop was for, as its record was before a removal cleared any of it.
+@derive(Eq)
+priv struct StoppedService {
+    service_id: str,
+    host: str,
+    name: str,
+    root: str,
+    git_dir: str,
+    git_dir_id: bdev.identity.DirIdentity,
+    is_linked: bool,
+    worktree_id: str,
+}
+
+/// What an accepted stop or removal was for, or a refused one that named no preview.
+priv struct StopMark {
+    arrival: u64,
+    /// The preview ID, and the worktree ID and the branch if a start by them meant this preview when the stop ran: another
+    /// live preview may have the same one, or a branch may be called like its ID or host. They count only letter for
+    /// letter, unlike a host.
+    names: Vec<str>,
+    /// `None` if no preview has the name. The name may then be the branch of a folder that a waiting run registers. It is
+    /// kept as it was given and not as a host, because a preview gets a random one and can never have this one.
+    stopped: Option<StoppedService>,
+}
+
+/// Remembers that this stop came after the launches that are still about.
+priv fn mark_stopped(mut rt: RuntimeState, req: ControlRequest, mark: StopMark) fails { Error } {
+    if req.oldest_launch >= req.arrival { return }
+    let kept: Vec<StopMark> = []
+    let unknown: u64 = 0u64
+    for i in 0u64..rt.stop_marks.len() {
+        let old = rt.stop_marks[i].clone()
+        let same = old.names == mark.names && old.stopped == mark.stopped
+        if same && old.arrival > mark.arrival { return }
+        if same || old.arrival < req.oldest_launch { continue }
+        if old.stopped.is_none() { unknown += 1u64 }
+        kept.push(old)
+    }
+    if mark.stopped.is_none() && unknown >= MAX_MARKED_NAMES {
+        fail Error.Busy { state_dir: rt.store.state_dir(), reason: "too many stops of unknown previews while a start waits" }
+    }
+    kept.push(mark.clone())
+    rt.stop_marks = kept
+}
+
+priv fn stopped_service(entry: bdev.identity.WorktreeRecord) -> StoppedService {
+    StoppedService {
+        service_id: entry.service_id.clone(), host: entry.host.clone(), name: entry.service_name.clone(),
+        root: entry.worktree_root.clone(), git_dir: entry.git_dir.clone(), git_dir_id: entry.git_dir_id,
+        is_linked: entry.git_dir != entry.common_dir, worktree_id: entry.worktree_id.clone(),
+    }
+}
+
+/// The mark for a preview that this request stops or removes. `all` is what the look that found the preview has seen.
+priv fn mark_for_preview(
+    rt: RuntimeState, req: ControlRequest, target: bdev.contract.ServiceSnapshot, all: bdev.contract.ServiceList,
+) -> StopMark {
+    let names: Vec<str> = [target.preview_id.clone()]
+    if is_name_of(target, target.worktree_id, all) { names.push(target.worktree_id.clone()) }
+    if target.revision.branch is .Some(branch) && is_name_of(target, branch, all) { names.push(branch.clone()) }
+    let stopped: Option<StoppedService> = .None
+    for entry in rt.store.snapshot().entries {
+        if entry.service_id == target.service_id { stopped = .Some(stopped_service(entry)) }
+    }
+    StopMark { arrival: req.arrival, names, stopped }
+}
+
+/// Whether a start by this name gets this preview, and not another one or none because the name is ambiguous.
+priv fn is_name_of(target: bdev.contract.ServiceSnapshot, name: str, all: bdev.contract.ServiceList) -> bool {
+    let found: Result<bdev.contract.ServiceSnapshot, bdev.identity.Error> = try {
+        Result.Ok(bdev.identity.select_target(all, name)?)
+    } catch { err => Result.Err(err) }
+    found is Result.Ok(other) && other.service_id == target.service_id
+}
+
+/// The preview does not exist or is removed already. A launch that waits could register its checkout anew.
+priv fn mark_missing_target(mut rt: RuntimeState, req: ControlRequest, target: str, err: Error) fails { Error } {
+    let status = err.http_status()
+    let name = target.trim()
+    if (status != 404u16 && status != 410u16) || name.is_empty() || name.len() > MAX_MARKED_NAME_BYTES { return }
+    let host = bdev.identity.normalize_host(name)
+    let entries = rt.store.snapshot().entries
+    let known = false
+    for old in entries {
+        if old.preview_id != name && old.host != host && old.worktree_id != name { continue }
+        known = true
+        let names: Vec<str> = [old.preview_id.clone()]
+        let shared = false
+        for other in entries {
+            if other.worktree_id == old.worktree_id && other.state != bdev.contract.LifecycleState.Removed { shared = true }
+        }
+        if !shared { names.push(old.worktree_id.clone()) }
+        mark_stopped(mut rt, req, StopMark { arrival: req.arrival, names, stopped: .Some(stopped_service(old)) })?
+    }
+    if !known { mark_stopped(mut rt, req, StopMark { arrival: req.arrival, names: [name], stopped: .None })? }
+}
+
+priv fn launch_overtaken() -> Error {
+    Error.Conflict {
+        code: "LAUNCH_CANCELLED",
+        message: "A later stop or removal cancelled this launch before it began.",
+        hint: .None,
+    }
+}
+
+/// The marks of the stops and removals that came after this launch.
+priv fn newer_marks(rt: RuntimeState, arrival: u64) -> Vec<StopMark> {
+    let newer: Vec<StopMark> = []
+    for i in 0u64..rt.stop_marks.len() {
+        if arrival > 0u64 && rt.stop_marks[i].arrival > arrival { newer.push(rt.stop_marks[i].clone()) }
+    }
+    newer
+}
+
+/// Whether one of these stops was for this very service.
+priv fn has_stopped(newer: Vec<StopMark>, service_id: str) -> bool {
+    for mark in newer {
+        if mark.stopped is .Some(stopped) && stopped.service_id == service_id { return true }
+    }
+    false
+}
+
+/// The previews with this service name that these stops were for. A stop that asked for a name in vain was for none.
+priv fn stopped_by_name(newer: Vec<StopMark>, name: str) -> Vec<StoppedService> {
+    let found: Vec<StoppedService> = []
+    for mark in newer {
+        if mark.stopped is .Some(stopped) && stopped.name == name { found.push(stopped.clone()) }
+    }
+    found
+}
+
+/// Whether the checkout of a launch has a trace of the stopped preview: its folder, the path or the number of its Git folder, or
+/// for a linked worktree the ID of the stopped preview in the Git folder. One is enough. The ID may count one way only: a copy
+/// has the ID of its original there, but gets another one in its record. A folder may change hands while a launch waits, so nobody asks here whose it is: a launch that
+/// is cancelled wrongly can be repeated, but no app may start after its stop.
+priv fn shares_trace(checkout: bdev.identity.ResolvedCheckout, stopped: StoppedService) -> bool {
+    if checkout.worktree_root == stopped.root || checkout.git_dir == stopped.git_dir { return true }
+    // The device counts for a standalone repository, because fresh disks give the same numbers to the same steps, and one disk
+    // for each repository is common. It does not count for a linked worktree, since it can change on a restart.
+    if checkout.git_dir_id == stopped.git_dir_id { return true }
+    if checkout.git_dir == checkout.common_dir || !stopped.is_linked { return false }
+    // A plain copy of a standalone repository has the ID too, and nothing else in common.
+    bdev.identity.same_folder(checkout.git_dir_id, stopped.git_dir_id) || checkout.anchor_worktree_id == .Some(stopped.worktree_id.clone())
+}
+
+/// Fails if a later stop or removal was for this preview, or for one that its checkout has a trace of. This look reads
+/// the checkout once, however many stops there were.
+priv fn check_preview_not_stopped(rt: RuntimeState, found: bdev.contract.ServiceSnapshot, arrival: u64) needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { Error } {
+    let newer = newer_marks(rt, arrival)
+    if has_stopped(newer, found.service_id) { fail launch_overtaken() }
+    let others = stopped_by_name(newer, found.service_name)
+    if others.is_empty() { return }
+    let checkout = try { bdev.identity.resolve_checkout(found.worktree_path)? } catch {
+        err => fail checkout_unread(found.worktree_path, err),
+    }
+    for stopped in others { if shares_trace(checkout, stopped) { fail launch_overtaken() } }
+}
+
+/// The later stop may have been for this checkout, so nothing starts.
+priv fn checkout_unread(path: str, err: bdev.identity.Error) -> Error {
+    Error.HttpRejected {
+        status: 503u16, code: "WORKTREE_METADATA_UNAVAILABLE",
+        message: "The checkout '$path' could not be read, so bdev cannot tell whether a later stop was for it: ${err.message()}. Nothing was started.",
+        hint: .Some("Make the checkout readable and try again."),
+    }
+}
+
+/// The preview that a start asks for, unless a later stop or removal was for it. The name that the start gives may belong to
+/// another preview by now, and the preview may have got the name only after the stop, so both count.
+priv fn resolve_start_target(mut rt: RuntimeState, target: str, arrival: u64) -> bdev.contract.ServiceSnapshot needs {
+    std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.ProcSys, bdev.runtime.OsProcSys,
+} fails { Error } {
+    if arrival == 0u64 { return resolve_live_target(mut rt, target)? }
+    let name = target.trim()
+    let host = bdev.identity.normalize_host(name)
+    for i in 0u64..rt.stop_marks.len() {
+        let mark = rt.stop_marks[i]
+        if mark.arrival <= arrival { continue }
+        if mark.names.contains(name) || (mark.stopped is .Some(stopped) && stopped.host == host) { fail launch_overtaken() }
+    }
+    let found = resolve_live_target(mut rt, target)?
+    check_preview_not_stopped(rt, found, arrival)?
+    found
+}
+
+/// Reads the checkout of a run and normalizes its service name. Fails if the checkout shows that a later stop or removal was for
+/// it. An error of the name or the folder itself is returned, because the caller still has to reload the state then.
+priv fn read_checkout_for_run(
+    rt: RuntimeState, cwd: str, service: str, arrival: u64,
+) -> Result<(bdev.identity.ResolvedCheckout, str), bdev.identity.Error> needs {
+    std.sys.Fs, std.sys.Clock, bdev.identity.Store,
+} fails { Error } {
+    let named: Result<str, bdev.identity.Error> = try {
+        let name = bdev.identity.normalize_service_name(service)?
+        bdev.identity.Store.ensure_dir(rt.store.state_dir())?
+        Result.Ok(name)
+    } catch { err => Result.Err(err) }
+    let name = match named { Result.Ok(name) => name, Result.Err(err) => return Result.Err(err) }
+    let newer = newer_marks(rt, arrival)
+    let looked: Result<bdev.identity.ResolvedCheckout, bdev.identity.Error> = try {
+        Result.Ok(bdev.identity.resolve_checkout(cwd)?)
+    } catch { err => Result.Err(err) }
+    let checkout = match looked {
+        Result.Ok(found) => found,
+        Result.Err(err) => {
+            // Any checkout can have been moved here, and only the checkout tells whether it was.
+            if !stopped_by_name(newer, name).is_empty() { fail checkout_unread(cwd, err) }
+            return Result.Err(err)
+        },
+    }
+    for mark in newer {
+        let hit = match mark.stopped {
+            .Some(stopped) => stopped.name == name && shares_trace(checkout, stopped),
+            // Nothing but the name is known here, so an ID also counts for whatever copy has it.
+            .None => (checkout.revision.branch is .Some(branch) && mark.names.contains(branch))
+                || (checkout.anchor_worktree_id is .Some(id) && mark.names.contains(id)),
+        }
+        if hit { fail launch_overtaken() }
+    }
+    Result.Ok((checkout, name))
+}
+
+/// Registers the folder of a run, unless a later stop or removal was for it. Looks at the checkout before it registers, so that
+/// a removed one is not registered again, and at the service after it, because only then a folder that was moved has its ID.
+/// The checkout is read once: `cwd` may be a link, and what was compared with the stops has to be what is registered.
+priv fn register_for_run(mut rt: RuntimeState, cwd: str, service: str, arrival: u64) -> bdev.contract.ServiceSnapshot needs {
+    std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.ProcSys, bdev.runtime.OsProcSys,
+} fails { Error } {
+    let registered = provide { bdev.identity.Store.AlreadyLocked } {
+        let result: Result<bdev.contract.ServiceSnapshot, Error> = match read_checkout_for_run(rt, cwd, service, arrival)? {
+            Result.Err(err) => Result.Err(map_identity_error(err)),
+            Result.Ok((checkout, name)) => try {
+                Result.Ok(bdev.identity.register_checkout(rt.store.state_dir(), checkout, move name)?)
+            } catch { err => Result.Err(map_identity_error(err)) },
+        }
+        let synced = sync_store_after_identity_op_with_store(mut rt, result is Result.Err(_))
+        if synced is Result.Err(err) { fail err }
+        match result { Result.Ok(snap) => snap, Result.Err(err) => fail err }
+    }
+    if has_stopped(newer_marks(rt, arrival), registered.service_id) { fail launch_overtaken() }
+    registered
+}
