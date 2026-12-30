@@ -88,7 +88,7 @@ Valid `state` values are `"stopped"`, `"starting"`, `"ready"`, `"draining"`, `"s
 - A page request during a launch (internal `Starting`) waits for that launch, bounded by its deadline. It never begins a second one. The daemon does this too:
   - The wait lasts the startup limit of the app plus 5 seconds, 60 seconds at most, counted from the arrival of the request. After that the answer is `503 SERVICE_NOT_READY`, and the start goes on.
   - If the start fails, the answer is `503 SERVICE_FAILED`. If the app is stopped meanwhile, it is `503 SERVICE_NOT_READY`. A removal gives the same until the app has ended, and `410 WORKTREE_REMOVED` from then on. If its checkout is gone when the app is ready, it is `410 WORKTREE_REMOVED`.
-  - 32 requests can wait for one app and 96 for all apps together. The next one gets `503 DAEMON_BUSY` with `Retry-After: 1` at once.
+  - 32 requests can wait for one app and 96 for all apps together. HTTP and HTTPS count together. With few open files it is at most half of the places for connections to previews (see **Open files**), rounded down, but at least one: 40 of 80 with 256 files. With 1024 files, 96 of 416 can wait. So an app that runs still gets connections while others start. The next one gets `503 DAEMON_BUSY` with `Retry-After: 1` at once.
   - Nothing of the request goes to the app before the app is ready, and it is sent once at most.
   - A WebSocket does not wait. It gets `503` at once.
   - A client that leaves gives its place back at once. Only if it has sent more than 64 KiB, the daemon does not notice, and the place stays taken until the wait ends.

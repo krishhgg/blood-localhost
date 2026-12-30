@@ -1423,7 +1423,7 @@ record_scenario "drive-12-slow-launches" "Other previews, status, stop and daemo
   "49-slow-launches.txt"
 
 python3 "${REPO_ROOT}/scripts/verify-open-files.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-open-files.txt"
-record_scenario "drive-12-open-files" "The limit on open files: raised, reached with 80 and 416 connections, reused, refused with a reason, failing accepts and recovery" 0 "passed" \
+record_scenario "drive-12-open-files" "The limit on open files: raised, reached with 80 and 416 connections, reused, refused with a reason, half of them kept from requests that wait for a start, failing accepts and recovery" 0 "passed" \
   "49-open-files.txt"
 
 python3 "${REPO_ROOT}/scripts/verify-checkout-offline.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-checkout-offline.txt"

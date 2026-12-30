@@ -50,7 +50,7 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 
 **Serving previews**
 
-- A page that is opened while its app starts waits for the app, up to its startup limit plus 5 seconds and 60 seconds at most. 32 requests can wait for one app and 96 for all together. The next one gets 503. WebSockets do not wait.
+- A page that is opened while its app starts waits for the app, up to its startup limit plus 5 seconds and 60 seconds at most. 32 requests can wait for one app and 96 for all together, but never more than half of the connections described below: 40 with 256 open files. The next one gets 503. WebSockets do not wait.
 - `bdev list --json` counts a WebSocket as hot reload (`hmr_ws`) only on the default path: `/` for Vite, `/_next/webpack-hmr` and `/_next/hmr` for Next.js. The daemon does not read your Vite or Next.js config. With a custom Vite `base` or hot-reload path, or a Next.js `basePath` or `assetPrefix`, hot reload works as before, but its sockets count as `stateful_ws`.
 - At most four starts or runs, and four stops or removals, happen at the same time. Up to 40 more of each kind wait for their turn. A stop or removal cancels a start of the same preview that still waits. Other previews keep answering.
 - Each request opens a new connection to the app, even when the browser reuses its own.
