@@ -17,6 +17,8 @@ namespace bdev.transport
 priv const NS_PER_MS: u64 = 1000000u64
 priv const MAX_MICRO_STEPS: u64 = 32u64
 priv const EPHEMERAL_DUAL_BIND_ATTEMPTS: u64 = 8u64
+/// After a failed accept the listeners rest this long. A waiting client would only wake the loop again and again.
+priv const ACCEPT_PAUSE_NS: u64 = 100_000_000u64
 
 /// Thread-safe handle to inspect bound addresses and gracefully stop a running `BoundProxy`.
 pub linear struct ProxyControl {
@@ -55,6 +57,7 @@ pub linear struct BoundProxy {
     priv poller: std.sys.Poller,
     priv tls_server: Option<tls.TlsServer>,
     priv stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv places: ConnPlaces,
 }
 
 pub fn BoundProxy.port(p: BoundProxy) -> u16 { p.port }
@@ -84,7 +87,8 @@ priv fn close_opt_tls(move opt: Option<tls.TlsServer>) {
 
 /// Closes a `BoundProxy` without running its loop.
 pub fn BoundProxy.close(move p: BoundProxy) needs { std.sys.Net, std.sys.Poll } {
-    let BoundProxy { config: _, port: _, v4_listener, v6_listener, poller, tls_server, stop_flag } = move p
+    let BoundProxy { config: _, port: _, v4_listener, v6_listener, poller, tls_server, stop_flag, places } = move p
+    places.release()
     std.sys.Poll.close(mut poller) ?? ()
     std.sys.Net.close_quiet(move v4_listener)
     close_opt_fd(move v6_listener)
@@ -96,6 +100,13 @@ priv struct BoundListeners {
     port: u16,
     v4_fd: std.os.Fd,
     v6_fd: Option<std.os.Fd>,
+}
+
+/// Counts the connections of this proxy in `places` from now on. Without a call there is no limit.
+pub fn BoundProxy.limit_conns(move p: BoundProxy, move places: ConnPlaces) -> BoundProxy {
+    let before = std.mem.replace<ConnPlaces>(mut p.places, move places)
+    before.release()
+    move p
 }
 
 /// Synchronously binds `127.0.0.1:<port>` and (when `config.bind_ipv6` is true) `[::1]:<port>`
@@ -176,6 +187,7 @@ pub fn BoundProxy.bind(
         poller,
         tls_server: move tls_server,
         stop_flag: move stop_flag,
+        places: ConnPlaces.new(std.u64.MAX),
     }
     let control = ProxyControl {
         port,
@@ -369,6 +381,10 @@ priv struct ProxyConn {
     bytes_to_upstream: u64,
     bytes_to_client: u64,
     exchange_active: bool,
+    place: ConnPlace,
+    /// Since when the client may send its next request, and whether it has had an answer before.
+    waiting_since_ns: u64,
+    answered_before: bool,
 }
 
 priv enum ConnSlot {
@@ -395,6 +411,9 @@ priv struct Engine {
     next_request_id: u64,
     tls_server: Option<tls.TlsServer>,
     chunk_scratch: std.bytes.Bytes,
+    places: ConnPlaces,
+    /// Set while the listeners rest after a failed accept.
+    accept_again_ns: u64,
 }
 
 /// Runs the non-blocking poller loop until `ProxyControl.stop()` is called or `Poll.wait` fails.
@@ -415,7 +434,7 @@ pub fn BoundProxy.run_with_local<R: RouteResolver + ?Discard, L: LocalHttpHandle
     mut local_handler: L,
     mut observer: O,
 ) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
-    let BoundProxy { config, port, v4_listener, v6_listener, poller, tls_server, stop_flag } = move proxy
+    let BoundProxy { config, port, v4_listener, v6_listener, poller, tls_server, stop_flag, places } = move proxy
     let public_port = config.public_port ?? port
     let nonce_res: Result<str, std.sys.IoError> = try {
         Result.Ok(generate_engine_nonce()?)
@@ -433,6 +452,7 @@ pub fn BoundProxy.run_with_local<R: RouteResolver + ?Discard, L: LocalHttpHandle
             std.sys.Net.close_quiet(move v4_listener)
             std.sys.Poll.close(mut poller) ?? ()
             close_opt_tls(move tls_server)
+            places.release()
             std.sync.Shared.release_atomic<bool>(move stop_flag)
             fail err
         },
@@ -450,6 +470,8 @@ pub fn BoundProxy.run_with_local<R: RouteResolver + ?Discard, L: LocalHttpHandle
         next_request_id: 1u64,
         tls_server: move tls_server,
         chunk_scratch: std.bytes.Bytes.new(),
+        places: move places,
+        accept_again_ns: 0u64,
     }
 
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
@@ -486,17 +508,16 @@ pub fn BoundProxy.run_with_local<R: RouteResolver + ?Discard, L: LocalHttpHandle
 
         let after_ns = std.sys.Clock.now()
         let woke = false
+        let (v4_ready, v6_ready) = (false, false)
         for i in 0u64..ready.len() {
             let ev = ready[i]
             if ev.token.raw == TOKEN_WAKE {
                 woke = true
                 continue
             } else if ev.token.raw == TOKEN_LISTENER_V4 {
-                engine_accept_all<R, L, O>(mut eng, v4_listener, false, after_ns, mut resolver, mut local_handler, mut observer)
+                v4_ready = true
             } else if ev.token.raw == TOKEN_LISTENER_V6 {
-                if v6_listener is .Some(v6) {
-                    engine_accept_all<R, L, O>(mut eng, v6, true, after_ns, mut resolver, mut local_handler, mut observer)
-                }
+                v6_ready = true
             } else {
                 match eng.poll_table.resolve(ev.token) {
                     ResolvedPollEvent.Stale => (),
@@ -506,6 +527,14 @@ pub fn BoundProxy.run_with_local<R: RouteResolver + ?Discard, L: LocalHttpHandle
                 }
             }
         }
+        // Last, so that a connection whose next request has just arrived does not count as one that waits for it.
+        if v4_ready {
+            engine_accept_all<R, L, O>(mut eng, v4_listener, false, after_ns, mut resolver, mut local_handler, mut observer)
+        }
+        if v6_ready && v6_listener is .Some(v6) {
+            engine_accept_all<R, L, O>(mut eng, v6, true, after_ns, mut resolver, mut local_handler, mut observer)
+        }
+        engine_rest_listeners(mut eng, v4_listener, v6_listener, after_ns)
         if eng.pending_reschedule.len() > 0u64 {
             let batch = std.mem.replace<Vec<RescheduleItem>>(mut eng.pending_reschedule, Vec.new<RescheduleItem>())
             for i in 0u64..batch.len() {
@@ -538,7 +567,7 @@ pub fn BoundProxy.run_with_local<R: RouteResolver + ?Discard, L: LocalHttpHandle
     close_opt_fd(move v6_listener)
     std.sys.Net.close_quiet(move v4_listener)
     std.sys.Poll.close(mut eng.poller) ?? ()
-    let Engine { conns, tls_server: ts_opt, .. } = move eng
+    let Engine { conns, tls_server: ts_opt, places: eng_places, .. } = move eng
     std.Vec.drain_with<ConnSlot>(move conns) { move slot =>
         match move slot {
             ConnSlot.Empty => (),
@@ -546,6 +575,7 @@ pub fn BoundProxy.run_with_local<R: RouteResolver + ?Discard, L: LocalHttpHandle
         }
     }
     close_opt_tls(move ts_opt)
+    eng_places.release()
     std.sync.Shared.release_atomic<bool>(move stop_flag)
 
     if run_err is .Some(err) {
@@ -621,9 +651,10 @@ priv fn set_upstream_side(mut conn: ProxyConn, move next: UpstreamSide) needs { 
 }
 
 priv fn close_conn_resources(move conn: ProxyConn) needs { std.sys.Net } {
-    let ProxyConn { client, upstream, .. } = move conn
+    let ProxyConn { client, upstream, place, .. } = move conn
     close_upstream_side(move upstream)
     close_client_side(move client)
+    give_back_place(move place)
 }
 
 priv fn close_upstream_only(mut eng: Engine, mut conn: ProxyConn) needs { std.sys.Net, std.sys.Poll } {
@@ -694,8 +725,8 @@ priv fn engine_abort_revoked<O: RequestObserver + ?Discard>(
 }
 
 priv fn engine_next_timeout_ns(eng: Engine, now_ns: u64) -> Option<u64> {
-    let min_dl: u64 = std.u64.MAX
-    let has_dl: bool = false
+    let has_dl = eng.accept_again_ns > 0u64
+    let min_dl: u64 = if has_dl { eng.accept_again_ns } else { std.u64.MAX }
     let slots = eng.conns.view_linear()
     for i in 0u64..slots.len {
         match slots[i] {
@@ -825,6 +856,56 @@ priv fn engine_sweep_deadlines<L: LocalHttpHandler + ?Discard, O: RequestObserve
     }
 }
 
+/// Takes the listeners out of the poller after a failed accept and puts them back when the pause is over.
+priv fn engine_rest_listeners(
+    mut eng: Engine, v4: std.os.Fd, v6: Option<std.os.Fd>, now_ns: u64,
+) needs { std.sys.Poll } {
+    if eng.accept_again_ns == 0u64 { return }
+    std.sys.Poll.deregister(mut eng.poller, v4.borrow().raw_fd()) ?? ()
+    if v6 is .Some(fd) { std.sys.Poll.deregister(mut eng.poller, fd.borrow().raw_fd()) ?? () }
+    if now_ns < eng.accept_again_ns { return }
+    let readable = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    let watched = try {
+        std.sys.Poll.register(mut eng.poller, v4.borrow().raw_fd(), std.sys.Token { raw: TOKEN_LISTENER_V4 }, readable)?
+        if v6 is .Some(fd) {
+            std.sys.Poll.register(mut eng.poller, fd.borrow().raw_fd(), std.sys.Token { raw: TOKEN_LISTENER_V6 }, readable)?
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    eng.accept_again_ns = if watched { 0u64 } else { now_ns + ACCEPT_PAUSE_NS }
+}
+
+priv fn engine_take_place<O: RequestObserver + ?Discard>(
+    mut eng: Engine, now_ns: u64, mut observer: O,
+) -> Option<ConnPlace> needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    if take_place(eng.places) is .Some(place) { return .Some(move place) }
+    engine_close_longest_waiting<O>(mut eng, now_ns, mut observer)
+    take_place(eng.places)
+}
+
+/// Closes the connection that has waited longest for its client's next request. Clients expect that and connect again.
+/// One that never had a request counts only after `UNUSED_CONN_NS`, because its first one may be on its way. `now_ns` is the
+/// time of the poll whose events the proxy has just handled. A connection can have begun to wait after it.
+priv fn engine_close_longest_waiting<O: RequestObserver + ?Discard>(
+    mut eng: Engine, now_ns: u64, mut observer: O,
+) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let longest: Option<(u64, u64)> = .None
+    for i in 0u64..eng.conns.len_linear() {
+        let since: Option<u64> = match eng.conns.view_linear()[i] {
+            ConnSlot.Empty => .None,
+            ConnSlot.Live { conn } => if conn.stage is ExchangeStage.ReadingRequestHead && conn.client is ClientSide.Open { .. }
+                && conn.req_rx.len() == 0u64
+                && (conn.answered_before || now_ns >= conn.waiting_since_ns + UNUSED_CONN_NS) {
+                .Some(conn.waiting_since_ns)
+            } else { .None },
+        }
+        if since is .Some(ns) && (longest is .None || (longest is .Some((_, first)) && ns < first)) { longest = .Some((i, ns)) }
+    }
+    let .Some((idx, _)) = longest else { return }
+    let .Some(conn) = take_conn(mut eng, idx.to_u32()) else { return }
+    begin_graceful_client_close<O>(mut eng, move conn, now_ns, TerminalOutcome.Clean, mut observer)
+}
+
 priv fn engine_accept_all<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, O: RequestObserver + ?Discard>(
     mut eng: Engine,
     listener: std.os.Fd,
@@ -834,13 +915,33 @@ priv fn engine_accept_all<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Di
     mut local_handler: L,
     mut observer: O,
 ) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    loop {
+    // Every pass counts, also one whose client had already left. The poller tells again of clients that still wait.
+    for _ in 0u64..ACCEPTS_AT_ONCE {
         let next: Option<std.os.Fd> = try {
             .Some(std.sys.Net.accept_nonblocking(listener)?)
         } catch {
-            std.sys.IoError { kind: _, path: _ } => .None,
+            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, path: _ } => .None,
+            // Only this client has left, or a signal came. The next client may still wait.
+            std.sys.IoError { kind: std.sys.IoKind.Other { code }, path: _ } if code == std.os.ECONNABORTED || code == std.os.EINTR => continue,
+            std.sys.IoError { kind, path: _ } => {
+                let failed_ns = std.sys.Clock.now()
+                eng.accept_again_ns = failed_ns + ACCEPT_PAUSE_NS
+                if kind is std.sys.IoKind.Other { code } && (code == std.os.EMFILE || code == std.os.ENFILE) {
+                    eng.places.note_short(failed_ns)
+                }
+                .None
+            },
         }
         let .Some(client_fd) = move next else { break }
+        // The events before this can have taken long, and then `now_ns` is old. It is right for the choice of a connection to
+        // close, because the proxy has handled what that poll told, and nothing newer. What begins now needs the time of now.
+        let began_ns = std.sys.Clock.now()
+        let .Some(place) = engine_take_place<O>(mut eng, now_ns, mut observer) else {
+            // An answer would need more files, and TLS a handshake. The client sees at once that it cannot connect.
+            eng.places.note_short(began_ns)
+            std.sys.Net.close_quiet(move client_fd)
+            continue
+        }
         let raw_fd = client_fd.borrow().raw_fd()
         let (conn_idx, conn_id) = alloc_conn_slot(mut eng)
 
@@ -861,6 +962,7 @@ priv fn engine_accept_all<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Di
             .Ok(s) => s,
             .Err(_) => {
                 std.sys.Net.close_quiet(move client_fd)
+                give_back_place(move place)
                 eng.conn_free.push(conn_idx)
                 continue
             },
@@ -878,13 +980,14 @@ priv fn engine_accept_all<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Di
                         let hs = tls.io.Handshake.server_manual(srv, move client_fd, seed)
                         ClientSide.Handshake {
                             hs: move hs,
-                            deadline_ns: now_ns + eng.config.tls_handshake_timeout_ms * NS_PER_MS,
+                            deadline_ns: began_ns + eng.config.tls_handshake_timeout_ms * NS_PER_MS,
                         }
                     },
                     .Err(_) => {
                         // Fail closed on CSPRNG error: never proceed with a weak or static TLS seed!
                         eng.poll_table.deregister(mut eng.poller, client_slot, true)
                         std.sys.Net.close_quiet(move client_fd)
+                        give_back_place(move place)
                         eng.conn_free.push(conn_idx)
                         continue
                     },
@@ -950,12 +1053,15 @@ priv fn engine_accept_all<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Di
             bytes_to_upstream: 0u64,
             bytes_to_client: 0u64,
             exchange_active: false,
+            place: move place,
+            waiting_since_ns: began_ns,
+            answered_before: false,
         }
 
         if is_tls {
-            drive_tls_handshake<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
+            drive_tls_handshake<R, L, O>(mut eng, move conn, began_ns, mut resolver, mut local_handler, mut observer)
         } else {
-            drive_reading_head<R, L, O>(mut eng, move conn, now_ns, mut resolver, mut local_handler, mut observer)
+            drive_reading_head<R, L, O>(mut eng, move conn, began_ns, mut resolver, mut local_handler, mut observer)
         }
     }
 }
@@ -2242,6 +2348,8 @@ priv fn drive_proxying<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Disca
             transition_write_phase<O>(mut conn, bdev.kernel.WritePhase.Complete, mut observer)
             emit_exchange_closed<O>(mut conn, TerminalOutcome.Clean, mut observer)
             conn.stage = ExchangeStage.ReadingRequestHead
+            conn.waiting_since_ns = std.sys.Clock.now()
+            conn.answered_before = true
             conn.req_scan = 0u64
             conn.resp_rx.clear()
             conn.resp_scan = 0u64

@@ -1,0 +1,729 @@
+namespace bdev.transport
+
+priv fn places_taken(p: ConnPlaces) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(p.taken, |n: std.sync.Atomic<u64>| -> u64 { n.load(std.sync.Ordering.SeqCst) })
+}
+
+test "places run out, come back, and are counted together" {
+    let places = ConnPlaces.new(2u64)
+    let other = places.share()
+    let (first, second) = (take_place(places), take_place(other))
+    assert first is .Some(_)
+    assert second is .Some(_)
+    assert places_taken(places) == 2u64
+    match take_place(places) {
+        .Some(third) => { give_back_place(move third); std.test.fail_msg("a third place") },
+        .None => (),
+    }
+    // A refusal takes nothing.
+    assert places_taken(other) == 2u64
+    match move first { .Some(p) => give_back_place(move p), .None => () }
+    assert places_taken(other) == 1u64
+    match take_place(other) {
+        .Some(again) => give_back_place(move again),
+        .None => std.test.fail_msg("no place after one came back"),
+    }
+    match move second { .Some(p) => give_back_place(move p), .None => () }
+    assert places_taken(places) == 0u64
+    places.release()
+    other.release()
+}
+
+test "an older shortage of files does not hide a newer one" {
+    let places = ConnPlaces.new(1u64)
+    let other = places.share()
+    places.note_short(7u64)
+    other.note_short(5u64)
+    assert places.short_ns() == 7u64
+    other.note_short(9u64)
+    assert places.short_ns() == 9u64
+    other.release()
+    places.release()
+}
+
+/// The highest count seen until `step` is 2. It sets 1 after its first look. It pauses now and then, so that with one core the other task runs too.
+priv fn most_taken_until_end(step: std.sync.Shared<std.sync.Atomic<u64>>, places: ConnPlaces) -> u64 needs { std.sys.Clock } {
+    let most = places_taken(places)
+    set_number(step, 1u64)
+    while number_of(step) < 2u64 {
+        for _ in 0u64..10_000u64 {
+            let now = places_taken(places)
+            if now > most { most = now }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    most
+}
+
+priv fn number_of(n: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(n, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.SeqCst) })
+}
+
+priv fn set_number(n: std.sync.Shared<std.sync.Atomic<u64>>, to: u64) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(n, |a: std.sync.Atomic<u64>| { a.store(to, std.sync.Ordering.SeqCst) })
+}
+
+priv fn wait_for_first_look(step: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Clock } {
+    while number_of(step) == 0u64 { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+test "clients that find no place never hide a free one from others" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let places = ConnPlaces.new(1u64)
+        defer places.release()
+        let step = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move step)
+        let most_seen = 0u64
+        match take_place(places) {
+            .None => std.test.fail_msg("no first place"),
+            .Some(held) => {
+                scope {
+                    let refused = fork {
+                        wait_for_first_look(step)
+                        for _ in 0u64..300_000u64 {
+                            match take_place(places) { .Some(more) => give_back_place(move more), .None => () }
+                        }
+                        set_number(step, 2u64)
+                    }
+                    most_seen = most_taken_until_end(step, places)
+                    let _ = refused.join()
+                }
+                give_back_place(move held)
+            },
+        }
+        assert most_seen == 1u64
+    }
+}
+
+/// Sends a request to an app that is not there, leaves one waiting, or forwards it.
+@derive(Copy)
+priv struct EndingsResolver { up_port: u16, gone_port: u16 }
+
+impl RouteResolver for EndingsResolver {
+    fn resolve(mut r: EndingsResolver, req: RouteRequest) -> RouteDecision {
+        if req.target == "/wait" { return RouteDecision.WaitForAdmission { timeout_ms: 60_000u64 } }
+        if req.target == "/late" { return RouteDecision.WaitForAdmission { timeout_ms: 50u64 } }
+        let port = if req.target == "/gone" { r.gone_port } else { r.up_port }
+        RouteDecision.Forward { target: RouteTarget { addr: std.sys.SocketAddr.localhost(port) } }
+    }
+}
+
+/// An app that ends each connection the way its path says.
+priv fn serve_endings(listener: std.os.Fd, done: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        if std.sync.Shared.with<std.sync.Atomic<bool>, bool>(done, |f: std.sync.Atomic<bool>| -> bool { f.load(std.sync.Ordering.SeqCst) }) { return }
+        let _ = try {
+            if answers_within(listener, 20u64)? {
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                let _ = read_head_from_fd(conn, mut rx)?
+                let head = rx.to_str() ?? ""
+                if head.starts_with("GET /ok ") {
+                    send_all(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")?
+                } else if head.starts_with("GET /ws ") {
+                    send_all(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")?
+                } else if head.starts_with("GET /cut ") {
+                    send_all(conn, "HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\npart")?
+                }
+            }
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// One request, or part of one, and then the client leaves. What it got is the start of the answer, or "ended" if the
+/// proxy closed the connection without one.
+priv fn end_one(port: u16, wire: str, wait: bool) -> str needs { std.sys.Net, std.sys.Poll } {
+    try {
+        let conn = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move conn)
+        if !wire.is_empty() { send_all(conn, wire)? }
+        if !wait { return "left" }
+        if !answers_within(conn, 5_000u64)? { return "nothing for 5 s" }
+        let got = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(conn, mut got, 12u64)?
+        if got.len() == 0u64 { return "ended" }
+        got.to_str() ?? "not UTF-8"
+    } catch { std.sys.IoError { .. } => "broke" }
+}
+
+priv fn all_back_within(places: ConnPlaces, ms: u64) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1_000_000u64
+    while places_taken(places) > 0u64 {
+        if std.sys.Clock.now() > until { return false }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    true
+}
+
+/// Runs `rounds` of every ending against one proxy. Returns the endings that went wrong.
+priv fn run_endings(tls: Option<LocalTlsBundle>, places: ConnPlaces) -> Vec<str> needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError } {
+    let (up_listener, up_port) = bind_test_upstream()?
+    defer std.sys.Net.close_quiet(move up_listener)
+    let (gone, gone_port) = bind_test_upstream()?
+    std.sys.Net.close_quiet(move gone)
+    let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+    defer close_ctrl_channel(move ctrl_ch)
+    let done = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic<bool>(move done)
+    let wrong: Vec<str> = []
+    scope {
+        let proxy_task = fork {
+            errdefer ctrl_ch.close()
+            let server: Option<tls.TlsServer> = match tls {
+                .Some(bundle) => try { .Some(bundle.build_server()?) } catch {
+                    _ => fail std.sys.io(std.sys.IoKind.Invalid, "tls server build failed"),
+                },
+                .None => .None,
+            }
+            let (unlimited, ctrl) = BoundProxy.bind(ProxyConfig { bind_port: 0u16, bind_ipv6: false, tls_handshake_timeout_ms: 200u64 }, move server)?
+            let proxy = unlimited.limit_conns(places.share())
+            match ctrl_ch.try_send(move ctrl) {
+                .Ok(_) => (),
+                .Err(.Full { item }) | .Err(.Closed { item }) => { item.stop(); item.release() },
+            }
+            let res = EndingsResolver { up_port, gone_port }
+            let obs = NoopObserver {}
+            proxy.run<EndingsResolver, NoopObserver>(mut res, mut obs)?
+        }
+        let up_task = fork { serve_endings(up_listener, done) }
+        match move recv_control_opt(ctrl_ch) {
+            .None => wrong.push("no proxy"),
+            .Some(control) => {
+                defer stop_and_release_control(move control)
+                let port = control.port()
+                let host = "Host: web-4c91e0b2.bdev.localhost:$port\r\n"
+                let ws = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                // What is sent, whether the client waits for an answer, and the first 12 bytes of that. Of an alert only the first.
+                let ways: Vec<(str, bool, str)> = if tls is .Some(_) {
+                    // The proxy gives up on the first one after the time for a handshake.
+                    [("", true, "ended"), ("", false, "left"), ("GET / HTTP/1.1\r\n\r\n", true, "\u{15}"), ("GET / HTTP/1.1\r\n\r\n", false, "left")]
+                } else {
+                    [
+                        ("", false, "left"),
+                        ("GET /ok HT", false, "left"),
+                        ("nonsense\r\n\r\n", true, "HTTP/1.1 400"),
+                        ("GET /${"x".repeat(70_000u64)}", true, "HTTP/1.1 431"),
+                        ("GET /ok HTTP/1.1\r\n$host\r\n", true, "HTTP/1.1 200"),
+                        ("GET /ok HTTP/1.1\r\n${host}Connection: close\r\n\r\n", true, "HTTP/1.1 200"),
+                        ("GET /ok HTTP/1.1\r\n$host\r\n", false, "left"),
+                        ("GET /cut HTTP/1.1\r\n$host\r\n", true, "HTTP/1.1 200"),
+                        ("GET /reset HTTP/1.1\r\n$host\r\n", true, "HTTP/1.1 502"),
+                        ("GET /gone HTTP/1.1\r\n$host\r\n", true, "HTTP/1.1 502"),
+                        ("GET /ws HTTP/1.1\r\n$host$ws\r\n", true, "HTTP/1.1 101"),
+                        ("GET /wait HTTP/1.1\r\n$host\r\n", false, "left"),
+                        ("GET /late HTTP/1.1\r\n$host\r\n", true, "HTTP/1.1 503"),
+                    ]
+                }
+                for round in 0u64..4u64 {
+                    for i in 0u64..ways.len() {
+                        let (wire, wait, want) = ways[i]
+                        let got = end_one(port, wire, wait)
+                        // Whoever only leaves has nothing to say about how fast the proxy sees it.
+                        if got != want && !(want == "\u{15}" && got.starts_with(want)) { wrong.push("round $round, way $i: $got") }
+                        if !all_back_within(places, 5_000u64) { wrong.push("round $round, way $i: ${places_taken(places)} taken") }
+                    }
+                }
+                // The end of the proxy ends the rest.
+                let ended = try {
+                    let open = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                    defer std.sys.Net.close_quiet(move open)
+                    let until = std.sys.Clock.now() + 5_000_000_000u64
+                    while places_taken(places) == 0u64 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(2)) }
+                    if places_taken(places) != 1u64 { wrong.push("${places_taken(places)} taken by one open connection") }
+                    control.stop()
+                    answers_within(open, 5_000u64)?
+                } catch { std.sys.IoError { .. } => false }
+                if !ended { wrong.push("the end of the proxy did not end an open connection") }
+            },
+        }
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(done, |f: std.sync.Atomic<bool>| { f.store(true, std.sync.Ordering.SeqCst) })
+        let _ = up_task.join()
+        let _ = proxy_task.join()
+    }
+    if places_taken(places) != 0u64 { wrong.push("${places_taken(places)} taken at the end") }
+    wrong
+}
+
+test "every connection gives its place back once, however it ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let places = ConnPlaces.new(50u64)
+        defer places.release()
+        assert std.text.join(run_endings(.None, places)?, "\n") == ""
+        let bundle = mint_default_tls_bundle()?
+        assert std.text.join(run_endings(.Some(bundle.clone()), places)?, "\n") == ""
+        bundle.wipe_key()
+    }
+}
+
+/// The real network, but `left` accepts fail with `code`, each after `slow_ms`.
+priv layer FailingAcceptNet(move left: std.sync.Shared<std.sync.Atomic<u64>>, code: i32, slow_ms: i64): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let fails_now = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(left, |n: std.sync.Atomic<u64>| -> bool {
+            if n.load(std.sync.Ordering.SeqCst) == 0u64 { return false }
+            let _ = n.fetch_sub(1u64, std.sync.Ordering.SeqCst)
+            true
+        })
+        if fails_now && slow_ms > 0i64 { std.sys.Clock.sleep(std.time.millis(slow_ms)) }
+        if fails_now { fail std.sys.io(std.sys.IoKind.Other { code }, "accept") }
+        std.sys.Net.accept_nonblocking(listener)?
+    }
+    ..
+}
+
+/// A client asks while `times` accepts fail with `code`, each after `slow_ms`. Returns its answer, after how many milliseconds it came, and
+/// whether a shortage of files was noted.
+priv fn ask_after_failures(code: i32, times: u64, slow_ms: i64) -> (str, u64, bool) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } {
+    let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+    defer close_ctrl_channel(move ctrl_ch)
+    let places = ConnPlaces.new(5u64)
+    defer places.release()
+    let left = std.sync.Shared.new_atomic<u64>(times)
+    defer std.sync.Shared.release_atomic<u64>(move left)
+    let (got, took_ms) = ("no proxy", 0u64)
+    scope {
+        let proxy_task = fork {
+            errdefer ctrl_ch.close()
+            let (unlimited, ctrl) = BoundProxy.bind(ProxyConfig { bind_port: 0u16 }, .None)?
+            let proxy = unlimited.limit_conns(places.share())
+            match ctrl_ch.try_send(move ctrl) {
+                .Ok(_) => (),
+                .Err(.Full { item }) | .Err(.Closed { item }) => { item.stop(); item.release() },
+            }
+            let res = EndingsResolver { up_port: 1u16, gone_port: 1u16 }
+            let obs = NoopObserver {}
+            provide { FailingAcceptNet(left.share(), code, slow_ms) } { proxy.run<EndingsResolver, NoopObserver>(mut res, mut obs)? }
+        }
+        match move recv_control_opt(ctrl_ch) {
+            .None => (),
+            .Some(control) => {
+                defer stop_and_release_control(move control)
+                let began = std.sys.Clock.now()
+                got = end_one(control.port(), "nonsense\r\n\r\n", true)
+                took_ms = (std.sys.Clock.now() - began) / 1_000_000u64
+            },
+        }
+        let _ = proxy_task.join()
+    }
+    (if places_taken(places) == 0u64 { got } else { "a place is still taken" }, took_ms, places.short_ns() > 0u64)
+}
+
+test "the listeners rest after an accept that failed for lack of files, and then serve the client that waited" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        for code in [std.os.EMFILE, std.os.ENFILE] {
+            let (got, took_ms, short) = ask_after_failures(code, 3u64, 0i64)
+            assert got == "HTTP/1.1 400"
+            // Three rests of 100 ms. Without them all three failures would be over at once.
+            assert took_ms >= 290u64
+            assert short
+        }
+        // The rest begins after the failure, so the 150 ms that each of them takes do not count for it.
+        let (got, took_ms, short) = ask_after_failures(std.os.EMFILE, 3u64, 150i64)
+        assert got == "HTTP/1.1 400"
+        assert took_ms >= 740u64
+        assert short
+    }
+}
+
+test "clients that left before they were accepted do not hold up the next one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let (got, took_ms, short) = ask_after_failures(std.os.ECONNABORTED, 50u64, 0i64)
+        assert got == "HTTP/1.1 400"
+        // A rest after each of them would take five seconds.
+        assert took_ms < 2_500u64
+        assert !short
+    }
+}
+
+/// What the queue test and the proxy tell each other. `step`: 1 the next accept has to wait, 2 it waits, 3 it goes on.
+priv struct AcceptGate {
+    step: std.sync.Atomic<u64>,
+    /// Clients taken from the queue since then, and how many it were when the open stream was served.
+    taken: std.sync.Atomic<u64>,
+    at_stream: std.sync.Atomic<u64>,
+    /// The app sends more over the stream, has sent it, and may end.
+    app: std.sync.Atomic<u64>,
+}
+
+priv fn gate_reaches(gate: std.sync.Shared<AcceptGate>, app: bool, want: u64) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10_000_000_000u64
+    loop {
+        let now = std.sync.Shared.with<AcceptGate, u64>(gate, |g: AcceptGate| -> u64 {
+            if app { g.app.load(std.sync.Ordering.SeqCst) } else { g.step.load(std.sync.Ordering.SeqCst) }
+        })
+        if now >= want { return true }
+        if std.sys.Clock.now() > until { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn move_gate(gate: std.sync.Shared<AcceptGate>, app: bool, to: u64) {
+    std.sync.Shared.with<AcceptGate, ()>(gate, |g: AcceptGate| {
+        if app { g.app.store(to, std.sync.Ordering.SeqCst) } else { g.step.store(to, std.sync.Ordering.SeqCst) }
+    })
+}
+
+/// The real network, but one accept waits until the queue is full, and what is taken from it is counted.
+priv layer GatedAcceptNet(move gate: std.sync.Shared<AcceptGate>): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let waits = std.sync.Shared.with<AcceptGate, bool>(gate, |g: AcceptGate| -> bool {
+            g.step.compare_exchange(1u64, 2u64, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1
+        })
+        if waits { let _ = gate_reaches(gate, false, 3u64) }
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        std.sync.Shared.with<AcceptGate, ()>(gate, |g: AcceptGate| {
+            if g.step.load(std.sync.Ordering.SeqCst) >= 3u64 { let _ = g.taken.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+        })
+        move fd
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        // Only the second part of the stream begins with "~".
+        if a.len > 0u64 && a[0u64] == '~' {
+            std.sync.Shared.with<AcceptGate, ()>(gate, |g: AcceptGate| {
+                g.at_stream.store(g.taken.load(std.sync.Ordering.SeqCst), std.sync.Ordering.SeqCst)
+            })
+        }
+        std.sys.Net.send_vectored2(fd, a, b)?
+    }
+    ..
+}
+
+test "a queue of clients that find no place does not hold up an open stream, and is worked off without a new client" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let queued = 100u64
+        let (up_listener, up_port) = bind_test_upstream()?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+        let places = ConnPlaces.new(1u64)
+        defer places.release()
+        let gate = std.sync.Shared.new<AcceptGate>(AcceptGate {
+            step: std.sync.Atomic.new<u64>(0u64), taken: std.sync.Atomic.new<u64>(0u64),
+            at_stream: std.sync.Atomic.new<u64>(0u64), app: std.sync.Atomic.new<u64>(0u64),
+        })
+        defer std.sync.Shared.release<AcceptGate>(move gate)
+        let seen: Vec<str> = []
+        let turned_away = 0u64
+        scope {
+            let proxy_task = fork {
+                errdefer ctrl_ch.close()
+                let (unlimited, ctrl) = BoundProxy.bind(ProxyConfig { bind_port: 0u16, bind_ipv6: false }, .None)?
+                let proxy = unlimited.limit_conns(places.share())
+                match ctrl_ch.try_send(move ctrl) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { item.stop(); item.release() },
+                }
+                let res = EndingsResolver { up_port, gone_port: 1u16 }
+                let obs = NoopObserver {}
+                provide { GatedAcceptNet(gate.share()) } { proxy.run<EndingsResolver, NoopObserver>(mut res, mut obs)? }
+            }
+            let up_task = fork {
+                if answers_within(up_listener, 5_000u64)? {
+                    let conn = std.sys.Net.accept(up_listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    let head = std.bytes.Bytes.new()
+                    let _ = read_head_from_fd(conn, mut head)?
+                    send_all(conn, "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")?
+                    if gate_reaches(gate, true, 1u64) { send_all(conn, "~more")? }
+                    move_gate(gate, true, 2u64)
+                    let _ = gate_reaches(gate, true, 3u64)
+                }
+            }
+            match move recv_control_opt(ctrl_ch) {
+                .None => seen.push("no proxy"),
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let waiting: Vec<std.os.Fd> = []
+                    let _ = try {
+                        let stream = std.sys.Net.connect(std.sys.SocketAddr.localhost(control.port()), .None)?
+                        defer std.sys.Net.close_quiet(move stream)
+                        send_all(stream, "GET /stream HTTP/1.1\r\nHost: web.bdev.localhost\r\n\r\n")?
+                        let got = std.bytes.Bytes.new()
+                        let _ = read_head_from_fd(stream, mut got)?
+                        // The proxy stops at its next accept until the whole queue and more of the stream are there.
+                        move_gate(gate, false, 1u64)
+                        for i in 0u64..queued {
+                            waiting.push(std.sys.Net.connect(std.sys.SocketAddr.localhost(control.port()), .None)?)
+                            if i == 0u64 && !gate_reaches(gate, false, 2u64) { seen.push("the proxy did not wait") }
+                        }
+                        move_gate(gate, true, 1u64)
+                        if !gate_reaches(gate, true, 2u64) { seen.push("the app sent nothing") }
+                        move_gate(gate, false, 3u64)
+                        if !answers_within(stream, 5_000u64)? { seen.push("the stream got nothing") }
+                        for i in 0u64..waiting.len() {
+                            // The end of a connection, orderly or not, is all that a client without a place gets.
+                            if answers_within(waiting[i], 5_000u64)? { turned_away += 1u64 } else { break }
+                        }
+                        true
+                    } catch { std.sys.IoError { kind, .. } => { seen.push("failed: $kind"); false } }
+                    move_gate(gate, false, 3u64)
+                    move_gate(gate, true, 3u64)
+                    for fd in move waiting { std.sys.Net.close_quiet(move fd) }
+                },
+            }
+            let _ = up_task.join()
+            let _ = proxy_task.join()
+        }
+        assert std.text.join(seen, "\n") == ""
+        let at_stream = std.sync.Shared.with<AcceptGate, u64>(gate, |g: AcceptGate| -> u64 { g.at_stream.load(std.sync.Ordering.SeqCst) })
+        assert at_stream > 0u64
+        assert at_stream < queued
+        assert turned_away == queued
+    }
+}
+
+/// What a test and a proxy tell each other about one round of the proxy that takes long. `step`: 1 it is stopped and the next
+/// round is being prepared, 2 it goes on, 3 it is in that round, 4 the time passes and it goes on.
+priv struct LongRound {
+    step: std.sync.Atomic<u64>,
+    takes_ns: u64,
+    added_ns: std.sync.Atomic<u64>,
+    /// The time after the delay.
+    after_ns: std.sync.Atomic<u64>,
+    accepted: std.sync.Atomic<u64>,
+    /// The first accept after the delay fails for lack of files.
+    accept_fails: std.sync.Atomic<bool>,
+    /// The late client goes on over TLS while the proxy is still in the round. Then each read waits for what it sends.
+    late_talks: bool,
+    /// The number of the connection that was accepted first after the delay, and 0 before.
+    late_fd: std.sync.Atomic<u64>,
+}
+
+/// Lets each request wait once, wakes the proxy at once, and then answers it.
+priv struct WokenResolver { pub waker: std.sys.Waker }
+
+impl RouteResolver for WokenResolver {
+    fn resolve(mut r: WokenResolver, req: RouteRequest) -> RouteDecision {
+        if !req.resuming {
+            r.waker.wake()
+            return RouteDecision.WaitForAdmission { timeout_ms: 2_000u64 }
+        }
+        RouteDecision.Respond { status: 200u16, content_type: "text/plain", extra_headers: [], body: "waited\n" }
+    }
+}
+
+priv fn round_number(round: std.sync.Shared<LongRound>, what: str) -> u64 {
+    std.sync.Shared.with<LongRound, u64>(round, |r: LongRound| -> u64 {
+        match what {
+            "step" => r.step.load(std.sync.Ordering.SeqCst),
+            "accepted" => r.accepted.load(std.sync.Ordering.SeqCst),
+            "late" => r.late_fd.load(std.sync.Ordering.SeqCst),
+            "added" => r.added_ns.load(std.sync.Ordering.SeqCst),
+            _ => r.after_ns.load(std.sync.Ordering.SeqCst),
+        }
+    })
+}
+
+priv fn round_reaches(round: std.sync.Shared<LongRound>, what: str, want: u64) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..5_000u64 {
+        if round_number(round, what) >= want { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+priv fn move_round(round: std.sync.Shared<LongRound>, to: u64) {
+    std.sync.Shared.with<LongRound, ()>(round, |r: LongRound| { r.step.store(to, std.sync.Ordering.SeqCst) })
+}
+
+priv layer LongRoundClock(move round: std.sync.Shared<LongRound>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() + round_number(round, "added") }
+    ..
+}
+
+/// The real network, but a read that ends with "hold" stops the proxy, and after one that ends with "slow" much time has passed.
+priv layer LongRoundNet(move round: std.sync.Shared<LongRound>): std.sys.Net needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let late_talks = std.sync.Shared.with<LongRound, bool>(round, |r: LongRound| -> bool { r.late_talks })
+        if late_talks && round_number(round, "late") == fd.borrow().raw_fd().to_u64() { let _ = answers_within(fd, 1_000u64)? }
+        let n = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        let text = into.to_str() ?? ""
+        if n > 0u64 && text.ends_with("hold") {
+            move_round(round, 1u64)
+            let _ = round_reaches(round, "step", 2u64)
+        } else if n > 0u64 && text.ends_with("slow") {
+            move_round(round, 3u64)
+            let _ = round_reaches(round, "step", 4u64)
+            let now = std.sys.Clock.now()
+            std.sync.Shared.with<LongRound, ()>(round, |r: LongRound| {
+                r.added_ns.store(r.takes_ns, std.sync.Ordering.SeqCst)
+                r.after_ns.store(now + r.takes_ns, std.sync.Ordering.SeqCst)
+            })
+        }
+        n
+    }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let fails_now = std.sync.Shared.with<LongRound, bool>(round, |r: LongRound| -> bool {
+            r.after_ns.load(std.sync.Ordering.SeqCst) > 0u64
+                && r.accept_fails.compare_exchange(true, false, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1
+        })
+        if fails_now { fail std.sys.io(std.sys.IoKind.Other { code: std.os.EMFILE }, "accept") }
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        std.sync.Shared.with<LongRound, ()>(round, |r: LongRound| { let _ = r.accepted.fetch_add(1u64, std.sync.Ordering.SeqCst) })
+        let number = fd.borrow().raw_fd().to_u64()
+        std.sync.Shared.with<LongRound, ()>(round, |r: LongRound| {
+            if r.after_ns.load(std.sync.Ordering.SeqCst) > 0u64 {
+                let _ = r.late_fd.compare_exchange(0u64, number, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+            }
+        })
+        move fd
+    }
+    ..
+}
+
+/// What a client without a request gets within five seconds.
+priv fn what_comes(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll } {
+    try {
+        if !answers_within(fd, 5_000u64)? { return "nothing for 5 s" }
+        let got = std.bytes.Bytes.new()
+        if std.sys.Net.recv_upto(fd, mut got, 12u64)? == 0u64 { return "ended" }
+        got.to_str() ?? "not UTF-8"
+    } catch { std.sys.IoError { .. } => "broke" }
+}
+
+priv const LATE_REQUEST: str = "GET / HTTP/1.1\r\nHost: web.bdev.localhost\r\nConnection: close\r\n\r\n"
+
+/// Shakes hands, sends the late request and returns the beginning of the answer.
+priv fn what_comes_over_tls(move fd: std.os.Fd, bundle: LocalTlsBundle) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let ready = tls_write_all(tls_client_over(move fd, "web.bdev.localhost", bundle)?, std.bytes.of_str(LATE_REQUEST).view_of())?
+        let got = std.bytes.Bytes.new()
+        let (left, _) = tls_read_some(move ready, mut got)?
+        left.close()
+        let text = got.to_str() ?? "not UTF-8"
+        text[0u64..(if text.len() < 12u64 { text.len() } else { 12u64 })].clone()
+    } catch {
+        std.sys.IoError { .. } | tls.Error.Io { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | TlsSetupError.TrustStoreFailed | TlsSetupError.RandomFailed | TlsSetupError.CertWrite { .. } | TlsSetupError.BadSan { .. } | TlsSetupError.EmptySanList | TlsSetupError.InvalidCaCert | TlsSetupError.CaKeyMismatch | TlsSetupError.ServerConfig { .. } | tls.BadServerName { .. } => "the connection broke",
+    }
+}
+
+/// One round of the proxy takes `takes_ns`, and a client whose connect is there at its beginning is accepted at its end.
+/// Before that, `early` clients connected that send nothing. With `asks`, the first of them sends its request during the delay.
+/// With `late_asks`, the whole request of the late client is there when the proxy reads from it.
+/// Returns what the late client, a further one and the first early one get, and whether a shortage was noted after the delay.
+priv fn run_long_round(
+    takes_ns: u64, most: u64, early: u64, asks: bool, accept_fails: bool, further: bool, tls: Option<LocalTlsBundle>,
+    late_asks: bool,
+) -> str needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } {
+    let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+    defer close_ctrl_channel(move ctrl_ch)
+    let places = ConnPlaces.new(most)
+    defer places.release()
+    let round = std.sync.Shared.new<LongRound>(LongRound {
+        step: std.sync.Atomic.new<u64>(0u64), takes_ns, added_ns: std.sync.Atomic.new<u64>(0u64), after_ns: std.sync.Atomic.new<u64>(0u64),
+        accepted: std.sync.Atomic.new<u64>(0u64), accept_fails: std.sync.Atomic.new<bool>(accept_fails),
+        late_talks: late_asks && tls is .Some(_), late_fd: std.sync.Atomic.new<u64>(0u64),
+    })
+    defer std.sync.Shared.release<LongRound>(move round)
+    let seen = "no proxy"
+    scope {
+        let proxy_task = fork {
+            errdefer ctrl_ch.close()
+            let server: Option<tls.TlsServer> = match tls {
+                .Some(bundle) => try { .Some(bundle.build_server()?) } catch {
+                    _ => fail std.sys.io(std.sys.IoKind.Invalid, "tls server build failed"),
+                },
+                .None => .None,
+            }
+            let (unlimited, ctrl) = BoundProxy.bind(ProxyConfig { bind_port: 0u16, bind_ipv6: false }, move server)?
+            let proxy = unlimited.limit_conns(places.share())
+            match ctrl_ch.try_send(move ctrl) {
+                .Ok(_) => (),
+                .Err(.Full { item }) | .Err(.Closed { item }) => { item.stop(); item.release() },
+            }
+            let waker = try { proxy.waker()? } catch {
+                err => {
+                    proxy.close()
+                    fail err
+                },
+            }
+            let res = WokenResolver { waker: move waker }
+            let obs = NoopObserver {}
+            let ran: Result<(), std.sys.IoError> = try {
+                provide { LongRoundClock(round.share()), LongRoundNet(round.share()) } { proxy.run<WokenResolver, NoopObserver>(mut res, mut obs)? }
+                Result.Ok(())
+            } catch { err => Result.Err(err) }
+            let WokenResolver { waker: used } = move res
+            std.sys.Waker.release(move used)
+            if ran is Result.Err(err) { fail err }
+        }
+        match move recv_control_opt(ctrl_ch) {
+            .None => (),
+            .Some(control) => {
+                defer stop_and_release_control(move control)
+                let addr = std.sys.SocketAddr.localhost(control.port())
+                let clients: Vec<std.os.Fd> = []
+                defer close_all_quiet(move clients)
+                seen = try {
+                    for _ in 0u64..early + 2u64 { clients.push(std.sys.Net.connect(addr, .None)?) }
+                    if !round_reaches(round, "accepted", early + 2u64) { fail std.sys.io(std.sys.IoKind.TimedOut, "not accepted") }
+                    // Parts of requests, so these two keep their places. The next round begins with both of what follows.
+                    send_all(clients[early], "GET /ok HTTP/1.1\r\nX: hold")?
+                    if !round_reaches(round, "step", 1u64) { fail std.sys.io(std.sys.IoKind.TimedOut, "not held") }
+                    send_all(clients[early + 1u64], "GET /ok HTTP/1.1\r\nX: slow")?
+                    clients.push(std.sys.Net.connect(addr, .None)?)
+                    if late_asks && tls is .None { send_all(clients[early + 2u64], LATE_REQUEST)? }
+                    move_round(round, 2u64)
+                    if !round_reaches(round, "step", 3u64) { fail std.sys.io(std.sys.IoKind.TimedOut, "no slow round") }
+                    if asks { send_all(clients[0u64], "nonsense\r\n\r\n")? }
+                    move_round(round, 4u64)
+                    let late = early + 2u64
+                    let words: Vec<str> = []
+                    if further {
+                        if !round_reaches(round, "accepted", late + 1u64) { fail std.sys.io(std.sys.IoKind.TimedOut, "late one not accepted") }
+                        clients.push(std.sys.Net.connect(addr, .None)?)
+                        if tls is .None { words.push("further ${what_comes(clients[late + 1u64])}") } else if !round_reaches(round, "accepted", late + 2u64) {
+                            words.push("further not accepted")
+                        }
+                        words.push(if answers_within(clients[late], 0u64)? { "late closed" } else { "late open" })
+                    } else if late_asks && tls is .Some(bundle) {
+                        if (try clients.pop()).ok() is .Some(last) { words.push("late ${what_comes_over_tls(move last, bundle)}") }
+                    } else { words.push("late ${what_comes(clients[late])}") }
+                    if asks { words.push("early ${what_comes(clients[0u64])}") }
+                    words.push(if places.short_ns() == 0u64 { "no shortage" } else if places.short_ns() >= round_number(round, "after") { "shortage now" } else { "shortage long ago" })
+                    std.text.join(words, ", ")
+                } catch { std.sys.IoError { path, .. } => "failed: $path" }
+                move_round(round, 4u64)
+            },
+        }
+        let _ = proxy_task.join()
+    }
+    seen
+}
+
+priv fn close_all_quiet(move fds: Vec<std.os.Fd>) needs { std.sys.Net } { for fd in move fds { std.sys.Net.close_quiet(move fd) } }
+
+test "a client that is accepted late in a long round has only begun to wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        // With the time of the poll it would seem to have waited 11 seconds for nothing and would make room.
+        assert run_long_round(11_000_000_000u64, 3u64, 0u64, false, false, true, .None, false) == "further ended, late open, shortage now"
+        // Nor is the time for its TLS handshake over.
+        let bundle = mint_default_tls_bundle()?
+        assert run_long_round(11_000_000_000u64, 50u64, 0u64, false, false, true, .Some(bundle.clone()), false) == "late open, no shortage"
+        bundle.wipe_key()
+    }
+}
+
+test "a shortage of files at the end of a long round is told from then on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        assert run_long_round(61_000_000_000u64, 2u64, 0u64, false, false, false, .None, false) == "late ended, shortage now"
+        assert run_long_round(61_000_000_000u64, 50u64, 0u64, false, true, true, .None, false) == "further nothing for 5 s, late open, shortage now"
+    }
+}
+
+test "a client whose first request came during a long round is not closed for another" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        assert run_long_round(11_000_000_000u64, 3u64, 1u64, true, false, false, .None, false) == "late ended, early HTTP/1.1 400, shortage now"
+    }
+}
+
+test "a request that is there when its client is accepted late in a long round has its whole time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        // It may wait for two seconds, and the round took longer than that before the request was read.
+        assert run_long_round(5_000_000_000u64, 50u64, 0u64, false, false, false, .None, true) == "late HTTP/1.1 200, no shortage"
+        let bundle = mint_default_tls_bundle()?
+        assert run_long_round(5_000_000_000u64, 50u64, 0u64, false, false, false, .Some(bundle.clone()), true) == "late HTTP/1.1 200, no shortage"
+        bundle.wipe_key()
+    }
+}
