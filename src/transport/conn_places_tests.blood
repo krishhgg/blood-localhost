@@ -190,23 +190,24 @@ test "every connection gives its place back once, however it ends" {
     }
 }
 
-/// The real network, but `left` accepts fail with `code`.
-priv layer FailingAcceptNet(move left: std.sync.Shared<std.sync.Atomic<u64>>, code: i32): std.sys.Net needs { std.sys.Net } {
+/// The real network, but `left` accepts fail with `code`, each after `slow_ms`.
+priv layer FailingAcceptNet(move left: std.sync.Shared<std.sync.Atomic<u64>>, code: i32, slow_ms: i64): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
     fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         let fails_now = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(left, |n: std.sync.Atomic<u64>| -> bool {
             if n.load(std.sync.Ordering.SeqCst) == 0u64 { return false }
             let _ = n.fetch_sub(1u64, std.sync.Ordering.SeqCst)
             true
         })
+        if fails_now && slow_ms > 0i64 { std.sys.Clock.sleep(std.time.millis(slow_ms)) }
         if fails_now { fail std.sys.io(std.sys.IoKind.Other { code }, "accept") }
         std.sys.Net.accept_nonblocking(listener)?
     }
     ..
 }
 
-/// A client asks while `times` accepts fail with `code`. Returns its answer, after how many milliseconds it came, and
+/// A client asks while `times` accepts fail with `code`, each after `slow_ms`. Returns its answer, after how many milliseconds it came, and
 /// whether a shortage of files was noted.
-priv fn ask_after_failures(code: i32, times: u64) -> (str, u64, bool) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } {
+priv fn ask_after_failures(code: i32, times: u64, slow_ms: i64) -> (str, u64, bool) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } {
     let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
     defer close_ctrl_channel(move ctrl_ch)
     let places = ConnPlaces.new(5u64)
@@ -224,7 +225,7 @@ priv fn ask_after_failures(code: i32, times: u64) -> (str, u64, bool) needs { st
             }
             let res = EndingsResolver { up_port: 1u16, gone_port: 1u16 }
             let obs = NoopObserver {}
-            provide { FailingAcceptNet(left.share(), code) } { proxy.run<EndingsResolver, NoopObserver>(mut res, mut obs)? }
+            provide { FailingAcceptNet(left.share(), code, slow_ms) } { proxy.run<EndingsResolver, NoopObserver>(mut res, mut obs)? }
         }
         match move recv_control_opt(ctrl_ch) {
             .None => (),
@@ -243,21 +244,159 @@ priv fn ask_after_failures(code: i32, times: u64) -> (str, u64, bool) needs { st
 test "the listeners rest after an accept that failed for lack of files, and then serve the client that waited" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         for code in [std.os.EMFILE, std.os.ENFILE] {
-            let (got, took_ms, short) = ask_after_failures(code, 3u64)
+            let (got, took_ms, short) = ask_after_failures(code, 3u64, 0i64)
             assert got == "HTTP/1.1 400"
             // Three rests of 100 ms. Without them all three failures would be over at once.
             assert took_ms >= 290u64
             assert short
         }
+        // The rest begins after the failure, so the 150 ms that each of them takes do not count for it.
+        assert ask_after_failures(std.os.EMFILE, 3u64, 150i64).1 >= 740u64
     }
 }
 
 test "clients that left before they were accepted do not hold up the next one" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
-        let (got, took_ms, short) = ask_after_failures(std.os.ECONNABORTED, 50u64)
+        let (got, took_ms, short) = ask_after_failures(std.os.ECONNABORTED, 50u64, 0i64)
         assert got == "HTTP/1.1 400"
         // A rest after each of them would take five seconds.
         assert took_ms < 2_500u64
         assert !short
+    }
+}
+
+/// What the queue test and the proxy tell each other. `step`: 1 the next accept has to wait, 2 it waits, 3 it goes on.
+priv struct AcceptGate {
+    step: std.sync.Atomic<u64>,
+    /// Clients taken from the queue since then, and how many it were when the open stream was served.
+    taken: std.sync.Atomic<u64>,
+    at_stream: std.sync.Atomic<u64>,
+    /// The app sends more over the stream, has sent it, and may end.
+    app: std.sync.Atomic<u64>,
+}
+
+priv fn gate_reaches(gate: std.sync.Shared<AcceptGate>, app: bool, want: u64) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10_000_000_000u64
+    loop {
+        let now = std.sync.Shared.with<AcceptGate, u64>(gate, |g: AcceptGate| -> u64 {
+            if app { g.app.load(std.sync.Ordering.SeqCst) } else { g.step.load(std.sync.Ordering.SeqCst) }
+        })
+        if now >= want { return true }
+        if std.sys.Clock.now() > until { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn move_gate(gate: std.sync.Shared<AcceptGate>, app: bool, to: u64) {
+    std.sync.Shared.with<AcceptGate, ()>(gate, |g: AcceptGate| {
+        if app { g.app.store(to, std.sync.Ordering.SeqCst) } else { g.step.store(to, std.sync.Ordering.SeqCst) }
+    })
+}
+
+/// The real network, but one accept waits until the queue is full, and what is taken from it is counted.
+priv layer GatedAcceptNet(move gate: std.sync.Shared<AcceptGate>): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let waits = std.sync.Shared.with<AcceptGate, bool>(gate, |g: AcceptGate| -> bool {
+            g.step.compare_exchange(1u64, 2u64, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1
+        })
+        if waits { let _ = gate_reaches(gate, false, 3u64) }
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        std.sync.Shared.with<AcceptGate, ()>(gate, |g: AcceptGate| {
+            if g.step.load(std.sync.Ordering.SeqCst) >= 3u64 { let _ = g.taken.fetch_add(1u64, std.sync.Ordering.SeqCst) }
+        })
+        move fd
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        // Only the second part of the stream begins with "~".
+        if a.len > 0u64 && a[0u64] == '~' {
+            std.sync.Shared.with<AcceptGate, ()>(gate, |g: AcceptGate| {
+                g.at_stream.store(g.taken.load(std.sync.Ordering.SeqCst), std.sync.Ordering.SeqCst)
+            })
+        }
+        std.sys.Net.send_vectored2(fd, a, b)?
+    }
+    ..
+}
+
+test "a queue of clients that find no place does not hold up an open stream, and is worked off without a new client" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let queued = 100u64
+        let (up_listener, up_port) = bind_test_upstream()?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+        let places = ConnPlaces.new(1u64)
+        defer places.release()
+        let gate = std.sync.Shared.new<AcceptGate>(AcceptGate {
+            step: std.sync.Atomic.new<u64>(0u64), taken: std.sync.Atomic.new<u64>(0u64),
+            at_stream: std.sync.Atomic.new<u64>(0u64), app: std.sync.Atomic.new<u64>(0u64),
+        })
+        defer std.sync.Shared.release<AcceptGate>(move gate)
+        let seen: Vec<str> = []
+        let turned_away = 0u64
+        scope {
+            let proxy_task = fork {
+                let (unlimited, ctrl) = BoundProxy.bind(ProxyConfig { bind_port: 0u16, bind_ipv6: false }, .None)?
+                let proxy = unlimited.limit_conns(places.share())
+                match ctrl_ch.try_send(move ctrl) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { item.stop(); item.release() },
+                }
+                let res = EndingsResolver { up_port, gone_port: 1u16 }
+                let obs = NoopObserver {}
+                provide { GatedAcceptNet(gate.share()) } { proxy.run<EndingsResolver, NoopObserver>(mut res, mut obs)? }
+            }
+            let up_task = fork {
+                if answers_within(up_listener, 5_000u64)? {
+                    let conn = std.sys.Net.accept(up_listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    let head = std.bytes.Bytes.new()
+                    let _ = read_head_from_fd(conn, mut head)?
+                    send_all(conn, "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")?
+                    if gate_reaches(gate, true, 1u64) { send_all(conn, "~more")? }
+                    move_gate(gate, true, 2u64)
+                    let _ = gate_reaches(gate, true, 3u64)
+                }
+            }
+            match move recv_control_opt(ctrl_ch) {
+                .None => seen.push("no proxy"),
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let waiting: Vec<std.os.Fd> = []
+                    let _ = try {
+                        let stream = std.sys.Net.connect(std.sys.SocketAddr.localhost(control.port()), .None)?
+                        defer std.sys.Net.close_quiet(move stream)
+                        send_all(stream, "GET /stream HTTP/1.1\r\nHost: web.bdev.localhost\r\n\r\n")?
+                        let got = std.bytes.Bytes.new()
+                        let _ = read_head_from_fd(stream, mut got)?
+                        // The proxy stops at its next accept until the whole queue and more of the stream are there.
+                        move_gate(gate, false, 1u64)
+                        for i in 0u64..queued {
+                            waiting.push(std.sys.Net.connect(std.sys.SocketAddr.localhost(control.port()), .None)?)
+                            if i == 0u64 && !gate_reaches(gate, false, 2u64) { seen.push("the proxy did not wait") }
+                        }
+                        move_gate(gate, true, 1u64)
+                        if !gate_reaches(gate, true, 2u64) { seen.push("the app sent nothing") }
+                        move_gate(gate, false, 3u64)
+                        if !answers_within(stream, 5_000u64)? { seen.push("the stream got nothing") }
+                        for i in 0u64..waiting.len() {
+                            // The end of a connection, orderly or not, is all that a client without a place gets.
+                            if answers_within(waiting[i], 5_000u64)? { turned_away += 1u64 } else { break }
+                        }
+                        true
+                    } catch { std.sys.IoError { kind, .. } => { seen.push("failed: $kind"); false } }
+                    move_gate(gate, false, 3u64)
+                    move_gate(gate, true, 3u64)
+                    for fd in move waiting { std.sys.Net.close_quiet(move fd) }
+                },
+            }
+            let _ = up_task.join()
+            let _ = proxy_task.join()
+        }
+        assert std.text.join(seen, "\n") == ""
+        let at_stream = std.sync.Shared.with<AcceptGate, u64>(gate, |g: AcceptGate| -> u64 { g.at_stream.load(std.sync.Ordering.SeqCst) })
+        assert at_stream > 0u64
+        assert at_stream < queued
+        assert turned_away == queued
     }
 }

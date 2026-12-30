@@ -68,7 +68,11 @@ Server(("127.0.0.1", int(os.environ["PORT"])), App).serve_forever()
 
 
 class Skipped(Exception):
-    """This system cannot build the case."""
+    """This system cannot build the case. `allowed` says whether that is no failure."""
+
+    def __init__(self, why, allowed):
+        super().__init__(why)
+        self.allowed = allowed
 
 
 def cpu_seconds(pid):
@@ -102,8 +106,7 @@ class Daemon:
         soft, hard = self.limits
         self.root.mkdir()
         self.done("tls", "init")
-        top = resource.getrlimit(NOFILE)[1]
-        self.done("daemon", "start", "--tls", before=lambda: resource.setrlimit(NOFILE, (soft, top if hard is None else hard)))
+        self.done("daemon", "start", "--tls", limits=f"ulimit -Sn {soft}" + ("" if hard is None else f" && ulimit -Hn {hard}"))
         self.pid = json.loads((self.state / "daemon.lock").read_text())["pid"]
         self.tls = ssl.create_default_context(cafile=str(self.state / "tls/ca.pem"))
         self.app = self.run("app")
@@ -123,10 +126,12 @@ class Daemon:
         # Every process of this check names its own folder on the command line.
         subprocess.run(["pkill", "-9", "-f", f"{self.root}/"], check=False)
 
-    def cli(self, *args, before=None, as_json=True, command=()):
+    def cli(self, *args, limits=None, as_json=True, command=()):
         extra = ["--json"] if as_json else []
-        return subprocess.run([self.bdev, *map(str, args), "--state-dir", str(self.state) + "/", *extra, *command],
-                              text=True, capture_output=True, timeout=30, preexec_fn=before)
+        # A shell sets the limits: Python code between fork and exec can hang in a program with threads.
+        shell = ["sh", "-c", f'{limits} && exec "$@"', "sh"] if limits else []
+        return subprocess.run([*shell, self.bdev, *map(str, args), "--state-dir", str(self.state) + "/", *extra, *command],
+                              text=True, capture_output=True, timeout=30)
 
     def done(self, *args, **more):
         out = self.cli(*args, **more)
@@ -251,6 +256,9 @@ def raised(bdev, base):
 
 def kept(bdev, base):
     """A higher limit than 1024 stays as it is."""
+    top = resource.getrlimit(NOFILE)[1]
+    if top != resource.RLIM_INFINITY and top < 2000:
+        raise Skipped(f"the hard limit here is {top}, and the case needs 2000", not os.environ.get("CI"))
     with Daemon(bdev, base, "kept", 2000) as d:
         assert d.limit_of("app") == 2000, d.limit_of("app")
         return "a limit of 2000 stays"
@@ -387,7 +395,7 @@ def silent(bdev, base):
 def failing(bdev, base):
     """Accepts fail while clients wait: nothing spins, and everything works again once files are free."""
     if not hasattr(resource, "prlimit"):
-        raise Skipped("only Linux can take files away from a running daemon")
+        raise Skipped("only Linux can take files away from a running daemon", sys.platform == "darwin")
     with Daemon(bdev, base, "failing", SMALL, SMALL) as d:
         before = resource.prlimit(d.pid, NOFILE, (3, SMALL))
         for name in ("url", "https_url"):
@@ -434,10 +442,8 @@ def main():
                 print(f"PASS {name}: {job.result()}", flush=True)
                 passed += 1
             except Skipped as why:
-                # Linux can build every case.
-                allowed = sys.platform == "darwin"
-                skipped, failed = skipped + allowed, failed + (not allowed)
-                print("SKIP" if allowed else "FAIL skipped", f"{name}: {why}", flush=True)
+                skipped, failed = skipped + why.allowed, failed + (not why.allowed)
+                print("SKIP" if why.allowed else "FAIL skipped", f"{name}: {why}", flush=True)
             except Exception as error:  # Every other case still counts.
                 failed += 1
                 print(f"FAIL {name}: {type(error).__name__}: {str(error)[:400]}", flush=True)
