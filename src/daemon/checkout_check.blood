@@ -1,10 +1,15 @@
-/// Looks at registered checkouts that no request asked about: all of them once at daemon start, and
-/// later those of launches that wait to become ready. A folder can sit on a mount that never
-/// answers, so no check holds the runtime mutex and each device keeps at most one worker busy.
+/// Looks at registered checkouts: all of them once at daemon start, later those of launches that wait
+/// to become ready, and all of them again for each `list` and the requests like it. A folder can sit
+/// on a mount that never answers, so nothing here holds the runtime mutex. Each device keeps at most
+/// one worker busy with checks and looks. All revisions together keep one more, and all configuration files
+/// one more again, whatever device they are on.
 namespace bdev.daemon
 
 /// The path a test barrier uses to hold the check of one service.
 priv const CHECKOUT_BARRIER_PATH: str = "/checkout/"
+/// The same before its configuration files, and before its revision, are read.
+priv const CONFIG_BARRIER_PATH: str = "/checkout-config/"
+priv const REVISION_BARRIER_PATH: str = "/checkout-revision/"
 priv const CHECKOUT_RECHECK_NS: u64 = 1_000_000_000u64
 /// A check usually answers within a moment. One that hangs does not keep the launch probed this fast.
 priv const CHECKOUT_PENDING_RETRY_NS: u64 = 200_000_000u64
@@ -16,7 +21,57 @@ priv struct CheckoutAnswer { entry: bdev.identity.WorktreeRecord, observed: bdev
 
 /// Checkouts on the same devices, checked one after another. `devices` are the one of the folder
 /// and the one of its Git directory.
-priv struct CheckoutGroup { devices: Vec<str>, entries: Vec<bdev.identity.WorktreeRecord> }
+priv struct CheckoutGroup {
+    devices: Vec<str>, entries: Vec<bdev.identity.WorktreeRecord>,
+    /// Services that need a check, and those that a request wants to show. A service can be both.
+    checks: Vec<str> = [], looks: Vec<str> = [],
+    /// Set if this group only reads the revisions of `entries`, or with `config` only their configuration files.
+    /// Says how a look saw each of them.
+    read: Vec<bdev.identity.RouteCheckout> = [],
+    config: bool = false,
+}
+
+/// These take the place of a device while revisions or configuration files are read. So slow ones keep one worker
+/// each, and never a device that a check needs.
+priv const REVISIONS: str = "revisions"
+priv const CONFIG_FILES: str = "configuration files"
+priv const LOOK: str = "look"
+/// How long a request waits without news from any checkout before it answers with what it has.
+priv const LOOK_LIMIT_NS: u64 = 2_000_000_000u64
+/// How long it waits in all. The commands give up after ten seconds.
+priv const LOOKS_LIMIT_NS: u64 = 6_000_000_000u64
+
+/// What a request may show of one checkout. It changes neither a route nor anything saved.
+priv struct CheckoutLook {
+    /// The registration that was looked at. After any change to it, this look counts for nothing. Its
+    /// `last_revision` was the saved one then, so if another is saved now, that one is newer.
+    entry: bdev.identity.WorktreeRecord,
+    observed: bdev.identity.RouteCheckout,
+    /// When the look began.
+    at_ns: u64,
+    /// The latest revision that was read.
+    revision: bdev.contract.RevisionSnapshot,
+    /// When the last reading began, and what it found.
+    read_ns: u64 = 0u64,
+    read: Option<bdev.identity.SeenCheckout> = .None,
+    /// When the last reading of its configuration files began, and the hardcoded addresses in them. Never their text.
+    config_ns: u64 = 0u64,
+    config: Vec<ConfigFinding> = [],
+}
+
+/// A request that waits for looks. It shares those that began after it arrived, and no older ones.
+priv struct LookWait {
+    asked_ns: u64,
+    /// Whether the last round asked for something, so that a worker has to be woken.
+    wake: bool = false,
+    /// The services whose configuration files its answer has to know.
+    configs: Vec<str> = [],
+    /// Looks and revisions have one limit, and configuration files another one.
+    looks: OpenWork = OpenWork {}, files: OpenWork = OpenWork {},
+}
+
+/// What a request still waits for, and until when unless there is news.
+priv struct OpenWork { open: Vec<str> = [], until_ns: u64 = 0u64 }
 
 /// Sees a removal or a move twice before it believes it.
 priv fn observe_route_checkout(entry: bdev.identity.WorktreeRecord) -> bdev.identity.RouteCheckout needs {
@@ -48,27 +103,89 @@ priv fn next_checkout_group(mut rt: RuntimeState) -> Option<CheckoutGroup> {
     if rt.needs_store_recovery() || rt.shutdown_requested { return .None }
     let picked: Vec<str> = []
     let entries: Vec<bdev.identity.WorktreeRecord> = []
-    for i in 0u64..rt.store.state.entries.len() {
-        let entry = rt.store.state.entries[i]
-        if entry.state == bdev.contract.LifecycleState.Removed || !rt.checkout_wanted.contains(entry.service_id) { continue }
-        let devices: Vec<str> = ["${entry.root_id.dev}"]
-        if entry.git_dir_id.dev != entry.root_id.dev { devices.push("${entry.git_dir_id.dev}") }
-        // One device that hangs must not hold more than one worker, whatever it is paired with.
-        let busy = for d in 0u64..devices.len() { if rt.checkout_devices.contains(devices[d]) { break true } } else { false }
-        if busy || (!picked.is_empty() && picked != devices) { continue }
-        picked = devices
-        entries.push(entry.clone())
+    // A launch can wait for a check, so these come first.
+    for for_launch in [true, false] {
+        for i in 0u64..rt.store.state.entries.len() {
+            let entry = rt.store.state.entries[i]
+            if entry.state == bdev.contract.LifecycleState.Removed {
+                // Nobody waits for it any more. Once it is registered again, it is asked for again.
+                remove_group(mut rt.checkout_wanted, entry.service_id)
+                remove_group(mut rt.looks_wanted, entry.service_id)
+                continue
+            }
+            let check = rt.checkout_wanted.contains(entry.service_id)
+            if check != for_launch || !(check || rt.looks_wanted.contains(entry.service_id)) { continue }
+            let devices: Vec<str> = ["${entry.root_id.dev}"]
+            if entry.git_dir_id.dev != entry.root_id.dev { devices.push("${entry.git_dir_id.dev}") }
+            // One device that hangs must not hold more than one worker, whatever it is paired with.
+            let busy = for d in 0u64..devices.len() { if rt.checkout_devices.contains(devices[d]) { break true } } else { false }
+            if busy || (!picked.is_empty() && picked != devices) { continue }
+            picked = devices
+            entries.push(entry.clone())
+        }
     }
-    if picked.is_empty() { return .None }
-    .Some(CheckoutGroup { devices: picked, entries })
+    if picked.is_empty() {
+        let revisions = next_reading(mut rt, REVISIONS)
+        return if revisions.is_some() { revisions } else { next_reading(mut rt, CONFIG_FILES) }
+    }
+    let checks: Vec<str> = []
+    let looks: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let service_id = entries[i].service_id
+        if rt.checkout_wanted.contains(service_id) { checks.push(service_id.clone()) }
+        if rt.looks_wanted.contains(service_id) { looks.push(service_id.clone()) }
+    }
+    .Some(CheckoutGroup { devices: picked, entries, checks, looks })
+}
+
+/// Whether what a look `observed` may be read. Without a checkout that is there and still registered in the same way,
+/// the path may lead to files of another project.
+priv fn may_be_read(rt: RuntimeState, entry: bdev.identity.WorktreeRecord, observed: bdev.identity.RouteCheckout) -> bool {
+    is_there(observed) && registration_unchanged(rt, entry)
+}
+
+/// The checkouts that wait for a reading of `what`, unless a worker is busy with one already. The registration can have
+/// changed while they waited. Such a checkout loses its place, and whoever still needs it looks at it again first.
+priv fn next_reading(mut rt: RuntimeState, what: str) -> Option<CheckoutGroup> {
+    if rt.checkout_devices.contains(what) { return .None }
+    let config = what == CONFIG_FILES
+    let wanted = if config { std.mem.take(mut rt.configs_wanted) } else { std.mem.take(mut rt.revisions_wanted) }
+    if wanted.is_empty() { return .None }
+    let kept: Vec<str> = []
+    let entries: Vec<bdev.identity.WorktreeRecord> = []
+    let read: Vec<bdev.identity.RouteCheckout> = []
+    for i in 0u64..rt.looks.len() {
+        let look = rt.looks[i]
+        if !wanted.contains(look.entry.service_id) || !may_be_read(rt, look.entry, look.observed) { continue }
+        kept.push(look.entry.service_id.clone())
+        entries.push(look.entry.clone())
+        read.push(look.observed.clone())
+    }
+    // They wait until a worker accepts them.
+    if config { rt.configs_wanted = move kept } else { rt.revisions_wanted = move kept }
+    if entries.is_empty() { return .None }
+    .Some(CheckoutGroup { devices: [what.clone()], entries, read, config })
 }
 
 /// Called after a worker accepted `group`.
 priv fn checkout_group_accepted(mut rt: RuntimeState, group: CheckoutGroup) {
     for d in 0u64..group.devices.len() { rt.checkout_devices.push(group.devices[d].clone()) }
-    for i in 0u64..group.entries.len() {
-        remove_group(mut rt.checkout_wanted, group.entries[i].service_id)
-        rt.checkout_running.push(group.entries[i].service_id.clone())
+    if group.config {
+        rt.configs_wanted = []
+        for i in 0u64..group.entries.len() { rt.configs_running.push(group.entries[i].service_id.clone()) }
+        return
+    }
+    if !group.read.is_empty() {
+        rt.revisions_wanted = []
+        return
+    }
+    for i in 0u64..group.checks.len() {
+        remove_group(mut rt.checkout_wanted, group.checks[i])
+        rt.checkout_running.push(group.checks[i].clone())
+    }
+    for i in 0u64..group.looks.len() {
+        remove_group(mut rt.looks_wanted, group.looks[i])
+        rt.looks_running.push(group.looks[i].clone())
     }
 }
 
@@ -98,6 +215,290 @@ priv fn apply_checkout_check(
     }
     for i in 0u64..jobs.len() { rt.queued_stops.push(jobs[i].clone()) }
     if observed is bdev.identity.RouteCheckout.Moved { .. } { want_checkout_check(mut rt, entry.service_id) }
+}
+
+priv fn look_at(rt: RuntimeState, service_id: str) -> Option<u64> {
+    for i in 0u64..rt.looks.len() { if rt.looks[i].entry.service_id == service_id { return .Some(i) } }
+    .None
+}
+
+priv fn want_look(mut rt: RuntimeState, service_id: str) {
+    if rt.looks_wanted.contains(service_id) { return }
+    rt.looks_wanted.push(service_id.clone())
+    if look_at(rt, service_id).is_none() { note_restart(mut rt, LOOK, service_id) }
+}
+
+/// `what` begins again for this service, because its checkout changed or a reading was dropped. A `LOOK` that begins
+/// again also stands for the revision and the files, which are read after it.
+priv fn note_restart(mut rt: RuntimeState, what: str, service_id: str) {
+    rt.look_restarts.insert("${what} ${service_id}", (rt.look_restarts.get("${what} ${service_id}") ?? 0u64) + 1u64)
+}
+
+priv fn restarts_of(rt: RuntimeState, what: str, service_id: str) -> str {
+    "${rt.look_restarts.get("${LOOK} ${service_id}") ?? 0u64} ${rt.look_restarts.get("${what} ${service_id}") ?? 0u64}"
+}
+
+/// The registration as it is now, unless it is another one than `entry`. Only the saved revision may differ.
+priv fn still_registered(rt: RuntimeState, entry: bdev.identity.WorktreeRecord) -> Option<bdev.identity.WorktreeRecord> {
+    if !registration_unchanged(rt, entry) { return .None }
+    for i in 0u64..rt.store.state.entries.len() {
+        if rt.store.state.entries[i].service_id == entry.service_id { return .Some(rt.store.state.entries[i].clone()) }
+    }
+    .None
+}
+
+priv fn is_there(observed: bdev.identity.RouteCheckout) -> bool {
+    observed is bdev.identity.RouteCheckout.Live | bdev.identity.RouteCheckout.Moved { .. }
+}
+
+/// Without a look, every request that still waits for one asks again.
+priv fn forget_look(mut rt: RuntimeState, service_id: str) {
+    let kept: Vec<CheckoutLook> = []
+    for i in 0u64..rt.looks.len() { if rt.looks[i].entry.service_id != service_id { kept.push(rt.looks[i].clone()) } }
+    rt.looks = kept
+}
+
+/// Keeps what a request may show, and asks for the revision if there is one to read.
+priv fn note_look(
+    mut rt: RuntimeState, entry: bdev.identity.WorktreeRecord, observed: bdev.identity.RouteCheckout, at_ns: u64,
+) {
+    let last: Option<CheckoutLook> = match look_at(rt, entry.service_id) { .Some(at) => .Some(rt.looks[at].clone()), .None => .None }
+    forget_look(mut rt, entry.service_id)
+    if is_service_removed_in_store(rt.store, entry.service_id) { return }
+    let .Some(now) = still_registered(rt, entry) else {
+        want_look(mut rt, entry.service_id)
+        return
+    }
+    // A reading that was started with the look before does not count for this one.
+    if last is .Some(before) && (before.entry != now || before.observed != observed) {
+        let same = registration_unchanged(rt, before.entry) && before.observed == observed
+        note_restart(mut rt, if same { REVISIONS } else { LOOK }, entry.service_id)
+    }
+    let look = CheckoutLook { entry: now.clone(), observed: observed.clone(), at_ns, revision: now.last_revision.clone() }
+    // What was read belongs to one registered checkout, so a changed registration starts over. So does a
+    // revision that was saved since.
+    if last is .Some(before) && before.entry == now {
+        look.revision = before.revision.clone()
+        // A reading also says that the checkout is there. That was before this look.
+        if before.observed == observed {
+            look.read_ns = before.read_ns
+            look.read = before.read.clone()
+            look.config_ns = before.config_ns
+            look.config = before.config.clone()
+        }
+    }
+    rt.looks.push(look)
+    if is_there(observed) { want_revision(mut rt, entry.service_id) }
+}
+
+priv fn want_revision(mut rt: RuntimeState, service_id: str) {
+    if !rt.revisions_wanted.contains(service_id) { rt.revisions_wanted.push(service_id.clone()) }
+}
+
+/// Reads something of a checkout that a look `observed`, directly after a check that it is still the same one. `.None`
+/// if it is another one before or after that, because then nobody knows what was read. Git and the configuration
+/// files are found by path, so a folder that is swapped and swapped back during the reading stays unseen.
+priv fn read_in_same_checkout<T>(
+    entry: bdev.identity.WorktreeRecord, observed: bdev.identity.RouteCheckout, read: () -> T from { read },
+) -> Option<T> needs { std.sys.Fs, std.os.Libc } {
+    if bdev.identity.probe_route_checkout(entry) != observed { return .None }
+    let found = read()
+    if bdev.identity.probe_route_checkout(entry) == observed { .Some(move found) } else { .None }
+}
+
+priv fn root_of(entry: bdev.identity.WorktreeRecord, observed: bdev.identity.RouteCheckout) -> str {
+    match observed {
+        bdev.identity.RouteCheckout.Moved { root, .. } => root.clone(),
+        _ => entry.worktree_root.clone(),
+    }
+}
+
+/// Keeps a reading that began at `read_ns`, for the look that it was started with.
+priv fn note_revision(
+    mut rt: RuntimeState, entry: bdev.identity.WorktreeRecord, observed: bdev.identity.RouteCheckout,
+    read: Option<bdev.identity.SeenCheckout>, read_ns: u64,
+) {
+    let .Some(at) = look_at(rt, entry.service_id) else { return }
+    // A later look has asked for a reading of its own.
+    if rt.looks[at].entry != entry || rt.looks[at].observed != observed {
+        note_restart(mut rt, REVISIONS, entry.service_id)
+        return
+    }
+    let .Some(now) = still_registered(rt, entry) else { return }
+    let .Some(seen) = read else {
+        forget_look(mut rt, entry.service_id)
+        return
+    }
+    if now.last_revision != entry.last_revision {
+        // Another one was saved while Git read. Only a new reading is certainly newer.
+        rt.looks[at].entry = now.clone()
+        rt.looks[at].revision = now.last_revision.clone()
+        rt.looks[at].read = .None
+        note_restart(mut rt, REVISIONS, entry.service_id)
+        want_revision(mut rt, entry.service_id)
+        return
+    }
+    if is_there(seen.observed) { rt.looks[at].revision = seen.revision.clone() }
+    rt.looks[at].read_ns = read_ns
+    rt.looks[at].read = .Some(seen.clone())
+}
+
+/// Keeps what a reading that began at `read_ns` found in the configuration files, for the same checkout. `.None`
+/// means that another one was there afterwards.
+priv fn note_config(
+    mut rt: RuntimeState, entry: bdev.identity.WorktreeRecord, observed: bdev.identity.RouteCheckout,
+    found: Option<Vec<ConfigFinding>>, read_ns: u64,
+) {
+    remove_group(mut rt.configs_running, entry.service_id)
+    let .Some(at) = look_at(rt, entry.service_id) else { return }
+    // The saved revision may have changed. It says nothing about these files.
+    if !registration_unchanged(rt, entry) || !registration_unchanged(rt, rt.looks[at].entry) || rt.looks[at].observed != observed {
+        note_restart(mut rt, CONFIG_FILES, entry.service_id)
+        return
+    }
+    let .Some(config) = found else {
+        forget_look(mut rt, entry.service_id)
+        return
+    }
+    rt.looks[at].config_ns = read_ns
+    rt.looks[at].config = config.clone()
+}
+
+/// What a request that arrived at `asked_ns` may show of the registered `entry`. The second value says
+/// whether waiting longer could still improve it.
+priv fn seen_since(
+    rt: RuntimeState, entry: bdev.identity.WorktreeRecord, asked_ns: u64,
+) -> (Option<bdev.identity.SeenCheckout>, bool) {
+    let .Some(at) = look_at(rt, entry.service_id) else { return (.None, true) }
+    let look = rt.looks[at]
+    if look.at_ns < asked_ns || !registration_unchanged(rt, look.entry) { return (.None, true) }
+    if entry.last_revision != look.entry.last_revision {
+        // Whoever saved it read it after this look, and so after the request arrived.
+        return (.Some(bdev.identity.SeenCheckout { observed: look.observed.clone(), revision: entry.last_revision.clone() }), false)
+    }
+    if look.read_ns >= asked_ns && look.read is .Some(seen) { return (.Some(seen.clone()), false) }
+    (.Some(bdev.identity.SeenCheckout { observed: look.observed.clone(), revision: look.revision.clone() }), is_there(look.observed))
+}
+
+/// The hardcoded addresses in the configuration files of a verified checkout. A request that waited for looks
+/// touches no checkout itself. So `.None` says that no worker has read these files since it arrived, and
+/// `configs_missing` names the service.
+priv fn config_of(
+    mut rt: RuntimeState, snap: bdev.contract.ServiceSnapshot, unverified: Vec<str>,
+) -> Option<Vec<ConfigFinding>> needs { std.os.Libc } {
+    // Without a verified checkout the path may lead to files of another project.
+    if snap.state == bdev.contract.LifecycleState.Removed || snap.worktree_path.is_empty()
+        || vec_str_contains(unverified, snap.preview_id) { return .Some([]) }
+    let .Some(asked_ns) = rt.looks_since else { return .Some(find_in_config(snap.worktree_path)) }
+    if look_at(rt, snap.service_id) is .Some(at) && rt.looks[at].config_ns >= asked_ns { return .Some(rt.looks[at].config.clone()) }
+    rt.configs_missing.push(snap.service_id.clone())
+    .None
+}
+
+priv fn seen_checkouts(rt: RuntimeState, asked_ns: u64) -> Map<str, bdev.identity.SeenCheckout> {
+    let seen: Map<str, bdev.identity.SeenCheckout> = Map.new()
+    for i in 0u64..rt.store.state.entries.len() {
+        let entry = rt.store.state.entries[i]
+        let (known, _) = seen_since(rt, entry, asked_ns)
+        if known is .Some(one) { seen.insert(entry.service_id.clone(), one.clone()) }
+    }
+    seen
+}
+
+/// The requests whose answer shows checkouts.
+priv fn shows_checkouts(path: str) -> bool {
+    path == "/v1/state" || path == "/v1/diagnostics" || path == "/v1/services/inspect" || path == "/v1/services/logs"
+        || path == "/v1/events"
+}
+
+priv fn begin_look_wait() -> LookWait needs { std.sys.Clock } { LookWait { asked_ns: std.sys.Clock.now() } }
+
+/// Whether the request can be answered now. If so, `looks_since` is set until its answer is made.
+priv fn answer_ready(mut rt: RuntimeState, mut wait: LookWait) -> bool needs { std.sys.Clock } {
+    if waits_on(mut rt, mut wait) { return false }
+    if rt.checks_in_background && !rt.needs_store_recovery() { rt.looks_since = .Some(wait.asked_ns) }
+    true
+}
+
+/// Whether the request waits once more, because its answer lacks configuration files that can still be read.
+/// Only an answer that shows them asks for them.
+priv fn waits_for_configs(mut rt: RuntimeState, mut wait: LookWait) -> bool needs { std.sys.Clock } {
+    if rt.configs_missing.is_empty() { return false }
+    wait.configs = std.mem.take(mut rt.configs_missing)
+    waits_on(mut rt, mut wait)
+}
+
+/// One round of waiting. It always asks for everything that is missing and that nobody has asked for yet: the look at
+/// one checkout can be lost while the files of another one hang.
+priv fn waits_on(mut rt: RuntimeState, mut wait: LookWait) -> bool needs { std.sys.Clock } {
+    wait.wake = false
+    if !rt.checks_in_background || rt.needs_store_recovery() { return false }
+    let looks = open_looks(mut rt, mut wait)
+    let files = open_files(mut rt, mut wait)
+    let now = std.sys.Clock.now()
+    let looks_wait = can_still_come(mut wait.looks, looks, now)
+    let files_wait = can_still_come(mut wait.files, files, now)
+    (looks_wait || files_wait) && now < wait.asked_ns + LOOKS_LIMIT_NS && !rt.shutdown_requested
+}
+
+/// Whether to wait on for what is `open`. Any change to it is news, and the limit begins again.
+priv fn can_still_come(mut work: OpenWork, open: Vec<str>, now_ns: u64) -> bool {
+    if work.open != open {
+        work.until_ns = now_ns + LOOK_LIMIT_NS
+        work.open = open.clone()
+    }
+    !open.is_empty() && now_ns < work.until_ns
+}
+
+/// The checkouts whose look or revision is missing. Each is named together with what changes when a look at it ends
+/// without an answer for this request, or when it must be read again. Another request can have asked for that.
+priv fn open_looks(mut rt: RuntimeState, mut wait: LookWait) -> Vec<str> {
+    let found: Vec<str> = []
+    for i in 0u64..rt.store.state.entries.len() {
+        let entry = rt.store.state.entries[i].clone()
+        if entry.state == bdev.contract.LifecycleState.Removed { continue }
+        let (known, open) = seen_since(rt, entry, wait.asked_ns)
+        if !open { continue }
+        // A look can end without an answer for this request: it began too early, or the checkout or its registration
+        // changed. So ask whenever none is on its way. A look that counts has asked for the revision itself.
+        if known.is_none() && !rt.looks_wanted.contains(entry.service_id) && !rt.looks_running.contains(entry.service_id) {
+            want_look(mut rt, entry.service_id)
+            wait.wake = true
+        }
+        let last = match look_at(rt, entry.service_id) {
+            .Some(at) => if known.is_some() { rt.looks[at].read_ns } else { rt.looks[at].at_ns },
+            .None => 0u64,
+        }
+        found.push("${entry.service_id} ${known.is_some()} ${last} ${restarts_of(rt, REVISIONS, entry.service_id)}")
+    }
+    found
+}
+
+/// The same for the configuration files of `wait.configs`. A checkout that must be looked at again does not count here,
+/// because the request then waits for that look first.
+priv fn open_files(mut rt: RuntimeState, mut wait: LookWait) -> Vec<str> {
+    let found: Vec<str> = []
+    for i in 0u64..wait.configs.len() {
+        let service_id = wait.configs[i].clone()
+        let .Some(at) = look_at(rt, service_id) else { continue }
+        let look = rt.looks[at].clone()
+        if look.at_ns < wait.asked_ns || look.config_ns >= wait.asked_ns || !may_be_read(rt, look.entry, look.observed) { continue }
+        if !rt.configs_wanted.contains(service_id) && !rt.configs_running.contains(service_id) {
+            rt.configs_wanted.push(service_id.clone())
+            wait.wake = true
+        }
+        found.push("${service_id} ${look.config_ns} ${restarts_of(rt, CONFIG_FILES, service_id)}")
+    }
+    found
+}
+
+/// Lets the workers go on. They answer within a millisecond unless a checkout is slow.
+priv fn pause_for_looks(
+    wait: LookWait, main_waker_opt: Option<std.sync.Shared<std.sys.Waker>>,
+) needs { std.sys.Clock } {
+    if wait.wake { wake_opt_waker(main_waker_opt) }
+    let waited = std.sys.Clock.now() - wait.asked_ns
+    std.sys.Clock.sleep(std.time.millis(if waited < 50_000_000u64 { 1i64 } else { 10i64 }))
 }
 
 priv fn forget_checkout_answer(mut rt: RuntimeState, service_id: str) {
@@ -163,6 +564,14 @@ priv fn unavailable_checkout_response(
     .None
 }
 
+priv fn hold_checkout_step(
+    test_barrier: Option<ControlTestBarrier>, path: str, bridge_closed: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Clock } {
+    maybe_wait_on_control_test_barrier(test_barrier, ControlRequest {
+        method: "", path: path.clone(), query: "hold=http", headers: [], body: "",
+    }, bridge_closed)
+}
+
 priv fn run_checkout_worker(
     move shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
     checkout_ch: std.sync.Channel<CheckoutGroup>,
@@ -175,12 +584,46 @@ priv fn run_checkout_worker(
         let .Some(group) = next else { break }
         for i in 0u64..group.entries.len() {
             let entry = group.entries[i]
-            maybe_wait_on_control_test_barrier(test_barrier, ControlRequest {
-                method: "", path: "${CHECKOUT_BARRIER_PATH}${entry.service_id}", query: "hold=http", headers: [], body: "",
-            }, bridge_closed)
+            if !group.read.is_empty() {
+                let observed = group.read[i]
+                // The ones before it can have taken long, and it can have been removed meanwhile.
+                let wanted = std.sync.Shared.with_mutex<RuntimeState, bool>(shared_rt, |mut rt: RuntimeState| -> bool {
+                    may_be_read(rt, entry, observed)
+                })
+                if wanted {
+                    let step = if group.config { CONFIG_BARRIER_PATH } else { REVISION_BARRIER_PATH }
+                    hold_checkout_step(test_barrier, "${step}${entry.service_id}", bridge_closed)
+                }
+                let began = std.sys.Clock.now()
+                if group.config {
+                    let found: Option<Vec<ConfigFinding>> = if wanted {
+                        read_in_same_checkout(entry, observed, || find_in_config(root_of(entry, observed)))
+                    } else { .None }
+                    std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+                        note_config(mut rt, entry, observed, found, began)
+                    })
+                } else {
+                    let seen: Option<bdev.identity.SeenCheckout> = if wanted {
+                        read_in_same_checkout(entry, observed, || bdev.identity.read_checkout(entry, observed))
+                    } else { .None }
+                    std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+                        note_revision(mut rt, entry, observed, seen, began)
+                    })
+                }
+                continue
+            }
+            hold_checkout_step(test_barrier, "${CHECKOUT_BARRIER_PATH}${entry.service_id}", bridge_closed)
+            let began = std.sys.Clock.now()
             let observed = observe_route_checkout(entry)
+            if group.checks.contains(entry.service_id) {
+                std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
+                    provide { bdev.identity.Store.AlreadyLocked } { apply_checkout_check(mut rt, entry, observed) }
+                })
+            }
+            if !group.looks.contains(entry.service_id) { continue }
             std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
-                provide { bdev.identity.Store.AlreadyLocked } { apply_checkout_check(mut rt, entry, observed) }
+                remove_group(mut rt.looks_running, entry.service_id)
+                note_look(mut rt, entry, observed, began)
             })
         }
         std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {

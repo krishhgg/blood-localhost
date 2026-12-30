@@ -75,8 +75,12 @@ class Fixture:
         self.root.mkdir()
 
     def __enter__(self):
-        self.json("daemon", "start")
-        self.daemon = json.loads((self.state / "daemon.lock").read_text())["pid"]
+        try:
+            self.json("daemon", "start")
+            self.daemon = json.loads((self.state / "daemon.lock").read_text())["pid"]
+        except BaseException:  # Without this, `__exit__` does not run.
+            self.__exit__()
+            raise
         return self
 
     def __exit__(self, *_):

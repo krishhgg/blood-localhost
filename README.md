@@ -51,9 +51,9 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 **Serving previews**
 
 - `bdev list --json` counts a WebSocket as hot reload (`hmr_ws`) only on the default path: `/` for Vite, `/_next/webpack-hmr` and `/_next/hmr` for Next.js. The daemon does not read your Vite or Next.js config. With a custom Vite `base` or hot-reload path, or a Next.js `basePath` or `assetPrefix`, hot reload works as before, but its sockets count as `stateful_ws`.
-- At most four starts or runs, and four stops or removals, happen at the same time. Up to 40 more of each kind wait for their turn. A stop or removal cancels a start of the same preview that still waits. Other previews keep answering.
+- At most four starts or runs, and four stops or removals, happen at the same time. Up to 25 more of each kind wait for their turn. A stop or removal cancels a start of the same preview that still waits. Other previews keep answering.
 - Each request opens a new connection to the app, even when the browser reuses its own.
-- If a disk hangs without an error, `bdev list`, `status`, `inspect`, `logs` and the state and diagnostics requests can block all previews until it answers.
+- If a disk hangs without an error, or Git needs long to look at a very large checkout, `bdev register`, `resolve`, `run`, `start`, `stop` and `remove` can block all previews and `bdev daemon stop` until it answers. With a running daemon, `bdev list`, `status`, `inspect` and `logs` answer within a few seconds once a worker has taken the request, and other previews go on meanwhile. If the configuration files could not be read in time, `inspect` says so instead of listing hardcoded addresses.
 - Control requests over HTTP and HTTPS cannot use chunked transfer encoding. Their body can be at most 1 MiB and must arrive within 10 seconds.
 - Over HTTP, `/v1/events` sends the saved events and then ends. Following new events works only on the control socket.
 - On macOS, an app that listens on `::ffff:127.0.0.1` is not accepted. Java programs that bind to `127.0.0.1` may listen in this form.

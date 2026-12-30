@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks that slow starts and slow stops leave other previews, `bdev status`, `bdev stop` and `bdev daemon stop` alone,
-that a stop or removal wins over a start or run that is still waiting, that a crowd of clients locks nobody out, and that
-a client that gives up its HTTP start leaves no connection behind.
+that a stop or removal wins over a start or run that is still waiting, that a crowd of clients locks nobody out, that
+a checkout that takes seconds to look at holds up neither them nor `bdev list`, and that a client that gives up its HTTP start leaves no connection behind.
 
 Usage: verify-slow-launches.py <bdev> [case ...]
 """
@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-AT_ONCE, WORKERS = 6, 4
+AT_ONCE, WORKERS, LARGE = 6, 4, 250
 APP = """import http.server, os, pathlib, signal, sys, threading, time
 home, mode = pathlib.Path(sys.argv[1]), sys.argv[2]
 if mode == "holds":
@@ -65,7 +65,11 @@ class Fixture:
         self.jobs, self.conns = [], []
 
     def __enter__(self):
-        self.other = json.loads(self.done(self.run("other", "serves")))["url"]
+        try:
+            self.other = json.loads(self.done(self.run("other", "serves")))["url"]
+        except BaseException:  # Without this, `__exit__` does not run.
+            self.__exit__()
+            raise
         return self
 
     def __exit__(self, *_):
@@ -95,7 +99,7 @@ class Fixture:
 
     def done(self, job, limit=40):
         out, err = job.communicate(timeout=limit)
-        assert job.returncode == 0, (job.args[1:3], job.returncode, " ".join(err.split())[-300:])
+        assert job.returncode == 0, (job.args[1:3], job.returncode, " ".join(f"{out} {err}".split())[-600:])
         return out
 
     def repo(self, name, branch="main"):
@@ -350,8 +354,8 @@ def crowd(at):
           f"the stops with {len(alive)} apps alive, {sum(before) * 100:.0f} % of a core before them and {sum(used) * 100:.0f} % with them, "
           f"{more * 100:.0f} points more in one thread at most", flush=True)
     assert status == 200 and quick_took < .5, (status, quick_took)
-    # Four of each kind run already, and forty more of each may wait.
-    assert len(refused) == 160 - 2 * 40, len(refused)
+    # Four of each kind run already, and 25 more of each may wait.
+    assert len(refused) == 160 - 2 * 25, len(refused)
     assert {(code, body["error"]["code"]) for code, body in refused} == {(503, "DAEMON_BUSY")}, refused[0]
     # A thread that keeps waking up shows in the first number, and a cost that many threads share in the second.
     assert len(alive) == WORKERS and more < .15 and sum(used) < sum(before) + .3, (alive, before, used)
@@ -408,6 +412,113 @@ def hang_up(at):
     at.wait(lambda: at.get(later["url"]) == 200, "the start went on", 20)
 
 
+def large_checkout(at, name, files):
+    """A ready preview whose files Git has to read again for every revision. They take no room on the disk."""
+    made = json.loads(at.done(at.run(name, "serves")))
+    git = ["git", "-C", at.root / name]
+    empty = subprocess.run([*git, "hash-object", "-w", "--stdin"], input="", text=True, capture_output=True, check=True).stdout.strip()
+    for i in range(files):
+        with open(at.root / name / f"large{i}", "wb") as large:
+            large.truncate(32 << 20)
+    subprocess.run([*git, "update-index", "--index-info"], text=True, check=True,
+                   input="".join(f"100644 {empty}\tlarge{i}\n" for i in range(files)))
+    return made
+
+
+def switch_unread(at, name):
+    """Puts the checkout on the branch "unread". Only a reading that Git has finished since then can show that."""
+    git = ["git", "-C", at.root / name]
+    subprocess.run([*git, "branch", "unread"], check=True)
+    subprocess.run([*git, "symbolic-ref", "HEAD", "refs/heads/unread"], check=True)
+
+
+def is_reading(at, name):
+    """Whether the daemon has one of the large files of the checkout open, which only the reading of its revision does."""
+    daemon = json.loads((at.state / "daemon.lock").read_text())["pid"]
+    if sys.platform == "linux":
+        names = []
+        for one in Path(f"/proc/{daemon}/fd").iterdir():
+            try:
+                names.append(os.readlink(one))
+            except FileNotFoundError:  # Closed meanwhile.
+                pass
+    else:
+        names = subprocess.run(["lsof", "-a", "-p", str(daemon), "-d", "0-1023", "-Fn"], text=True, capture_output=True).stdout.splitlines()
+    return any(f"/{name}/large" in one for one in names)
+
+
+def assert_still_read(answer, preview_id):
+    """The checkout is there and nothing is wrong with it, but its new branch is not known yet."""
+    seen = [(one["revision"]["branch"], one["failure"], one["ready"]) for one in answer["services"] if one["preview_id"] == preview_id]
+    assert seen == [("main", None, True)], (seen, answer)
+
+
+def slow_checkout(at):
+    """Git needs seconds for the revision of one checkout, because it has to read gigabytes of files again."""
+    # Git would write down what it learns about a file with a new time. A small checkout is read at once.
+    small = json.loads(at.done(at.run("small", "serves")))["preview_id"]
+    git = ["git", "-C", at.root / "small"]
+    subprocess.run([*git, "add", "app.py"], check=True)
+    subprocess.run([*git, "checkout", "-q", "-b", "looked"], check=True)
+    os.utime(at.root / "small" / "app.py", (1, 1))
+    untouched = (at.root / "small" / ".git" / "index").read_bytes()
+    seen = [one for one in json.loads(at.done(at.cli("list"), 9))["services"] if one["preview_id"] == small]
+    # Only a new reading knows the new branch.
+    assert [(one["revision"]["branch"], one["failure"]) for one in seen] == [("looked", None)], seen
+    assert (at.root / "small" / ".git" / "index").read_bytes() == untouched, "a look wrote the index of a small checkout"
+    slow = large_checkout(at, "slow", LARGE)["preview_id"]
+    index = at.root / "slow" / ".git" / "index"
+    switch_unread(at, "slow")
+    before = index.read_bytes()
+    asked = [at.cli(*args) for args in (("list",), ("list",), ("status",))]
+    logs = at.cli("logs", slow)
+    at.wait(lambda: is_reading(at, "slow"), "Git reads the slow checkout", 2)
+    at.undisturbed(4, "four requests that look at a slow checkout")
+    for job in asked:
+        answer = json.loads(at.done(job, 9))
+        assert_still_read(answer, slow)
+        assert len(answer["services"]) == 3 and all(one["failure"] is None and one["ready"] for one in answer["services"]), answer
+    assert json.loads(at.done(logs, 9))["preview_id"] == slow
+    assert index.read_bytes() == before, "the index was written"
+
+
+def endless_checkout(at):
+    """Git needs minutes for one checkout. The daemon ends its apps and itself without waiting for that."""
+    made = large_checkout(at, "endless", 20 * LARGE)
+    app = made["process"]["pid"]
+    switch_unread(at, "endless")
+    assert_still_read(json.loads(at.done(at.cli("list"), 9)), made["preview_id"])
+    at.wait(lambda: is_reading(at, "endless"), "Git reads the endless checkout", 2)
+    daemon = json.loads((at.state / "daemon.lock").read_text())["pid"]
+    children = [(int(pid), name) for pid, parent, name in processes() if int(parent) == daemon]
+    assert children and all("git" not in name for _, name in children), children
+    store = lambda: {one.name: one.read_bytes() for one in at.state.iterdir() if one.is_file() and one.name != "daemon.lock"}
+    began = time.monotonic()
+    at.done(at.cli("daemon", "stop"), 20)
+    took = time.monotonic() - began
+    print(f"     daemon stop while Git reads: {took:.1f} s", flush=True)
+    assert took < 9, took
+    left = store()
+    time.sleep(.5)
+    assert store() == left, "something was written after the end"
+    alive = {int(pid) for pid, _, _ in processes()} & {daemon, *(pid for pid, _ in children)}
+    assert not alive, (alive, children)
+    try:
+        os.kill(app, 0)
+    except ProcessLookupError:
+        at.done(at.cli("daemon", "start"), 15)
+        states = {one["state"] for one in at.services()}
+        assert states == {"stopped"}, states
+        return
+    raise AssertionError("the app is still there")
+
+
+def processes():
+    """The id, the parent and the name of each process."""
+    rows = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], text=True, capture_output=True, check=True).stdout.splitlines()
+    return [row.split(None, 2) for row in rows if len(row.split(None, 2)) == 3]
+
+
 def cpu_seconds(pid):
     stat = Path(f"/proc/{pid}/stat")
     if stat.exists():
@@ -442,7 +553,7 @@ def checked(bdev, base, case):
 def main(bdev, base):
     passed = True
     # The apps of the crowd are killed 3 s after their stop, and it has to be done by then, so it runs alone.
-    for together in ((starts, cancel, daemon_stop, stops, overtaken, silent, hang_up), (crowd,)):
+    for together in ((starts, cancel, daemon_stop, stops, overtaken, silent, hang_up, slow_checkout, endless_checkout), (crowd,)):
         cases = [case for case in together if len(sys.argv) < 3 or case.__name__ in sys.argv[2:]]
         with ThreadPoolExecutor() as pool:
             passed = all(list(pool.map(lambda case: checked(bdev, base, case), cases))) and passed
