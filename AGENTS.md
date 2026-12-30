@@ -26,7 +26,7 @@ blood build -o bdev
 Project-local verification skills live under `.cursor/skills/`:
 
 - End-to-end verification skill: `.cursor/skills/verify-blood-localhost/SKILL.md` (with feature map under `.cursor/skills/verify-blood-localhost/features/`).
-- Formal verification skill: `.cursor/skills/verify-blood-localhost-formal/SKILL.md` (covering exact `pkg/verify` models of the pure `src/kernel/` reducer, which the live daemon does not call yet, for routing, single-flight wake, write safety, process identity, eviction, two-incarnation worker metrics, composed lifecycle, shared lifecycle decisions, apps that are running and not ready, memory nobody measured, apps whose root process ended first, temporal liveness, linearizability, predeclared reachability, and all 79 pinned mutants in `src/kernel/formal_tests.blood`).
+- Formal verification skill: `.cursor/skills/verify-blood-localhost-formal/SKILL.md` (covering exact `pkg/verify` models of the pure `src/kernel/` reducer, which the live daemon does not call yet apart from two pure decision functions, for routing, single-flight wake, write safety, process identity, eviction, two-incarnation worker metrics, composed lifecycle, shared lifecycle decisions, apps that are running and not ready, memory nobody measured, apps whose root process ended first, temporal liveness, linearizability, predeclared reachability, and all 79 pinned mutants in `src/kernel/formal_tests.blood`).
 
 Upkeep rules:
 

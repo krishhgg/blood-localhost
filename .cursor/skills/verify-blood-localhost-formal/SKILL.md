@@ -5,7 +5,7 @@ description: Formal verification skill for the Blood Localhost pure lifecycle ke
 
 # Verify Blood Localhost formal properties
 
-This skill runs exhaustive native Blood `pkg/verify` checks against the pure lifecycle reducer in `src/kernel/`. The live daemon does not call `bdev.kernel.step` or the shared decision functions yet, so these proofs and pinned mutants do not verify daemon behavior. Every reference `Model<S, A>` and signal-authorization check in `src/kernel/formal_tests.blood` is written without calling production helpers and checked against `bdev.kernel.step` using `try_explore`, `try_liveness`, `try_refine_out` (`max_stutter: 0`, verifying full exact ordered `Vec<Effect>` outputs across all eleven models with zero partial wildcards on semantic fields, and that actions a model does not allow are refused), `try_linearizable`, `ReachTracker`, and `verify.breaks`.
+This skill runs exhaustive native Blood `pkg/verify` checks against the pure lifecycle reducer in `src/kernel/`. The live daemon does not call `bdev.kernel.step`. It calls two of the shared decision functions, `decide_admission` and `keep_running_reasons`, for sleeping apps, and makes everything around them itself, so these proofs and pinned mutants do not verify daemon behavior. Every reference `Model<S, A>` and signal-authorization check in `src/kernel/formal_tests.blood` is written without calling production helpers and checked against `bdev.kernel.step` using `try_explore`, `try_liveness`, `try_refine_out` (`max_stutter: 0`, verifying full exact ordered `Vec<Effect>` outputs across all eleven models with zero partial wildcards on semantic fields, and that actions a model does not allow are refused), `try_linearizable`, `ReachTracker`, and `verify.breaks`.
 
 ## Tool choice
 
@@ -42,8 +42,9 @@ Say which of these a claim rests on. A proof about a function says something abo
 | `ProcessEvidence.matches_identity`, `.authorizes_signal`, `.public_identity` | Live: called by `src/runtime/` or `src/daemon/` |
 | `LoopbackEndpoint.ipv4_loopback`, `.ipv6_loopback`, `.is_exact_loopback`, `.matches_reserved_loopback` | Live: called by `src/runtime/` or `src/daemon/` |
 | `ListenerOwnership.verified_endpoint`, `.authorizes_route_publish` | Live: called by `src/runtime/` or `src/daemon/` |
-| `decide_admission` | Ready for the daemon, not called yet |
-| `decide_eviction_blockers` (and `keep_running_reasons`) | Ready for the daemon, not called yet |
+| `decide_admission` | Live for apps that sleep or are being stopped in order to sleep: called by `src/daemon/sleep.blood`. For every other state the daemon follows the same rule by hand |
+| `keep_running_reasons` | Live: called by `src/daemon/sleep.blood` for an app that is ready. It counts an open hot-reload socket as a stateful one, which the kernel does not |
+| `decide_eviction_blockers` | Ready for the daemon, not called yet |
 | `decide_drain_expiry` | Ready for the daemon, not called yet |
 | `decide_unreadable_abort` | Ready for the daemon, not called yet |
 | `counts_as_activity` | Ready for the daemon, not called yet |
@@ -391,7 +392,7 @@ Each rule was broken once in a scratch copy of `src/kernel/reducer.blood`, and e
   - Retrying an explicit stop. The kernel refuses a stop while the process is unreadable and calls it off when its signal could not be sent. It does not remember the stop, so the host has to send it again.
   - How the host reports a root process it verified while the scan of its descendants was incomplete. The kernel has no input of its own for this. The model covers the two parts separately: an identified process, and a listener that is `Unavailable`.
   - How often the host probes and checks, and that the abort timer really lasts at least 10 seconds.
-  - The live daemon (`src/daemon/`). It does not call `bdev.kernel.step` or the shared decision functions yet and makes its own lifecycle decisions, which integration tests cover instead.
+  - The live daemon (`src/daemon/`). It does not call `bdev.kernel.step`. Apart from `decide_admission` and `keep_running_reasons` for sleeping apps it makes its own lifecycle decisions, which integration tests cover instead.
   - Real OS process spawning, `proc_pidinfo` and `/proc` start-time extraction, `lsof` and socket inode listener inspection, POSIX signal delivery, TCP loopback binding, and disk persistence. Phase 3 host runtime integration tests and `.cursor/skills/verify-blood-localhost/SKILL.md` cover those layers.
   - Unbounded `N`-service scaling beyond the finite domains listed above (Blood runtime checks and unit tests still enforce checked arithmetic overflow and slice bounds).
 
