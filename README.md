@@ -15,17 +15,53 @@ blood pkg fetch && blood build -o bdev
 mkdir -p ~/.local/bin && cp bdev ~/.local/bin/   # a folder in your PATH
 ```
 
+If your terminal does not find `bdev` then, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile and open a new terminal.
+
 Then go to any Git checkout with a dev server:
 
 ```sh
-bdev daemon start            # once, it stays in the background
 bdev run -- npm run dev      # prints the url of this checkout, open it in your browser
 bdev list                    # every checkout and its state
+bdev logs <preview_id>       # what the app printed
 bdev stop <preview_id>       # stops this one, its address stays the same
+bdev start <preview_id>      # starts it again
 bdev daemon stop             # stops everything
 ```
 
-Do the same in a second worktree, and both run side by side with an address of their own. Vite and Next.js get their port by themselves. Any other server must listen on `127.0.0.1` and the port in `PORT`.
+`bdev run` starts the daemon if it is not running. The daemon stays in the background.
+
+Vite and Next.js get their port by themselves. Any other server must listen on `127.0.0.1` and the port in `PORT`.
+
+### A second worktree
+
+A new worktree has no `node_modules`, so install them first:
+
+```sh
+git worktree add ../my-feature -b my-feature
+cd ../my-feature
+npm install
+bdev run -- npm run dev
+```
+
+Both checkouts now run side by side, each with an address of its own. After `git worktree remove`, `bdev` stops the app, and its address answers `410`. A new worktree gets a new address.
+
+### Good to know
+
+- After a crash, `bdev stop` or a restart of the daemon, `bdev start <preview_id>` or the same `bdev run` starts the app again. Its address stays the same.
+- If an app does not start, look at `bdev logs <preview_id>`. It starts with the oldest line and stops after 200 lines. `--limit 10000` shows more.
+- The addresses are tested in Chrome. A tool that cannot find names under `localhost` can connect to `127.0.0.1` with the same port and send the host of the address in the `Host` header.
+
+### Remove `bdev`
+
+If you ran `bdev tls trust`, run `bdev tls untrust` first. Then:
+
+```sh
+bdev daemon stop
+rm ~/.local/bin/bdev
+rm -r ~/.local/state/blood-localhost   # the saved addresses and logs
+```
+
+The last folder is the same on macOS and Linux, and `XDG_STATE_HOME` does not change it. If you used `--state-dir` or `BLOOD_LOCALHOST_HOME`, stop the daemon with the same setting and delete that folder instead.
 
 ## Archives and install script
 
@@ -37,10 +73,10 @@ The [Builds](.github/workflows/builds.yml) workflow packs `bdev` for three syste
 | `linux-x86_64` | glibc 2.34, such as Ubuntu 22.04 or RHEL 9 | with AVX2, since about 2013 (Intel Haswell, AMD Zen) | only `libc.so.6` |
 | `linux-arm64` | glibc 2.34, such as Ubuntu 22.04 or RHEL 9 | ARMv8.2, such as AWS Graviton2 or Raspberry Pi 5 | only `libc.so.6` |
 
-`scripts/ci/build-archive-binary.sh` and `scripts/package.sh` make an archive on your own machine. With the archive and its `SHA256SUMS` in one folder, run:
+`scripts/ci/build-archive-binary.sh` and `scripts/package.sh` make an archive on your own machine. Put the archive for your system, `SHA256SUMS` and `install.sh` into one folder, and run there:
 
 ```sh
-./scripts/install.sh --from path/to/folder
+sh install.sh --from .
 ```
 
 The script picks the archive for your system, checks its SHA-256 sum and installs `~/.local/bin/bdev`. It never uses sudo, and at the end it says how to remove `bdev` again. On any other system it stops and installs nothing. The sum shows that a file is damaged. It does not prove who built it.

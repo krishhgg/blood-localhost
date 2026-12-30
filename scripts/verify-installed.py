@@ -1,6 +1,6 @@
 """Install the binary from a folder of archives and use it like a new user, on a system without Blood and Clang.
 
-usage: verify-installed.py ARCHIVES_DIR
+usage: verify-installed.py ARCHIVES_DIR   (with SHA256SUMS and install.sh)
 """
 
 import http.client
@@ -76,7 +76,7 @@ def main(archives):
         need(not works, f"{found} works here, so this is not a clean system")
     print("ok: neither Blood nor Clang works here")
 
-    report = call("/bin/sh", str(SCRIPT), "--from", str(archives))
+    report = call("/bin/sh", str(archives / "install.sh"), "--from", str(archives))
     print(report, end="")
     need(f'rm "{binary}"' in report, "the report does not say how to remove the binary")
 

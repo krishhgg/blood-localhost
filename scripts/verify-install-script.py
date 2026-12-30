@@ -157,6 +157,14 @@ for label, system, says in (
     case(f"{label} is refused", system)(refused(says))
 
 
+@case("a folder that also holds and lists install.sh")
+def lists_the_script(c):
+    c.archive("linux-x86_64")
+    with (c.dist / "SHA256SUMS").open("a") as sums:
+        sums.write(f"{hashlib.sha256(SCRIPT.read_bytes()).hexdigest()}  install.sh\n")
+    c.installs(line=version_line("0.1.0", "linux-x86_64"))
+
+
 @case("a wrong sum installs nothing and keeps the old binary")
 def wrong_sum(c):
     c.archive("linux-x86_64")

@@ -5,6 +5,7 @@
 ## Sub-features
 
 - `archive-contents`: each archive holds `bdev`, `LICENSE`, `THIRD-PARTY.md` and, in `blood-licenses`, the three license files of the Blood toolchain that built it. Packing fails if one is missing.
+- `release-folder`: `install.sh` lies next to the archive and is listed in `SHA256SUMS`, so a user needs no clone of the repository.
 - `linked-parts`: `scripts/ci/build-archive-binary.sh` builds with a linker map and lists every file that is linked in and does not come from Blood. It fails if `THIRD-PARTY.md` does not name one of them.
 - `binary-needs`: the binary needs only `libSystem` and macOS 15, or only `libc.so.6` and glibc 2.34. `scripts/ci/check-binary-needs.sh` compares this with the limits in `install.sh`.
 - `install-choice`: the script picks the archive by system and CPU, also in a shell under Rosetta, and by `--version` if the folder holds several versions.
@@ -28,7 +29,7 @@ Preconditions: Python 3. The second and third step also need Blood and Clang.
    ./scripts/ci/build-archive-binary.sh out/binary
    ./scripts/ci/check-binary-needs.sh out/binary
    ./scripts/package.sh out/binary linux-arm64 ~/.blood/default dist
-   (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+   (cp scripts/install.sh dist && cd dist && sha256sum *.tar.gz install.sh > SHA256SUMS)
    ```
 
 3. Install and use it on the oldest supported system. The image has Python, but no Blood, Clang or Git:
