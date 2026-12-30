@@ -428,8 +428,23 @@ def switch_unread(at, name):
     subprocess.run([*git, "symbolic-ref", "HEAD", "refs/heads/unread"], check=True)
 
 
+def is_reading(at, name):
+    """Whether the daemon has one of the large files of the checkout open, which only the reading of its revision does."""
+    daemon = json.loads((at.state / "daemon.lock").read_text())["pid"]
+    if sys.platform == "linux":
+        names = []
+        for one in Path(f"/proc/{daemon}/fd").iterdir():
+            try:
+                names.append(os.readlink(one))
+            except FileNotFoundError:  # Closed meanwhile.
+                pass
+    else:
+        names = subprocess.run(["lsof", "-a", "-p", str(daemon), "-d", "0-1023", "-Fn"], text=True, capture_output=True).stdout.splitlines()
+    return any(f"/{name}/large" in one for one in names)
+
+
 def assert_still_read(answer, preview_id):
-    """The checkout is there and nothing is wrong with it, but Git is not done, so its branch is still the old one."""
+    """The checkout is there and nothing is wrong with it, but its new branch is not known yet."""
     seen = [(one["revision"]["branch"], one["failure"], one["ready"]) for one in answer["services"] if one["preview_id"] == preview_id]
     assert seen == [("main", None, True)], (seen, answer)
 
@@ -453,6 +468,7 @@ def slow_checkout(at):
     before = index.read_bytes()
     asked = [at.cli(*args) for args in (("list",), ("list",), ("status",))]
     logs = at.cli("logs", slow)
+    at.wait(lambda: is_reading(at, "slow"), "Git reads the slow checkout", 2)
     at.undisturbed(4, "four requests that look at a slow checkout")
     for job in asked:
         answer = json.loads(at.done(job, 9))
@@ -468,6 +484,7 @@ def endless_checkout(at):
     app = made["process"]["pid"]
     switch_unread(at, "endless")
     assert_still_read(json.loads(at.done(at.cli("list"), 9)), made["preview_id"])
+    at.wait(lambda: is_reading(at, "endless"), "Git reads the endless checkout", 2)
     daemon = json.loads((at.state / "daemon.lock").read_text())["pid"]
     children = [(int(pid), name) for pid, parent, name in processes() if int(parent) == daemon]
     assert children and all("git" not in name for _, name in children), children

@@ -52,7 +52,7 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 
 - At most four starts or runs, and four stops or removals, happen at the same time. Up to 25 more of each kind wait for their turn. A stop or removal cancels a start of the same preview that still waits. Other previews keep answering.
 - Each request opens a new connection to the app, even when the browser reuses its own.
-- If a disk hangs without an error, or Git needs long to look at a very large checkout, `bdev register`, `resolve`, `run`, `start`, `stop` and `remove` can block all previews and `bdev daemon stop` until it answers. `bdev list`, `status`, `inspect` and `logs` answer after a few seconds, and other previews go on meanwhile. `inspect` then shows no hardcoded addresses of a checkout that did not answer.
+- If a disk hangs without an error, or Git needs long to look at a very large checkout, `bdev register`, `resolve`, `run`, `start`, `stop` and `remove` can block all previews and `bdev daemon stop` until it answers. With a running daemon, `bdev list`, `status`, `inspect` and `logs` answer within a few seconds once a worker has taken the request, and other previews go on meanwhile. If the configuration files could not be read in time, `inspect` says so instead of listing hardcoded addresses.
 - Control requests over HTTP and HTTPS cannot use chunked transfer encoding. Their body can be at most 1 MiB and must arrive within 10 seconds.
 - Over HTTP, `/v1/events` sends the saved events and then ends. Following new events works only on the control socket.
 - On macOS, an app that listens on `::ffff:127.0.0.1` is not accepted. Java programs that bind to `127.0.0.1` may listen in this form.
