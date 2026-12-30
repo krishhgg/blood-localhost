@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Checks with ordinary HTTP clients that an app's answer arrives although it comes before the upload has ended, that an app
-which answers first and then stores the upload gets every byte of it, and that a stop of the app or the daemon does not
-wait for such uploads. Takes about 15 seconds. Needs git, and uses curl and
-Node.js if they are there.
+which answers first and then stores the upload gets every byte of it, that an error of the proxy itself arrives during an
+upload too, and that a stop of the app or the daemon does not wait for such uploads. Takes about 40 seconds. Needs git, and
+uses curl and Node.js if they are there.
 
 Usage: verify-early-answer.py <bdev>
 """
@@ -82,6 +82,52 @@ class Handler(http.server.BaseHTTPRequestHandler):
     do_POST = do_GET
 
 http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
+"""
+# Fails in the way that its folder is named after. hangup: resets the connection once it has the head. garbage: answers with
+# something that is no HTTP and reads on. `/fail` starts the other two. closed: nobody listens. full: accepts no connection.
+BROKEN = """
+import os, socket, struct, threading, time
+
+kind = os.path.basename(os.getcwd())
+failing = threading.Event()
+
+def serve(conn):
+    data = b""
+    while b"\\r\\n\\r\\n" not in data:
+        part = conn.recv(65536)
+        if not part:
+            conn.close()
+            return
+        data += part
+    if data.startswith(b"GET"):
+        conn.sendall(b"HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nok")
+        if data.startswith(b"GET /fail"):
+            failing.set()
+    elif kind == "hangup":
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    else:
+        conn.sendall(b"this is no http\\r\\n\\r\\n")
+        try:
+            while conn.recv(65536):
+                pass
+        except OSError:
+            pass
+    conn.close()
+
+address = ("127.0.0.1", int(os.environ["PORT"]))
+listener = socket.create_server(address)
+listener.settimeout(0.05)
+while not failing.is_set():
+    try:
+        conn = listener.accept()[0]
+    except TimeoutError:
+        continue
+    conn.settimeout(None)
+    threading.Thread(target=serve, args=(conn,), daemon=True).start()
+listener.close()
+if kind == "full":
+    listener = socket.create_server(address, backlog=1)
+threading.Event().wait()
 """
 # Writes its upload in parts and has the answer long before the last one.
 STREAM = """
@@ -193,6 +239,80 @@ def check_unread(cli, service, trust):
     print(f"PASS a request inside a body that the app never read: its answer reaches no client, the app handled {inner}")
 
 
+def check_own_errors(cli, home, trust):
+    """The proxy answers these uploads itself. Each client must get that answer whole although it still sends."""
+    look_up, local, body = socket.getaddrinfo, set(), home / "upload"
+    socket.getaddrinfo = lambda name, *rest, **more: look_up("127.0.0.1" if name in local else name, *rest, **more)
+
+    def python_client(url, chunked):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=trust))
+        data = (BODY[at:at + 65536] for at in range(0, len(BODY), 65536)) if chunked else BODY
+        try:
+            return str(opener.open(urllib.request.Request(url, data=data, method="POST"), timeout=15).status)
+        except urllib.error.HTTPError as err:
+            try:
+                return f"{err.code} {'whole' if json.loads(err.read()) else 'empty'}"
+            except (OSError, ValueError, http.client.HTTPException):
+                return f"{err.code} cut off"
+        except (OSError, http.client.HTTPException) as err:
+            return f"lost: {getattr(err, 'reason', err)}"
+
+    def curl(url):
+        ran = subprocess.run([
+            "curl", "-s", "--noproxy", "*", "--resolve", f"{urlsplit(url).hostname}:{urlsplit(url).port}:127.0.0.1", "--cacert",
+            home / "state" / "tls" / "ca.pem", "--max-time", "15", "-H", "Expect:", "--data-binary", f"@{body}", "-w", "|%{http_code}", url,
+        ], text=True, capture_output=True)
+        text, code = ran.stdout.rsplit("|", 1)
+        try:
+            return f"{code} {'whole' if json.loads(text) else 'empty'}"
+        except ValueError:
+            return f"lost: curl ended with {ran.returncode}, status {code}"
+
+    clients = {"sized": lambda url: python_client(url, False), "chunked": lambda url: python_client(url, True)}
+    if shutil.which("curl"):
+        clients["curl"] = curl
+    # Without a listener the daemon answers before it opens a connection.
+    for kind, status in (("hangup", 502), ("garbage", 502), ("closed", 503), ("full", 504)):
+        app = home / kind
+        app.mkdir()
+        (app / "app.py").write_text(BROKEN)
+        subprocess.run(["git", "init", "-qb", kind], cwd=app, check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "fixture", "--allow-empty"], cwd=app, check=True)
+        service = cli("run", "--cwd", app, "--adapter", "custom", command=("--", sys.executable, "app.py"))
+        local.add(service["host"])
+        inner, waiting = ("127.0.0.1", cli("inspect", service["preview_id"])["endpoint"]["port"]), []
+        if kind in ("closed", "full"):
+            urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"http://{inner[0]}:{inner[1]}/fail", timeout=5).read()
+            time.sleep(0.4)
+        if kind == "full":
+            # These take the few places that the system keeps for connections nobody accepted yet.
+            for _ in range(8):
+                waiting.append(socket.socket())
+                waiting[-1].setblocking(False)
+                waiting[-1].connect_ex(inner)
+            time.sleep(0.3)
+        jobs = {f"{name} over {key.removesuffix('url').rstrip('_') or 'http'}": (client, f"{service[key].rstrip('/')}/{kind}")
+                for key in ("url", "https_url") for name, client in clients.items()}
+        got = {name: [] for name in jobs}
+        if kind == "full":
+            # Each of them waits for the whole limit of a connection, so they wait together.
+            threads = [threading.Thread(target=lambda name=name: got[name].append(jobs[name][0](jobs[name][1]))) for name in jobs for _ in range(5)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        else:
+            for name, (client, url) in jobs.items():
+                got[name] = [client(url) for _ in range(TRIES)]
+        for one in waiting:
+            one.close()
+        tries = 5 if kind == "full" else TRIES
+        print(f"     {kind}: {({name: dict(collections.Counter(answers)) for name, answers in got.items()})}")
+        assert all(answers == [f"{status} whole"] * tries for answers in got.values()), f"{kind}: a client did not get {status} whole"
+        cli("stop", service["preview_id"])
+    print("PASS an error of the proxy itself reaches every client that still uploads")
+
+
 def main(bdev, home):
     state, app = home / "state", home / "app"
 
@@ -262,6 +382,7 @@ def main(bdev, home):
         subprocess.run(["git", "init", "-qb", "main"], cwd=unread, check=True)
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "fixture", "--allow-empty"], cwd=unread, check=True)
         check_unread(cli, cli("run", "--cwd", unread, "--adapter", "custom", command=("--", sys.executable, "app.py")), trust)
+        check_own_errors(cli, home, trust)
 
         def keep_uploading(answered):
             with socket.create_connection(("127.0.0.1", ports["http"]), timeout=10) as client:

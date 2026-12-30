@@ -268,27 +268,32 @@ def main(bdev, state):
 
         def late_while_suspended(_scheme):
             """The daemon is suspended past the deadline. Part of the body arrives in time, which ends its wait for events, and
-            the rest too late. When it wakes it finds the whole body and still does nothing with it. This needs a daemon of
-            its own."""
+            the rest too late. When it wakes it finds the whole body and still does nothing with it. A second request comes as
+            a whole meanwhile. Its time begins only when the daemon reads it, so it is carried out. This needs a daemon of its
+            own."""
             own = state.with_name("suspended")
             cli("daemon", "start", at=own)
             try:
                 pid, port = json.loads((own / "daemon.lock").read_text())["pid"], health(own)["http_port"]
-                with socket.create_connection(("127.0.0.1", port), timeout=20) as conn:
-                    conn.sendall("\r\n".join([
+                with (socket.create_connection(("127.0.0.1", port), timeout=20) as conn,
+                      socket.create_connection(("127.0.0.1", port), timeout=20) as other):
+                    begin = "\r\n".join([
                         "POST /v1/services/stop HTTP/1.1", f"Host: {HOST}:{port}", f"Origin: http://{HOST}:{port}",
                         f"X-Bdev-Control-Token: {(own / 'control.token').read_text().strip()}", "Content-Length: 17", "", '{"target":',
-                    ]).encode())
+                    ]).encode()
+                    conn.sendall(begin)
                     time.sleep(0.5)
                     os.kill(pid, signal.SIGSTOP)
                     try:
+                        other.sendall(begin + b'"none"}')
                         conn.sendall(b'"no')
                         time.sleep(10)
                         conn.sendall(b'ne"}')
                     finally:
                         os.kill(pid, signal.SIGCONT)
-                    text = conn.makefile("rb").read().decode()
+                    text, whole = (one.makefile("rb").read().decode() for one in (conn, other))
                 assert " 408 " in text and "REQUEST_BODY_TIMEOUT" in text, text
+                assert " 404 " in whole and "TARGET_NOT_FOUND" in whole, whole
             finally:
                 cli("daemon", "stop", at=own)
 

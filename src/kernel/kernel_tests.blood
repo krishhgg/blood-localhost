@@ -3546,3 +3546,244 @@ test "kernel stopping a service while its spawn is in flight keeps the launch, i
     assert gone.effects == [Effect.ReleasePort { service_id: sid, incarnation: inc, port: 4804u16 }]
     assert step_ok(gone.state, Event.StartService { service_id: sid, now_tick: 3u64 }).effects.len() == 2u64
 }
+
+/// Reports that the root of the current launch has ended while a verified process of it lives.
+priv fn root_ended(state: State) -> StepOutput needs { std.test.Asserts } {
+    let svc = state.services[0u64]
+    step_ok(state, Event.RootExitedObserved {
+        service_id: svc.service_id,
+        incarnation: svc.current_incarnation,
+        launch_nonce: svc.expected_launch_nonce ?? 0u64,
+        watch_seq: svc.last_process_watch_seq + 1u64,
+    })
+}
+
+priv fn only_stale(out: StepOutput, reason: StaleReason) -> bool {
+    out.effects.len() == 1u64 && out.effects[0u64] is Effect.IgnoreStaleEvent { reason: seen, .. } && seen == reason
+}
+
+test "kernel an app whose root ended is held without a signal, keeps its streams and never becomes ready" {
+    let sid = ServiceId { value: 1u64 }
+    let (streaming, proc) = ready_with_stream(Config {})
+    let left = root_ended(streaming)
+    let svc = left.state.services[0u64].clone()
+    assert left.effects.is_empty()
+    assert svc.state == InternalState.ListenerLost && svc.root_exited && svc.published_endpoint is .None
+    assert svc.process == .Some(proc) && svc.active_leases.len() == 1u64
+    assert svc.port_reservation == streaming.services[0u64].port_reservation
+    // Whoever has the root's PID now, and whoever listens, changes nothing.
+    let other = ProcessEvidence { start_unix: proc.start_unix + 9i64, ..proc }
+    for seen in [InspectionOutcome.Observed { process: proc }, InspectionOutcome.IdentityMismatch { observed: other }] {
+        let after = inspect(left.state, seen)
+        assert only_stale(after, StaleReason.UnexpectedState)
+        assert after.state.services[0u64].state == InternalState.ListenerLost && after.state.services[0u64].root_exited
+    }
+    assert only_stale(observe_listener(left.state, ListenerOwnership.NotListening), StaleReason.UnexpectedState)
+    // It is not running, so a start is refused. A stop is not.
+    assert step_err(left.state, Event.StartService { service_id: sid, now_tick: 5u64 }) == StepError.InvalidStateForOperation
+    let stopped = step_ok(left.state, Event.StopService { service_id: sid })
+    assert stopped.effects.len() == 1u64 && stopped.effects[0u64] is Effect.SendSignal { .. }
+    assert exit_of(stopped.state).state.services[0u64].state == InternalState.Stopped
+    // Without a stop it has failed once nothing is left.
+    let gone = exit_of(left.state).state.services[0u64].clone()
+    assert gone.state == InternalState.Failed && !gone.root_exited && gone.active_leases.is_empty()
+}
+
+test "kernel an unreadable look at an app whose root ended takes the right to signal until the next report" {
+    let sid = ServiceId { value: 1u64 }
+    let (idle, _) = idle_ready(Config {})
+    let held = inspect(root_ended(idle).state, InspectionOutcome.Unavailable).state
+    assert held.services[0u64].state == InternalState.RootUnreadable && held.services[0u64].root_exited
+    assert step_err(held, Event.StopService { service_id: sid }) == StepError.InvalidStateForOperation
+    assert step_err(held, Event.StartService { service_id: sid, now_tick: 5u64 }) == StepError.InvalidStateForOperation
+    let seen = root_ended(held)
+    assert seen.effects.is_empty() && seen.state.services[0u64].state == InternalState.ListenerLost
+    assert step_ok(seen.state, Event.StopService { service_id: sid }).effects[0u64] is Effect.SendSignal { .. }
+}
+
+test "kernel a drain that is called off after the root ended leaves the app not ready" {
+    let sid = ServiceId { value: 1u64 }
+    let (idle, _) = idle_ready(Config {})
+    let draining = step_ok(idle, Event.InitiateDrain {
+        service_id: sid, expected_revision: idle.services[0u64].revision, now_tick: 200u64,
+    }).state
+    let timer = draining.services[0u64].drain_effect_id ?? EffectId { value: 0u64 }
+    let left = root_ended(draining)
+    assert left.effects.is_empty() && left.state.services[0u64].state == InternalState.Draining
+    assert left.state.services[0u64].drain_effect_id == .Some(timer)
+    assert only_stale(observe_listener(left.state, ListenerOwnership.NotListening), StaleReason.UnexpectedState)
+    // Neither a request nor a start calls it off.
+    assert page_at(left.state, "nr.bdev.localhost", 7u64, 201u64).effects == only_reject(RejectCode.ServiceNotReady, 7u64)
+    assert step_err(left.state, Event.StartService { service_id: sid, now_tick: 5u64 }) == StepError.InvalidStateForOperation
+    let pinned = step_ok(left.state, Event.SetEvictionPolicy { service_id: sid, pinned: true, restartable: true }).state
+    let expired = Event.DrainTimerExpired { service_id: sid, incarnation: Incarnation { value: 1u64 }, effect_id: timer, now_tick: 300u64 }
+    let kept = step_ok(pinned, expired)
+    assert kept.effects.is_empty() && kept.state.services[0u64].state == InternalState.ListenerLost
+    // Without a reason to keep it, the drain goes on to its one signal.
+    let stopping = step_ok(left.state, expired)
+    assert stopping.effects.len() == 1u64 && stopping.effects[0u64] is Effect.SendSignal { .. }
+    assert exit_of(stopping.state).state.services[0u64].state == InternalState.Sleeping
+}
+
+/// A launch on port 4801 whose process is ours, waiting for its first probe.
+priv fn probing() -> (State, ProcessEvidence) needs { std.test.Asserts } {
+    let (spawning, spawn, _) = first_spawn_in_flight()
+    let proc = sample_proc(9804u32, 0x6001u64, true)
+    (step_ok(spawning, first_spawn_answered(spawn, proc)).state, proc)
+}
+
+test "kernel a port collision retry goes on only after the whole launch has ended" {
+    let sid = ServiceId { value: 1u64 }
+    let inc = Incarnation { value: 1u64 }
+    let (starting, proc) = probing()
+    let probe = if starting.services[0u64].pending_op is .Some(op) { op.effect_id } else { EffectId { value: 0u64 } }
+    let port = starting.services[0u64].port_reservation.reserved_port_for(inc) ?? 0u16
+    let foreign = Event.ReadinessObserved {
+        service_id: sid, incarnation: inc, effect_id: probe, inspection: InspectionOutcome.Observed { process: proc },
+        listener: ListenerOwnership.ForeignOwner { port, foreign_pid: 55_555u32 }, probe_passed: false, now_tick: 3u64,
+    }
+    let collided = step_ok(starting, foreign)
+    let signal = match collided.effects[0u64] { Effect.SendSignal { effect_id, .. } => effect_id, _ => EffectId { value: 0u64 } }
+    let left = root_ended(collided.state)
+    assert left.effects.is_empty() && left.state.services[0u64].state == InternalState.Starting
+    let retried = exit_of(left.state)
+    assert retried.effects.len() == 2u64
+    assert retried.effects[0u64] == Effect.ReleasePort { service_id: sid, incarnation: inc, port }
+    assert retried.effects[1u64] is Effect.ReservePort { attempt: 2u32, .. }
+    assert !retried.state.services[0u64].root_exited
+
+    // If that signal could not be sent, nothing is probed or signaled again before the deadline.
+    let unsent = step_ok(left.state, Event.SignalResultObserved {
+        service_id: sid, incarnation: inc, effect_id: signal, outcome: SignalOutcome.UnverifiableOrphaned,
+    })
+    assert unsent.effects.is_empty() && unsent.state.services[0u64].state == InternalState.Starting
+    let seen = root_ended(unsent.state)
+    assert seen.effects.is_empty()
+    let deadline = seen.state.services[0u64].startup_deadline_id ?? EffectId { value: 0u64 }
+    let ended = step_ok(seen.state, Event.StartupTimedOut { service_id: sid, incarnation: inc, effect_id: deadline })
+    assert ended.effects[ended.effects.len() - 1u64] is Effect.SendSignal { .. }
+    assert exit_of(ended.state).state.services[0u64].state == InternalState.Failed
+}
+
+priv fn root_exit_report(service_id: u64, incarnation: u64, launch_nonce: u64, watch_seq: u64) -> Event {
+    Event.RootExitedObserved {
+        service_id: ServiceId { value: service_id }, incarnation: Incarnation { value: incarnation }, launch_nonce, watch_seq,
+    }
+}
+
+test "kernel a report that the root ended counts once, for its own launch, and only while we control it" {
+    let sid = ServiceId { value: 1u64 }
+    let inc = Incarnation { value: 1u64 }
+    let (idle, proc) = idle_ready(Config {})
+    let left = root_ended(idle).state
+    let nonce = proc.launch_nonce
+    assert only_stale(step_ok(left, root_exit_report(9u64, 1u64, nonce, 9u64)), StaleReason.UnknownService)
+    assert only_stale(step_ok(left, root_exit_report(1u64, 2u64, nonce, 9u64)), StaleReason.IncarnationMismatch)
+    assert only_stale(step_ok(left, root_exit_report(1u64, 1u64, 0u64, 9u64)), StaleReason.LaunchNonceMismatch)
+    assert only_stale(step_ok(left, root_exit_report(1u64, 1u64, nonce, left.services[0u64].last_process_watch_seq)), StaleReason.StaleWatchSequence)
+    assert only_stale(step_ok(idle, root_exit_report(1u64, 1u64, nonce, 0u64)), StaleReason.StaleWatchSequence)
+    assert only_stale(step_ok(exit_of(left).state, root_exit_report(1u64, 1u64, nonce, 9u64)), StaleReason.UnexpectedState)
+    let (spawning, _, _) = first_spawn_in_flight()
+    assert only_stale(step_ok(spawning, root_exit_report(1u64, 1u64, 0x6001u64, 9u64)), StaleReason.ProcessNotSpawned)
+    let removed = step_ok(left, Event.RemoveWorktree { service_id: sid, expected_revision: left.services[0u64].revision })
+    assert removed.effects[0u64] is Effect.SendSignal { .. }
+    assert only_stale(step_ok(exit_of(removed.state).state, root_exit_report(1u64, 1u64, nonce, 9u64)), StaleReason.ServiceRemoved)
+
+    // A process that was never under our control is given up, not held.
+    let (uncontrolled, _, _) = spawned_without_control()
+    let lost = root_ended(uncontrolled)
+    assert lost.state.services[0u64].state == InternalState.Orphaned && !lost.state.services[0u64].root_exited
+    for i: u64 in 0u64..lost.effects.len() { assert !(lost.effects[i] is Effect.SendSignal { .. }) }
+
+    // The same for a launch that timed out before its process was reported.
+    let (asked, spawn, deadline) = first_spawn_in_flight()
+    let timed_out = step_ok(asked, Event.StartupTimedOut { service_id: sid, incarnation: inc, effect_id: deadline }).state
+    let late = step_ok(timed_out, first_spawn_answered(spawn, sample_proc(9804u32, 0x6001u64, true))).state
+    let seen = step_ok(late, root_exit_report(1u64, 1u64, 0x6001u64, 3u64))
+    assert seen.effects.is_empty() && seen.state.services[0u64].superseded_spawns[0u64].root_exited
+    assert only_stale(step_ok(seen.state, root_exit_report(1u64, 1u64, 0x6001u64, 3u64)), StaleReason.StaleWatchSequence)
+    let again = first_launch_seen(seen.state, 0x6001u64, 4u64, InspectionOutcome.Observed { process: sample_proc(9804u32, 0x6001u64, true) })
+    assert only_stale(again, StaleReason.UnexpectedState)
+}
+
+test "kernel a second report that the root ended sends nothing once the signal was delivered" {
+    let sid = ServiceId { value: 1u64 }
+    let inc = Incarnation { value: 1u64 }
+    let (idle, _) = idle_ready(Config {})
+    let left = root_ended(idle).state
+    let removal = Event.RemoveWorktree { service_id: sid, expected_revision: left.services[0u64].revision }
+    for wish in [Event.StopService { service_id: sid }, removal] {
+        let asked = step_ok(left, wish)
+        let signal = match asked.effects[0u64] { Effect.SendSignal { effect_id, .. } => effect_id, _ => EffectId { value: 0u64 } }
+        let delivered = step_ok(asked.state, Event.SignalResultObserved {
+            service_id: sid, incarnation: inc, effect_id: signal, outcome: SignalOutcome.Signaled,
+        })
+        let again = root_ended(delivered.state)
+        assert again.effects.is_empty() && again.state.services[0u64].state == asked.state.services[0u64].state
+    }
+
+    // The same for a launch that timed out before its process was reported.
+    let (spawning, spawn, deadline) = first_spawn_in_flight()
+    let timed_out = step_ok(spawning, Event.StartupTimedOut { service_id: sid, incarnation: inc, effect_id: deadline }).state
+    let late = step_ok(timed_out, first_spawn_answered(spawn, sample_proc(9804u32, 0x6001u64, true))).state
+    let signal = late.services[0u64].superseded_spawns[0u64].signal_effect_id ?? EffectId { value: 0u64 }
+    let delivered = step_ok(late, Event.SignalResultObserved {
+        service_id: sid, incarnation: inc, effect_id: signal, outcome: SignalOutcome.Signaled,
+    }).state
+    assert delivered.services[0u64].superseded_spawns[0u64].signaled
+    for seq in [3u64, 4u64] { assert step_ok(delivered, root_exit_report(1u64, 1u64, 0x6001u64, seq)).effects.is_empty() }
+}
+
+test "kernel a request that sent nothing yet is answered when the root ends during a stop" {
+    let sid = ServiceId { value: 1u64 }
+    let inc = Incarnation { value: 1u64 }
+    let (streaming, _) = ready_with_stream(Config {})
+    let asked = page_at(streaming, "nr.bdev.localhost", 3u64, 102u64).state
+    let stopping = step_ok(asked, Event.StopService { service_id: sid })
+    assert stopping.effects.len() == 1u64 && stopping.effects[0u64] is Effect.SendSignal { .. }
+    let leases = stopping.state.services[0u64].active_leases.clone()
+    assert leases.len() == 2u64 && leases[1u64].phase is WritePhase.PreCommit
+    let left = root_ended(stopping.state)
+    assert left.effects == only_reject(RejectCode.ServiceNotReady, 3u64)
+    // The open stream stays, and the answered request can send nothing any more.
+    let kept = left.state.services[0u64].active_leases.clone()
+    assert kept.len() == 1u64 && kept[0u64].request_id == RequestId { value: 2u64 }
+    assert step_err(left.state, Event.RequestWriteCommitted {
+        service_id: sid, incarnation: inc, request_id: RequestId { value: 3u64 }, lease_id: leases[1u64].lease_id,
+    }) == StepError.UnknownLeaseOrRequest
+
+    // A request that waits for the next launch goes on waiting.
+    let (idle, _) = idle_ready(Config {})
+    let draining = step_ok(idle, Event.InitiateDrain {
+        service_id: sid, expected_revision: idle.services[0u64].revision, now_tick: 200u64,
+    }).state
+    let sleeping = step_ok(draining, Event.DrainTimerExpired {
+        service_id: sid, incarnation: inc, effect_id: draining.services[0u64].drain_effect_id ?? EffectId { value: 0u64 }, now_tick: 300u64,
+    }).state
+    let waiting = root_ended(page_at(sleeping, "nr.bdev.localhost", 4u64, 301u64).state)
+    assert waiting.effects.is_empty() && waiting.state.services[0u64].waiters.len() == 1u64
+    let next = exit_of(waiting.state).state.services[0u64].clone()
+    assert next.state == InternalState.Starting && next.waiters.len() == 1u64
+}
+
+test "kernel a service starts again beside a launch that timed out and lost its root, up to the limit" {
+    let sid = ServiceId { value: 1u64 }
+    let (spawning, spawn, deadline) = first_spawn_in_flight()
+    let timed_out = step_ok(spawning, Event.StartupTimedOut {
+        service_id: sid, incarnation: Incarnation { value: 1u64 }, effect_id: deadline,
+    }).state
+    let late = step_ok(timed_out, first_spawn_answered(spawn, sample_proc(9804u32, 0x6001u64, true))).state
+    let left = step_ok(late, root_exit_report(1u64, 1u64, 0x6001u64, 3u64)).state
+    let start = Event.StartService { service_id: sid, now_tick: 5u64 }
+    let started = step_ok(left, start)
+    assert started.effects.len() == 2u64
+    assert started.effects[0u64] is Effect.ReservePort { incarnation: Incarnation { value: 2u64 }, .. }
+    assert started.effects[1u64] is Effect.ArmStartupTimer { .. }
+    let svc = started.state.services[0u64].clone()
+    assert svc.state == InternalState.Starting && !svc.root_exited
+    assert svc.superseded_spawns.len() == 1u64 && svc.superseded_spawns == left.services[0u64].superseded_spawns
+    assert svc.superseded_spawns[0u64].root_exited
+
+    let full = State { config: Config { max_superseded_spawns: 1u64, ..left.config }, ..left }
+    assert step_err(full, start) == StepError.SpawnBackpressure
+}
