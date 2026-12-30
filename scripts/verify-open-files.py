@@ -42,6 +42,13 @@ class App(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.close_connection = True
             self.connection.recv(1)
+        elif self.path == "/quiet":
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            while os.path.isdir(sys.argv[1]):
+                time.sleep(1)
         elif self.path == "/stream":
             self.close_connection = True
             self.send_response(200)
@@ -396,6 +403,56 @@ def silent(bdev, base):
         return "80 silent clients made room after 10 seconds"
 
 
+def left(bdev, base):
+    """Silent streams of clients that have left make room for new connections. Nobody who is still there loses a place."""
+    def one(kind):
+        with Daemon(bdev, base, f"left-{kind}", SMALL, SMALL) as d:
+            def quiet(how):
+                conn, got = d.open("/quiet", kind)
+                if got == "closed":
+                    return conn, got
+                if how == "reset":
+                    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                elif how == "end":
+                    # Only the sending side. For TLS this is what a client does that ends without a word.
+                    socket.socket.shutdown(conn, socket.SHUT_WR)
+                elif how == "tls end":
+                    conn.settimeout(0)
+                    try:
+                        conn.unwrap()
+                    except OSError:
+                        pass  # It has sent its close message and does not wait for the other one.
+                if how != "end" and how != "stay":
+                    conn.close()
+                return conn, got
+            there = [d.open("/stream", kind)[0], d.open("/ws", kind)[0], quiet("stay")[0]]
+            got = [quiet("reset")[1] for _ in range(PLACES + 40)]
+            assert set(got) == {200}, (kind, "after a reset", got.index("closed"))
+            begin = time.monotonic()
+            waits = []
+            for _ in range(2):
+                waits.append(quiet("end")[0])
+                time.sleep(0.1)
+            # The rest of the resets make room for these. Then all places belong to clients that have only just ended.
+            ways = ("leave", "tls end") if kind == "https" else ("leave",)
+            got = [quiet(ways[i % len(ways)])[1] for i in range(PLACES)]
+            assert got[-1] == "closed" and got.count(200) == PLACES - len(there) - len(waits), (kind, got.count(200))
+            assert not any(ended(conn, 0) for conn in waits + there[2:]), (kind, "too early")
+            assert time.monotonic() - begin < 9, (kind, "this machine is too slow for the case")
+            time.sleep(10.5)
+            more = [d.open("/stream", kind)]
+            assert more[0][1] == 200 and ended(waits[0]) and not ended(waits[1], 0), (kind, "not the first one")
+            more.append(d.open("/stream", kind))
+            assert more[1][1] == 200 and ended(waits[1]), (kind, "not the second one")
+            for i in range(20):
+                assert quiet(ways[i % len(ways)])[1] == 200 and d.page(kind) == 200, (kind, i)
+            assert flows(there[0]) and all(flows(conn) for conn, _ in more), kind
+            assert not ended(there[1], 0) and not ended(there[2], 0), (kind, "somebody who was there")
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(one, ("http", "https")))
+    return "streams that were left made room, over HTTP and over HTTPS, and nobody lost a place who was there"
+
+
 def starting(bdev, base):
     """Requests that wait for a start take half of the places at most, over HTTP and HTTPS together. The others still serve
     an app that runs. A client that leaves and a start that ends make room for the next one."""
@@ -513,7 +570,7 @@ def tiny(bdev, base):
         return "connections at once: " + ", ".join(pool.map(one, (200, 128, 64)))
 
 
-CASES = {case.__name__: case for case in (raised, kept, full, reused, silent, starting, failing, tiny)}
+CASES = {case.__name__: case for case in (raised, kept, full, reused, silent, left, starting, failing, tiny)}
 
 
 def main():
