@@ -428,9 +428,14 @@ def starting(bdev, base):
                 return got
 
             def answered(conns, limit=0.5):
-                return select.select(conns, [], [], limit)[0]
+                # `select` cannot take file numbers above 1023, and other cases run beside this one.
+                poll = select.poll()
+                for conn in conns:
+                    poll.register(conn, select.POLLIN)
+                return bool(poll.poll(limit * 1000))
 
             def refused(conn):
+                assert answered([conn], 5), "it waits, but should be refused"
                 got = answer(conn)
                 assert got.startswith(b"HTTP/1.1 503 ") and b"DAEMON_BUSY" in got and b"Retry-After: 1\r\n" in got, got
                 return True
@@ -440,6 +445,8 @@ def starting(bdev, base):
                 end = time.monotonic() + 5
                 while answered([conn := ask(apps[1], "http")]):
                     assert refused(conn) and time.monotonic() < end, "no room"
+                    conn.close()
+                    time.sleep(0.02)
                 return conn
 
             half = PLACES // 2
