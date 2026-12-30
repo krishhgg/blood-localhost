@@ -3424,6 +3424,10 @@ priv fn wait_for_event(obs_store: std.sync.Shared<std.sync.Mutex<RecordedEvents>
     ) { std.sys.Clock.sleep(std.time.millis(10i64)) }
 }
 
+priv fn has_ended(obs_store: std.sync.Shared<std.sync.Mutex<RecordedEvents>>) -> bool {
+    std.sync.Shared.with_mutex<RecordedEvents, bool>(obs_store, |mut st: RecordedEvents| -> bool { !st.closed_phases.is_empty() })
+}
+
 /// Connects to a listener that never accepts until its queue is full, so the next connect hangs.
 priv fn fill_accept_queue(port: u16) -> Vec<std.os.TcpConnectStart> needs { std.sys.Net } {
     let held: Vec<std.os.TcpConnectStart> = []
@@ -3473,18 +3477,21 @@ test "a request that ends before its first byte reaches the app reports FailedPr
                             let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(control.port()), .None)?
                             defer std.sys.Net.close_quiet(move cli)
                             send_all(cli, "POST /order HTTP/1.1\r\nHost: web.bdev.localhost\r\nContent-Length: 2\r\n\r\nhi")?
-                            if how == "proxy stopped" || how == "client left" { wait_for_event(obs_store, false); "no answer" } else {
+                            if how == "client left" { wait_for_event(obs_store, false); "no answer" } else if how == "proxy stopped" {
+                                wait_for_event(obs_store, false)
+                                let before = has_ended(obs_store)
+                                control.stop()
+                                // The client is still there, so only the stop can end it.
+                                wait_for_event(obs_store, true)
+                                if !before && has_ended(obs_store) { "over after the stop" } else { "not ended by the stop" }
+                            } else {
                                 let text = read_until_eof(cli)?.to_str() ?? ""
                                 text[0u64..if text.len() < 12u64 { text.len() } else { 12u64 }].clone()
                             }
                         } catch { std.sys.IoError { .. } => "failed" }
                         if how != "proxy stopped" { wait_for_event(obs_store, true) }
                         // The stop below ends every request, so this one has to be over before it.
-                        if how == "client left" {
-                            answer = std.sync.Shared.with_mutex<RecordedEvents, str>(obs_store, |mut st: RecordedEvents| -> str {
-                                if st.closed_phases.is_empty() { "still open" } else { "over before the stop" }
-                            })
-                        }
+                        if how == "client left" { answer = if has_ended(obs_store) { "over before the stop" } else { "still open" } }
                     },
                 }
                 let _ = std.tasks.Task.join(move proxy_task)
@@ -3504,8 +3511,84 @@ test "a request that ends before its first byte reaches the app reports FailedPr
             "refused: HTTP/1.1 502 [WritePhase.FailedPreCommit] 1",
             "timeout: HTTP/1.1 504 [WritePhase.FailedPreCommit] 1",
             "client left: over before the stop [WritePhase.FailedPreCommit] 1",
-            "proxy stopped: no answer [WritePhase.FailedPreCommit] 1",
+            "proxy stopped: over after the stop [WritePhase.FailedPreCommit] 1",
         ], "\n")
+    }
+}
+
+priv fn close_flag_channel(move ch: std.sync.Channel<bool>) {
+    std.sync.Channel.close_drain<bool>(move ch) { move _ => () }
+}
+
+/// The real network, but the request cannot be written to the app, and the proxy learns that only once the app has answered.
+priv layer AnsweredBeforeWriteNet: std.sys.Net needs { std.sys.Net, std.sys.Poll } {
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        // Only a request begins with "P", an answer with "H".
+        if a.len > 0u64 && a[0u64] == 'P' {
+            let answered = answers_within(fd, 5_000u64)?
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EPIPE }, if answered { "app has gone" } else { "no answer" })
+        }
+        std.sys.Net.send_vectored2(fd, a, b)?
+    }
+    ..
+}
+
+test "a request whose app answered without it and then broke off reports ResponseStarted, because the client has seen the answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let (up_listener, up_port) = bind_test_upstream()?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let obs_store = new_event_store()
+        defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+        let target = RouteTarget {
+            addr: std.sys.SocketAddr.localhost(up_port), linkage: TraceLinkage { preview_id: "early-answer", generation: 1u64 },
+        }
+        let seen = std.sync.Channel.new<bool>(1u64)
+        defer close_flag_channel(move seen)
+        let answer = "none"
+        scope {
+            let proxy_task = fork {
+                provide { AnsweredBeforeWriteNet } {
+                    run_plain_proxy_worker(ProxyConfig { bind_port: 0u16, bind_ipv6: false }, target, ctrl_ch, obs_store)?
+                }
+            }
+            let up_task = fork {
+                if answers_within(up_listener, 5_000u64)? {
+                    let conn = std.sys.Net.accept(up_listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    send_all(conn, "HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\npart")?
+                    // It breaks off only once the client has the head, because an aborted connection may lose what is unread.
+                    let _ = seen.recv() ?? false
+                }
+            }
+            match move recv_control_opt(ctrl_ch) {
+                .None => (),
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    answer = try {
+                        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(control.port()), .None)?
+                        defer std.sys.Net.close_quiet(move cli)
+                        send_all(cli, "POST /order HTTP/1.1\r\nHost: web.bdev.localhost\r\nContent-Length: 2\r\n\r\nhi")?
+                        let got = std.bytes.Bytes.new()
+                        let _ = read_head_from_fd(cli, mut got)?
+                        let _ = seen.try_send(true)
+                        // The connection stays until the proxy has ended the request by itself.
+                        wait_for_event(obs_store, true)
+                        (got.to_str() ?? "")[0u64..12u64].clone()
+                    } catch { std.sys.IoError { kind, .. } => "failed: $kind" }
+                },
+            }
+            seen.close()
+            let _ = up_task.join()
+            let _ = proxy_task.join()
+        }
+        assert answer == "HTTP/1.1 200"
+        let ended = std.sync.Shared.with_mutex<RecordedEvents, str>(obs_store, |mut st: RecordedEvents| -> str {
+            "${st.phases} ${st.closed_phases} ${st.outcomes}"
+        })
+        // Straight from the first phase to the answer: no byte of the request was written.
+        assert ended == "[(WritePhase.PreCommit, WritePhase.ResponseStarted)] [WritePhase.ResponseStarted] [TerminalOutcome.Aborted]"
     }
 }
 
