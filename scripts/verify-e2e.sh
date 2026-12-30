@@ -1418,6 +1418,10 @@ python3 "${REPO_ROOT}/scripts/verify-hidden-child.py" "${BDEV_BIN}" | tee "${EVI
 record_scenario "drive-12-hidden-child" "On Linux, readiness beside a child whose open files nobody may read, and beside a browser" 0 "passed" \
   "49-hidden-child.txt"
 
+python3 "${REPO_ROOT}/scripts/verify-idle-looks.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-idle-looks.txt"
+record_scenario "drive-12-idle-looks" "Eight idle apps that crash, lose their port or are stopped between two looks of the daemon" 0 "passed" \
+  "49-idle-looks.txt"
+
 python3 "${REPO_ROOT}/scripts/verify-control-requests.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-control-requests.txt"
 record_scenario "drive-12-control-requests" "Control requests refused by their head, late and large bodies, HEAD and hosts that are no preview, over HTTP and HTTPS" 0 "passed" \
   "49-control-requests.txt"
