@@ -546,56 +546,376 @@ test "listener ownership survives short-lived workers that inherit the socket" {
     }
 }
 
-// The worker inherits the socket and stays alive. With `hide`, nobody may read its descriptors.
+// A server with one live worker that inherits its socket. HOW is a list of these:
+//   hide     nobody may read the worker's descriptors
+//   orphan   the worker's parent has ended, so it is only in the server's group
+//   apart    the worker is in its own session, and so in its own group
+//   give     the server closes its socket, so only the worker holds it
+//   second   the worker opens another socket on the same port
+//   foreign  a process that is not part of the app holds the server's socket too
+//   pair     the server has two sockets on the port, and the worker inherits both
+// When DIR/change appears, the server closes its socket (with `pair` the second one), or does one of these instead, and
+// writes DIR/changed:
+//   wide     it opens another socket on the port, on 0.0.0.0
+//   more     it opens another socket on the port, on 127.0.0.1
+//   other    a process that is not part of the app opens one on 127.0.0.1
+// Everything ends with the server, because `life` closes then.
 priv const WORKER_SERVER: str = """
-import ctypes, os, socket, sys, time
-server = socket.create_server(("127.0.0.1", 0))
+import ctypes, os, socket, subprocess, sys, time
+HOW = "WORDS".split()
+server = socket.create_server(("127.0.0.1", 0), reuse_port=True)
+closing = socket.create_server(server.getsockname(), reuse_port=True) if "pair" in HOW else server
+life, keep = os.pipe()
+if "foreign" in HOW:
+    fds = (server.fileno(), life)
+    if not os.fork():
+        subprocess.Popen([sys.executable, "-c", f"import os; os.read({life}, 1)"], env={}, pass_fds=fds, start_new_session=True)
+        os._exit(0)
+    os.wait()
 ready, done = os.pipe()
 if not os.fork():
-    if HIDE and ctypes.CDLL(None).prctl(4, 0, 0, 0, 0):
+    os.close(keep)
+    if "orphan" in HOW:
+        parent = os.getpid()
+        if os.fork():
+            os._exit(0)
+        while os.getppid() == parent:
+            time.sleep(.001)
+    if "apart" in HOW:
+        os.setsid()
+    if "second" in HOW:
+        second = socket.create_server(server.getsockname(), reuse_port=True)
+    if "hide" in HOW and ctypes.CDLL(None).prctl(4, 0, 0, 0, 0):
         os._exit(1)
     os.write(done, b"x")
-    time.sleep(30)
+    os.read(life, 1)
     os._exit(0)
 os.close(done)
+port = server.getsockname()[1]
+if "give" in HOW:
+    server.close()
 if os.read(ready, 1):
-    print(os.getpid(), server.getsockname()[1], flush=True)
-time.sleep(30)
+    print(os.getpid(), port, flush=True)
+end = time.monotonic() + 30
+while time.monotonic() < end:
+    if "DIR" and not os.path.exists("DIR/changed") and os.path.exists("DIR/change"):
+        if "wide" in HOW or "more" in HOW:
+            added = socket.create_server(("0.0.0.0" if "wide" in HOW else "127.0.0.1", port), reuse_port=True)
+        elif "other" in HOW:
+            opened, tell = os.pipe()
+            if not os.fork():
+                subprocess.Popen([sys.executable, "-c", f"import os, socket; s = socket.create_server(('127.0.0.1', {port}), "
+                                  f"reuse_port=True); os.write({tell}, b'x'); os.read({life}, 1)"],
+                                 env={}, pass_fds=(life, tell), start_new_session=True)
+                os._exit(0)
+            os.wait()
+            os.read(opened, 1)
+        else:
+            closing.close()
+        open("DIR/changed", "w").close()
+    time.sleep(.005)
 """
 
-/// What the port check says about a server that shares its socket with one live worker.
-priv fn ownership_with_worker(hide: bool) -> str needs {
-    std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, OsProcSys,
-} {
-    let nonce = 0x68696464656e77u64
-    let script = WORKER_SERVER.replace("HIDE", if hide { "True" } else { "False" })
-    let server = try { spawn_python_script(script, .Some(nonce), true)? } catch { err => return "spawn failed: ${err}" }
-    let line = match read_line_with_timeout(mut server) {
-        .Ok(l) => l,
-        .Err(msg) => { server.abort(); return msg },
-    }
-    let port = (parse_ascii_u64_strict(split_ascii_ws(line)[1u64]) ?? 0u64).to_u16()
-    let seen = match capture_spawned_process(server.pid(), nonce) {
-        bdev.kernel.InspectionOutcome.Observed { process } => {
-            let inc = bdev.kernel.Incarnation { value: 1u64 }
-            match inspect_listener_ownership(process, inc, port) {
-                bdev.kernel.ListenerOwnership.VerifiedOwned { .. } => "owned",
-                bdev.kernel.ListenerOwnership.Unavailable => "unavailable",
-                other => "${other}",
-            }
-        },
-        _ => "root capture failed",
-    }
-    server.abort()
-    seen
+/// Lets `WORKER_SERVER` change its sockets and waits until it has.
+priv fn change_sockets(dir: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, "change"), "")?
+    let _ = wait_until_file_exists(std.path.join(dir, "changed"), 10_000u64)
 }
 
-test "a live process whose descriptors cannot be read keeps the port refused" {
+/// Notes in `dir`/reads each time the files of the process `pid` are listed. With `change`, `WORKER_SERVER` changes
+/// its sockets after the first of these reads, before the second look at the listening sockets begins. If `dir`/listed
+/// exists, the listeners were read already, and it changes them before the files are read.
+priv layer WatchFileReads(pid: u32, dir: str, change: bool): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn list(dir_: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir_ == "/proc/${pid}/fd" {
+            if change && std.sys.Fs.exists(std.path.join(dir, "listed"))? { change_sockets(dir)? }
+            let reads = std.path.join(dir, "reads")
+            std.sys.write_text(reads, "${std.sys.Fs.read_text(reads) ?? ""}x")?
+        }
+        std.sys.Fs.list(dir_)?
+    }
+    // Each look at the listening sockets begins with this link.
+    fn read_link(path: str) -> str fails { std.sys.IoError } {
+        if change && path == "/proc/${pid}/ns/net" && std.sys.Fs.exists(std.path.join(dir, "reads"))?
+            && !std.sys.Fs.exists(std.path.join(dir, "change"))? {
+            change_sockets(dir)?
+        }
+        std.sys.Fs.read_link(path)?
+    }
+    // Everything else is passed on.
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some_max(fd, mut into, max_bytes)? }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(path, mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(from, to)? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(path, how)? }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(from, to, opts)? }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(from, to)? }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(from, to)? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
+}
+
+/// What the port check says about `WORKER_SERVER`.
+priv fn ownership_with_worker(how: str) -> str needs {
+    std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys, OsProcSys,
+} {
+    watched_ownership(how, "", false)
+}
+
+/// The same, watched by `WatchFileReads` if `dir` is not empty.
+priv fn watched_ownership(how: str, dir: str, change: bool) -> str needs {
+    std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys, OsProcSys,
+} {
+    let server = try { spawn_worker_server(how, dir)? } catch { err => return "spawn failed: ${err}" }
+    let (process, port) = match worker_server_ready(mut server) { .Ok(ready) => ready, .Err(msg) => { server.abort(); return msg } }
+    let inc = bdev.kernel.Incarnation { value: 1u64 }
+    let found = if dir.is_empty() { inspect_listener_ownership(process, inc, port) } else {
+        provide { WatchFileReads(process.pid, dir, change) } { inspect_listener_ownership(process, inc, port) }
+    }
+    server.abort()
+    match found {
+        bdev.kernel.ListenerOwnership.VerifiedOwned { listener_pid, .. } => {
+            if listener_pid == process.pid { "owned by the server" } else { "owned by the worker" }
+        },
+        bdev.kernel.ListenerOwnership.ForeignOwner { foreign_pid, .. } => {
+            if foreign_pid == 0u32 { "foreign" } else { "foreign, by PID" }
+        },
+        bdev.kernel.ListenerOwnership.Unavailable => "unavailable",
+        bdev.kernel.ListenerOwnership.NotListening => "not listening",
+    }
+}
+
+priv const WORKER_SERVER_NONCE: u64 = 0x68696464656e77u64
+
+priv fn spawn_worker_server(how: str, dir: str) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    spawn_python_script(WORKER_SERVER.replace("WORDS", how).replace("DIR", dir), .Some(WORKER_SERVER_NONCE), true)?
+}
+
+/// Waits until the server and its worker are as they should be. Returns the server's process and port.
+priv fn worker_server_ready(mut server: std.sys.IoChild) -> Result<(bdev.kernel.ProcessEvidence, u16), str> needs {
+    std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.ProcSys, OsProcSys,
+} {
+    let line = match read_line_with_timeout(mut server) { .Ok(l) => l, .Err(msg) => return Result.Err(msg) }
+    let port = (parse_ascii_u64_strict(split_ascii_ws(line)[1u64]) ?? 0u64).to_u16()
+    match capture_spawned_process(server.pid(), WORKER_SERVER_NONCE) {
+        bdev.kernel.InspectionOutcome.Observed { process } => Result.Ok((process, port)),
+        _ => Result.Err("root capture failed"),
+    }
+}
+
+test "a worker whose descriptors cannot be read does not matter while the server holds every socket" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, OsProcSys } {
-        assert ownership_with_worker(false) == "owned"
+        assert ownership_with_worker("") == "owned by the server"
         // macOS has no call that hides a process of the same user.
-        let hidden = if std.os.target() is .Linux { ownership_with_worker(true) } else { "unavailable" }
-        assert hidden == "unavailable"
+        if std.os.target() is .Linux {
+            assert ownership_with_worker("hide") == "owned by the server"
+            assert ownership_with_worker("hide apart") == "owned by the server"
+            assert ownership_with_worker("pair hide") == "owned by the server"
+        }
+    }
+}
+
+test "an unreadable process that is only in the app's group keeps the port refused" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, OsProcSys } {
+        assert ownership_with_worker("orphan") == "owned by the server"
+        // Nothing proves that it belongs to the app, and it may answer on the port.
+        if std.os.target() is .Linux { assert ownership_with_worker("hide orphan") == "unavailable" }
+    }
+}
+
+test "a socket that the server closes during the check keeps the port refused beside an unreadable worker" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        if std.os.target() is .Linux {
+            let tmp = std.r#test.TempDir.with_prefix("bdev-looks-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            // The unreadable worker still has the socket, so the port goes on listening.
+            let seen: Vec<str> = []
+            for (how, close) in [("hide", true), ("pair hide", true), ("hide", false), ("", false)] {
+                let dir = std.path.join(tmp.path(), "${seen.len()}")
+                std.sys.Fs.make_dir_all(dir)?
+                let said = watched_ownership(how, dir, close)
+                let closed = std.sys.Fs.exists(std.path.join(dir, "changed"))?
+                seen.push("${how}, closed=${closed}: ${said}, read ${std.sys.Fs.read_text(std.path.join(dir, "reads"))?}")
+            }
+            assert std.text.join(seen, "\n") == std.text.join([
+                "hide, closed=true: unavailable, read xx",
+                "pair hide, closed=true: unavailable, read xx",
+                "hide, closed=false: owned by the server, read xx",
+                // Nothing was unreadable, so the server's files are read once.
+                ", closed=false: owned by the server, read x",
+            ], "\n")
+        } else {
+            // Other systems have no such look at the files of each process.
+            assert std.os.target() is .MacOs
+        }
+    }
+}
+
+test "a socket that is opened during the check has to follow the same rules as those before it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        if std.os.target() is .Linux {
+            let tmp = std.r#test.TempDir.with_prefix("bdev-opened-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let seen: Vec<str> = []
+            for how in ["wide hide", "wide", "more hide", "more", "other hide", "other"] {
+                let dir = std.path.join(tmp.path(), "${seen.len()}")
+                std.sys.Fs.make_dir_all(dir)?
+                let said = watched_ownership(how, dir, true)
+                let changed = std.sys.Fs.exists(std.path.join(dir, "changed"))?
+                seen.push("${how}, opened=${changed}: ${said}")
+            }
+            assert std.text.join(seen, "\n") == std.text.join([
+                // Not only on loopback any more.
+                "wide hide, opened=true: unavailable",
+                "wide, opened=true: unavailable",
+                "more hide, opened=true: owned by the server",
+                "more, opened=true: owned by the server",
+                // No holder that is known from the first look has it.
+                "other hide, opened=true: unavailable",
+                "other, opened=true: unavailable",
+            ], "\n")
+        } else {
+            // Other systems have no such second look.
+            assert std.os.target() is .MacOs
+        }
+    }
+}
+
+test "a listening socket is refused by its owner first and then by its address" {
+    let ours = bdev.kernel.LoopbackEndpoint.ipv4_loopback(4321u16)
+    let good = LinuxNetListenEntry { endpoint: ours, uid: 501u32, inode: 1u64 }
+    let other_user = LinuxNetListenEntry { endpoint: ours, uid: 502u32, inode: 2u64 }
+    let other_port = LinuxNetListenEntry { endpoint: bdev.kernel.LoopbackEndpoint.ipv4_loopback(4322u16), uid: 501u32, inode: 3u64 }
+    let foreign = bdev.kernel.ListenerOwnership.ForeignOwner { port: 4321u16, foreign_pid: 0u32 }
+    assert linux_refused_listener([good], 501u32, 4321u16) == .None
+    assert linux_refused_listener([good, other_user], 501u32, 4321u16) == .Some(foreign)
+    assert linux_refused_listener([good, other_port], 501u32, 4321u16) == .Some(bdev.kernel.ListenerOwnership.Unavailable)
+    assert linux_refused_listener([other_port, other_user], 501u32, 4321u16) == .Some(foreign)
+}
+
+/// Whether the socket of `WORKER_SERVER` counts as held by the server, if the server had started `later` microseconds later.
+priv fn held_by_server(later: u32) -> str needs {
+    std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, OsProcSys,
+} {
+    let server = try { spawn_worker_server("", "")? } catch { err => return "spawn failed: ${err}" }
+    let (process, port) = match worker_server_ready(mut server) { .Ok(ready) => ready, .Err(msg) => { server.abort(); return msg } }
+    defer server.abort()
+    let rows = linux_diag_listeners(port) ?? []
+    let BasicProcRead.Live { info } = os_read_basic_proc(process.pid) else { return "no such process" }
+    info.start_usec += later
+    let holder = ListeningSocketInfo { owner_pid: process.pid, endpoint: bdev.kernel.LoopbackEndpoint.ipv4_loopback(port) }
+    "${rows.len()} listening, held=${linux_still_held(rows, [holder], [info])}"
+}
+
+test "a socket is not held by the known process when a later one has its PID" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, OsProcSys } {
+        if std.os.target() is .Linux {
+            assert held_by_server(0u32) == "1 listening, held=true"
+            assert held_by_server(1u32) == "1 listening, held=false"
+        } else {
+            assert std.os.target() is .MacOs
+        }
+    }
+}
+
+/// Takes evidence of a server with a hidden worker and checks it again. With `change`, the server closes its socket
+/// between the two reads of that check, whichever of them comes first.
+priv fn evidence_beside_worker(dir: str, change: bool) -> str needs {
+    std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys, OsProcSys,
+} {
+    let server = try { spawn_worker_server("hide", dir)? } catch { err => return "spawn failed: ${err}" }
+    let (process, port) = match worker_server_ready(mut server) { .Ok(ready) => ready, .Err(msg) => { server.abort(); return msg } }
+    defer server.abort()
+    let accepted = inspect_listener_ownership(process, bdev.kernel.Incarnation { value: 1u64 }, port)
+    let .Some(evidence) = capture_listener_evidence(accepted) else { return "no evidence" }
+    let AcceptedSockets.Linux { rows } = evidence.sockets else { return "not Linux" }
+    let held = provide { WatchFileReads(process.pid, dir, change) } {
+        linux_sockets_still_held(rows, process.pid) { =>
+            if change && (std.sys.Fs.exists(std.path.join(dir, "reads")) ?? false) { change_sockets(dir) ?? () }
+            std.sys.write_text(std.path.join(dir, "listed"), "") ?? ()
+            linux_diag_listeners(port)
+        }
+    }
+    "held=${held}, still listening=${(linux_diag_listeners(port) ?? []).len()}"
+}
+
+test "listener evidence does not hold when the server closes its socket between the two reads beside an unreadable worker" {
+    provide { std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, OsProcSys } {
+        if std.os.target() is .Linux {
+            let tmp = std.r#test.TempDir.with_prefix("bdev-between-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let seen: Vec<str> = []
+            for close in [true, false] {
+                let dir = std.path.join(tmp.path(), "${close}")
+                std.sys.Fs.make_dir_all(dir)?
+                let said = evidence_beside_worker(dir, close)
+                seen.push("closed=${std.sys.Fs.exists(std.path.join(dir, "changed"))?}: ${said}")
+            }
+            // The worker's copy keeps the socket listening.
+            assert std.text.join(seen, "\n")
+                == "closed=true: held=false, still listening=1\nclosed=false: held=true, still listening=1"
+        } else {
+            assert std.os.target() is .MacOs
+        }
+    }
+}
+
+test "a socket that only an unreadable worker can hold keeps the port refused" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, OsProcSys } {
+        assert ownership_with_worker("give") == "owned by the worker"
+        if std.os.target() is .Linux {
+            assert ownership_with_worker("give hide") == "unavailable"
+            assert ownership_with_worker("give hide apart") == "unavailable"
+            assert ownership_with_worker("give hide orphan") == "unavailable"
+            // The server's own socket is accounted for, the second one on the port is not.
+            assert ownership_with_worker("second hide") == "unavailable"
+            assert ownership_with_worker("second hide apart") == "unavailable"
+            assert ownership_with_worker("second hide orphan") == "unavailable"
+            // Outside the app's processes and its group, nothing but the socket itself shows that somebody else has it.
+            assert ownership_with_worker("give hide apart orphan") == "unavailable"
+            assert ownership_with_worker("second hide apart orphan") == "unavailable"
+        }
+    }
+}
+
+test "a foreign holder of the socket is refused, also beside an unreadable worker" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, OsProcSys } {
+        assert ownership_with_worker("foreign") == "foreign, by PID"
+        if std.os.target() is .Linux {
+            assert ownership_with_worker("foreign hide") == "foreign, by PID"
+            assert ownership_with_worker("foreign hide apart") == "foreign, by PID"
+        }
     }
 }
 
