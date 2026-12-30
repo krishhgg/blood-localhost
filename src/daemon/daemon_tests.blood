@@ -45,21 +45,139 @@ priv fn prepare_daemon_test_log_writer(
     }
 }
 
-priv fn pick_free_test_port() -> u16 needs { std.sys.Net } fails { bdev.runtime.Error } {
-    let probe = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
-    let sid = bdev.kernel.ServiceId { value: 99_999u64 }
-    let inc = bdev.kernel.Incarnation { value: 1u64 }
-    let p = probe.reserve_port(sid, inc, 1u64)?
-    let _ = probe.release(sid, inc, p)
-    p
+/// The numbers that say which ports the system gives out by itself when a socket asks for any.
+priv fn given_port_numbers() -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails {
+    std.sys.IoError, std.sys.Nonzero, std.Malformed,
+} {
+    let told = if std.os.target() is .MacOs {
+        // macOS has two such ranges.
+        test_run_cmd(["/usr/sbin/sysctl", "-n", "net.inet.ip.portrange.first", "net.inet.ip.portrange.last",
+            "net.inet.ip.portrange.hifirst", "net.inet.ip.portrange.hilast"])?
+    } else {
+        std.sys.Fs.read_text("/proc/sys/net/ipv4/ip_local_port_range")?
+    }
+    let numbers: Vec<str> = []
+    for number in told.replace("\t", "\n").replace(" ", "\n").split("\n") {
+        if !number.trim().is_empty() { numbers.push(number.trim()) }
+    }
+    numbers
+}
+
+/// Where the ports for tests begin, and how many there are. As many again follow them, and all of these lie below every
+/// given number, because macOS also allows a range that counts down. `InvalidPort` when the numbers cannot be read,
+/// `PortExhausted` when they leave no room.
+priv fn test_ports_below(given: Vec<str>) -> (u16, u16) fails { bdev.runtime.Error } {
+    if given.is_empty() { fail bdev.runtime.Error.InvalidPort }
+    let lowest = 65_535u64
+    for number in given {
+        let port = try { std.num.parse_u64(number)? } catch {
+            std.Malformed { .. } | std.Overflow => fail bdev.runtime.Error.InvalidPort,
+        }
+        if port > 65_535u64 { fail bdev.runtime.Error.InvalidPort }
+        if port < lowest { lowest = port }
+    }
+    // Ports up to 1023 are for root.
+    let room = if lowest > 1_024u64 { (lowest - 1_024u64) / 2u64 } else { 0u64 }
+    let count = if room < 6_000u64 { room } else { 6_000u64 }
+    if count == 0u64 { fail bdev.runtime.Error.PortExhausted }
+    ((lowest - 2u64 * count).to_u16(), count.to_u16())
+}
+
+/// The ports for tests on this system. No socket that asks for any port gets one of them. A program that asks for exactly
+/// one of them still can.
+priv fn test_port_range() -> (u16, u16) needs { std.sys.Fs, std.sys.Process } fails { bdev.runtime.Error } {
+    let given = try { given_port_numbers()? } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } | std.Malformed { .. } => fail bdev.runtime.Error.InvalidPort,
+    }
+    test_ports_below(given)?
+}
+
+/// A port that stays with this test until its process ends. The daemon must find it free, so it cannot be held itself:
+/// a second port, `count` above it, is held instead, and no test, in this process or another, takes a port whose
+/// second one is held. A program that asks for exactly this port can still take it.
+priv fn pick_free_test_port() -> u16 needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.os.Libc } fails {
+    bdev.runtime.Error,
+} {
+    let (from, count) = test_port_range()?
+    let alone = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 1i32 }
+    // F_DUPFD_CLOEXEC, so that no app inherits the second port.
+    let dup_cloexec = if std.os.target() is .MacOs { 67i32 } else { 1030i32 }
+    let first = try {
+        // Any number, so that tests do not all begin at the same port.
+        let any = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), alone)?
+        let n = std.sys.Net.local_port(any) ?? 0u16
+        std.sys.Net.close_quiet(move any)
+        n % count
+    } catch { std.sys.IoError { .. } => fail bdev.runtime.Error.PortExhausted }
+    for i in 0u16..count {
+        let port = from + (first + i) % count
+        let kept = try {
+            let guard = std.sys.Net.listen(std.sys.SocketAddr.localhost(port + count), alone)?
+            defer std.sys.Net.close_quiet(move guard)
+            bdev.runtime.is_dual_stack_loopback_port_free(port)
+                && std.os.Libc.fcntl(guard.borrow().raw_fd(), dup_cloexec, 3i32)? >= 0i32
+        } catch { std.sys.IoError { .. } | std.os.Errno { .. } => false }
+        if kept { return port }
+    }
+    fail bdev.runtime.Error.PortExhausted
+}
+
+test "ports for tests lie below all that the system gives out, also if its range counts down" {
+    let told: Vec<str> = []
+    // As macOS tells them: the first and last port of one range, then those of the other.
+    for given in ["49152 65535 49152 65535", "65535 49152 65535 49152", "60000 20000 49152 65535", "49152 65535 60000 20000",
+        "32768 60999", "3000 65535", "1025 65535", "", "49152 none", "49152 70000"] {
+        let words: Vec<str> = if given.is_empty() { [] } else { given.split(" ") }
+        told.push(try { let (from, count) = test_ports_below(words)?; "$from+$count" } catch {
+            bdev.runtime.Error.InvalidPort => "unreadable",
+            bdev.runtime.Error.PortExhausted => "no room",
+            _ => ?,
+        })
+    }
+    assert std.text.join(told, ", ") == "37152+6000, 37152+6000, 8000+6000, 8000+6000, 20768+6000, 1024+988, no room, unreadable, unreadable, unreadable"
+}
+
+test "a port for a test stays free until its app takes it, and no other test gets it" {
+    provide { std.sys.Host, std.os.Libc } {
+        // First, so that a system where it cannot be read or leaves no room fails here with the reason.
+        let given = given_port_numbers()?
+        assert given.len() == if std.os.target() is .MacOs { 4u64 } else { 2u64 }
+        let (from, count) = test_port_range()?
+        assert from >= 1_024u16
+        for number in given { assert (from + 2u16 * count).to_u64() <= std.num.parse_u64(number)? }
+        let ports: Vec<u16> = []
+        for _ in 0u64..20u64 {
+            let port = pick_free_test_port()?
+            assert !ports.contains(port)
+            ports.push(port)
+        }
+        for port in ports {
+            assert port >= from && port < from + count
+            assert bdev.runtime.is_dual_stack_loopback_port_free(port)
+            // Another process cannot get the second port, so its tests do not take the first one.
+            let py = "import errno, socket, sys\ns = socket.socket()\ntry: s.bind(('127.0.0.1', int(sys.argv[1])))\nexcept OSError as e:\n    if e.errno != errno.EADDRINUSE: raise\n    print('held')\nelse: print('free')"
+            assert test_run_cmd(["python3", "-c", py, "${port + count}"])? == "held"
+        }
+    }
+}
+
+/// A test app that also ends once `test_dir`, the temporary folder of its test, is deleted. A failed
+/// assertion and the time limit end a test without its `defer`s, and then only the test runner deletes
+/// that folder. The app does not look at its checkout, because tests delete and move that on purpose
+/// and then check what bdev does with the app.
+priv fn ends_with_its_test(test_dir: str, py: str) -> str {
+    // The path becomes a Python string, and `TMPDIR` can hold any character.
+    let dir = test_dir.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r")
+    "import os, threading, time\ndef _watch():\n    while os.path.isdir('${dir}'): time.sleep(.1)\n    os._exit(0)\nthreading.Thread(target=_watch, daemon=True).start()\n${py}"
 }
 
 priv fn make_http_fixture_spec(
     root_dir: str,
+    test_dir: str,
     port: u16,
     ready_file: str,
 ) -> bdev.adapters.LaunchSpec fails { bdev.adapters.AdapterError } {
-    let py = "import http.server, os, socketserver, sys\nport = int(sys.argv[1])\nmarker = sys.argv[2]\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(b'OK')\n    def log_message(self, *a):\n        pass\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1', port), H) as srv:\n    tmp = marker + '.tmp'\n    with open(tmp, 'w') as f: f.write(str(os.getpid()))\n    os.replace(tmp, marker)\n    srv.serve_forever()\n"
+    let py = ends_with_its_test(test_dir, "import http.server, os, socketserver, sys\nport = int(sys.argv[1])\nmarker = sys.argv[2]\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(b'OK')\n    def log_message(self, *a):\n        pass\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1', port), H) as srv:\n    tmp = marker + '.tmp'\n    with open(tmp, 'w') as f: f.write(str(os.getpid()))\n    os.replace(tmp, marker)\n    srv.serve_forever()\n")
     bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
         command: ["python3", "-u", "-c", py, "${port}", ready_file.clone()],
         cwd: root_dir.clone(),
@@ -153,6 +271,19 @@ priv fn send_server_ctrl(ch: std.sync.Channel<ServerControl>, move ctrl: ServerC
 
 priv fn close_server_ctrl_ch(move ch: std.sync.Channel<ServerControl>) {
     std.sync.Channel.close_drain<ServerControl>(move ch) { move c => c.release() }
+}
+
+/// Whether an app that only its control file ends has ended within 5 seconds. Its folder must
+/// outlive it, because it reads the file there.
+priv fn ends_by_itself(pid: u32, start_unix: i64, start_usec: u32) -> bool needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, bdev.runtime.OsProcSys,
+} {
+    let until = std.sys.Clock.now() + 5_000_000_000u64
+    while std.sys.Clock.now() < until {
+        if bdev.runtime.is_process_identity_alive(pid, start_unix, start_usec) == .Some(false) { return true }
+        wait_ms_helper(10i64)
+    }
+    false
 }
 
 /// Waits for the exit of a launch that this test spawned, reaping it as its parent.
@@ -315,6 +446,7 @@ test "daemon single-writer election refuses duplicates, publishes pointer-only d
 
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -561,6 +693,7 @@ test "long-path Unix socket fallback namespaces by UID and canonical home hash, 
 
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: home_a.clone(),
                     install_signals: false,
@@ -640,6 +773,7 @@ test "Unix control socket rejects peer UID mismatch immediately before reading a
 
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 provide { RejectingPeerAuth } {
                     let (srv, ctrl) = Server.bind(ServerConfig {
                         state_dir: state_dir.clone(),
@@ -689,7 +823,7 @@ test "crash recovery boundaries 1 and 2: pre-intent crash leaves clean state and
         let (store, _) = StateStore.open(state_dir)?
         let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
         let free_port = pick_free_test_port()?
-        let spec_raw = make_http_fixture_spec(root, free_port, std.path.join(root, "b12.ready"))?
+        let spec_raw = make_http_fixture_spec(root, root, free_port, std.path.join(root, "b12.ready"))?
 
         // Boundary 1: crash BEFORE persisting LaunchIntent -> zero intents, zero records!
         let b1_res: Result<PreparedLaunchBundle, Error> = try {
@@ -778,7 +912,7 @@ test "crash recovery boundary 3: post-spawn pre-record crash recovers live child
         let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
         let ready_file = std.path.join(root, "b3a.ready")
         let port_3a = pick_free_test_port()?
-        let spec_3a = make_http_fixture_spec(root, port_3a, ready_file)?
+        let spec_3a = make_http_fixture_spec(root, root, port_3a, ready_file)?
 
         let prep = prepare_and_persist_launch_intent(
             mut store,
@@ -940,7 +1074,7 @@ test "crash recovery boundary 4: post-LaunchRecorded pre-readiness crash adopts 
         let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
         let ready_file = std.path.join(root, "b4.ready")
         let port_4 = pick_free_test_port()?
-        let spec = make_http_fixture_spec(root, port_4, ready_file)?
+        let spec = make_http_fixture_spec(root, root, port_4, ready_file)?
 
         let prep = prepare_and_persist_launch_intent(
             mut store,
@@ -1379,6 +1513,7 @@ test "SSE /v1/events streams live events to open subscribers and resumes strictl
 
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -1494,6 +1629,7 @@ test "single-writer CLI register, list, resolve, and status route through ctl.so
 
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -1724,7 +1860,7 @@ test "resident daemon automatically revalidates adopted launches from starting t
         // original root. Resolve below must advance generation during adoption.
         let _ = test_run_cmd(["git", "-C", main.clone(), "worktree", "move", repo_ok.clone(), moved.clone()])?
         let destination = std.sys.Fs.resolve(moved)?
-        let spec_ok = make_gated_http_fixture_spec(destination, port_ok, ready_file, gate, bdev.adapters.HttpReadinessContract {
+        let spec_ok = make_gated_http_fixture_spec(destination, root, port_ok, ready_file, gate, bdev.adapters.HttpReadinessContract {
             path: "/", startup_timeout_ms: 8_000u64, probe_interval_ms: 50u64,
         })?
         let inc_ok = store.next_incarnation_for(reg_ok.service_id)
@@ -1795,6 +1931,7 @@ test "resident daemon automatically revalidates adopted launches from starting t
 
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -2151,6 +2288,7 @@ test "GET /v1/state and bdev list are strictly read-only even when worktrees mov
 
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -2246,6 +2384,7 @@ priv fn wait_ms_helper(ms: i64) needs { std.sys.Clock } {
 
 priv fn make_status_http_fixture_spec(
     root_dir: str,
+    test_dir: str,
     port: u16,
     ready_file: str,
     status_code: u16,
@@ -2256,7 +2395,7 @@ priv fn make_status_http_fixture_spec(
         .Some(h) => h.clone(),
         .None => "",
     }
-    let py = "import http.server, os, socketserver, sys\nport = int(sys.argv[1])\nmarker = sys.argv[2]\ncode = int(sys.argv[3])\nreq_host = sys.argv[4]\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        h = self.headers.get('Host', '')\n        st = (200 if os.path.exists(marker + '.fixed') else code) if (not req_host or h == req_host) else 302\n        self.send_response(st)\n        self.end_headers()\n        self.wfile.write(b'STATUS_CHECK')\n    def log_message(self, *a):\n        pass\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1', port), H) as srv:\n    tmp = marker + '.tmp'\n    with open(tmp, 'w') as f: f.write(str(os.getpid()))\n    os.replace(tmp, marker)\n    srv.serve_forever()\n"
+    let py = ends_with_its_test(test_dir, "import http.server, os, socketserver, sys\nport = int(sys.argv[1])\nmarker = sys.argv[2]\ncode = int(sys.argv[3])\nreq_host = sys.argv[4]\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        h = self.headers.get('Host', '')\n        st = (200 if os.path.exists(marker + '.fixed') else code) if (not req_host or h == req_host) else 302\n        self.send_response(st)\n        self.end_headers()\n        self.wfile.write(b'STATUS_CHECK')\n    def log_message(self, *a):\n        pass\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1', port), H) as srv:\n    tmp = marker + '.tmp'\n    with open(tmp, 'w') as f: f.write(str(os.getpid()))\n    os.replace(tmp, marker)\n    srv.serve_forever()\n")
     bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
         command: ["python3", "-u", "-c", py, "${port}", ready_file.clone(), "${status_code}", req_host_arg.clone()],
         cwd: root_dir.clone(),
@@ -2293,6 +2432,7 @@ test "resolved tombstone survives error-path IPC response, graceful daemon shutd
         defer close_server_ctrl_ch(move ctrl_ch1)
         scope {
             let srv1 = fork {
+                errdefer ctrl_ch1.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -2338,6 +2478,7 @@ test "resolved tombstone survives error-path IPC response, graceful daemon shutd
         defer close_server_ctrl_ch(move ctrl_ch2)
         scope {
             let srv2 = fork {
+                errdefer ctrl_ch2.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -2434,7 +2575,7 @@ test "adopted readiness enforces persisted exact HTTP status contract and record
             probe_interval_ms: 50u64,
             probe_timeout_ms: 400u64,
         }
-        let spec_302 = make_status_http_fixture_spec(reg_302.worktree_path, port_302, ready_302, 302u16, .None, contract_302)?
+        let spec_302 = make_status_http_fixture_spec(reg_302.worktree_path, root, port_302, ready_302, 302u16, .None, contract_302)?
         let prep_302 = prepare_and_persist_launch_intent(
             mut store,
             mut alloc,
@@ -2460,7 +2601,7 @@ test "adopted readiness enforces persisted exact HTTP status contract and record
             probe_timeout_ms: 600u64,
             host_header: .Some(custom_host.clone()),
         }
-        let spec_200 = make_status_http_fixture_spec(reg_200.worktree_path, port_200, ready_200, 200u16, .Some(custom_host.clone()), contract_200)?
+        let spec_200 = make_status_http_fixture_spec(reg_200.worktree_path, root, port_200, ready_200, 200u16, .Some(custom_host.clone()), contract_200)?
         let prep_200 = prepare_and_persist_launch_intent(
             mut store,
             mut alloc,
@@ -2486,6 +2627,7 @@ test "adopted readiness enforces persisted exact HTTP status contract and record
         defer close_server_ctrl_ch(move ctrl_ch)
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -2590,7 +2732,7 @@ test "control API worktrees/remove cleanly stops a live running service and comm
         let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
         let ready_file = std.path.join(root, "live-rm.ready")
         let port = pick_free_test_port()?
-        let spec = make_http_fixture_spec(reg.worktree_path, port, ready_file)?
+        let spec = make_http_fixture_spec(reg.worktree_path, root, port, ready_file)?
         let prep = prepare_and_persist_launch_intent(
             mut store,
             mut alloc,
@@ -2611,6 +2753,7 @@ test "control API worktrees/remove cleanly stops a live running service and comm
         defer close_server_ctrl_ch(move ctrl_ch)
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -2711,7 +2854,7 @@ test "SSE event IDs persist monotonically across daemon restart so Last-Event-ID
         let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
         let ready_file = std.path.join(root, "sse-mono.ready")
         let port = pick_free_test_port()?
-        let spec = make_http_fixture_spec(reg1.worktree_path, port, ready_file)?
+        let spec = make_http_fixture_spec(reg1.worktree_path, root, port, ready_file)?
         let prep = prepare_and_persist_launch_intent(
             mut store,
             mut alloc,
@@ -2732,6 +2875,7 @@ test "SSE event IDs persist monotonically across daemon restart so Last-Event-ID
         defer close_server_ctrl_ch(move ctrl_ch1)
         scope {
             let srv1 = fork {
+                errdefer ctrl_ch1.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -2774,6 +2918,7 @@ test "SSE event IDs persist monotonically across daemon restart so Last-Event-ID
         defer close_server_ctrl_ch(move ctrl_ch2)
         scope {
             let srv2 = fork {
+                errdefer ctrl_ch2.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -2888,6 +3033,7 @@ test "relative register paths resolve in invoking CLI working directory and daem
         defer close_server_ctrl_ch(move ctrl_ch)
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -3000,6 +3146,7 @@ test "public state allows checkout paths and branches containing nonce key names
         defer close_server_ctrl_ch(move ctrl_ch)
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -3139,6 +3286,7 @@ test "SSE publication fails closed without advancing ring cursor when journal ap
         defer close_server_ctrl_ch(move ctrl_ch1)
         scope {
             let srv1 = fork {
+                errdefer ctrl_ch1.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -3192,6 +3340,7 @@ test "SSE publication fails closed without advancing ring cursor when journal ap
         defer close_server_ctrl_ch(move ctrl_ch2)
         scope {
             let srv2 = fork {
+                errdefer ctrl_ch2.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -3307,7 +3456,7 @@ test "tombstoning a deleted checkout revokes readiness and stops live service, a
         let alloc1 = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
         let ready1 = std.path.join(root, "tomb1.ready")
         let port1 = pick_free_test_port()?
-        let spec1 = make_http_fixture_spec(reg1.worktree_path, port1, ready1)?
+        let spec1 = make_http_fixture_spec(reg1.worktree_path, root, port1, ready1)?
         let prep1 = prepare_and_persist_launch_intent(
             mut store1,
             mut alloc1,
@@ -3332,6 +3481,7 @@ test "tombstoning a deleted checkout revokes readiness and stops live service, a
         defer close_server_ctrl_ch(move ctrl_ch1)
         scope {
             let srv1 = fork {
+                errdefer ctrl_ch1.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -3393,7 +3543,7 @@ test "tombstoning a deleted checkout revokes readiness and stops live service, a
         let alloc2 = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
         let ready2 = std.path.join(root, "tomb2.ready")
         let port2 = pick_free_test_port()?
-        let spec2 = make_http_fixture_spec(reg2.worktree_path, port2, ready2)?
+        let spec2 = make_http_fixture_spec(reg2.worktree_path, root, port2, ready2)?
         let prep2 = prepare_and_persist_launch_intent(
             mut store2,
             mut alloc2,
@@ -3425,6 +3575,7 @@ test "tombstoning a deleted checkout revokes readiness and stops live service, a
         defer close_server_ctrl_ch(move ctrl_ch2)
         scope {
             let srv2 = fork {
+                errdefer ctrl_ch2.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -3494,12 +3645,13 @@ test "tombstoning a deleted checkout revokes readiness and stops live service, a
 
 priv fn make_delayed_http_fixture_spec(
     root_dir: str,
+    test_dir: str,
     port: u16,
     ready_file: str,
     delay_ms: u64,
     readiness: bdev.adapters.HttpReadinessContract,
 ) -> bdev.adapters.LaunchSpec fails { bdev.adapters.AdapterError } {
-    let py = "import http.server, os, socketserver, sys, time\nport = int(sys.argv[1])\nmarker = sys.argv[2]\ndelay_s = float(sys.argv[3]) / 1000.0\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        if not os.path.exists(marker + '.fixed'): time.sleep(delay_s)\n        try:\n            self.send_response(200)\n            self.end_headers()\n            self.wfile.write(b'LATE_OK')\n        except OSError:\n            pass\n    def log_message(self, *a):\n        pass\nclass Srv(socketserver.ThreadingMixIn, socketserver.TCPServer):\n    allow_reuse_address = True\n    daemon_threads = True\nwith Srv(('127.0.0.1', port), H) as srv:\n    tmp = marker + '.tmp'\n    with open(tmp, 'w') as f: f.write(str(os.getpid()))\n    os.replace(tmp, marker)\n    srv.serve_forever()\n"
+    let py = ends_with_its_test(test_dir, "import http.server, os, socketserver, sys, time\nport = int(sys.argv[1])\nmarker = sys.argv[2]\ndelay_s = float(sys.argv[3]) / 1000.0\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        if not os.path.exists(marker + '.fixed'): time.sleep(delay_s)\n        try:\n            self.send_response(200)\n            self.end_headers()\n            self.wfile.write(b'LATE_OK')\n        except OSError:\n            pass\n    def log_message(self, *a):\n        pass\nclass Srv(socketserver.ThreadingMixIn, socketserver.TCPServer):\n    allow_reuse_address = True\n    daemon_threads = True\nwith Srv(('127.0.0.1', port), H) as srv:\n    tmp = marker + '.tmp'\n    with open(tmp, 'w') as f: f.write(str(os.getpid()))\n    os.replace(tmp, marker)\n    srv.serve_forever()\n")
     bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
         command: ["python3", "-u", "-c", py, "${port}", ready_file.clone(), "${delay_ms}"],
         cwd: root_dir.clone(),
@@ -3510,6 +3662,7 @@ priv fn make_delayed_http_fixture_spec(
 
 priv fn make_cadence_http_fixture_spec(
     root_dir: str,
+    test_dir: str,
     port: u16,
     ready_file: str,
     log_file: str,
@@ -3517,7 +3670,7 @@ priv fn make_cadence_http_fixture_spec(
 ) -> bdev.adapters.LaunchSpec fails { bdev.adapters.AdapterError } {
     // Request #1 closes connection (EOF), Request #2 returns 503, Request #3+ returns 200;
     // every request appends its monotonic arrival timestamp (ms) to `log_file`.
-    let py = "import os, socket, sys, time\nport = int(sys.argv[1])\nmarker = sys.argv[2]\nlogf = sys.argv[3]\ns = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', port))\ns.listen(16)\ntmp = marker + '.tmp'\nwith open(tmp, 'w') as f: f.write(str(os.getpid()))\nos.replace(tmp, marker)\ncount = 0\nwhile True:\n    conn, _ = s.accept()\n    try:\n        conn.settimeout(1.0)\n        _ = conn.recv(4096)\n        count += 1\n        now_ms = int(time.monotonic() * 1000)\n        with open(logf, 'a') as lf:\n            lf.write(f'{now_ms}\\n')\n            lf.flush()\n        if count == 1:\n            pass\n        elif count == 2:\n            conn.sendall(b'HTTP/1.1 503 Service Unavailable\\r\\nContent-Length: 4\\r\\nConnection: close\\r\\n\\r\\nBUSY')\n        else:\n            conn.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nOK')\n    except OSError:\n        pass\n    finally:\n        try:\n            conn.close()\n        except OSError:\n            pass\n"
+    let py = ends_with_its_test(test_dir, "import os, socket, sys, time\nport = int(sys.argv[1])\nmarker = sys.argv[2]\nlogf = sys.argv[3]\ns = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', port))\ns.listen(16)\ntmp = marker + '.tmp'\nwith open(tmp, 'w') as f: f.write(str(os.getpid()))\nos.replace(tmp, marker)\ncount = 0\nwhile True:\n    conn, _ = s.accept()\n    try:\n        conn.settimeout(1.0)\n        _ = conn.recv(4096)\n        count += 1\n        now_ms = int(time.monotonic() * 1000)\n        with open(logf, 'a') as lf:\n            lf.write(f'{now_ms}\\n')\n            lf.flush()\n        if count == 1:\n            pass\n        elif count == 2:\n            conn.sendall(b'HTTP/1.1 503 Service Unavailable\\r\\nContent-Length: 4\\r\\nConnection: close\\r\\n\\r\\nBUSY')\n        else:\n            conn.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nOK')\n    except OSError:\n        pass\n    finally:\n        try:\n            conn.close()\n        except OSError:\n            pass\n")
     bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
         command: ["python3", "-u", "-c", py, "${port}", ready_file.clone(), log_file.clone()],
         cwd: root_dir.clone(),
@@ -3596,7 +3749,7 @@ test "adopted readiness rejects HTTP 200 responses delayed beyond persisted prob
             probe_interval_ms: 25u64,
             probe_timeout_ms: 100u64,
         }
-        let spec = make_delayed_http_fixture_spec(reg.worktree_path, port, ready_file, 560u64, contract)?
+        let spec = make_delayed_http_fixture_spec(reg.worktree_path, root, port, ready_file, 560u64, contract)?
         let prep = prepare_and_persist_launch_intent(
             mut store,
             mut alloc,
@@ -3619,6 +3772,7 @@ test "adopted readiness rejects HTTP 200 responses delayed beyond persisted prob
         defer close_server_ctrl_ch(move ctrl_ch)
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -3696,7 +3850,7 @@ test "adopted readiness enforces custom persisted probe_interval_ms across all r
             probe_interval_ms: 220u64,
             probe_timeout_ms: 400u64,
         }
-        let spec = make_cadence_http_fixture_spec(reg.worktree_path, port, ready_file, log_file, contract)?
+        let spec = make_cadence_http_fixture_spec(reg.worktree_path, root, port, ready_file, log_file, contract)?
         let prep = prepare_and_persist_launch_intent(
             mut store,
             mut alloc,
@@ -3716,6 +3870,7 @@ test "adopted readiness enforces custom persisted probe_interval_ms across all r
         defer close_server_ctrl_ch(move ctrl_ch)
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -3936,13 +4091,14 @@ test "ambiguous post-write sync and partial-write journal failures reconcile cle
 
 priv fn make_gated_http_fixture_spec(
     root_dir: str,
+    test_dir: str,
     port: u16,
     ready_file: str,
     gate_file: str,
     readiness: bdev.adapters.HttpReadinessContract,
 ) -> bdev.adapters.LaunchSpec fails { bdev.adapters.AdapterError } {
     // Returns 503 until `gate_file` exists, then immediately returns 200 OK.
-    let py = "import http.server, os, socketserver, sys\nport = int(sys.argv[1])\nmarker = sys.argv[2]\ngate = sys.argv[3]\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        st = 200 if os.path.exists(gate) else 503\n        self.send_response(st)\n        self.end_headers()\n        self.wfile.write(b'GATED_OK' if st == 200 else b'WAIT')\n    def log_message(self, *a):\n        pass\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1', port), H) as srv:\n    tmp = marker + '.tmp'\n    with open(tmp, 'w') as f: f.write(str(os.getpid()))\n    os.replace(tmp, marker)\n    srv.serve_forever()\n"
+    let py = ends_with_its_test(test_dir, "import http.server, os, socketserver, sys\nport = int(sys.argv[1])\nmarker = sys.argv[2]\ngate = sys.argv[3]\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        st = 200 if os.path.exists(gate) else 503\n        self.send_response(st)\n        self.end_headers()\n        self.wfile.write(b'GATED_OK' if st == 200 else b'WAIT')\n    def log_message(self, *a):\n        pass\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1', port), H) as srv:\n    tmp = marker + '.tmp'\n    with open(tmp, 'w') as f: f.write(str(os.getpid()))\n    os.replace(tmp, marker)\n    srv.serve_forever()\n")
     bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
         command: ["python3", "-u", "-c", py, "${port}", ready_file.clone(), gate_file.clone()],
         cwd: root_dir.clone(),
@@ -3993,7 +4149,7 @@ test "failed store reload enters store_sync_degraded mode blocking readiness and
             probe_interval_ms: 40u64,
             probe_timeout_ms: 500u64,
         }
-        let spec = make_gated_http_fixture_spec(reg.worktree_path, port, ready_file, gate_file, contract)?
+        let spec = make_gated_http_fixture_spec(reg.worktree_path, root, port, ready_file, gate_file, contract)?
         let prep = prepare_and_persist_launch_intent(
             mut store,
             mut alloc,
@@ -4019,6 +4175,7 @@ test "failed store reload enters store_sync_degraded mode blocking readiness and
         defer close_server_ctrl_ch(move ctrl_ch)
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -4155,7 +4312,7 @@ test "adopted readiness completion refuses to stamp VerifiedReadinessEvidence or
         let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
         let ready_file = std.path.join(root, "timely.ready")
         let port = pick_free_test_port()?
-        let spec = make_http_fixture_spec(reg.worktree_path, port, ready_file)?
+        let spec = make_http_fixture_spec(reg.worktree_path, root, port, ready_file)?
         let prep = prepare_and_persist_launch_intent(
             mut store,
             mut alloc,
@@ -4300,7 +4457,7 @@ test "tombstone startup recovery releases ports after confirmed exit for both La
         // 1. Live tombstoned LaunchRecord on port_rec.
         let ready_rec = std.path.join(root, "rec.ready")
         let port_rec = pick_free_test_port()?
-        let spec_rec = make_http_fixture_spec(reg_rec.worktree_path, port_rec, ready_rec)?
+        let spec_rec = make_http_fixture_spec(reg_rec.worktree_path, root, port_rec, ready_rec)?
         let p_rec = prepare_and_persist_launch_intent(
             mut store,
             mut prep_alloc,
@@ -4316,7 +4473,7 @@ test "tombstone startup recovery releases ports after confirmed exit for both La
         // 2. Live tombstoned LaunchIntent (crash after spawn, before LaunchRecorded!) on port_int.
         let ready_int = std.path.join(root, "int.ready")
         let port_int = pick_free_test_port()?
-        let spec_int = make_http_fixture_spec(reg_int.worktree_path, port_int, ready_int)?
+        let spec_int = make_http_fixture_spec(reg_int.worktree_path, root, port_int, ready_int)?
         let p_int = prepare_and_persist_launch_intent(
             mut store,
             mut prep_alloc,
@@ -4808,7 +4965,7 @@ test "ambiguous Stopping sync failure fences in-flight readiness probes and main
         let prep_alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
         let ready_file = std.path.join(root, "stop-app.ready")
         let port = pick_free_test_port()?
-        let spec = make_http_fixture_spec(reg.worktree_path, port, ready_file)?
+        let spec = make_http_fixture_spec(reg.worktree_path, root, port, ready_file)?
         let prep = prepare_and_persist_launch_intent(
             mut prep_store,
             mut prep_alloc,
@@ -4966,7 +5123,7 @@ test "ambiguous ClearLaunchRecord sync failure during tombstone finalization pro
             let prep_alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
             let ready_file = std.path.join(root, "clear.ready")
             let port = pick_free_test_port()?
-            let spec = make_http_fixture_spec(reg.worktree_path, port, ready_file)?
+            let spec = make_http_fixture_spec(reg.worktree_path, root, port, ready_file)?
             let prep = prepare_and_persist_launch_intent(
                 mut prep_store,
                 mut prep_alloc,
@@ -5231,6 +5388,7 @@ test "prolonged degraded store mode bounds poll timeout and recovery retries des
         let port_exp = pick_free_test_port()?
         let spec_exp = make_gated_http_fixture_spec(
             reg_exp.worktree_path,
+            root,
             port_exp,
             rdy_exp,
             gate_exp,
@@ -5261,6 +5419,7 @@ test "prolonged degraded store mode bounds poll timeout and recovery retries des
         let port_ok = pick_free_test_port()?
         let spec_ok = make_gated_http_fixture_spec(
             reg_ok.worktree_path,
+            root,
             port_ok,
             rdy_ok,
             gate_ok,
@@ -5297,6 +5456,7 @@ test "prolonged degraded store mode bounds poll timeout and recovery retries des
         defer close_server_ctrl_ch(move ctrl_ch)
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_live.clone(),
                     install_signals: false,
@@ -5405,10 +5565,13 @@ test "standalone acquisition after a daemon wins election returns immediately fo
 /// writes down when, one line each, in `<control>.events` or `<control>.socket`. `/live?drops`
 /// leaves out piece 20 and `/live?stops` goes quiet after it, for counter-checks.
 /// The process stays the same throughout, and every state is acknowledged in `<control>.ack`.
+/// It and its helper processes also end once a control file that was there cannot be read any more, or
+/// its folder is gone, also while one of them waits for another. `<control>.hold` keeps the app in that wait for its worker.
+/// Its checkout does not count, because a test may remove that and check that bdev leaves the app alone.
 priv fn make_steerable_http_spec(
     root_dir: str, port: u16, control: str, startup_timeout_ms: u64,
 ) -> bdev.adapters.LaunchSpec fails { bdev.adapters.AdapterError } {
-    let py = "import base64, ctypes, hashlib, http.server, os, signal, socketserver, sys, threading, time\nport, control = int(sys.argv[1]), sys.argv[2]\nc = ctypes.CDLL(None)\nc.getenv.restype = ctypes.c_void_p\nnonce = c.getenv(b'BDEV_LAUNCH_NONCE')\nfirst = ctypes.string_at(nonce)[:1]\nclass H(http.server.BaseHTTPRequestHandler):\n    def live(self):\n        key = self.headers.get('Sec-WebSocket-Key')\n        accept = base64.b64encode(hashlib.sha1(((key or '') + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()\n        head = 'HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: ' + accept if key else 'HTTP/1.1 200 OK\\r\\nContent-Type: text/event-stream\\r\\nConnection: close'\n        kind, n = 'socket' if key else self.path.partition('?')[2] or 'events', 0\n        sent = open(control + '.' + kind, 'w', 1)\n        try:\n            self.wfile.write((head + '\\r\\n\\r\\n').encode())\n            while time.sleep(0.1) is None:\n                n += 1\n                if kind == 'stops' and n > 20: continue\n                sent.write('%d\\n' % time.time_ns())\n                piece = b'tick %05d' % n\n                if kind != 'drops' or n != 20: self.wfile.write(b'\\x01\\x0a' + piece if key else b'data: ' + piece + b'\\n\\n')\n        except OSError: self.close_connection = True\n    def do_GET(self):\n        if self.path.startswith('/live'): return self.live()\n        if mode == 'busy':\n            with open(control + '.probes', 'a') as f: f.write('x')\n        self.send_response(503 if mode == 'busy' else 200)\n        self.end_headers()\n        self.wfile.write(b'STEERED')\n    def log_message(self, *a):\n        pass\nclass Srv(socketserver.ThreadingMixIn, socketserver.TCPServer):\n    allow_reuse_address = True\n    daemon_threads = True\nsrv, mode, alone = None, '', ('detach', 'lone')\ndef wanted():\n    try: return open(control).read()\n    except OSError: return 'serve'\ndef family():\n    if os.fork():\n        while not os.path.exists(control + '.up'): time.sleep(0.005)\n        return\n    if srv: srv.socket.close()\n    parent = os.getpid()\n    worker = os.fork() == 0\n    if worker: open(control + '.up', 'w').close()\n    while wanted() not in alone: time.sleep(0.02)\n    if not worker: os._exit(0)\n    while os.getppid() == parent and time.sleep(0.02) is None and wanted() in ('',) + alone: pass\n    ctypes.memmove(nonce, b'z', 1)\n    os.setsid()\n    with open(control + '.tmp', 'w') as f: f.write('detached')\n    os.replace(control + '.tmp', control + '.worker')\n    while wanted() in ('',) + alone: time.sleep(0.02)\n    os._exit(0)\ndef leave():\n    if os.fork(): return os.wait()\n    ctypes.memmove(nonce, b'z', 1)\n    parent = os.getpid()\n    if os.fork(): os._exit(0)\n    srv.socket.close()\n    while os.getppid() == parent: time.sleep(0.005)\n    with open(control + '.tmp', 'w') as f: f.write(str(os.getpid()))\n    os.replace(control + '.tmp', control + '.left')\n    for _ in range(3000):\n        if os.path.exists(control + '.free'): break\n        time.sleep(0.02)\n    os._exit(0)\ndef headless():\n    while open('/proc/%d/stat' % os.getpid()).read().rsplit(')', 1)[1].split()[0] != 'Z': time.sleep(0.005)\n    with open(control + '.new', 'w') as f: f.write('headless')\n    os.replace(control + '.new', control + '.ack')\n    while wanted() != 'quit': srv.handle_request()\n    os._exit(0)\nwhile True:\n    want = wanted()\n    if want == 'quit': os._exit(0)\n    if want and want != mode:\n        mode = want\n        fake = {'hide': b'z', 'other': b'2' if first == b'1' else b'1'}\n        ctypes.memmove(nonce, fake.get(mode, first), 1)\n        ctypes.memmove(nonce - len(b'BDEV_LAUNCH_NONCE='), b'X' if mode == 'bare' else b'B', 1)\n        if mode == 'drain': signal.signal(signal.SIGTERM, lambda *a: threading.Timer(1.5, os._exit, (0,)).start())\n        if mode in ('closed', 'lone'):\n            if srv: srv.server_close()\n            srv = None\n        elif srv is None:\n            srv = Srv(('' if mode == 'wild' else '127.0.0.1', port), H)\n            srv.timeout = 0.02\n        if mode in ('family', 'busy'): family()\n        if mode == 'leave': leave()\n        if mode == 'headless':\n            threading.Thread(target=headless).start()\n            c.pthread_exit(None)\n        if mode in alone:\n            try: os.wait()\n            except ChildProcessError: pass\n        with open(control + '.new', 'w') as f: f.write(mode)\n        os.replace(control + '.new', control + '.ack')\n    if srv: srv.handle_request()\n    else: time.sleep(0.02)\n"
+    let py = "import base64, ctypes, hashlib, http.server, os, signal, socketserver, sys, threading, time\nport, control = int(sys.argv[1]), sys.argv[2]\nsteered = False\nc = ctypes.CDLL(None)\nc.getenv.restype = ctypes.c_void_p\nnonce = c.getenv(b'BDEV_LAUNCH_NONCE')\nfirst = ctypes.string_at(nonce)[:1]\nclass H(http.server.BaseHTTPRequestHandler):\n    def live(self):\n        key = self.headers.get('Sec-WebSocket-Key')\n        accept = base64.b64encode(hashlib.sha1(((key or '') + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()\n        head = 'HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: ' + accept if key else 'HTTP/1.1 200 OK\\r\\nContent-Type: text/event-stream\\r\\nConnection: close'\n        kind, n = 'socket' if key else self.path.partition('?')[2] or 'events', 0\n        sent = open(control + '.' + kind, 'w', 1)\n        try:\n            self.wfile.write((head + '\\r\\n\\r\\n').encode())\n            while time.sleep(0.1) is None:\n                n += 1\n                if kind == 'stops' and n > 20: continue\n                sent.write('%d\\n' % time.time_ns())\n                piece = b'tick %05d' % n\n                if kind != 'drops' or n != 20: self.wfile.write(b'\\x01\\x0a' + piece if key else b'data: ' + piece + b'\\n\\n')\n        except OSError: self.close_connection = True\n    def do_GET(self):\n        if self.path.startswith('/live'): return self.live()\n        if mode == 'busy':\n            with open(control + '.probes', 'a') as f: f.write('x')\n        self.send_response(503 if mode == 'busy' else 200)\n        self.end_headers()\n        self.wfile.write(b'STEERED')\n    def log_message(self, *a):\n        pass\nclass Srv(socketserver.ThreadingMixIn, socketserver.TCPServer):\n    allow_reuse_address = True\n    daemon_threads = True\nsrv, mode, alone = None, '', ('detach', 'lone')\ndef wanted():\n    global steered\n    try: text = open(control).read()\n    except OSError:\n        if steered or not os.path.isdir(os.path.dirname(control)): os._exit(0)\n        return 'serve'\n    steered = True\n    return text\ndef family():\n    if os.fork():\n        while os.path.exists(control + '.hold') or not os.path.exists(control + '.up'):\n            wanted()\n            time.sleep(0.005)\n        return\n    if srv: srv.socket.close()\n    parent = os.getpid()\n    worker = os.fork() == 0\n    if worker: open(control + '.up', 'w').close()\n    while wanted() not in alone: time.sleep(0.02)\n    if not worker: os._exit(0)\n    while os.getppid() == parent and time.sleep(0.02) is None and wanted() in ('',) + alone: pass\n    ctypes.memmove(nonce, b'z', 1)\n    os.setsid()\n    with open(control + '.tmp', 'w') as f: f.write('detached')\n    os.replace(control + '.tmp', control + '.worker')\n    while wanted() in ('',) + alone: time.sleep(0.02)\n    os._exit(0)\ndef leave():\n    if os.fork(): return os.wait()\n    ctypes.memmove(nonce, b'z', 1)\n    parent = os.getpid()\n    if os.fork(): os._exit(0)\n    srv.socket.close()\n    while os.getppid() == parent:\n        wanted()\n        time.sleep(0.005)\n    with open(control + '.tmp', 'w') as f: f.write(str(os.getpid()))\n    os.replace(control + '.tmp', control + '.left')\n    for _ in range(3000):\n        if os.path.exists(control + '.free'): break\n        wanted()\n        time.sleep(0.02)\n    os._exit(0)\ndef headless():\n    while open('/proc/%d/stat' % os.getpid()).read().rsplit(')', 1)[1].split()[0] != 'Z':\n        wanted()\n        time.sleep(0.005)\n    with open(control + '.new', 'w') as f: f.write('headless')\n    os.replace(control + '.new', control + '.ack')\n    while wanted() != 'quit': srv.handle_request()\n    os._exit(0)\nwhile True:\n    want = wanted()\n    if want == 'quit': os._exit(0)\n    if want and want != mode:\n        mode = want\n        fake = {'hide': b'z', 'other': b'2' if first == b'1' else b'1'}\n        ctypes.memmove(nonce, fake.get(mode, first), 1)\n        ctypes.memmove(nonce - len(b'BDEV_LAUNCH_NONCE='), b'X' if mode == 'bare' else b'B', 1)\n        if mode == 'drain': signal.signal(signal.SIGTERM, lambda *a: threading.Timer(1.5, os._exit, (0,)).start())\n        if mode in ('closed', 'lone'):\n            if srv: srv.server_close()\n            srv = None\n        elif srv is None:\n            srv = Srv(('' if mode == 'wild' else '127.0.0.1', port), H)\n            srv.timeout = 0.02\n        if mode in ('family', 'busy'): family()\n        if mode == 'leave': leave()\n        if mode == 'headless':\n            threading.Thread(target=headless).start()\n            c.pthread_exit(None)\n        if mode in alone:\n            try: os.wait()\n            except ChildProcessError: pass\n        with open(control + '.new', 'w') as f: f.write(mode)\n        os.replace(control + '.new', control + '.ack')\n    if srv: srv.handle_request()\n    else: time.sleep(0.02)\n"
     bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
         command: ["python3", "-u", "-c", py, "${port}", control.clone()],
         cwd: root_dir.clone(),
@@ -5628,6 +5791,7 @@ test "an app that cannot be verified while it starts is held, answered at its de
             defer close_server_ctrl_ch(move ctrl_ch)
             scope {
                 let srv_task = fork {
+                    errdefer ctrl_ch.close()
                     let (srv, ctrl) = Server.bind(ServerConfig {
                         state_dir: state_dir.clone(), install_signals: false, log_writer: writer_exe.clone(),
                     })?
@@ -5658,8 +5822,7 @@ test "an app that cannot be verified while it starts is held, answered at its de
                 seen.push("stopped")
             } else {
                 let _ = try { std.sys.write_text(control, "quit")?; true } catch { std.sys.IoError { .. } => false }
-                // The app reads its control file, so the folder has to outlive it.
-                wait_ms_helper(500i64)
+                if started is .Some(r) && !ends_by_itself(r.pid, r.start_unix, r.start_usec) { seen.push("the app did not end") }
             }
             results.push("${mode}: ${std.text.join(seen, ",")}")
         }
@@ -5804,6 +5967,7 @@ priv fn drive_ended_streams(
         let alive = bdev.runtime.is_process_identity_alive(root.pid, root.start_unix, root.start_usec) == .Some(true)
         if alive { seen.push("alive") }
         let _ = try { std.sys.write_text(control, "quit")?; true } catch { std.sys.IoError { .. } => false }
+        if !ends_by_itself(root.pid, root.start_unix, root.start_usec) { seen.push("the app did not end") }
         let ends = [("events", events.join()), ("socket", socket.join())]
         for i in 0u64..ends.len() {
             let (kind, ended) = ends[i]
@@ -5852,6 +6016,7 @@ priv fn run_open_streams(how: str) -> str needs {
     defer close_server_ctrl_ch(move ctrl_ch)
     scope {
         let srv_task = fork {
+            errdefer ctrl_ch.close()
             let (srv, ctrl) = Server.bind(ServerConfig {
                 state_dir: state_dir.clone(), install_signals: false, log_writer: writer_exe.clone(),
             })?
@@ -6039,6 +6204,7 @@ test "a Linux root that keeps calling exec is never orphaned and is ready again 
             defer close_server_ctrl_ch(move ctrl_ch)
             scope {
                 let srv_task = fork {
+                    errdefer ctrl_ch.close()
                     let (srv, ctrl) = Server.bind(ServerConfig {
                         state_dir: state_dir.clone(), install_signals: false, log_writer: writer_exe.clone(),
                     })?
@@ -6140,6 +6306,7 @@ test "a ready app that is briefly unreadable or closes its port is refused, neve
             defer close_server_ctrl_ch(move ctrl_ch)
             scope {
                 let srv_task = fork {
+                    errdefer ctrl_ch.close()
                     let (srv, ctrl) = Server.bind(ServerConfig {
                         state_dir: state_dir.clone(), install_signals: false, log_writer: writer_exe.clone(),
                     })?
@@ -6252,6 +6419,7 @@ test "a partial descendant scan keeps a verified app ready and a foreign listene
         defer close_server_ctrl_ch(move ctrl_ch)
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(), install_signals: false, log_writer: writer_exe.clone(),
                 })?
@@ -6535,7 +6703,7 @@ test "ready maintenance releases a fully exited tree but quarantines a surviving
             let quit = std.path.join(root, "quit")
             // `http.server.HTTPServer` resolves its own hostname between bind and listen, which can
             // outlast the startup wait on hosts with slow reverse DNS.
-            let python = "import http.server, os, socketserver, subprocess, sys\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1', int(sys.argv[1])), H) as server:\n    if sys.argv[4] == '1':\n        subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'])\n    open(sys.argv[2], 'w').close()\n    server.timeout = 0.03\n    while not os.path.exists(sys.argv[3]): server.handle_request()\n"
+            let python = ends_with_its_test(root, "import http.server, os, socketserver, subprocess, sys\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1', int(sys.argv[1])), H) as server:\n    if sys.argv[4] == '1':\n        subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'])\n    open(sys.argv[2], 'w').close()\n    server.timeout = 0.03\n    while not os.path.exists(sys.argv[3]): server.handle_request()\n")
             let readiness = bdev.adapters.HttpReadinessContract { path: "/", startup_timeout_ms: 4_000u64 }
             let spec = bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
                 command: ["python3", "-u", "-c", python, "${port}", marker.clone(), quit.clone(), "${child}"],
@@ -6676,7 +6844,7 @@ test "a lost listener is noticed although descendants change during every inspec
         let marker = std.path.join(root, "up")
         let quit = std.path.join(root, "quit")
         let closed = std.path.join(root, "closed")
-        let python = "import http.server, os, socketserver, sys, time\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1', int(sys.argv[1])), H) as server:\n    open(sys.argv[2], 'w').close()\n    server.timeout = 0.03\n    while not os.path.exists(sys.argv[3]): server.handle_request()\nopen(sys.argv[4], 'w').close()\ntime.sleep(20)\n"
+        let python = ends_with_its_test(root, "import http.server, os, socketserver, sys, time\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1', int(sys.argv[1])), H) as server:\n    open(sys.argv[2], 'w').close()\n    server.timeout = 0.03\n    while not os.path.exists(sys.argv[3]): server.handle_request()\nopen(sys.argv[4], 'w').close()\ntime.sleep(20)\n")
         let readiness = bdev.adapters.HttpReadinessContract { path: "/", startup_timeout_ms: 4_000u64 }
         let spec = bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
             command: ["python3", "-u", "-c", python, "${port}", marker.clone(), quit.clone(), closed.clone()],
@@ -6774,7 +6942,7 @@ test "an app's values come from a scan of its own launch, and no app means no sc
         let marker = std.path.join(root, "up")
         let quit = std.path.join(root, "quit")
         let closed = std.path.join(root, "closed")
-        let python = "import http.server, os, socketserver, sys, time\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1', int(sys.argv[1])), H) as server:\n    open(sys.argv[2], 'w').close()\n    server.timeout = 0.03\n    while not os.path.exists(sys.argv[3]): server.handle_request()\nopen(sys.argv[4], 'w').close()\ntime.sleep(20)\n"
+        let python = ends_with_its_test(root, "import http.server, os, socketserver, sys, time\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1', int(sys.argv[1])), H) as server:\n    open(sys.argv[2], 'w').close()\n    server.timeout = 0.03\n    while not os.path.exists(sys.argv[3]): server.handle_request()\nopen(sys.argv[4], 'w').close()\ntime.sleep(20)\n")
         let readiness = bdev.adapters.HttpReadinessContract { path: "/", startup_timeout_ms: 4_000u64 }
         let spec = bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
             command: ["python3", "-u", "-c", python, "${port}", marker.clone(), quit.clone(), closed.clone()],
@@ -6849,7 +7017,7 @@ priv fn change_during_inspection(change: str) -> str needs {
     let writer_exe = prepare_segmenting_test_log_writer(root)?
     let host_env = bdev.runtime.snapshot_host_environ()
     let quit = std.path.join(root, "quit")
-    let py = "import http.server,os,socketserver,sys\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(str(os.getpid()).encode())\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1',int(os.environ['PORT'])),H) as s:\n    s.timeout = 0.03\n    while not os.path.exists(sys.argv[1]): s.handle_request()\n"
+    let py = ends_with_its_test(root, "import http.server,os,socketserver,sys\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(str(os.getpid()).encode())\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1',int(os.environ['PORT'])),H) as s:\n    s.timeout = 0.03\n    while not os.path.exists(sys.argv[1]): s.handle_request()\n")
     let entered = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
     let release = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
     defer {
@@ -6861,6 +7029,7 @@ priv fn change_during_inspection(change: str) -> str needs {
     let seen: Result<str, TestFail> = Result.Err(TestFail { msg: "daemon did not start" })
     scope {
         let srv_task = fork {
+            errdefer ctrl_ch.close()
             let (srv, ctrl) = Server.bind(ServerConfig {
                 state_dir: state_dir.clone(), enable_tls: false, install_signals: false,
                 inherited_env: host_env.clone(), log_writer: writer_exe.clone(),
@@ -7010,6 +7179,7 @@ priv fn change_during_stop(change: str) -> str needs {
     let seen: Result<str, TestFail> = Result.Err(TestFail { msg: "daemon did not start" })
     scope {
         let srv_task = fork {
+            errdefer ctrl_ch.close()
             let (srv, ctrl) = Server.bind(ServerConfig {
                 state_dir: state_dir.clone(), enable_tls: false, install_signals: false,
                 inherited_env: host_env.clone(), log_writer: writer_exe.clone(),
@@ -7078,7 +7248,7 @@ priv fn hold_stop(
     std.tasks.Tasks,
 } fails { TestFail } {
     // Every SIGTERM adds one letter to `term`. The app exits once `done` exists.
-    let py = "import http.server,os,signal,socketserver,sys,time\ndef stop(*a):\n    with open(sys.argv[1],'a') as f: f.write('x')\n    while not os.path.exists(sys.argv[2]): time.sleep(.005)\n    os._exit(0)\nsignal.signal(signal.SIGTERM,stop)\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(b'GATED')\nwhile sys.argv[3] == 'late': time.sleep(.01)\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1',int(os.environ['PORT'])),H) as s: s.serve_forever()\n"
+    let py = ends_with_its_test(root, "import http.server,os,signal,socketserver,sys,time\ndef stop(*a):\n    with open(sys.argv[1],'a') as f: f.write('x')\n    while not os.path.exists(sys.argv[2]): time.sleep(.005)\n    os._exit(0)\nsignal.signal(signal.SIGTERM,stop)\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(b'GATED')\nwhile sys.argv[3] == 'late': time.sleep(.01)\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1',int(os.environ['PORT'])),H) as s: s.serve_forever()\n")
     let term = std.path.join(root, "term")
     let done = std.path.join(root, "done")
     let other = std.path.join(root, "other")
@@ -7300,7 +7470,7 @@ priv fn lose_nonce_for_good(root: str, state_dir: str, main: str, linked: str) -
         let steps = ""
         scope {
             let slow = fork {
-                let serve = "import http.server,os,socketserver\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1',int(os.environ['PORT'])),H) as s: s.serve_forever()\n"
+                let serve = ends_with_its_test(root, "import http.server,os,socketserver\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1',int(os.environ['PORT'])),H) as s: s.serve_forever()\n")
                 // The first program runs long enough to be identified as the root of the launch.
                 let hand_over = "import os,sys,time\ntime.sleep(1)\nos.execv('/bin/sh',['sh','-c','sleep 11; exec \"$$0\" -u -c \"$$1\"',sys.executable,sys.argv[1]])\n"
                 let res: Result<bdev.contract.ServiceSnapshot, Error> = try { Result.Ok(client.run_service(RunServiceRequest {
@@ -7332,7 +7502,13 @@ priv fn lose_nonce_for_good(root: str, state_dir: str, main: str, linked: str) -
         }
         // bdev signals neither of them any more, so the fixture ends them.
         for i in 0u64..controls.len() { std.sys.write_text(controls[i], "quit")? }
-        "${steps} shell=${started} alive_with_port=${orphans}"
+        let ended = 0u64
+        for i in 0u64..disk.state.launch_records.len() {
+            let rec = disk.state.launch_records[i]
+            if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned
+                && ends_by_itself(rec.root_pid, rec.root_start_unix, rec.root_start_usec) { ended += 1u64 }
+        }
+        "${steps} shell=${started} alive_with_port=${orphans} ended=${ended}"
     } catch {
         std.sys.IoError { .. } | std.sys.Nonzero { .. } => fail TestFail { msg: "fixture error" },
         TestFail { msg } => fail TestFail { msg },
@@ -7346,12 +7522,12 @@ test "a launch that lost its nonce for good is given up only after a stop and ca
         std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
     } {
         assert change_during_stop("bare-long")?
-            == "bare=true stop=try again then=SERVICE_ORPHANED remove=removed untouched=starting stop=SERVICE_ORPHANED remove=removed shell=ready alive_with_port=2"
+            == "bare=true stop=try again then=SERVICE_ORPHANED remove=removed untouched=starting stop=SERVICE_ORPHANED remove=removed shell=ready alive_with_port=2 ended=2"
     }
 }
 
 priv fn run_steerable(client: Client, root: str, repo: str) -> (str, u16, bdev.contract.ServiceSnapshot) needs {
-    std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.FsSys, std.sys.Fs, std.sys.Net, PeerAuth,
+    std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Net, PeerAuth,
 } fails { TestFail } {
     try {
         let control = std.path.join(root, "control")
@@ -7421,8 +7597,10 @@ priv fn stop_with_a_process_left(root: str, state_dir: str, repo: str) -> str ne
             && disk.state.launch_records[0u64].phase is bdev.identity.PersistedLaunchPhase.Orphaned
         let pid = (try { std.num.parse_u64(left)? } catch { std.Malformed { .. } | std.Overflow {} => 0u64 }).to_u32()
         let lives = bdev.runtime.processes_with_pid_or_group(pid) is .Some(found) && !found.is_empty()
+        let helper = bdev.runtime.read_process_start_identity(pid)
         std.sys.write_text("${control}.free", "1")?
-        "${steps} port_kept=${held} lives=${lives}"
+        let ended = helper is .Some(p) && ends_by_itself(p.pid, p.start_unix, p.start_usec)
+        "${steps} port_kept=${held} lives=${lives} ended=${ended}"
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => fail TestFail { msg: "io error" },
         TestFail { msg } => fail TestFail { msg },
@@ -7436,7 +7614,7 @@ test "a stop that is held up by a process that was never recorded names it and t
         std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
     } {
         assert change_during_stop("left-behind")?
-            == "ready=true stop=names the process that is left start=names it too pending=left stopping=true port=true alive=false then=SERVICE_ORPHANED remove=removed port_kept=true lives=true"
+            == "ready=true stop=names the process that is left start=names it too pending=left stopping=true port=true alive=false then=SERVICE_ORPHANED remove=removed port_kept=true lives=true ended=true"
     }
 }
 
@@ -7916,7 +8094,7 @@ test "adoption rejects truncated and malformed status lines and resumes a split 
         let port = pick_free_test_port()?
         let marker = std.path.join(root, "up")
         let gate = std.path.join(root, "finish")
-        let py = "import os,socket,sys,time\ns=socket.socket()\ns.bind(('127.0.0.1',int(sys.argv[1])))\ns.listen(8)\nopen(sys.argv[2],'w').close()\nfor payload in [b'HTTP/1.1 20',b'HTTP/1.1 200',b'HTTP/1.1 200\\r',b'HTTP/2 200 OK\\r\\n',b'HTTP/1.x 200 OK\\r\\n',b'HTTP/1.1 0200 OK\\r\\n',b'HTTP/1.1 200\\rBAD\\n']:\n    c,_=s.accept()\n    c.recv(1024)\n    c.sendall(payload)\n    c.close()\nc,_=s.accept()\nc.recv(1024)\nc.sendall(b'HTTP/1.1 200 OK\\r')\nwhile not os.path.exists(sys.argv[3]): time.sleep(.005)\nc.sendall(b'\\n\\r\\n')\nc.close()\ntime.sleep(20)\n"
+        let py = ends_with_its_test(root, "import os,socket,sys,time\ns=socket.socket()\ns.bind(('127.0.0.1',int(sys.argv[1])))\ns.listen(8)\nopen(sys.argv[2],'w').close()\nfor payload in [b'HTTP/1.1 20',b'HTTP/1.1 200',b'HTTP/1.1 200\\r',b'HTTP/2 200 OK\\r\\n',b'HTTP/1.x 200 OK\\r\\n',b'HTTP/1.1 0200 OK\\r\\n',b'HTTP/1.1 200\\rBAD\\n']:\n    c,_=s.accept()\n    c.recv(1024)\n    c.sendall(payload)\n    c.close()\nc,_=s.accept()\nc.recv(1024)\nc.sendall(b'HTTP/1.1 200 OK\\r')\nwhile not os.path.exists(sys.argv[3]): time.sleep(.005)\nc.sendall(b'\\n\\r\\n')\nc.close()\ntime.sleep(20)\n")
         let spec = bdev.adapters.build_raw_launch(bdev.adapters.RawConfig {
             command: ["python3", "-u", "-c", py, "${port}", marker.clone(), gate.clone()],
             cwd: reg.worktree_path.clone(), expected_port: port,
@@ -8032,7 +8210,7 @@ priv fn make_echo_upstream_script(root_dir: str, file_name: str, ipv6: bool) -> 
         "class V4Server(socketserver.TCPServer):\n    address_family = socket.AF_INET\n    allow_reuse_address = True\nwith V4Server(('127.0.0.1', port), H) as srv:\n    srv.serve_forever()\n"
     }
     let family_tag = if ipv6 { "ipv6" } else { "ipv4" }
-    let py = "import http.server, json, os, socket, socketserver, sys\nport = int(os.environ['PORT'])\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        if self.path.startswith('/auth'):\n            self.send_response(302)\n            self.send_header('Location', f'http://127.0.0.1:{port}/callback/CANARY_PATH_666?secret=CANARY_REDIRECT_SECRET_555')\n            self.send_header('Set-Cookie', 'leak=bad; Domain=bdev.localhost; Path=/')\n            self.send_header('Set-Cookie', 'good=ok; Path=/')\n            self.send_header('Content-Length', '0')\n            self.end_headers()\n            return\n        hdrs = {k.lower(): v for k, v in self.headers.items()}\n        body = json.dumps({'family': '${family_tag}', 'path': self.path, 'headers': hdrs}).encode('utf-8')\n        self.send_response(200)\n        self.send_header('Content-Type', 'application/json')\n        self.send_header('Content-Length', str(len(body)))\n        self.end_headers()\n        self.wfile.write(body)\n    def log_message(self, *a):\n        pass\nprint('UPSTREAM_BOOT_${family_tag}', flush=True)\n${bind_block}"
+    let py = ends_with_its_test(root_dir, "import http.server, json, os, socket, socketserver, sys\nport = int(os.environ['PORT'])\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        if self.path.startswith('/auth'):\n            self.send_response(302)\n            self.send_header('Location', f'http://127.0.0.1:{port}/callback/CANARY_PATH_666?secret=CANARY_REDIRECT_SECRET_555')\n            self.send_header('Set-Cookie', 'leak=bad; Domain=bdev.localhost; Path=/')\n            self.send_header('Set-Cookie', 'good=ok; Path=/')\n            self.send_header('Content-Length', '0')\n            self.end_headers()\n            return\n        hdrs = {k.lower(): v for k, v in self.headers.items()}\n        body = json.dumps({'family': '${family_tag}', 'path': self.path, 'headers': hdrs}).encode('utf-8')\n        self.send_response(200)\n        self.send_header('Content-Type', 'application/json')\n        self.send_header('Content-Length', str(len(body)))\n        self.end_headers()\n        self.wfile.write(body)\n    def log_message(self, *a):\n        pass\nprint('UPSTREAM_BOOT_${family_tag}', flush=True)\n${bind_block}")
     std.sys.write_text(path, py)?
     path
 }
@@ -8067,6 +8245,7 @@ test "live dual-stack proxy routes verified IPv4 and IPv6 upstreams, strips spoo
         let run_res_outer: Result<bool, TestFail> = Result.Err(TestFail { msg: "daemon did not start" })
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -8264,6 +8443,7 @@ test "authenticated HTTP control plane enforces Host, Origin, constant-time toke
 
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -8399,6 +8579,7 @@ test "authenticated HTTP control plane needs the token for every read except hea
 
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -8576,6 +8757,7 @@ test "secret-free diagnostics detect hardcoded endpoints, callbacks, redirects, 
 
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -8713,6 +8895,7 @@ test "startup early-exit and readiness-timeout transition to failed with zero no
 
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     install_signals: false,
@@ -9053,6 +9236,7 @@ test "explicit opt-in TLS init/renew/rotate, isolated trust-store dummy CA prese
 
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     enable_tls: true,
@@ -9213,7 +9397,7 @@ priv fn run_while_held(mode: str) -> str needs {
     init_test_git_repo(repo, "feat/held")?
     let writer_exe = prepare_segmenting_test_log_writer(root)?
     let app = std.path.join(root, "app.py")
-    std.sys.write_text(app, "import http.server, os, socketserver, time\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        while self.path != '/':\n            self.wfile.write(b'tick tick tick\\n')\n            self.wfile.flush()\n            time.sleep(.02)\n    def log_message(self, *a): pass\nclass S(socketserver.ThreadingMixIn, socketserver.TCPServer):\n    allow_reuse_address = daemon_threads = True\n    def handle_error(self, *a): pass\nS(('127.0.0.1', int(os.environ['PORT'])), H).serve_forever()\n")?
+    std.sys.write_text(app, ends_with_its_test(root, "import http.server, os, socketserver, time\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        while self.path != '/':\n            self.wfile.write(b'tick tick tick\\n')\n            self.wfile.flush()\n            time.sleep(.02)\n    def log_message(self, *a): pass\nclass S(socketserver.ThreadingMixIn, socketserver.TCPServer):\n    allow_reuse_address = daemon_threads = True\n    def handle_error(self, *a): pass\nS(('127.0.0.1', int(os.environ['PORT'])), H).serve_forever()\n"))?
     let _ = tls_init(state_dir, TlsInitOptions {})?
     let ca_path = std.path.join(std.path.join(state_dir, TLS_DIR_NAME), TLS_CA_CERT_FILE)
     let js = "const fs=require('fs'),net=require('net'),tls=require('tls');\nconst [mode,host,httpPort,httpsPort,cafile,base]=process.argv.slice(1);\nconst ca=fs.readFileSync(cafile),nap=ms=>new Promise(r=>setTimeout(r,ms));\nconst seen=[],say=t=>seen.push(t);\nsetTimeout(()=>{console.log(seen.concat('gave up').join('\\n'));process.exit(0);},30000).unref();\nconst dial=(scheme,name)=>{const secure=scheme==='https',port=Number(secure?httpsPort:httpPort);\n const s=secure?tls.connect({host:'127.0.0.1',port,servername:name,ca,minVersion:'TLSv1.3'}):net.connect(port,'127.0.0.1');\n s.text='';s.over=false;s.port=port;s.on('data',c=>s.text+=c);s.on('end',()=>s.over=true);s.on('error',()=>s.over=s.broke=true);\n return new Promise(r=>s.once(secure?'secureConnect':'connect',()=>r(s)));};\nconst until=async(ms,ok)=>{for(const end=Date.now()+ms;Date.now()<end;await nap(5))if(ok())return true;return ok();};\nconst ask=(s,name,path,extra)=>s.write(`GET $${path} HTTP/1.1\\r\\nHost: $${name}:$${s.port}\\r\\n$${extra||''}\\r\\n`);\nconst control='bdev.localhost';\nconst main=async()=>{\n if(mode==='locked'){\n  const streams={};\n  for(const k of ['http','https']){const s=streams[k]=await dial(k,host);ask(s,host,'/live');say(`$${k} stream $${await until(5000,()=>s.text.includes('tick'))}`);}\n  const ready={};\n  for(const k of ['http','https']){ready[k]=[];for(let i=0;i<9;i++)ready[k].push(await dial(k,control));}\n  const held=await dial('http',control);ask(held,control,'/v1/health?hold=http');\n  await until(8000,()=>fs.existsSync(base+'.locked'));\n  const flows=async(k,what)=>{const n=streams[k].text.length;say(`$${k} $${what}, stream goes on $${await until(2000,()=>streams[k].text.length>n+60)}`);};\n  for(const k of ['http','https']){\n   const [refused,direct,accepted,leaving,page,api,early,upload,head]=ready[k];\n   const own=`Host: $${control}:$${leaving.port}\\r\\nOrigin: $${k}://$${control}:$${leaving.port}\\r\\n`;\n   ask(refused,control,'/v1/state');\n   say(`$${k} refused $${await until(2000,()=>refused.over)} $${refused.text.startsWith('HTTP/1.1 403')&&refused.text.includes('INVALID_CONTROL_TOKEN')}`);\n   await flows(k,'refused');\n   direct.write(`GET / HTTP/1.1\\r\\nHost: $${control}:1\\r\\n\\r\\n`);\n   say(`$${k} answered by the router $${await until(2000,()=>direct.over)} $${direct.text.startsWith('HTTP/1.1 403')}`);\n   await flows(k,'answered by the router');\n   ask(page,'127.0.0.1','/');ask(api,'127.0.0.1','/v1/state');\n   say(`$${k} other host $${await until(2000,()=>page.over&&api.over)} $${page.text.startsWith('HTTP/1.1 404')&&page.text.includes('ROUTE_NOT_FOUND')&&api.text.startsWith('HTTP/1.1 403')&&api.text.includes('INVALID_CONTROL_HOST')}`);\n   await flows(k,'other host');\n   early.write(`POST /v1/services/stop HTTP/1.1\\r\\n$${own}Content-Length: 900000\\r\\n\\r\\n`);\n   say(`$${k} refused before its body $${await until(1500,()=>early.over)&&!early.broke&&early.text.includes('INVALID_CONTROL_TOKEN')}`);\n   upload.write(`POST /v1/services/stop HTTP/1.1\\r\\n$${own}Content-Length: 1048576\\r\\n\\r\\n$${'x'.repeat(1048576)}`);\n   say(`$${k} refused during its upload $${await until(2000,()=>upload.over)} $${upload.text.includes('INVALID_CONTROL_TOKEN')&&!upload.broke}`);\n   head.write(`HEAD /v1/state HTTP/1.1\\r\\nHost: $${control}:$${head.port}\\r\\n\\r\\n`);\n   say(`$${k} HEAD without a body $${await until(2000,()=>head.over)} $${head.text.startsWith('HTTP/1.1 403')&&head.text.endsWith('\\r\\n\\r\\n')}`);\n   await flows(k,'refused with a body');\n   ask(accepted,control,'/v1/contract','Connection: close\\r\\n');\n   await flows(k,'accepted');\n   say(`$${k} accepted one waits $${accepted.text===''&&!accepted.over}`);\n   const token=fs.readFileSync(base.slice(0,-6)+'state/control.token','utf8').trim();\n   leaving.write(`POST /v1/state HTTP/1.1\\r\\n$${own}X-Bdev-Control-Token: $${token}\\r\\nContent-Length: 50\\r\\n\\r\\nhalf`);\n   await nap(50);leaving.destroy();\n   await flows(k,'left during the body');\n  }\n  fs.writeFileSync(base+'.done','');\n  for(const k of ['http','https']){const s=ready[k][2];say(`$${k} accepted one answered $${await until(5000,()=>s.over)} $${s.text.startsWith('HTTP/1.1 200')}`);}\n }else{\n  const held=await dial('http',host);ask(held,host,'/v1/health?hold=http');\n  await until(8000,()=>fs.existsSync(base+'.locked'));\n  for(let i=0;i<40;i++){const s=await dial('http',host);ask(s,host,'/live');await nap(15);if(s.text)say('answered early '+s.text.slice(0,12));s.destroy();await nap(5);}\n  fs.writeFileSync(base+'.done','');\n  await until(5000,()=>held.text.includes('tick'));\n  const s=await dial('http',host);ask(s,host,'/live');\n  await until(5000,()=>s.text.includes('tick')||s.over);say('after 40 clients left: '+s.text.slice(0,12));\n }\n console.log(seen.join('\\n'));process.exit(0);\n};\nmain();"
@@ -9229,6 +9413,7 @@ priv fn run_while_held(mode: str) -> str needs {
     let seen = "daemon did not start"
     scope {
         let srv_task = fork {
+            errdefer ctrl_ch.close()
             let (srv, ctrl) = Server.bind(ServerConfig {
                 state_dir: state_dir.clone(), enable_tls: true, install_signals: false,
                 inherited_env: host_env.clone(), log_writer: writer_exe.clone(),
@@ -9357,6 +9542,7 @@ test "async HTTP and HTTPS control dispatch never stalls sibling preview request
 
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     enable_tls: true,
@@ -9630,7 +9816,7 @@ test "daemon restart keeps adopted process unpublished until verified then autom
         let reg = bdev.identity.register(state_dir, repo, "default")?
         let gate_file = std.path.join(root, "open-listener.gate")
         let srv_py = std.path.join(root, "gated_adopt_srv.py")
-        let py = "import http.server, json, os, socketserver, sys, time\ngate = sys.argv[1]\nport = int(sys.argv[2])\nwhile not os.path.exists(gate):\n    time.sleep(0.02)\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        body = json.dumps({'pid': os.getpid(), 'prun': self.headers.get('x-bdev-process-run-id', ''), 'path': self.path}).encode('utf-8')\n        self.send_response(200)\n        self.send_header('Content-Type', 'application/json')\n        self.send_header('Content-Length', str(len(body)))\n        self.end_headers()\n        self.wfile.write(body)\n    def log_message(self, *a):\n        pass\nclass S(socketserver.TCPServer):\n    allow_reuse_address = True\nwith S(('127.0.0.1', port), H) as srv:\n    srv.serve_forever()\n"
+        let py = ends_with_its_test(root, "import http.server, json, os, socketserver, sys, time\ngate = sys.argv[1]\nport = int(sys.argv[2])\nwhile not os.path.exists(gate):\n    time.sleep(0.02)\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        body = json.dumps({'pid': os.getpid(), 'prun': self.headers.get('x-bdev-process-run-id', ''), 'path': self.path}).encode('utf-8')\n        self.send_response(200)\n        self.send_header('Content-Type', 'application/json')\n        self.send_header('Content-Length', str(len(body)))\n        self.end_headers()\n        self.wfile.write(body)\n    def log_message(self, *a):\n        pass\nclass S(socketserver.TCPServer):\n    allow_reuse_address = True\nwith S(('127.0.0.1', port), H) as srv:\n    srv.serve_forever()\n")
         std.sys.write_text(srv_py, py)?
 
         // Simulate Daemon #1 spawning the supervised child and persisting Running into uncompacted
@@ -9685,6 +9871,7 @@ test "daemon restart keeps adopted process unpublished until verified then autom
 
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     enable_proxy: true,
@@ -9809,7 +9996,7 @@ test "bdev run persists validated cwd_rel and bdev start launches in relocated s
         std.sys.Fs.make_dir_all(old_subdir)?
 
         let srv_py = std.path.join(root, "cwd_echo_srv.py")
-        let py = "import http.server, json, os, socketserver\nport = int(os.environ['PORT'])\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        body = json.dumps({'cwd': os.path.realpath(os.getcwd()), 'path': self.path}).encode('utf-8')\n        self.send_response(200)\n        self.send_header('Content-Type', 'application/json')\n        self.send_header('Content-Length', str(len(body)))\n        self.end_headers()\n        self.wfile.write(body)\n    def log_message(self, *a):\n        pass\nclass S(socketserver.TCPServer):\n    allow_reuse_address = True\nwith S(('127.0.0.1', port), H) as srv:\n    srv.serve_forever()\n"
+        let py = ends_with_its_test(root, "import http.server, json, os, socketserver\nport = int(os.environ['PORT'])\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        body = json.dumps({'cwd': os.path.realpath(os.getcwd()), 'path': self.path}).encode('utf-8')\n        self.send_response(200)\n        self.send_header('Content-Type', 'application/json')\n        self.send_header('Content-Length', str(len(body)))\n        self.end_headers()\n        self.wfile.write(body)\n    def log_message(self, *a):\n        pass\nclass S(socketserver.TCPServer):\n    allow_reuse_address = True\nwith S(('127.0.0.1', port), H) as srv:\n    srv.serve_forever()\n")
         std.sys.write_text(srv_py, py)?
         let writer_exe = prepare_segmenting_test_log_writer(root)?
         let canon_old_sub = std.sys.Fs.resolve(old_subdir)?
@@ -9837,6 +10024,7 @@ test "bdev run persists validated cwd_rel and bdev start launches in relocated s
 
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     enable_proxy: true,
@@ -9965,7 +10153,7 @@ test "unsynced running phase revokes verified proxy readiness and cleans up the 
         let alloc = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
         let port = pick_free_test_port()?
         let marker = std.path.join(root, "up")
-        let spec = make_http_fixture_spec(reg.worktree_path, port, marker)?
+        let spec = make_http_fixture_spec(reg.worktree_path, root, port, marker)?
         let prep = prepare_and_persist_launch_intent(mut store, mut alloc, reg.service_id,
             reg.generation + 1u64, spec, std.path.join(root, "logs"), 1u64, LaunchCrashFault.None)?
         let spawned = spawn_and_record_launch(mut store, mut alloc, prep, spec, cfg, LaunchCrashFault.None)?
@@ -10051,7 +10239,7 @@ test "checkout admission rechecks a connected request before writing and keeps s
         let hit = std.path.join(root, "hit")
         let retiring = std.path.join(root, "retiring")
         let done = std.path.join(root, "done")
-        let py = "import http.server,os,pathlib,signal,socketserver,sys,time\nroot = pathlib.Path.cwd()\ndef stop(*args):\n    open(sys.argv[2],'w').close()\n    while not os.path.exists(sys.argv[3]): time.sleep(.005)\n    sys.exit(0)\nsignal.signal(signal.SIGTERM,stop)\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        if self.path != '/':\n            open(sys.argv[1],'w').close()\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write((root / 'marker').read_bytes())\nhttp.server.HTTPServer.server_bind = socketserver.TCPServer.server_bind\nhttp.server.HTTPServer(('127.0.0.1',int(os.environ['PORT'])),H).serve_forever()\n"
+        let py = ends_with_its_test(root, "import http.server,os,pathlib,signal,socketserver,sys,time\nroot = pathlib.Path.cwd()\ndef stop(*args):\n    open(sys.argv[2],'w').close()\n    while not os.path.exists(sys.argv[3]): time.sleep(.005)\n    sys.exit(0)\nsignal.signal(signal.SIGTERM,stop)\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        if self.path != '/':\n            open(sys.argv[1],'w').close()\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write((root / 'marker').read_bytes())\nhttp.server.HTTPServer.server_bind = socketserver.TCPServer.server_bind\nhttp.server.HTTPServer(('127.0.0.1',int(os.environ['PORT'])),H).serve_forever()\n")
         std.sys.write_text(std.path.join(linked, "marker"), "original")?
 
         let http_entered = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
@@ -10071,6 +10259,7 @@ test "checkout admission rechecks a connected request before writing and keeps s
 
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig {
                     state_dir: state_dir.clone(),
                     enable_tls: false,
@@ -10238,6 +10427,7 @@ test "a checkout check that hangs at daemon start does not hold up the checks on
         let saved_after = 0u64
         scope {
             let srv_task = fork {
+                errdefer ctrl_ch.close()
                 let (srv, ctrl) = Server.bind(ServerConfig { state_dir: state_dir.clone(), install_signals: false })?
                 let barrier = ControlTestBarrier {
                     target_path: "${CHECKOUT_BARRIER_PATH}${slow.service_id}",
@@ -10324,7 +10514,7 @@ test "adoption requires the registered cwd for readiness snapshots and service.r
             let port = pick_free_test_port()?
             let marker = std.path.join(root, "up")
             let cwd = if scenario != "wrong-cwd" { reg.worktree_path.clone() } else { root.clone() }
-            let spec = make_http_fixture_spec(cwd, port, marker)?
+            let spec = make_http_fixture_spec(cwd, root, port, marker)?
             let prep = prepare_and_persist_launch_intent(mut store, mut alloc, reg.service_id,
                 reg.generation + 1u64, spec, std.path.join(root, "logs"), 1u64, LaunchCrashFault.None)?
             let spawned = spawn_and_record_launch(mut store, mut alloc, prep, spec, cfg, LaunchCrashFault.None)?
