@@ -23,10 +23,15 @@ import time
 REAL = shutil.which("certutil")
 
 # Runs instead of certutil. It can fail one step, only claim to have done it, wait in it like a password question, or
-# kill bdev just before or after it.
+# kill bdev just before or after it. The plan names that step, an argument of the call, and which one of those calls it is.
 WRAPPER = """#!/bin/sh
-plan=$(cat "$HOME/plan" 2>/dev/null)
-case " $* " in *" ${plan#* } "*) step=${plan% *} ;; *) step= ;; esac
+step= flag= nth=
+[ -e "$HOME/plan" ] && read -r step flag nth <"$HOME/plan"
+case " $* " in *" $flag "*) ;; *) step= ;; esac
+if [ -n "$step" ] && [ -n "$nth" ]; then
+  count=$(($(cat "$HOME/count") + 1)); echo $count >"$HOME/count"
+  [ $count = "$nth" ] || step=
+fi
 [ "$step" = fail ] && { echo "certutil: planned failure" >&2; exit 255; }
 [ "$step" = skip ] && exit 0
 [ "$step" = before ] && kill -9 $PPID && exit 1
@@ -109,11 +114,11 @@ class Fixture:
         assert self.raw(*args, "--json").returncode == -signal.SIGKILL
 
     def shows(self, installed, trusted, *words):
-        """`status` looks again each time, and names a reason for everything short of trusted."""
+        """`status` looks again each time, and names a reason for everything short of trusted. With `words` it must have one."""
         now = self.tls("status")
         assert (now["trust_installed"], now["trusted"]) == (installed, trusted), self.brief(now)
         assert all(word in (now["trust_problem"] or "") for word in words), self.brief(now)
-        assert not trusted or now["trust_problem"] is None, self.brief(now)
+        assert words or not trusted or now["trust_problem"] is None, self.brief(now)
         return now
 
     def nss(self):
@@ -152,8 +157,24 @@ class Fixture:
         assert "unrelated" in listed, "an unrelated certificate was removed"
         return self.nick in listed
 
-    def plan(self, step, flag):
-        (self.home / "plan").write_text(f"{step} {flag}")
+    def plan(self, step, flag, nth=""):
+        """For every call with this argument, or only for the one with this number."""
+        (self.home / "count").write_text("0")
+        (self.home / "plan").write_text(f"{step} {flag} {nth}\n")
+
+    def calls(self, command):
+        """How often `certutil` runs in a command that is refused."""
+        self.plan("count", "-d", 0)
+        self.refused(command)
+        self.go_on()
+        return int((self.home / "count").read_text())
+
+    def made(self, subject):
+        """A certificate that has nothing to do with ours."""
+        path = self.home / "made.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-subj",
+                        f"/CN={subject}", "-keyout", self.home / "made.key", "-out", path], check=True, capture_output=True)
+        return path
 
     def go_on(self):
         (self.home / "plan").unlink()
@@ -412,7 +433,7 @@ def linux_certutil_missing(fx):
     code, message = fx.refused("trust")
     assert code == "TLS_CERTUTIL_MISSING" and "libnss3-tools" in message, message
     assert not fx.export.exists() and (fx.state / "tls/tls-state.json").read_bytes() == before
-    fx.shows(False, False, "cannot tell", "not installed")
+    fx.shows(None, False, "cannot tell", "not installed")
     # Somebody can have imported it by hand, so `untrust` does not say that it is not there.
     assert fx.refused("untrust")[0] == "TLS_CERTUTIL_MISSING"
     fx.tool("certutil", WRAPPER)
@@ -501,6 +522,99 @@ def linux_nss_name_of_another(fx):
         assert fx.tls("untrust")["action"] == "already_untrusted"
 
 
+def linux_nss_every_step(fx):
+    """Our name belongs to another CA, and each call of certutil fails or is the last one. bdev is then right about ours."""
+    fx.nss()
+    fx.tls("trust")
+    fx.certutil("-D", "-n", fx.nick)
+    fx.certutil("-A", "-t", ",,", "-n", fx.nick, "-i", fx.other("replacement"))
+    saved = fx.state / "tls/tls-state.json"
+    record = saved.read_bytes()
+
+    def there():
+        return sorted(fingerprints(fx.certutil("-L", "-a", "-n", fx.nick)))
+
+    for command, own in (("trust", ",,"), ("untrust", "C,,")):
+        fx.certutil("-A", "-t", own, "-n", "moved", "-i", fx.state / "tls/ca.pem")
+        kept, both = fx.home / f"kept-{command}", there()
+        assert fx.fp in both and len(both) == 3
+        shutil.copytree(fx.db, kept)
+        steps = [(step, "-d", nth) for nth in range(1, fx.calls(command) + 1) for step in ("fail", "before", "after")]
+        seen = set()
+        for plan in [*steps, ("skip", "-A", 1), ("skip", "-A", 2)]:
+            shutil.rmtree(fx.db)
+            shutil.copytree(kept, fx.db)
+            saved.write_bytes(record)
+            fx.plan(*plan)
+            message = ""
+            if plan[0] in ("fail", "skip"):
+                message = fx.refused(command)[1]
+            else:
+                fx.killed(command)
+            fx.go_on()
+            now, = fx.lines("moved")
+            trusted = now.startswith("C")
+            seen.add((plan[0], trusted))
+            told = command, plan, now, message
+            assert fx.lines(fx.nick) == [",,"] and there() == both, told
+            assert "changed nothing" not in message or now == own, told
+            assert "made it trusted there" not in message or trusted, told
+            assert "no longer trusted" not in message or not trusted, told
+            try:
+                fx.shows(True, trusted, "'moved'" if trusted else "does not trust")
+            except AssertionError as err:
+                raise AssertionError(told, *err.args) from None
+        # Each way to end was tried before the trust of ours changed and after it.
+        assert {(step, trusted) for step in ("fail", "before", "after") for trusted in (True, False)} <= seen, seen
+
+
+def linux_nss_no_names(fx):
+    """`certutil -L` prints a certificate without a name like one that is called (NULL)."""
+    ours = fx.state / "tls/ca.pem"
+
+    def database(*certificates):
+        """None has the subject of ours, because certutil would print ours for that name as well."""
+        fx.db.exists() and shutil.rmtree(fx.db)
+        fx.db.mkdir(parents=True)
+        fx.certutil("-N", "--empty-password")
+        for i, (trust, name, own) in enumerate(certificates):
+            fx.certutil("-A", "-t", trust, "-n", name, "-i", ours if own else fx.made(f"without{i}"))
+        return fx.certutil("-L")
+
+    fx.tool("certutil", WRAPPER)
+    for names in (["(NULL)"], [""], ["", "(NULL)"]):
+        database(*(("C,,", name, False) for name in names))
+        assert fx.tls("untrust")["action"] == "already_untrusted", names
+        assert fx.tls("trust")["action"] == "trusted" and fx.lines(fx.nick) == ["C,,"], names
+        assert fx.tls("untrust")["action"] == "untrusted" and fx.lines("(NULL)") == ["C,,"] * len(names), names
+    # Ours is one of the two, trusted or not.
+    for trust in ("C,,", ",,"):
+        for own in ("", "(NULL)"):
+            before = database(*((trust, name, name == own) for name in ("", "(NULL)")))
+            for command in ("untrust", "trust"):
+                code, message = fx.refused(command)
+                assert code == "TLS_TRUST_CONFLICT" and "'(NULL)'" in message and fx.certutil("-L") == before, (own, code, message)
+            fx.shows(True, trust == "C,,", *([] if trust == "C,," else ["'(NULL)'"]))
+    # certutil shows only one of several without a name. Which one is up to NSS, so this goes on until it was not ours.
+    hidden = 0
+    for attempt in range(20):
+        before = database(*(("C,,", "", i == attempt % 2) for i in range(2)))
+        for command in ("untrust", "trust"):
+            code, message = fx.refused(command)
+            assert code == "TLS_TRUST_CONFLICT" and fx.certutil("-L") == before, (command, code, message)
+            hidden += "cannot show all" in message
+            assert "cannot show all" in message or "'(NULL)'" in message, message
+        now = fx.tls("status")
+        assert now["trust_installed"] is not False and (now["trusted"] or "cannot tell" in now["trust_problem"]), fx.brief(now)
+        if hidden:
+            break
+    assert hidden == 2, "both commands say it of the same database"
+    # As long as none of them is trusted for TLS, they do not stand in the way.
+    database((",,", "", False), ("p,,", "", False), (",C,", "", False))
+    assert fx.tls("untrust")["action"] == "already_untrusted"
+    assert fx.tls("trust")["action"] == "trusted" and fx.tls("untrust")["action"] == "untrusted"
+
+
 def by_hand(fx, trust):
     """Somebody imported the exported certificate and gave it a name. bdev did not, so it leaves it alone and says where it is."""
     trusted, name = trust.startswith("C"), "By hand"
@@ -547,6 +661,8 @@ def by_hand(fx, trust):
     before = fx.certutil("-L")
     left_alone("trust")
     left_alone("untrust")
+    # Its trust is not taken for the one of ours.
+    fx.shows(True, trusted, *([] if trusted else [f"'{name}'"]))
     # As the message says.
     fx.certutil("-D", "-n", name)
     fx.shows(False, False, "no longer")
@@ -566,9 +682,7 @@ def linux_nss_odd_names(fx):
     """A certificate without a name, or with a name that begins with a space, does not stand in the way."""
     fx.nss()
     for i, name in enumerate(("", "  led by spaces", "n" * 80, "Näme mit Ümlaut")):
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-subj",
-                        f"/CN=odd{i}", "-keyout", fx.home / "odd.key", "-out", fx.home / "odd.pem"], check=True, capture_output=True)
-        fx.certutil("-A", "-t", ",,", "-n", name, "-i", fx.home / "odd.pem")
+        fx.certutil("-A", "-t", ",,", "-n", name, "-i", fx.made(f"odd{i}"))
     assert fx.tls("untrust")["action"] == "already_untrusted"
     assert fx.tls("trust")["action"] == "trusted" and fx.tls("untrust")["action"] == "untrusted"
     fx.certutil("-A", "-t", ",,", "-n", "  ours", "-i", fx.state / "tls/ca.pem")
@@ -580,10 +694,8 @@ def linux_nss_odd_names(fx):
 def linux_nss_longer_name(fx):
     """A name that only begins with ours is another name."""
     fx.nss()
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-subj",
-                    "/CN=other", "-keyout", fx.home / "own.key", "-out", fx.home / "own.pem"], check=True, capture_output=True)
     longer = f"{fx.nick} copy"
-    fx.certutil("-A", "-t", "C,,", "-n", longer, "-i", fx.home / "own.pem")
+    fx.certutil("-A", "-t", "C,,", "-n", longer, "-i", fx.made("other"))
     assert fx.tls("trust")["action"] == "trusted" and fx.lines(fx.nick) == ["C,,"]
     fx.shows(True, True)
     assert fx.tls("untrust")["action"] == "untrusted" and fx.lines(fx.nick) == [] and fx.lines(longer) == ["C,,"]
@@ -608,6 +720,14 @@ def linux_nss_only_claimed(fx):
     fx.plan("skip", "-D")
     assert fx.refused("untrust")[0] == "TLS_UNTRUST_FAILED" and fx.names()
     fx.go_on()
+    # The step that proves whose name it is. It says nothing about another certificate, and ours keeps its trust.
+    before = fx.certutil("-L")
+    fx.plan("skip", "-A", 1)
+    code, message = fx.refused("untrust")
+    fx.go_on()
+    assert code == "TLS_UNTRUST_FAILED" and "did not change the trust" in message, (code, message)
+    assert fx.certutil("-L") == before
+    fx.shows(True, True)
     assert fx.tls("untrust")["action"] == "untrusted" and not fx.names()
 
 
@@ -945,7 +1065,7 @@ def main():
         cases.append(linux_export_only)
         if REAL:
             cases += [linux_certutil_missing, linux_nss, linux_nss_other_certificate, linux_nss_name_twice,
-                      linux_nss_name_of_another, linux_nss_by_hand,
+                      linux_nss_name_of_another, linux_nss_every_step, linux_nss_no_names, linux_nss_by_hand,
                       linux_nss_by_hand_trusted, linux_nss_odd_names, linux_nss_longer_name, linux_nss_only_claimed, linux_nss_no_copy,
                       linux_nss_failed_steps, linux_nss_crash, linux_nss_broken, linux_nss_password, *asking]
         else:
