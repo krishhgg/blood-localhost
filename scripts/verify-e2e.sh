@@ -1414,6 +1414,10 @@ python3 "${REPO_ROOT}/scripts/verify-daemon-stop.py" "${BDEV_BIN}" | tee "${EVID
 record_scenario "drive-12-daemon-stop" "Stop answers checked against the processes that still run, slow apps, and a crash during a stop" 0 "passed" \
   "49-daemon-stop.txt"
 
+python3 "${REPO_ROOT}/scripts/verify-hidden-child.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-hidden-child.txt"
+record_scenario "drive-12-hidden-child" "On Linux, readiness beside a child whose open files nobody may read, and beside a browser" 0 "passed" \
+  "49-hidden-child.txt"
+
 python3 "${REPO_ROOT}/scripts/verify-control-requests.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-control-requests.txt"
 record_scenario "drive-12-control-requests" "Control requests refused by their head, late and large bodies, HEAD and hosts that are no preview, over HTTP and HTTPS" 0 "passed" \
   "49-control-requests.txt"
