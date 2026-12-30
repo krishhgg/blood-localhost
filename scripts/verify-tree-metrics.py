@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -71,16 +72,45 @@ def macos_cpu(pid):
     return (info[2] + info[3] + info[12] + info[13]) * base[0] / base[1] / 1e9
 
 
+def ps(*args):  # A foreign process may show bytes that are not UTF-8.
+    return subprocess.run(["ps", "-ww", *args], text=True, errors="replace", capture_output=True, timeout=10)
+
+
 def identity(pid):
-    """What tells this process from a later one with the same PID. None if it has ended."""
+    """Start time and command, to tell this process from a later one with the same PID. None if it has ended."""
     if sys.platform == "linux":
         try:
             fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            command = Path(f"/proc/{pid}/cmdline").read_text(errors="replace").replace("\0", " ")
         except (FileNotFoundError, ProcessLookupError):
             return None
-        return None if fields[0] in "ZX" else fields[19]
-    seen = subprocess.run(["ps", "-o", "lstart=,command=", "-p", str(pid)], text=True, capture_output=True, timeout=10)
+        return None if fields[0] in "ZX" else f"{fields[19]} {command}"
+    seen = ps("-o", "lstart=,command=", "-p", str(pid))
+    # An ended process and a failing ps have the same exit code, but only the second one says something.
+    assert seen.returncode == 0 or (seen.returncode == 1 and not seen.stderr), seen
     return seen.stdout.strip() or None
+
+
+def daemon_and_writers(state):
+    """This run's daemon and log writers, told by this run's folder in their command: PID to identity()."""
+    marks = f" daemon start --foreground --state-dir {state} ", f" __log-writer --dir {state}/logs/"
+    seen = ps("-ax", "-o", "pid=,command=")
+    seen.check_returncode()
+    pids = [int(line.split()[0]) for line in seen.stdout.splitlines() if any(mark in line for mark in marks)]
+    # A PID can get a new owner in between, so the identity must show the command as well.
+    return {pid: was for pid in pids if (was := identity(pid)) and any(mark in was for mark in marks)}
+
+
+def wait_for_end(processes, seconds=10):
+    """The folder can go when nobody writes there. A log writer still does until the app's last process has ended."""
+    end, left = time.monotonic() + seconds, {**processes}
+    while left:
+        assert time.monotonic() < end, f"still running after {seconds} seconds and writing into this run's folder: {left}"
+        time.sleep(0.02)
+        for pid in processes.keys() & left:
+            with suppress(Exception):  # If it cannot be read, look again.
+                if identity(pid) != left[pid]:
+                    del left[pid]
 
 
 def report(what, pids, read_memory):
@@ -133,24 +163,21 @@ def verify(binary, root):
         return wait_for("memory and CPU time", lambda m: None not in (m["memory_bytes"], m["cpu_ns"]))[0]
 
     def remember(snap):
-        """The app's root and worker, to be ended here if the daemon does not do it."""
+        """The app's root and worker, ended here if still there. Not a check yet: a stop can miss such a worker."""
         pids = [int((repo / "worker.pid").read_text()), snap["process"]["pid"]]
-        for pid in pids:
-            started[pid] = identity(pid)
-            assert started[pid] is not None, f"process {pid} has ended"
+        started.update((pid, identity(pid)) for pid in pids)
+        assert all(started.values()), f"a process has ended: {started}"
         return pids[::-1]
 
     git("init", "-q", "-b", "main", repo)
     (repo / "app.py").write_text(APP)
     git("-C", repo, "add", "app.py")
     git("-C", repo, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "Add app")
-    started = {}
-    idle = []
-    cli("daemon", "start")
+    started, found, idle, errors = {}, {}, [], []
     try:
-        launch = ("--", "python3", "-u", "app.py")
+        cli("daemon", "start")
         started_at = time.monotonic()
-        cli("run", "--cwd", ".", "--adapter", "custom", command=launch)
+        cli("run", "--cwd", ".", "--adapter", "custom", command=("--", "python3", "-u", "app.py"))
         pids = remember(service())
         first = first_values()
         print("PASS the first scan gives memory and CPU time, and no percentage yet")
@@ -177,8 +204,8 @@ def verify(binary, root):
 
         report("app", pids, read_memory)
         if shutil.which("node"):
-            for _ in range(3):
-                idle.append(subprocess.Popen(["node", "-e", "require('http'); setTimeout(() => {}, 60000)"]))
+            node = ["node", "-e", "require('http'); setTimeout(() => {}, 60000)"]
+            idle.extend(subprocess.Popen(node) for _ in range(3))
             time.sleep(1)
             report("three idle node processes", [p.pid for p in idle], read_memory)
 
@@ -188,24 +215,37 @@ def verify(binary, root):
         cli("start", snap["preview_id"])
         assert service()["process"]["pid"] != pids[0]
         pids = remember(service())
+        found.update(daemon_and_writers(state))
+        assert all(f" {part} " in str(found) for part in ("daemon start", "__log-writer")), found
         # Whatever is shown first for the new process must not contain the old one.
         again = first_values()["metrics"]
         assert again["cpu_ns"] / 1e9 < sum(read_cpu(pid) for pid in pids) + 0.2, again
         assert again["memory_bytes"] < sum(read_memory(pid)[0] for pid in pids) + 40 * MIB, again
         print("PASS a stopped app has no values and a new process starts without the old one's")
-    finally:
+    finally:  # Every step runs, whatever failed before. The first error of this run is the one it ends with.
+        def attempt(step, *args):
+            try:
+                step(*args)
+            except Exception as error:
+                print(f"NOTE the cleanup failed: {error!r}")
+                errors.append(error)
+
+        def end(pid, was):
+            if was and " __log-writer " not in was and identity(pid) == was:
+                print(f"NOTE process {pid} still ran when `daemon stop` was over, so this script ends it: {was[:99]!r}")
+                with suppress(ProcessLookupError):
+                    os.kill(pid, 9)
+
         for p in idle:
-            p.kill()
-            p.wait()
-        try:
-            cli("daemon", "stop")
-        finally:
-            for pid, was in started.items():
-                if was is not None and identity(pid) == was:
-                    try:
-                        os.kill(pid, 9)
-                    except ProcessLookupError:
-                        pass
+            attempt(p.kill)
+        attempt(lambda: found.update(daemon_and_writers(state)))
+        attempt(cli, "daemon", "stop")
+        attempt(lambda: found.update(daemon_and_writers(state)))
+        for pid, was in {**found, **started}.items():
+            attempt(end, pid, was)
+        attempt(wait_for_end, found)
+        if errors and sys.exc_info()[0] is None:
+            raise errors[0]
 
 
 if __name__ == "__main__":
