@@ -287,6 +287,17 @@ def unreadable_shells(fx):
     return [shell]
 
 
+# What a start says when bdev could not verify the process.
+UNVERIFIED = "bdev could not confirm that the running process is the one it started, so it stops that process. " + (
+    "On macOS this usually means that the command is a system program, such as /bin/sh or /bin/bash, whose environment macOS hides. "
+    "Put exec in front of the server command in the script, or start the server without the shell. "
+    "Run slow steps such as npm install before you start the app."
+    if sys.platform == "darwin"
+    else "The system does not let bdev read the environment of that process, or the command removes "
+    "BDEV_LAUNCH_NONCE from it."
+)
+
+
 def unidentified(fx):
     """A root whose environment cannot be read fails the start. Its app must not stay behind.
 
@@ -316,6 +327,7 @@ def unidentified(fx):
         if hidden:
             refused += 1
             assert proc.returncode != 0 and "LAUNCH_SPAWN_FAILED" in proc.stderr, proc
+            assert UNVERIFIED in proc.stderr, proc
         else:
             assert proc.returncode == 0 and not proc.stderr, proc
             snap = json.loads(proc.stdout)
@@ -324,6 +336,7 @@ def unidentified(fx):
             fx.json("stop", snap["preview_id"])
         until(lambda: not fx.left(home), 15)
         until(lambda: service()["state"] == ("failed" if hidden else "stopped"))
+        assert not hidden or service()["failure"]["message"] == UNVERIFIED, service()
     assert bool(refused) == system_hides_environment(), refused
     assert fx.run("daemon", "stop").returncode == 0
     if not refused:
