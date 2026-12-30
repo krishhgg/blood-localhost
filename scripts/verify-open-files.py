@@ -380,7 +380,7 @@ def reused(bdev, base):
 
 
 def silent(bdev, base):
-    """Clients that never send anything hold their places for 10 seconds at most."""
+    """Clients that never send anything can lose their places to others after 10 seconds."""
     with Daemon(bdev, base, "silent", SMALL, SMALL) as d:
         url = urlsplit(d.app["url"])
         quiet = [socket.create_connection(("127.0.0.1", url.port), timeout=5) for _ in range(PLACES)]
