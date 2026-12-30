@@ -733,10 +733,10 @@ def linux_nss_names_of_two_lines(fx):
         known = saved.read_bytes()
         assert fx.tls("untrust")["action"] == "untrusted"
         fx.shows(False, False)
-    # Each line of the fifth name looks like one of its own, and leads to another certificate. The first line of the last
-    # name is as long as a whole one, but shows no trust.
+    # Each line of the fifth name looks like one of its own, and leads to another certificate. So does the second line of the
+    # last name. Its first line is long enough, but shows no trust.
     plain = ("C,,", "plain", fx.made("plain"))
-    for name in ("manual\n", "\nmanual", "   ", "\n", "plain C,,\nplain", "y" * 64 + " z\nplain"):
+    for name in ("manual\n", "\nmanual", "   ", "\n", "plain C,,\nplain", "y" * 64 + " z\n" + "plain".ljust(60)):
         # bdev knows nothing of it, or has trusted ours under its own name, which is gone.
         for record in (unknown, known):
             before = database(plain, ("C,,", name, ours))
