@@ -574,6 +574,9 @@ CASES = {case.__name__: case for case in (raised, kept, full, reused, silent, le
 
 
 def main():
+    if not ssl.HAS_TLSv1_3:
+        sys.exit(f"error: this script needs a Python whose ssl module speaks TLS 1.3. {sys.executable} ({sys.version.split()[0]}, "
+                 f"{ssl.OPENSSL_VERSION}) does not. Apple's own python3 is one of these. Use Python 3.7 or newer with OpenSSL 1.1.1 or newer.")
     bdev = str(Path(sys.argv[1]).resolve())
     top = resource.getrlimit(NOFILE)[1]
     resource.setrlimit(NOFILE, (8192 if top == resource.RLIM_INFINITY else min(8192, top), top))
