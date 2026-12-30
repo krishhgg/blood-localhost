@@ -250,7 +250,7 @@ Every mutant is pinned by exact `op` and typed `FailureKind` via `verify.breaks`
 | 67 | `mutant_root_exit_keeps_route` | `formal_root_exited` | `root_exit` | `conform.drift` | `port_reserved -> launch_ok -> probe_ok -> root_exit` |
 | 68 | `mutant_root_exit_orphans_child` | `formal_root_exited` | `root_exit` | `conform.drift` | `port_reserved -> launch_ok -> probe_ok -> root_exit` |
 | 69 | `mutant_old_root_exit_signals_new_launch` | `formal_root_exited` | `stale_root_exit` | `conform.drift` | `port_reserved -> launch_ok -> check_unreadable -> remove_worktree -> stale_root_exit` |
-| 70 | `mutant_root_exit_signals_twice` | `formal_root_exited` | `root_exit` | `conform.drift` | `port_reserved -> launch_ok -> startup_deadline -> root_exit` |
+| 70 | `mutant_root_exit_signals_twice` | `formal_root_exited` | `root_exit` | `conform.output` | `port_reserved -> launch_ok -> startup_deadline -> root_exit` |
 | 71 | `mutant_removal_waits_for_ended_root` | `formal_root_exited` | `root_exit` | `conform.drift` | `port_reserved -> launch_ok -> check_unreadable -> remove_worktree -> root_exit` |
 | 72 | `mutant_unsent_child_signal_not_retried` | `formal_root_exited` | `root_exit_again` | `conform.drift` | `port_reserved -> launch_ok -> startup_deadline -> root_exit -> signal_unsent -> root_exit_again` |
 | 73 | `mutant_reused_root_pid_orphans_child` | `formal_root_exited` | `root_pid_reused` | `conform.drift` | `port_reserved -> launch_ok -> root_exit -> root_pid_reused` |
@@ -380,7 +380,10 @@ Each rule was broken once in a scratch copy of `src/kernel/reducer.blood`, and e
   - Optional user commands (`S0RemoveWorktree`) are separated from environmental progress laws so liveness never depends on a user deleting a worktree.
 - **Not covered by this formal suite:**
   - Whether the host reports the end of a root process correctly. It must send `RootExitedObserved` while a verified process of the launch still lives, `ConfirmedExited` or `AlreadyExited` only when none does, and `Unavailable` when it cannot tell. The result of a check of the root's PID alone must never be passed on as the exit of the launch. A signal then goes to the living verified processes, never to the PID of the ended root.
-  - An ended root whose remaining processes then cannot be read. The kernel treats it like any other unreadable process: it refuses a stop and lets a removal wait until a new report arrives.
+  - Open points about an ended root whose remaining processes then cannot be read. They must be decided before the daemon calls the reducer, because the kernel treats such an app like any other unreadable process and the planned daemon behavior differs:
+    - Stop: the kernel refuses it. The daemon is to accept it, try for a while, and then answer `SERVICE_STOP_UNCONFIRMED`.
+    - Start: the kernel refuses it. The daemon is to answer that the service is already running.
+    - A start that lost its root and is also unreadable at its deadline waits without a signal until somebody stops it.
   - An orphaned launch whose exit nobody reports. Its service is then listed as unmeasured for good, also after removal, because the kernel has no other proof that the process is gone. The host should keep watching such a process and report its exit with the launch nonce the kernel issued. Such a launch also keeps its place under `max_superseded_spawns`, so enough of them block every start until the service is removed.
   - The limit on `quarantined_ports`. There is none: a port stays quarantined after the exit is confirmed.
   - A start allowed again after a confirmed exit. The composed model has only 2 launches, so unit tests cover it. They also cover the second check of the limit just before the spawn, which no event sequence can make fail.

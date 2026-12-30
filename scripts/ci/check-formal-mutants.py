@@ -83,7 +83,7 @@ MUTANTS = [
     ("mutant_root_exit_keeps_route", "RexMutant.RootExitKeepsRoute", "root_exit", "ConformDrift"),
     ("mutant_root_exit_orphans_child", "RexMutant.RootExitOrphansChild", "root_exit", "ConformDrift"),
     ("mutant_old_root_exit_signals_new_launch", "RexMutant.OldRootExitSignalsNewLaunch", "stale_root_exit", "ConformDrift"),
-    ("mutant_root_exit_signals_twice", "RexMutant.RootExitSignalsTwice", "root_exit", "ConformDrift"),
+    ("mutant_root_exit_signals_twice", "RexMutant.RootExitSignalsTwice", "root_exit", "ConformOutput"),
     ("mutant_removal_waits_for_ended_root", "RexMutant.RemovalWaitsForEndedRoot", "root_exit", "ConformDrift"),
     ("mutant_unsent_child_signal_not_retried", "RexMutant.UnsentChildSignalNotRetried", "root_exit_again", "ConformDrift"),
     ("mutant_reused_root_pid_orphans_child", "RexMutant.ReusedRootPidOrphansChild", "root_pid_reused", "ConformDrift"),
