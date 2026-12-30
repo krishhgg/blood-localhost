@@ -84,6 +84,8 @@ pub struct RuntimeState {
     pub store_recovery_attempts: u64 = 0u64,
     pub pending_port_releases: Vec<PendingPortRelease> = [],
     priv failed_starts: Vec<FailedStart> = [],
+    /// Launches as they were when they became ready and their `service.ready` could not be saved.
+    priv unsent_ready: Vec<bdev.runtime.SupervisedLaunch> = [],
     /// Process runs whose open streams both proxies must end.
     priv revoked_runs: Vec<str> = [],
     pub next_inspection_ns: u64 = 0u64,
@@ -102,9 +104,11 @@ pub fn RuntimeState.is_store_fenced(rt: RuntimeState) -> bool {
     rt.store_sync_degraded || rt.store.needs_reconcile()
 }
 
-/// Returns `true` whenever the daemon needs scheduled store recovery or pending port release.
+/// Returns `true` whenever the daemon needs scheduled store recovery or pending port release, or
+/// has a `service.ready` left to send.
 pub fn RuntimeState.needs_store_recovery(rt: RuntimeState) -> bool {
     rt.is_store_fenced() || !rt.pending_port_releases.is_empty() || !rt.failed_starts.is_empty()
+        || !rt.unsent_ready.is_empty()
         || !rt.unrecorded_launches.is_empty() || !rt.unused_intents.is_empty()
 }
 
@@ -790,6 +794,9 @@ pub fn try_recover_store_sync_with_store(
             rt.store.reconcile_from_disk_with_store()?
         }
         reconcile_live_launches_against_store_with_store(mut rt)?
+        // The store works again. Otherwise the events would be refused because of an earlier attempt.
+        rt.store_sync_degraded = false
+        send_unsent_ready_with_store(mut rt)?
         Result.Ok(())
     } catch {
         err => Result.Err(err),
@@ -848,6 +855,43 @@ priv fn try_publish_daemon_event_with_store(
             }
             .None
         },
+    }
+}
+
+/// Publishes `service.ready` for the launch that has just become ready, if it is still published and saved like that (see
+/// `ready_record_of`). Its stop may have been claimed since, for example because its checkout was found removed. If the
+/// event cannot be saved, the store has to recover first, and that sends it.
+priv fn publish_ready_with_store(
+    mut rt: RuntimeState, service_id: bdev.kernel.ServiceId, incarnation: bdev.kernel.Incarnation, data_json: str,
+) needs { std.sys.Clock, bdev.identity.Store } {
+    let launches = rt.supervisor.launches_snapshot()
+    for i in 0u64..launches.len() {
+        let held = launches[i]
+        if held.service_id != service_id || held.incarnation != incarnation || ready_record_of(rt.store, held).is_none() { continue }
+        if try_publish_daemon_event_with_store(mut rt, "service.ready", data_json).is_none() { rt.unsent_ready.push(held.clone()) }
+        return
+    }
+}
+
+/// Sends each `service.ready` that could not be saved, if its launch has been published without a break since
+/// then and `ready_record_of` still finds it.
+priv fn send_unsent_ready_with_store(
+    mut rt: RuntimeState,
+) needs { std.sys.Clock, bdev.identity.Store } fails { Error } {
+    let waiting = std.mem.replace<Vec<bdev.runtime.SupervisedLaunch>>(mut rt.unsent_ready, [])
+    for w in 0u64..waiting.len() {
+        let launches = rt.supervisor.launches_snapshot()
+        for i in 0u64..launches.len() {
+            let now = launches[i]
+            if !now.same_run(waiting[w]) { continue }
+            let .Some(rec) = ready_record_of(rt.store, now) else { continue }
+            let sent = try_publish_daemon_event_with_store(mut rt, "service.ready", format_reval_event_json(rec.service_id,
+                rec.incarnation, rt.store.generation_for(rec.service_id), "ready", .Some(now.root_process.pid)))
+            if sent.is_none() && rt.is_store_fenced() {
+                for rest in w..waiting.len() { rt.unsent_ready.push(waiting[rest].clone()) }
+                fail store_sync_degraded_error(rt)
+            }
+        }
     }
 }
 
@@ -3356,7 +3400,7 @@ priv fn ownership_lost_failure() -> bdev.contract.FailureDetail {
 /// stay. Nothing is persisted, because a restarted daemon verifies the launch from scratch.
 /// `service.not_ready` is published once for each reason. If that fails, or if the launch was adopted with a
 /// reason that nobody has heard of, only a later call before the launch is ready again makes up for it. That
-/// can be at the beginning of the check that then makes the launch ready. A lost `service.ready` is not sent later.
+/// can be at the beginning of the check that then makes the launch ready.
 priv fn withdraw_launch_readiness(
     mut rt: RuntimeState, service_id: str, mut handle: bdev.runtime.SupervisedLaunch, loss: bdev.runtime.ReadinessLoss,
 ) -> Option<Event> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
@@ -3817,6 +3861,29 @@ priv fn drive_adopted_probe_event(
     std.sys.Poll,
     bdev.runtime.OsProcSys,
 } {
+    provide { bdev.identity.Store.AlreadyLocked } {
+        drive_adopted_probe_event_with_store(mut runtime, mut poller, mut conns, mut tasks, idx, ev)
+    }
+}
+
+priv fn drive_adopted_probe_event_with_store(
+    mut runtime: RuntimeState,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ClientConn>,
+    mut tasks: Vec<AdoptedRevalidation>,
+    idx: u64,
+    ev: std.sys.PollEvent,
+) needs {
+    bdev.identity.Store,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.ProcSys,
+    std.sys.Net,
+    std.sys.Poll,
+    bdev.runtime.OsProcSys,
+} {
     if idx >= tasks.len() {
         return
     }
@@ -4014,16 +4081,14 @@ priv fn drive_adopted_probe_event(
             }
             match verified_ep_opt {
                 .Some(_) => {
-                    let committed = provide { bdev.identity.Store.AlreadyLocked } {
-                        commit_verified_launch_with_store(mut runtime, tasks[idx].service_id, fresh_handle, true)
-                    }
-                    if !committed {
+                    if !commit_verified_launch_with_store(mut runtime, tasks[idx].service_id, fresh_handle, true) {
                         tasks[idx].next_attempt_ns = std.sys.Clock.now() + tasks[idx].retry_interval_ns
                         return
                     }
-                    let _ = try_publish_daemon_event(
+                    publish_ready_with_store(
                         mut runtime,
-                        "service.ready",
+                        sid,
+                        inc,
                         format_reval_event_json(
                             tasks[idx].service_id,
                             tasks[idx].incarnation,
