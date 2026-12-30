@@ -6,9 +6,33 @@ namespace bdev.transport
 // Shared thread-safe recording observer for verifying lifecycle events
 // ---------------------------------------------------------------------------
 
+/// What the proxy reported about one accepted WebSocket.
+priv struct SeenSocket {
+    host: str,
+    public_port: u16,
+    is_tls: bool,
+    target: str,
+    origin: Option<str>,
+    protocol: Option<str>,
+}
+
+/// What the policy says about a reported socket. These tests send `Host` and `Origin` without a port,
+/// so their proxies are told that their public port is 80. A port in `Host` is not used either way.
+priv fn classify_seen(seen: SeenSocket, adapter: bdev.adapters.AdapterKind) -> bdev.adapters.WsClassification {
+    let origin = "${if seen.is_tls { "https" } else { "http" }}://${seen.host.split(":")[0u64]}:${seen.public_port}"
+    classify_seen_under(seen, bdev.adapters.default_ws_policy(adapter, origin))
+}
+
+priv fn classify_seen_under(seen: SeenSocket, policy: bdev.adapters.WsPolicy) -> bdev.adapters.WsClassification {
+    bdev.adapters.classify_websocket(policy, bdev.adapters.WsUpgradeRequest {
+        request_target: seen.target.clone(), negotiated_subprotocol: seen.protocol.clone(), origin: seen.origin.clone(),
+    })
+}
+
 priv struct RecordedEvents {
-    phases: Vec<(WritePhase, WritePhase)>,
-    ws_upgraded: Vec<(SocketKind, Option<str>)>,
+    phases: Vec<(bdev.kernel.WritePhase, bdev.kernel.WritePhase)>,
+    ws_upgraded: Vec<SeenSocket>,
+    ws_closed: u64,
     ws_rejected: Vec<u16>,
     ambiguous_count: u64,
     stripped_cookies: u64,
@@ -17,7 +41,7 @@ priv struct RecordedEvents {
     peak_stream_c2u: u64,
     peak_stream_u2c: u64,
     outcomes: Vec<TerminalOutcome>,
-    closed_phases: Vec<WritePhase>,
+    closed_phases: Vec<bdev.kernel.WritePhase>,
     request_ids: Vec<str>,
 }
 
@@ -27,8 +51,9 @@ priv struct SharedObserver {
 
 priv fn new_event_store() -> std.sync.Shared<std.sync.Mutex<RecordedEvents>> {
     let init = RecordedEvents {
-        phases: Vec.new<(WritePhase, WritePhase)>(),
-        ws_upgraded: Vec.new<(SocketKind, Option<str>)>(),
+        phases: Vec.new<(bdev.kernel.WritePhase, bdev.kernel.WritePhase)>(),
+        ws_upgraded: [],
+        ws_closed: 0u64,
         ws_rejected: Vec.new<u16>(),
         ambiguous_count: 0u64,
         stripped_cookies: 0u64,
@@ -37,7 +62,7 @@ priv fn new_event_store() -> std.sync.Shared<std.sync.Mutex<RecordedEvents>> {
         peak_stream_c2u: 0u64,
         peak_stream_u2c: 0u64,
         outcomes: Vec.new<TerminalOutcome>(),
-        closed_phases: Vec.new<WritePhase>(),
+        closed_phases: Vec.new<bdev.kernel.WritePhase>(),
         request_ids: Vec.new<str>(),
     }
     std.sync.Shared.new_mutex<RecordedEvents>(move init)
@@ -62,10 +87,12 @@ impl RequestObserver for SharedObserver {
                     st.stripped_cookies += parent_cookie_stripped
                 })
             },
-            RequestEvent.WebSocketUpgraded { request_id: _, kind, protocol } => {
-                let proto_copy = protocol.clone()
+            RequestEvent.WebSocketUpgraded { request_id: _, process_run_id: _, is_tls, host, public_port, target, origin, protocol } => {
+                let seen = SeenSocket {
+                    host: host.clone(), public_port, is_tls, target: target.clone(), origin: origin.clone(), protocol: protocol.clone(),
+                }
                 std.sync.Shared.with_mutex<RecordedEvents, ()>(obs.state, |mut st: RecordedEvents| {
-                    st.ws_upgraded.push((kind, proto_copy.clone()))
+                    st.ws_upgraded.push(seen.clone())
                 })
             },
             RequestEvent.WebSocketRejected { request_id: _, status } => {
@@ -81,6 +108,7 @@ impl RequestObserver for SharedObserver {
             RequestEvent.ExchangeClosed {
                 request_id: _,
                 awaited_admission: _,
+                websocket,
                 phase,
                 outcome,
                 bytes_to_upstream: _,
@@ -95,6 +123,7 @@ impl RequestObserver for SharedObserver {
                     if peak_u2c_buf > st.peak_u2c { st.peak_u2c = peak_u2c_buf }
                     if peak_stream_c2u_buf > st.peak_stream_c2u { st.peak_stream_c2u = peak_stream_c2u_buf }
                     if peak_stream_u2c_buf > st.peak_stream_u2c { st.peak_stream_u2c = peak_stream_u2c_buf }
+                    if websocket { st.ws_closed += 1u64 }
                     st.outcomes.push(outcome)
                     st.closed_phases.push(phase)
                 })
@@ -160,6 +189,8 @@ priv fn run_plain_proxy_worker(
     ctrl_ch: std.sync.Channel<ProxyControl>,
     obs_store: std.sync.Shared<std.sync.Mutex<RecordedEvents>>,
 ) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    // Without this, a bind that fails leaves the caller waiting for the control for ever.
+    errdefer ctrl_ch.close()
     let obs = SharedObserver { state: obs_store.share() }
     defer obs.release()
     let (proxy, control) = BoundProxy.bind(cfg, .None)?
@@ -171,7 +202,6 @@ priv fn run_plain_proxy_worker(
         target: RouteTarget {
             addr: target.addr,
             linkage: target.linkage.clone(),
-            ws_policy: target.ws_policy.clone(),
         },
     }
     proxy.run<StaticRouteResolver, SharedObserver>(mut resolver, mut obs)?
@@ -184,6 +214,8 @@ priv fn run_tls_proxy_worker(
     ctrl_ch: std.sync.Channel<ProxyControl>,
     obs_store: std.sync.Shared<std.sync.Mutex<RecordedEvents>>,
 ) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    // Without this, a bind that fails leaves the caller waiting for the control for ever.
+    errdefer ctrl_ch.close()
     let obs = SharedObserver { state: obs_store.share() }
     defer obs.release()
     let tls_server = try {
@@ -200,7 +232,6 @@ priv fn run_tls_proxy_worker(
         target: RouteTarget {
             addr: target.addr,
             linkage: target.linkage.clone(),
-            ws_policy: target.ws_policy.clone(),
         },
     }
     proxy.run<StaticRouteResolver, SharedObserver>(mut resolver, mut obs)?
@@ -598,7 +629,7 @@ test "poll table generation counter ignores stale events on reused slots" {
     }
 }
 
-test "request smuggling rejection, parent-domain cookie detection, and WebSocket classification" {
+test "request smuggling rejection, and parent-domain cookie detection" {
     let limits = http.ConnLimits { max_head: 65536u64, max_headers: 128u64, max_body: 0u64 }
 
     let smuggle = "POST /api HTTP/1.1\r\nHost: web.bdev.localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"
@@ -633,19 +664,6 @@ test "request smuggling rejection, parent-domain cookie detection, and WebSocket
     assert set_cookie_targets_parent_domain("sid=1; Domain=localhost; Path=/", "bdev.localhost")
     assert !set_cookie_targets_parent_domain("sid=1; Path=/; HttpOnly", "bdev.localhost")
     assert !set_cookie_targets_parent_domain("sid=1; Domain=web-4c91e0b2.bdev.localhost; Path=/", "bdev.localhost")
-
-    let vite_policy = WebSocketClassificationPolicy { adapter: AdapterKind.Vite }
-    let next_policy = WebSocketClassificationPolicy { adapter: AdapterKind.NextJs }
-    let unknown_policy = WebSocketClassificationPolicy {}
-    assert classify_websocket_kind(vite_policy, "/", .Some("vite-hmr")) == SocketKind.Hmr
-    assert classify_websocket_kind(vite_policy, "/", .Some("vite-ping")) == SocketKind.Hmr
-    assert classify_websocket_kind(next_policy, "/_next/webpack-hmr?page=/", .None) == SocketKind.Hmr
-    assert classify_websocket_kind(next_policy, "/_next/hmr", .None) == SocketKind.Hmr
-    assert classify_websocket_kind(next_policy, "/_next/turbopack-hmr", .None) == SocketKind.Hmr
-    assert classify_websocket_kind(unknown_policy, "/_next/hmr", .Some("vite-hmr")) == SocketKind.Stateful
-    assert classify_websocket_kind(vite_policy, "/ws/chat", .Some("chat.v1")) == SocketKind.Stateful
-    assert classify_websocket_kind(vite_policy, "/api/hmr-metrics", .None) == SocketKind.Stateful
-    assert classify_websocket_kind(vite_policy, "/@vite/custom", .Some("app-hmr")) == SocketKind.Stateful
 }
 
 // ---------------------------------------------------------------------------
@@ -852,11 +870,10 @@ test "go-nogo 3a: ws upgrade negotiates vite-hmr, preserves post-101 trailing by
         let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
         defer close_ctrl_channel(move ctrl_ch)
 
-        let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false }
+        let cfg = ProxyConfig { bind_port: 0u16, public_port: .Some(80u16), bind_ipv6: false }
         let target = RouteTarget {
             addr: std.sys.SocketAddr.localhost(up_port),
             linkage: TraceLinkage { preview_id: "vite-app", generation: 1u64 },
-            ws_policy: WebSocketClassificationPolicy { adapter: AdapterKind.Vite },
         }
         let client_key = "dGhlIHNhbXBsZSBub25jZQ=="
         let expected_accept = http.websocket_accept_key(client_key)
@@ -906,7 +923,7 @@ test "go-nogo 3a: ws upgrade negotiates vite-hmr, preserves post-101 trailing by
                         let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
                         defer std.sys.Net.close_quiet(move cli)
                         let req = std.bytes.Bytes.new()
-                        req.push_str("GET /@vite/client HTTP/1.1\r\nHost: web.bdev.localhost\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: $client_key\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: vite-hmr\r\n\r\n")
+                        req.push_str("GET / HTTP/1.1\r\nHost: web.bdev.localhost\r\nOrigin: http://web.bdev.localhost\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: $client_key\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: vite-hmr\r\n\r\n")
                         http.ws_encode_frame_into(mut req, true, 1u8, "client-pipelined", .Some([1u8, 2u8, 3u8, 4u8]))
                         send_all(cli, req.view_of())?
 
@@ -945,8 +962,9 @@ test "go-nogo 3a: ws upgrade negotiates vite-hmr, preserves post-101 trailing by
 
         let ok_ws = std.sync.Shared.with_mutex<RecordedEvents, bool>(obs_store, |mut st: RecordedEvents| -> bool {
             st.ws_upgraded.len() == 1u64
-                && st.ws_upgraded[0].0 == SocketKind.Hmr
-                && st.ws_upgraded[0].1 == .Some("vite-hmr")
+                && classify_seen(st.ws_upgraded[0], bdev.adapters.AdapterKind.Vite).kind == bdev.kernel.RequestKind.HmrWebSocket
+                && st.ws_upgraded[0].protocol == .Some("vite-hmr")
+                && st.ws_closed == 1u64
         })
         assert ok_ws
     }
@@ -1149,7 +1167,8 @@ test "go-nogo 4: TLS 1.3 HTTPS and wss:// to web-4c91e0b2.bdev.localhost over lo
         }
 
         let stateful_ok = std.sync.Shared.with_mutex<RecordedEvents, bool>(obs_store, |mut st: RecordedEvents| -> bool {
-            st.ws_upgraded.len() == 1u64 && st.ws_upgraded[0].0 == SocketKind.Stateful
+            st.ws_upgraded.len() == 1u64 && st.ws_upgraded[0].is_tls
+                && classify_seen(st.ws_upgraded[0], bdev.adapters.AdapterKind.Custom).kind == bdev.kernel.RequestKind.StatefulWebSocket
         })
         assert stateful_ok
         bundle.wipe_key()
@@ -1353,10 +1372,10 @@ test "go-nogo 6: post-commit upstream reset returns 502 ambiguous-upstream-failu
         let obs_ok = std.sync.Shared.with_mutex<RecordedEvents, bool>(obs_store, |mut st: RecordedEvents| -> bool {
             st.ambiguous_count == 1u64
                 && st.phases.len() >= 2u64
-                && st.phases[0].0 == WritePhase.PreCommit
-                && st.phases[0].1 == WritePhase.Committed
-                && st.phases[1].0 == WritePhase.Committed
-                && st.phases[1].1 == WritePhase.Ambiguous
+                && st.phases[0].0 == bdev.kernel.WritePhase.PreCommit
+                && st.phases[0].1 == bdev.kernel.WritePhase.Committed
+                && st.phases[1].0 == bdev.kernel.WritePhase.Committed
+                && st.phases[1].1 == bdev.kernel.WritePhase.Ambiguous
         })
         assert obs_ok
     }
@@ -2038,56 +2057,7 @@ test "regression: multiple 103 Early Hints respect downstream leg buffer backpre
 }
 
 test "regression F6: fail-closed WebSocket classification obeys adapter rules and negotiated-protocol precedence" {
-    // 1. Unit checks across all adapter kinds.
-    let unknown = WebSocketClassificationPolicy {}
-    assert classify_websocket_kind(unknown, "/", .Some("vite-hmr")) == SocketKind.Stateful
-    assert classify_websocket_kind(unknown, "/_next/hmr", .None) == SocketKind.Stateful
-    assert classify_websocket_kind(unknown, "/api/hmr-metrics", .Some("app-hmr")) == SocketKind.Stateful
-
-    let vite_paths: Vec<str> = Vec.new<str>()
-    vite_paths.push("/__vite_hmr")
-    let vite_with_path = WebSocketClassificationPolicy {
-        adapter: AdapterKind.Vite,
-        base_path: "/sub",
-        hmr_paths: vite_paths,
-    }
-    assert classify_websocket_kind(vite_with_path, "/sub/__vite_hmr", .None) == SocketKind.Hmr
-    // Unrecognized negotiated protocol ALWAYS wins -> Stateful even on Vite HMR path!
-    assert classify_websocket_kind(vite_with_path, "/sub/__vite_hmr", .Some("custom-chat")) == SocketKind.Stateful
-    assert classify_websocket_kind(vite_with_path, "/sub/", .Some("app-hmr")) == SocketKind.Stateful
-    assert classify_websocket_kind(vite_with_path, "/sub/@vite/client", .None) == SocketKind.Stateful
-    assert classify_websocket_kind(vite_with_path, "/sub/hmr", .None) == SocketKind.Stateful
-    assert classify_websocket_kind(vite_with_path, "/sub/", .Some("vite-hmr")) == SocketKind.Hmr
-    assert classify_websocket_kind(vite_with_path, "/sub/", .Some("vite-ping")) == SocketKind.Hmr
-    // Exact case-sensitive subprotocol matching per RFC 6455 §4.1.
-    assert classify_websocket_kind(vite_with_path, "/sub/", .Some("VITE-HMR")) == SocketKind.Stateful
-    assert classify_websocket_kind(vite_with_path, "/sub/", .Some("VITE-PING")) == SocketKind.Stateful
-
-    let next_base = WebSocketClassificationPolicy { adapter: AdapterKind.NextJs, base_path: "/portal" }
-    assert classify_websocket_kind(next_base, "/portal/_next/hmr?id=1", .None) == SocketKind.Hmr
-    assert classify_websocket_kind(next_base, "/portal/_next/webpack-hmr", .None) == SocketKind.Hmr
-    assert classify_websocket_kind(next_base, "/portal/_next/turbopack-hmr", .None) == SocketKind.Hmr
-    assert classify_websocket_kind(next_base, "/portal/_next/hmr", .Some("custom-chat")) == SocketKind.Stateful
-    assert classify_websocket_kind(next_base, "/_next/hmr", .None) == SocketKind.Stateful
-    assert classify_websocket_kind(next_base, "/portal/_next/hmr-extra", .None) == SocketKind.Stateful
-
-    let c_paths: Vec<str> = Vec.new<str>()
-    c_paths.push("/dev/reload")
-    let c_protos: Vec<str> = Vec.new<str>()
-    c_protos.push("dev-reload.v1")
-    let custom = WebSocketClassificationPolicy {
-        adapter: AdapterKind.Custom,
-        hmr_paths: c_paths,
-        hmr_protocols: c_protos,
-    }
-    assert classify_websocket_kind(custom, "/dev/reload", .None) == SocketKind.Hmr
-    assert classify_websocket_kind(custom, "/any", .Some("dev-reload.v1")) == SocketKind.Hmr
-    assert classify_websocket_kind(custom, "/any", .Some("DEV-RELOAD.V1")) == SocketKind.Stateful
-    assert classify_websocket_kind(custom, "/dev/reload", .Some("DEV-RELOAD.V1")) == SocketKind.Stateful
-    assert classify_websocket_kind(custom, "/dev/reload", .Some("other-app")) == SocketKind.Stateful
-    assert classify_websocket_kind(custom, "/api/hmr-metrics", .Some("app-hmr")) == SocketKind.Stateful
-
-    // 2. Live proxy test: client offers `vite-hmr, custom-chat`, server negotiates `custom-chat` -> Stateful!
+    // The client offers `vite-hmr, custom-chat`, server negotiates `custom-chat` -> Stateful!
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let (up_listener, up_port) = bind_test_upstream()?
         defer std.sys.Net.close_quiet(move up_listener)
@@ -2096,11 +2066,10 @@ test "regression F6: fail-closed WebSocket classification obeys adapter rules an
         let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
         defer close_ctrl_channel(move ctrl_ch)
 
-        let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false }
+        let cfg = ProxyConfig { bind_port: 0u16, public_port: .Some(80u16), bind_ipv6: false }
         let target = RouteTarget {
             addr: std.sys.SocketAddr.localhost(up_port),
             linkage: TraceLinkage { preview_id: "vite-app", generation: 1u64 },
-            ws_policy: WebSocketClassificationPolicy { adapter: AdapterKind.Vite },
         }
         let ws_key = "dGhlIHNhbXBsZSBub25jZQ=="
         let accept = http.websocket_accept_key(ws_key)
@@ -2127,7 +2096,7 @@ test "regression F6: fail-closed WebSocket classification obeys adapter rules an
                     try {
                         let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
                         defer std.sys.Net.close_quiet(move cli)
-                        let req = "GET /api/hmr-metrics HTTP/1.1\r\nHost: web.bdev.localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $ws_key\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: vite-hmr, custom-chat\r\n\r\n"
+                        let req = "GET / HTTP/1.1\r\nHost: web.bdev.localhost\r\nOrigin: http://web.bdev.localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $ws_key\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: vite-hmr, custom-chat\r\n\r\n"
                         send_all(cli, req)?
                         let got = read_until_eof(cli)?.to_str() ?? ""
                         got.starts_with("HTTP/1.1 101 ")
@@ -2145,8 +2114,9 @@ test "regression F6: fail-closed WebSocket classification obeys adapter rules an
 
         let classified_stateful = std.sync.Shared.with_mutex<RecordedEvents, bool>(obs_store, |mut st: RecordedEvents| -> bool {
             st.ws_upgraded.len() == 1u64
-                && st.ws_upgraded[0].0 == SocketKind.Stateful
-                && st.ws_upgraded[0].1 == .Some("custom-chat")
+                && classify_seen(st.ws_upgraded[0], bdev.adapters.AdapterKind.Vite).reason
+                    == bdev.adapters.WsClassificationReason.SubprotocolMismatch
+                && st.ws_upgraded[0].protocol == .Some("custom-chat")
         })
         assert classified_stateful
     }
@@ -2455,7 +2425,7 @@ test "regression F9a: failed tunnel upstream write reports Aborted outcome and n
             st.outcomes.len() == 1u64
                 && st.outcomes[0] == TerminalOutcome.Aborted
                 && st.closed_phases.len() == 1u64
-                && st.closed_phases[0] != WritePhase.Complete
+                && st.closed_phases[0] != bdev.kernel.WritePhase.Complete
         })
         assert aborted_only
     }
@@ -2545,7 +2515,6 @@ test "regression P1a: rejects upstream 101 with unoffered, case-mismatched, dupl
         let target = RouteTarget {
             addr: std.sys.SocketAddr.localhost(up_port),
             linkage: TraceLinkage { preview_id: "ws-rfc6455-app", generation: 1u64 },
-            ws_policy: WebSocketClassificationPolicy { adapter: AdapterKind.Vite },
         }
         let ws_key = "dGhlIHNhbXBsZSBub25jZQ=="
         let accept = http.websocket_accept_key(ws_key)
@@ -2700,21 +2669,14 @@ test "regression P1b: case-distinct negotiated subprotocol preserves exact case 
         let ch_custom = std.sync.Channel.new<ProxyControl>(1u64)
         defer close_ctrl_channel(move ch_custom)
 
-        let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false }
+        let cfg = ProxyConfig { bind_port: 0u16, public_port: .Some(80u16), bind_ipv6: false }
         let vite_target = RouteTarget {
             addr: std.sys.SocketAddr.localhost(up_port),
             linkage: TraceLinkage { preview_id: "vite-case-app", generation: 1u64 },
-            ws_policy: WebSocketClassificationPolicy { adapter: AdapterKind.Vite },
         }
-        let custom_protos: Vec<str> = Vec.new<str>()
-        custom_protos.push("dev-reload.v1")
         let custom_target = RouteTarget {
             addr: std.sys.SocketAddr.localhost(up_port),
             linkage: TraceLinkage { preview_id: "custom-case-app", generation: 1u64 },
-            ws_policy: WebSocketClassificationPolicy {
-                adapter: AdapterKind.Custom,
-                hmr_protocols: custom_protos,
-            },
         }
         let ws_key = "dGhlIHNhbXBsZSBub25jZQ=="
         let accept = http.websocket_accept_key(ws_key)
@@ -2752,12 +2714,12 @@ test "regression P1b: case-distinct negotiated subprotocol preserves exact case 
                     try {
                         let cli1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(cv.port()), .None)?
                         defer std.sys.Net.close_quiet(move cli1)
-                        send_all(cli1, "GET / HTTP/1.1\r\nHost: web.bdev.localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $ws_key\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: VITE-HMR\r\n\r\n")?
+                        send_all(cli1, "GET / HTTP/1.1\r\nHost: web.bdev.localhost\r\nOrigin: http://web.bdev.localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $ws_key\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: VITE-HMR\r\n\r\n")?
                         resp_vite = read_until_eof(cli1)?
 
                         let cli2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(cc.port()), .None)?
                         defer std.sys.Net.close_quiet(move cli2)
-                        send_all(cli2, "GET / HTTP/1.1\r\nHost: web.bdev.localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $ws_key\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: DEV-RELOAD.V1\r\n\r\n")?
+                        send_all(cli2, "GET / HTTP/1.1\r\nHost: web.bdev.localhost\r\nOrigin: http://web.bdev.localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $ws_key\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: DEV-RELOAD.V1\r\n\r\n")?
                         resp_custom = read_until_eof(cli2)?
                         true
                     } catch {
@@ -2784,15 +2746,24 @@ test "regression P1b: case-distinct negotiated subprotocol preserves exact case 
         assert (resp_custom.to_str() ?? "").starts_with("HTTP/1.1 101 Switching Protocols\r\n")
         assert (resp_custom.to_str() ?? "").contains("Sec-WebSocket-Protocol: DEV-RELOAD.V1\r\n")
 
+        let custom_policy = bdev.adapters.WsPolicy {
+            adapter: bdev.adapters.AdapterKind.Custom,
+            hmr_rules: [bdev.adapters.HmrWebSocketRule {
+                path: "/", allowed_subprotocols: ["dev-reload.v1"], allow_empty_subprotocol: false,
+                allowed_origins: ["http://web.bdev.localhost"], target_port: .None, client_port: .None, protocol: .None,
+            }],
+        }
         let vite_stateful = std.sync.Shared.with_mutex<RecordedEvents, bool>(obs_vite, |mut st: RecordedEvents| -> bool {
             st.ws_upgraded.len() == 1u64
-                && st.ws_upgraded[0].0 == SocketKind.Stateful
-                && st.ws_upgraded[0].1 == .Some("VITE-HMR")
+                && classify_seen(st.ws_upgraded[0], bdev.adapters.AdapterKind.Vite).reason
+                    == bdev.adapters.WsClassificationReason.SubprotocolMismatch
+                && st.ws_upgraded[0].protocol == .Some("VITE-HMR")
         })
         let custom_stateful = std.sync.Shared.with_mutex<RecordedEvents, bool>(obs_custom, |mut st: RecordedEvents| -> bool {
             st.ws_upgraded.len() == 1u64
-                && st.ws_upgraded[0].0 == SocketKind.Stateful
-                && st.ws_upgraded[0].1 == .Some("DEV-RELOAD.V1")
+                && classify_seen_under(st.ws_upgraded[0], custom_policy).reason
+                    == bdev.adapters.WsClassificationReason.SubprotocolMismatch
+                && st.ws_upgraded[0].protocol == .Some("DEV-RELOAD.V1")
         })
         assert vite_stateful
         assert custom_stateful
@@ -3001,6 +2972,7 @@ test "BoundProxy.run_with_local handles local control, structured Respond, and U
 
         scope {
             let proxy_task = fork {
+                errdefer ctrl_ch.close()
                 let no_tls: Option<tls.TlsServer> = .None
                 let (proxy, ctrl) = BoundProxy.bind(ProxyConfig { bind_port: 0u16, bind_ipv6: false }, move no_tls)?
                 match ctrl_ch.try_send(move ctrl) {
@@ -3127,9 +3099,13 @@ impl LocalHttpHandler for JudgingHandler {
 }
 
 priv fn answers_within(fd: std.os.Fd, ms: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    readable_within(fd.borrow().raw_fd(), ms)?
+}
+
+priv fn readable_within(fd: i32, ms: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
-    std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+    std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
     let ready: Vec<std.sys.PollEvent> = []
     std.sys.Poll.wait(mut poller, mut ready, .Some(ms * 1_000_000u64))?
     !ready.is_empty()
@@ -3171,6 +3147,7 @@ test "a local request is judged by its head, its body has a deadline, and a refu
 
         scope {
             let proxy_task = fork {
+                errdefer ctrl_ch.close()
                 let no_tls: Option<tls.TlsServer> = .None
                 let (proxy, ctrl) = BoundProxy.bind(ProxyConfig {
                     bind_port: 0u16, bind_ipv6: false, local_body_timeout_ms: 400u64,
@@ -3236,6 +3213,110 @@ test "a local request is judged by its head, its body has a deadline, and a refu
         assert slow >= 400u64 && slow < 4_000u64
         assert std.sync.Shared.with_mutex<u64, u64>(handed, |mut n: u64| -> u64 { n }) == 2u64
     }
+}
+
+/// The real clock, and what `TimePassesAfterRead` has added to it.
+priv layer AddedClock(move added_ns: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 {
+        std.sys.Clock.now() + std.sync.Shared.with_mutex<u64, u64>(added_ns, |mut n: u64| -> u64 { n })
+    }
+    ..
+}
+
+/// Right after a read that ends with `late` 5 seconds pass, and after one that ends with `soon` 2 seconds.
+priv layer TimePassesAfterRead(move added_ns: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Net needs { std.sys.Net } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        let text = (into.to_str() ?? "").trim()
+        let passes = if n == 0u64 { 0u64 } else if text.ends_with("late") { 5_000_000_000u64 } else if text.ends_with("soon") { 2_000_000_000u64 } else { 0u64 }
+        std.sync.Shared.with_mutex<u64, ()>(added_ns, |mut total: u64| { total += passes })
+        n
+    }
+    ..
+}
+
+test "a control request has its time from the read of its head, and is not carried out if the time is over at the check of its body" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+        let handed = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex<u64>(move handed)
+        let added_ns = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex<u64>(move added_ns)
+        let seen: Vec<str> = []
+
+        scope {
+            let proxy_task = fork {
+                errdefer ctrl_ch.close()
+                let no_tls: Option<tls.TlsServer> = .None
+                let (proxy, ctrl) = BoundProxy.bind(ProxyConfig {
+                    bind_port: 0u16, bind_ipv6: false, local_body_timeout_ms: 5_000u64,
+                }, move no_tls)?
+                match ctrl_ch.try_send(move ctrl) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { item.stop(); item.release() },
+                }
+                let res = LocalOrRespondResolver { upstream_port: 1u16 }
+                let loc = JudgingHandler { handed: handed.share() }
+                let obs = NoopObserver {}
+                let run_res: Result<(), std.sys.IoError> = provide { AddedClock(added_ns.share()), TimePassesAfterRead(added_ns.share()) } {
+                    try {
+                        proxy.run_with_local<LocalOrRespondResolver, JudgingHandler, NoopObserver>(mut res, mut loc, mut obs)?
+                        Result.Ok(())
+                    } catch { err => Result.Err(err) }
+                }
+                let JudgingHandler { handed: h } = move loc
+                std.sync.Shared.release_mutex<u64>(move h)
+                assert run_res.is_ok()
+            }
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let port = control.port()
+                    let post = "POST /v1/a HTTP/1.1\r\nHost: bdev.localhost:${port}\r\nContent-Length: 6\r\n\r\n"
+                    for word in ["late", "soon"] {
+                        seen.push("$word, last bytes: ${ask_in_parts(port, [post.clone(), "ab", word.clone()])}")
+                        seen.push("$word, with the head: ${ask_in_parts(port, ["${post}ab${word}"])}")
+                        // Time that passes before the daemon has the head does not count.
+                        let before_the_rest = post.replace("\r\n\r\n", "\r\nX-Gap: ${word}\r\n\r\n")
+                        seen.push("$word, before the rest: ${ask_in_parts(port, [before_the_rest, "ab", "soon"])}")
+                        seen.push("$word, no body: ${ask_in_parts(port, ["GET /v1/a HTTP/1.1\r\nHost: bdev.localhost:${port}\r\nX-Gap: ${word}\r\n\r\n"])}")
+                    }
+                },
+            }
+            let _ = std.tasks.Task.join(move proxy_task)
+        }
+        assert std.text.join(seen, "\n") == std.text.join([
+            "late, last bytes: 408 REQUEST_BODY_TIMEOUT",
+            "late, with the head: 200 handed ablate",
+            "late, before the rest: 200 handed absoon",
+            "late, no body: 200 handed",
+            "soon, last bytes: 200 handed absoon",
+            "soon, with the head: 200 handed absoon",
+            "soon, before the rest: 200 handed absoon",
+            "soon, no body: 200 handed",
+        ], "\n")
+        assert std.sync.Shared.with_mutex<u64, u64>(handed, |mut n: u64| -> u64 { n }) == 7u64
+    }
+}
+
+/// Sends the parts 60 ms apart. Returns the status with the error code or the body.
+priv fn ask_in_parts(port: u16, parts: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        for i in 0u64..parts.len() {
+            if i > 0u64 { std.sys.Clock.sleep(std.time.millis(60)) }
+            send_all(fd, parts[i])?
+        }
+        if !answers_within(fd, 5_000u64)? { return "no answer" }
+        let text = read_until_eof(fd)?.to_str() ?? "not UTF-8"
+        let cut = text.find("\r\n\r\n") ?? 0u64
+        let body = text[(cut + 4u64)..text.len()].trim()
+        "${text[9u64..12u64]} ${if body.contains("\"REQUEST_BODY_TIMEOUT\"") { "REQUEST_BODY_TIMEOUT" } else { body }}"
+    } catch { std.sys.IoError { .. } => "the connection broke" }
 }
 
 /// Lets a request wait once, sends it to a live app, and refuses it at the check that follows the connect.
@@ -3350,9 +3431,12 @@ test "a request that is refused after its app was connected, or that waited in v
         let mib = "0123456789abcdef"
         while mib.len() < 1_048_576u64 { mib = "${mib}${mib}" }
         let seen: Vec<str> = []
+        let obs_store = new_event_store()
+        defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
 
         scope {
             let proxy_task = fork {
+                errdefer ctrl_ch.close()
                 let no_tls: Option<tls.TlsServer> = .None
                 let (proxy, ctrl) = BoundProxy.bind(ProxyConfig { bind_port: 0u16, bind_ipv6: false }, move no_tls)?
                 match ctrl_ch.try_send(move ctrl) {
@@ -3367,9 +3451,10 @@ test "a request that is refused after its app was connected, or that waited in v
                 }
                 let res = GoneAfterConnectResolver { waker: move waker, upstream_port: up_port }
                 let loc = NoopLocalHandler {}
-                let obs = NoopObserver {}
+                let obs = SharedObserver { state: obs_store.share() }
+                defer obs.release()
                 let run_res: Result<(), std.sys.IoError> = try {
-                    proxy.run_with_local<GoneAfterConnectResolver, NoopLocalHandler, NoopObserver>(mut res, mut loc, mut obs)?
+                    proxy.run_with_local<GoneAfterConnectResolver, NoopLocalHandler, SharedObserver>(mut res, mut loc, mut obs)?
                     Result.Ok(())
                 } catch { err => Result.Err(err) }
                 let GoneAfterConnectResolver { waker: used, upstream_port: _ } = move res
@@ -3404,5 +3489,608 @@ test "a request that is refused after its app was connected, or that waited in v
             "/never true true", "/never true true", "/never true true",
             "/later true true", "/later true true", "/later true true",
         ], "\n")
+        // An app was chosen for the first four and for `/later`, and none of them got a byte of the request.
+        let failed = bdev.kernel.WritePhase.FailedPreCommit
+        let none = bdev.kernel.WritePhase.PreCommit
+        let phases = std.sync.Shared.with_mutex<RecordedEvents, Vec<bdev.kernel.WritePhase>>(
+            obs_store, |mut st: RecordedEvents| -> Vec<bdev.kernel.WritePhase> { st.closed_phases.clone() },
+        )
+        assert phases == [failed, failed, failed, failed, none, none, none, failed, failed, failed]
+    }
+}
+
+/// Waits until a request has begun, or until one has ended. Returns whether that happened within ten seconds.
+priv fn saw_event(obs_store: std.sync.Shared<std.sync.Mutex<RecordedEvents>>, ended: bool) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000u64
+    loop {
+        let seen = std.sync.Shared.with_mutex<RecordedEvents, bool>(
+            obs_store, |mut st: RecordedEvents| -> bool { if ended { !st.closed_phases.is_empty() } else { !st.request_ids.is_empty() } },
+        )
+        if seen { return true }
+        if std.sys.Clock.now() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
+priv fn has_ended(obs_store: std.sync.Shared<std.sync.Mutex<RecordedEvents>>) -> bool {
+    std.sync.Shared.with_mutex<RecordedEvents, bool>(obs_store, |mut st: RecordedEvents| -> bool { !st.closed_phases.is_empty() })
+}
+
+/// The first 12 bytes that come, or less if the connection ends or nothing more comes for ten seconds.
+priv fn read_status(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    while got.len() < 12u64 {
+        if !answers_within(fd, 10_000u64)? { return "nothing for 10 s" }
+        if std.sys.Net.recv_upto(fd, mut got, 12u64 - got.len())? == 0u64 { break }
+    }
+    got.to_str() ?? "not UTF-8"
+}
+
+/// How the task of a proxy ended.
+priv fn how_it_ran(move ran: Result<(), std.sys.IoError>) -> str {
+    match move ran { .Ok(_) => "", .Err(std.sys.IoError { kind, .. }) => ", the proxy failed: $kind" }
+}
+
+/// Connects to a listener that never accepts until its queue is full, so the next connect hangs.
+priv fn fill_accept_queue(port: u16) -> Vec<std.os.TcpConnectStart> needs { std.sys.Net } {
+    let held: Vec<std.os.TcpConnectStart> = []
+    for _ in 0u64..4u64 {
+        match move (try std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port))) {
+            .Ok(started) => held.push(move started),
+            .Err(_) => (),
+        }
+    }
+    move held
+}
+
+test "a request that ends before its first byte reaches the app reports FailedPreCommit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let results: Vec<str> = []
+        for how in ["refused", "timeout", "client left during the connect", "proxy stopped"] {
+            let options = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 1i32 }
+            let up_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), options)?
+            let up_port = std.sys.Net.local_port(up_listener) ?? 0u16
+            let queue: Vec<std.os.TcpConnectStart> = if how == "refused" { [] } else { fill_accept_queue(up_port) }
+            let closed_early: Option<std.os.Fd> = if how == "refused" {
+                std.sys.Net.close_quiet(move up_listener)
+                .None
+            } else { .Some(move up_listener) }
+            let obs_store = new_event_store()
+            defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+            let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+            defer close_ctrl_channel(move ctrl_ch)
+            let client_leaves = how == "client left during the connect"
+            // The proxy does not read from the client during the connect, so it notices only at its end that the client has
+            // left. The limit leaves a slow machine time to look at the request between the two.
+            let connect_ms = if how == "timeout" { 300u64 } else if client_leaves { 4_000u64 } else { 60_000u64 }
+            let cfg = ProxyConfig {
+                bind_port: 0u16, bind_ipv6: false, upstream_connect_timeout_ms: connect_ms,
+            }
+            let target = RouteTarget {
+                addr: std.sys.SocketAddr.localhost(up_port),
+                linkage: TraceLinkage { preview_id: "early-end", generation: 1u64 },
+            }
+            let answer = "none"
+            scope {
+                let proxy_task = fork { run_plain_proxy_worker(cfg, target, ctrl_ch, obs_store)? }
+                let ctrl_opt = recv_control_opt(ctrl_ch)
+                match move ctrl_opt {
+                    .None => (),
+                    .Some(control) => {
+                        defer stop_and_release_control(move control)
+                        answer = try {
+                            let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(control.port()), .None)?
+                            defer std.sys.Net.close_quiet(move cli)
+                            send_all(cli, "POST /order HTTP/1.1\r\nHost: web.bdev.localhost\r\nContent-Length: 2\r\n\r\nhi")?
+                            if client_leaves {
+                                if saw_event(obs_store, false) { "" } else { "not begun" }
+                            } else if how == "proxy stopped" {
+                                let open = saw_event(obs_store, false) && !has_ended(obs_store)
+                                control.stop()
+                                // The client is still there, so only the stop can end the request.
+                                if !open { "not open before" } else if saw_event(obs_store, true) { "ended by the stop" } else { "still open" }
+                            } else { read_status(cli)? }
+                        } catch { std.sys.IoError { kind, .. } => "failed: $kind" }
+                        if client_leaves { answer = "$answer${if has_ended(obs_store) { "over" } else { "still open" }} after the client had left" }
+                        // The stop below ends every request, so the others have to be over before it.
+                        if !saw_event(obs_store, true) { answer = "$answer, never over" }
+                    },
+                }
+                answer = "$answer${how_it_ran(proxy_task.join())}"
+            }
+            let ended = std.sync.Shared.with_mutex<RecordedEvents, str>(obs_store, |mut st: RecordedEvents| -> str {
+                "${st.closed_phases} ${st.outcomes} ${st.phases.len()}"
+            })
+            results.push("$how: $answer $ended")
+            for started in move queue {
+                match move started {
+                    std.os.TcpConnectStart.InProgress { fd } | std.os.TcpConnectStart.Connected { fd } => std.sys.Net.close_quiet(move fd),
+                }
+            }
+            if move closed_early is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+        }
+        assert std.text.join(results, "\n") == std.text.join([
+            "refused: HTTP/1.1 502 [WritePhase.FailedPreCommit] [TerminalOutcome.Aborted] 1",
+            "timeout: HTTP/1.1 504 [WritePhase.FailedPreCommit] [TerminalOutcome.TimedOut] 1",
+            "client left during the connect: still open after the client had left [WritePhase.FailedPreCommit] [TerminalOutcome.TimedOut] 1",
+            "proxy stopped: ended by the stop [WritePhase.FailedPreCommit] [TerminalOutcome.Aborted] 1",
+        ], "\n")
+    }
+}
+
+priv fn close_flag_channel(move ch: std.sync.Channel<bool>) {
+    std.sync.Channel.close_drain<bool>(move ch) { move _ => () }
+}
+
+/// The real network, but the request cannot be written to the app, and the proxy learns that only once the app has answered.
+priv layer AnsweredBeforeWriteNet: std.sys.Net needs { std.sys.Net, std.sys.Poll } {
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        // Only a request begins with "P", an answer with "H".
+        if a.len > 0u64 && a[0u64] == 'P' {
+            let answered = answers_within(fd, 5_000u64)?
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EPIPE }, if answered { "app has gone" } else { "no answer" })
+        }
+        std.sys.Net.send_vectored2(fd, a, b)?
+    }
+    ..
+}
+
+test "a request whose app answered without it and then broke off reports ResponseStarted, because the client has seen the answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let (up_listener, up_port) = bind_test_upstream()?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let obs_store = new_event_store()
+        defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+        let target = RouteTarget {
+            addr: std.sys.SocketAddr.localhost(up_port), linkage: TraceLinkage { preview_id: "early-answer", generation: 1u64 },
+        }
+        let seen = std.sync.Channel.new<bool>(1u64)
+        defer close_flag_channel(move seen)
+        let answer = "none"
+        scope {
+            let proxy_task = fork {
+                provide { AnsweredBeforeWriteNet } {
+                    run_plain_proxy_worker(ProxyConfig { bind_port: 0u16, bind_ipv6: false }, target, ctrl_ch, obs_store)?
+                }
+            }
+            let up_task = fork {
+                if answers_within(up_listener, 5_000u64)? {
+                    let conn = std.sys.Net.accept(up_listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    send_all(conn, "HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\npart")?
+                    // It breaks off only once the client has the status, because an aborted connection may lose what is unread.
+                    let _ = seen.recv() ?? false
+                }
+            }
+            match move recv_control_opt(ctrl_ch) {
+                .None => (),
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    answer = try {
+                        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(control.port()), .None)?
+                        defer std.sys.Net.close_quiet(move cli)
+                        send_all(cli, "POST /order HTTP/1.1\r\nHost: web.bdev.localhost\r\nContent-Length: 2\r\n\r\nhi")?
+                        let status = read_status(cli)?
+                        let _ = seen.try_send(true)
+                        // Client and proxy are still there, so only the app can have ended the request.
+                        let over = saw_event(obs_store, true)
+                        "$status, ${if over { "over by itself" } else { "still open" }}"
+                    } catch { std.sys.IoError { kind, .. } => "failed: $kind" }
+                },
+            }
+            // Whatever went wrong above, the app ends now.
+            seen.close()
+            let up_res = up_task.join()
+            answer = "$answer${how_it_ran(proxy_task.join())}"
+            let _ = up_res?
+        }
+        assert answer == "HTTP/1.1 200, over by itself"
+        let ended = std.sync.Shared.with_mutex<RecordedEvents, str>(obs_store, |mut st: RecordedEvents| -> str {
+            "${st.phases} ${st.closed_phases} ${st.outcomes}"
+        })
+        // Straight from the first phase to the answer: no byte of the request was written.
+        assert ended == "[(WritePhase.PreCommit, WritePhase.ResponseStarted)] [WritePhase.ResponseStarted] [TerminalOutcome.Aborted]"
+    }
+}
+
+/// Takes a request and never answers it, like a start that takes its time.
+priv struct SilentLocalHandler {
+    pub limit_ms: u64,
+    pub asked: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+impl LocalHttpHandler for SilentLocalHandler {
+    fn submit_local(mut h: SilentLocalHandler, _conn_idx: u32, _conn_gen: u32, _req: LocalHttpRequest) -> LocalDispatchOutcome {
+        std.sync.Shared.with<std.sync.WaitFlag, ()>(h.asked, |wf: std.sync.WaitFlag| { wf.notify_all() })
+        LocalDispatchOutcome.Pending { timeout_ms: .Some(h.limit_ms) }
+    }
+
+    fn drain_local_completions(mut _h: SilentLocalHandler) -> Vec<LocalHttpCompletion> {
+        []
+    }
+}
+
+priv fn release_flag(move flag: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with<std.sync.WaitFlag>(move flag, |move wf: std.sync.WaitFlag| { std.sync.WaitFlag.close(move wf) })
+}
+
+test "a client that leaves while its control request runs is let go at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+        let asked = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        defer release_flag(move asked)
+        let (left, stayed) = ("not read", "not read")
+        scope {
+            let proxy_task = fork {
+                errdefer ctrl_ch.close()
+                let no_tls: Option<tls.TlsServer> = .None
+                let (proxy, ctrl) = BoundProxy.bind(ProxyConfig { bind_port: 0u16, bind_ipv6: false }, move no_tls)?
+                match ctrl_ch.try_send(move ctrl) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => {
+                        item.stop()
+                        item.release()
+                    },
+                }
+                let res = LocalOrRespondResolver { upstream_port: 1u16 }
+                let loc = SilentLocalHandler { limit_ms: 2_000u64, asked: asked.share() }
+                let obs = NoopObserver {}
+                let run_res: Result<(), std.sys.IoError> = try {
+                    proxy.run_with_local<LocalOrRespondResolver, SilentLocalHandler, NoopObserver>(mut res, mut loc, mut obs)?
+                    Result.Ok(())
+                } catch { err => Result.Err(err) }
+                let SilentLocalHandler { limit_ms: _, asked: flag } = move loc
+                release_flag(move flag)
+                assert run_res is Result.Ok(_)
+            }
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let port = control.port()
+                    let head = "POST /v1/previews/start HTTP/1.1\r\nHost: bdev.localhost:${port}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                    let asked: Result<(), std.sys.IoError> = try {
+                        let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                        defer std.sys.Net.close_quiet(move c1)
+                        send_all(c1, head)?
+                        let _ = std.sync.Shared.with<std.sync.WaitFlag, bool>(
+                            asked, |wf: std.sync.WaitFlag| -> bool { wf.wait_timeout(5_000_000_000u64) },
+                        )
+                        std.sys.Net.shutdown_write(c1)?
+                        left = read_until_eof(c1)?.to_str() ?? ""
+                        // A client that stays gets its answer, here the one for a request that took too long.
+                        let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                        defer std.sys.Net.close_quiet(move c2)
+                        send_all(c2, head)?
+                        stayed = read_until_eof(c2)?.to_str() ?? ""
+                        Result.Ok(())
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    assert asked is Result.Ok(_)
+                },
+            }
+            let run_res = proxy_task.join()
+            assert run_res is Result.Ok(_)
+        }
+        assert left == ""
+        assert stayed.starts_with("HTTP/1.1 50")
+    }
+}
+
+/// Leaves every request waiting: a control request for its answer, any other for its admission.
+@derive(Copy)
+priv struct WaitingResolver {}
+
+impl RouteResolver for WaitingResolver {
+    fn resolve(mut _r: WaitingResolver, req: RouteRequest) -> RouteDecision {
+        if req.hostname == "bdev.localhost" { return RouteDecision.HandleLocal { max_body_bytes: 65_536u64 } }
+        RouteDecision.WaitForAdmission { timeout_ms: 60_000u64 }
+    }
+}
+
+/// Nothing can be sent, so what TLS has to send stays there.
+priv layer FullNet: std.sys.Net needs { std.sys.Net } {
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.WouldBlock, "full")
+    }
+    ..
+}
+
+/// Sends `request` and the end of its side in one write. Whether the proxy closes the connection within five seconds.
+priv fn is_let_go(port: u16, host: str, request: str, bundle: LocalTlsBundle) -> str needs { std.sys.Host } {
+    let sent: Option<std.os.Fd> = try {
+        let conn = connect_tls_client(std.sys.SocketAddr.localhost(port), host, bundle)?
+        let wire = provide { FullNet } {
+            let (waiting, _) = conn.write(request)
+            waiting.close_notify()
+        }
+        let size = wire.pending_write()
+        let flushed = wire.flush() is tls.io.Flush.Done
+        let fd = wire.into_fd()
+        if !flushed || size <= request.len() {
+            std.sys.Net.close_quiet(move fd)
+            return "nothing was sent"
+        }
+        .Some(move fd)
+    } catch {
+        std.sys.IoError { .. } | tls.Error.Io { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | TlsSetupError.TrustStoreFailed | TlsSetupError.RandomFailed | TlsSetupError.CertWrite { .. } | TlsSetupError.BadSan { .. } | TlsSetupError.EmptySanList | TlsSetupError.InvalidCaCert | TlsSetupError.CaKeyMismatch | TlsSetupError.ServerConfig { .. } | tls.BadServerName { .. } => .None,
+    }
+    match move sent {
+        .None => "no connection",
+        .Some(fd) => {
+            defer std.sys.Net.close_quiet(move fd)
+            let raw = std.bytes.Bytes.new()
+            try {
+                loop {
+                    if !answers_within(fd, 5_000u64)? { break "still open" }
+                    if std.sys.Net.recv_upto(fd, mut raw, 65_536u64)? == 0u64 { break "let go" }
+                }
+            } catch { std.sys.IoError { .. } => "let go" }
+        },
+    }
+}
+
+test "a client that ends its side in one packet with its request is let go while the request waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let bundle = mint_default_tls_bundle()?
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+        let asked = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        defer release_flag(move asked)
+        let got: Vec<str> = []
+        scope {
+            let proxy_task = fork {
+                errdefer ctrl_ch.close()
+                let server = try { bundle.build_server()? } catch {
+                    _ => fail std.sys.io(std.sys.IoKind.Invalid, "tls server build failed"),
+                }
+                let (proxy, ctrl) = BoundProxy.bind(ProxyConfig { bind_port: 0u16, bind_ipv6: false }, .Some(move server))?
+                match ctrl_ch.try_send(move ctrl) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { item.stop(); item.release() },
+                }
+                let res = WaitingResolver {}
+                let loc = SilentLocalHandler { limit_ms: 60_000u64, asked: asked.share() }
+                let obs = NoopObserver {}
+                let run_res: Result<(), std.sys.IoError> = try {
+                    proxy.run_with_local<WaitingResolver, SilentLocalHandler, NoopObserver>(mut res, mut loc, mut obs)?
+                    Result.Ok(())
+                } catch { err => Result.Err(err) }
+                let SilentLocalHandler { limit_ms: _, asked: flag } = move loc
+                release_flag(move flag)
+                assert run_res is Result.Ok(_)
+            }
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let port = control.port()
+                    for (host, head) in [("bdev.localhost", "POST /v1/services/run"), ("web-4c91e0b2.bdev.localhost", "GET /")] {
+                        got.push(is_let_go(port, host, "$head HTTP/1.1\r\nHost: $host:$port\r\nContent-Length: 2\r\n\r\n{}", bundle))
+                    }
+                },
+            }
+            let run_res = proxy_task.join()
+            assert run_res is Result.Ok(_)
+        }
+        assert std.text.join(got, ", ") == "let go, let go"
+        bundle.wipe_key()
+    }
+}
+
+/// How far a round of the test below is: 1 the app has the request head, 2 the daemon has the body in TLS and is held there,
+/// 3 the app has sent its early reply. `held` is how many more writes to the client find no room.
+priv struct HeldWrites {
+    moment: std.sync.Atomic<u64>,
+    held: std.sync.Atomic<u64>,
+    /// When the round began, and when each side gives up waiting.
+    began: u64,
+    until: u64,
+    /// The file with what each side did and when, told if the round goes wrong.
+    steps: str,
+}
+
+priv fn note_step(state: std.sync.Shared<HeldWrites>, what: str) needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    let (steps, began) = std.sync.Shared.with<HeldWrites, (str, u64)>(state, |s: HeldWrites| -> (str, u64) { (s.steps.clone(), s.began) })
+    // One write at the end of the file, so what two sides do at the same time does not mix.
+    append_line(steps, "  ${(now - began) / 1_000_000u64} ms $what") ?? ()
+}
+
+priv fn append_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, "$line\n")?
+}
+
+priv fn ms_left(state: std.sync.Shared<HeldWrites>) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let until = std.sync.Shared.with<HeldWrites, u64>(state, |s: HeldWrites| -> u64 { s.until })
+    if until > now { (until - now) / 1_000_000u64 } else { 0u64 }
+}
+
+priv fn reach_moment(state: std.sync.Shared<HeldWrites>, moment: u64) {
+    std.sync.Shared.with<HeldWrites, ()>(state, |s: HeldWrites| { s.moment.store(moment, std.sync.Ordering.Release) })
+}
+
+priv fn wait_for_moment(state: std.sync.Shared<HeldWrites>, want: u64) -> bool needs { std.sys.Clock } {
+    loop {
+        let now = std.sync.Shared.with<HeldWrites, u64>(state, |s: HeldWrites| -> u64 { s.moment.load(std.sync.Ordering.Acquire) })
+        if now >= want { break true }
+        if ms_left(state) == 0u64 { break false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// The real network, but once a record of the body is read the app's early reply is there too, and writes of TLS then fail
+/// `held` times as if the client had taken nothing.
+priv layer HoldingNet(move state: std.sync.Shared<HeldWrites>): std.sys.Net needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        // The app waits for this moment before it sends anything, so what is read here is the body.
+        let first = n > 4_000u64 && std.sync.Shared.with<HeldWrites, bool>(state, |s: HeldWrites| -> bool {
+            s.moment.compare_exchange(1u64, 2u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire).1
+        })
+        if first {
+            note_step(state, "daemon: held with $n bytes of the body")
+            note_step(state, "daemon: goes on, early reply sent: ${wait_for_moment(state, 3u64)}")
+        }
+        n
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let left = std.sync.Shared.with<HeldWrites, u64>(state, |s: HeldWrites| -> u64 {
+            let left = s.held.load(std.sync.Ordering.Acquire)
+            if left > 0u64 { s.held.store(left - 1u64, std.sync.Ordering.Release) }
+            left
+        })
+        if left > 0u64 {
+            note_step(state, "daemon: a write finds no room, ${left - 1u64} more will")
+            fail std.sys.io(std.sys.IoKind.WouldBlock, "held")
+        }
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    ..
+}
+
+/// What the daemon waits for in its loop.
+priv layer NotedPoll(move state: std.sync.Shared<HeldWrites>): std.sys.Poll needs { std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        note_step(state, "daemon: watches ${token.raw} for${if interest.contains(std.sys.InterestFlag.Readable) { " reads" } else { "" }}${if interest.contains(std.sys.InterestFlag.Writable) { " writes" } else { "" }}")
+        std.sys.Poll.modify(mut p, fd, token, interest)?
+    }
+    ..
+}
+
+/// Reads until the daemon ends the connection or the round gives up.
+priv fn tls_read_all(move stream: tls.io.Stream, state: std.sync.Shared<HeldWrites>, mut out: std.bytes.Bytes) -> tls.io.Stream needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs,
+} fails { tls.Error } {
+    loop (cur: tls.io.Stream = move stream) {
+        let before = out.len()
+        let (next, flow) = cur.read(mut out)
+        match flow {
+            tls.io.Flow.Moved { .. } => {
+                if before == 0u64 { note_step(state, "client: first bytes") }
+                continue(move next)
+            },
+            tls.io.Flow.Blocked => {
+                let came: Result<bool, std.sys.IoError> = try { Result.Ok(readable_within(next.borrow_fd().raw_fd(), ms_left(state))?) } catch { err => Result.Err(err) }
+                if came is Result.Ok(true) { continue(move next) }
+                note_step(state, "client: gives up after ${out.len()} bytes")
+                break move next
+            },
+            tls.io.Flow.Ended => {
+                note_step(state, "client: the end after ${out.len()} bytes")
+                break move next
+            },
+            tls.io.Flow.Failed { error } => {
+                next.close()
+                fail error
+            },
+        }
+    }
+}
+
+test "an HTTPS upload goes on when its client takes a waiting reply between two looks at it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let bundle = mint_default_tls_bundle()?
+        let body = std.text.repeat("x", 12_000u64)
+        let tmp = std.r#test.TempDir.with_prefix("bdev-upload-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let wrong = ""
+        // It depends on the number of writes that find no room at which point of the loop the client takes the reply.
+        for held in 0u64..8u64 {
+            // A round that went wrong may have used up its time, and the test has only 30 s.
+            if !wrong.is_empty() { break }
+            let (up_listener, up_port) = bind_test_upstream()?
+            defer std.sys.Net.close_quiet(move up_listener)
+            let obs_store = new_event_store()
+            defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+            let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+            defer close_ctrl_channel(move ctrl_ch)
+            let began = std.sys.Clock.now()
+            let state = std.sync.Shared.new<HeldWrites>(HeldWrites {
+                moment: std.sync.Atomic.new<u64>(0u64), held: std.sync.Atomic.new<u64>(0u64),
+                began, until: began + 10_000_000_000u64, steps: "${tmp.path()}/$held",
+            })
+            defer std.sync.Shared.release<HeldWrites>(move state)
+            // The buffer is smaller than the body, so most of the body stays in TLS.
+            let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false, leg_buffer_bytes: 1024u64 }
+            let target = RouteTarget {
+                addr: std.sys.SocketAddr.localhost(up_port), linkage: TraceLinkage { preview_id: "web-4c91e0b2", generation: 1u64 },
+            }
+            scope {
+                let proxy_task = fork {
+                    provide { NotedPoll(state.share()) } {
+                        provide { HoldingNet(state.share()) } { run_tls_proxy_worker(cfg, bundle, target, ctrl_ch, obs_store)? }
+                    }
+                }
+                let up_task = fork {
+                    if !answers_within(up_listener, ms_left(state))? { fail std.sys.io(std.sys.IoKind.TimedOut, "no connection") }
+                    let conn = std.sys.Net.accept(up_listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    note_step(state, "app: accepted")
+                    let rx = std.bytes.Bytes.new()
+                    if !answers_within(conn, ms_left(state))? { fail std.sys.io(std.sys.IoKind.TimedOut, "no head") }
+                    let head = read_head_from_fd(conn, mut rx)?
+                    note_step(state, "app: has the head")
+                    reach_moment(state, 1u64)
+                    let is_held = wait_for_moment(state, 2u64)
+                    send_all(conn, "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n")?
+                    note_step(state, "app: early reply sent, daemon held: $is_held")
+                    std.sync.Shared.with<HeldWrites, ()>(state, |s: HeldWrites| { s.held.store(held, std.sync.Ordering.Release) })
+                    reach_moment(state, 3u64)
+                    while rx.len() < head + body.len() && answers_within(conn, 1_000u64)? {
+                        if std.sys.Net.recv_upto(conn, mut rx, 65_536u64)? == 0u64 { break }
+                    }
+                    note_step(state, "app: has ${rx.len() - head} bytes of the body")
+                    send_all(conn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                    note_step(state, "app: answered")
+                    if is_held { rx.len() - head } else { 0u64 }
+                }
+                let ctrl_opt = recv_control_opt(ctrl_ch)
+                let status = match move ctrl_opt {
+                    .None => "no proxy",
+                    .Some(control) => {
+                        defer stop_and_release_control(move control)
+                        try {
+                            let host = "web-4c91e0b2.bdev.localhost"
+                            let conn = connect_tls_client(std.sys.SocketAddr.localhost(control.port()), host, bundle)?
+                            note_step(state, "client: connected")
+                            conn = tls_write_all(move conn, "POST /up HTTP/1.1\r\nHost: $host\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")?
+                            // The body waits for the app, so that the daemon never reads it together with the head.
+                            note_step(state, "client: head sent, app has it: ${wait_for_moment(state, 1u64)}")
+                            conn = tls_write_all(move conn, body)?
+                            note_step(state, "client: body sent")
+                            let said = std.bytes.Bytes.new()
+                            conn = tls_read_all(move conn, state, mut said)?
+                            conn.close()
+                            said.to_str() ?? "not UTF-8"
+                        } catch {
+                            std.sys.IoError { .. } | tls.Error.Io { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | TlsSetupError.TrustStoreFailed | TlsSetupError.RandomFailed | TlsSetupError.CertWrite { .. } | TlsSetupError.BadSan { .. } | TlsSetupError.EmptySanList | TlsSetupError.InvalidCaCert | TlsSetupError.CaKeyMismatch | TlsSetupError.ServerConfig { .. } | tls.BadServerName { .. } => "the connection broke",
+                        }
+                    },
+                }
+                let up_res = std.tasks.Task.join(move up_task)
+                let proxy_res = std.tasks.Task.join(move proxy_task)
+                assert proxy_res is Result.Ok(_)
+                note_step(state, "daemon: ended")
+                let n = match up_res { Result.Ok(n) => n, Result.Err(_) => 0u64 }
+                let took = (std.sys.Clock.now() - began) / 1_000_000u64
+                if n != body.len() || !status.contains("HTTP/1.1 200 OK") || ms_left(state) == 0u64 {
+                    let steps = std.sys.Fs.read_text("${tmp.path()}/$held") ?? ""
+                    wrong = "round $held took $took ms, the app got $n bytes, the client got '${status.trim()}'\n$steps"
+                }
+            }
+        }
+        // An assertion would cut the text off.
+        if !wrong.is_empty() { std.test.fail_msg(wrong) }
+        bundle.wipe_key()
     }
 }
