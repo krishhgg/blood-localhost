@@ -66,8 +66,13 @@ def until(done, seconds=10):
 
 
 def end(pid):
+    """Kills a process and waits until it has ended."""
     with suppress(ProcessLookupError):
         os.kill(pid, signal.SIGKILL)
+    def ended():
+        stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], text=True, capture_output=True).stdout.strip()
+        return not stat or stat.startswith("Z")
+    until(ended)
 
 
 class Fixture:
@@ -139,7 +144,6 @@ class Fixture:
             (self.home / "start").write_text(helper)
             self.helper = self.number("helper")
         end(self.first["process"]["pid"])
-        until(lambda: not self.left(self.first["process"]["pid"]))
         self.json("daemon", "start")
         assert self.service()["state"] == "orphaned", self.service()
         return server
@@ -165,7 +169,6 @@ def start(fx):
     server = fx.given_up()
     fx.refused(f"process {server} (", "still runs")
     end(server)
-    until(lambda: not fx.left(server))
     # A process that others started since then, and that cannot be read on Linux, says nothing about this app.
     code = "import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); print(1, flush=True); time.sleep(60)" if LINUX else "print(1, flush=True); import time; time.sleep(60)"
     with subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE) as other:
@@ -199,7 +202,6 @@ def daemon(fx):
     assert fx.service()["state"] == "orphaned" and fx.left(server), fx.service()
     fx.kill_daemon()
     end(server)
-    until(lambda: not fx.left(server))
     fx.json("daemon", "start")
     service = fx.service()
     assert service["state"] == "stopped" and service["failure"] is None, service
