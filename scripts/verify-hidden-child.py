@@ -2,8 +2,8 @@
 """Checks that an app gets ready and stays ready beside a child whose open files nobody may read, and that such a
 child alone never makes it ready. The child is a process with PR_SET_DUMPABLE 0, or a Chrome that the app starts. The
 Chromium we tested hid the files of its renderers with its setuid sandbox and hid nothing with user namespaces. If
-nothing is hidden, the browser cases check nothing, and a NOTE line says so. Only Linux is checked: other systems have
-no call that hides a process of the same user.
+nothing is hidden, the browser cases only check that a renderer lives and that the app is ready beside it, and a NOTE
+line says so. Only Linux is checked: other systems have no call that hides a process of the same user.
 
 Usage: verify-hidden-child.py <bdev> [<chrome>]
 
@@ -27,6 +27,7 @@ from pathlib import Path
 
 LIMIT_MS = 20_000
 HIDES_NOTHING = "this Chrome hides nothing, so this case did not check what it is for. The app was ready beside it:"
+INTERRUPTS = (signal.SIGINT, signal.SIGTERM)
 # HOW: "early" starts the child before the app listens, "late" when `go` exists. "apart" puts it into its own
 # session. "only" leaves the socket to the child alone. "browser" starts a real browser in its own session, as
 # Puppeteer does it, and with "grouped" in the app's own group.
@@ -120,8 +121,9 @@ def below(root):
 
 
 def ignore_interrupts():
-    """An interrupt must not end a clean-up that has begun."""
-    for each in (signal.SIGINT, signal.SIGTERM):
+    """An interrupt must not end a clean-up that has begun. Call this in a `finally` inside the `try` whose own `finally`
+    cleans up: an interrupt that comes just before this has an effect raises here, and must not skip the clean-up."""
+    for each in INTERRUPTS:
         signal.signal(each, signal.SIG_IGN)
 
 
@@ -299,17 +301,19 @@ def run_case(bdev, chrome, home, how):
     alive, held = os.pipe()
     try:
         try:
-            subprocess.run([sys.executable, "-c", LEFTOVER], pass_fds=[held], stdout=subprocess.DEVNULL, check=True)
+            try:
+                subprocess.run([sys.executable, "-c", LEFTOVER], pass_fds=[held], stdout=subprocess.DEVNULL, check=True)
+            finally:
+                os.close(held)
+            said = check(bdev, home, chrome, how)
+            said, ok = f"{'NOTE' if said.startswith(HIDES_NOTHING) else 'PASS'} {how}: {said}", True
+        except Exception as err:
+            # A failed `daemon stop` must not hide what failed before it.
+            first = f"\n  after {type(err.__context__).__name__} {err.__context__}" if err.__context__ and not err.__suppress_context__ else ""
+            said = f"FAIL {how}: {type(err).__name__} {err}{first}"
         finally:
-            os.close(held)
-        said = check(bdev, home, chrome, how)
-        said, ok = f"{'NOTE' if said.startswith(HIDES_NOTHING) else 'PASS'} {how}: {said}", True
-    except Exception as err:
-        # A failed `daemon stop` must not hide what failed before it.
-        first = f"\n  after {type(err.__context__).__name__} {err.__context__}" if err.__context__ and not err.__suppress_context__ else ""
-        said = f"FAIL {how}: {type(err).__name__} {err}{first}"
+            ignore_interrupts()
     finally:
-        ignore_interrupts()
         left = end_children()
         # The pipe ends with the last process that holds it.
         if not left and not select.select([alive], [], [], 0)[0]:
@@ -324,7 +328,7 @@ def run_case(bdev, chrome, home, how):
 BYSTANDER = r"import ctypes, sys; ctypes.CDLL(None).prctl(15, b'by\xff', 0, 0, 0); print(flush=True); sys.stdin.read()"
 
 
-def main(bdev, chrome, tmp):
+def main(bdev, chrome):
     adopt_orphans()  # Those of a case that is killed itself.
     cases = ["early", "early apart", "late", "late apart", "only", "only apart"]
     if chrome:
@@ -338,38 +342,51 @@ def main(bdev, chrome, tmp):
                               text=True, stdout=subprocess.PIPE) as case:
             running.append(case)
             said = case.communicate()[0].rstrip()
-        return said or f"FAIL {how}: the case ended with {case.returncode} and said nothing", case.returncode == 0
+        if case.returncode and "FAIL" not in said:
+            said = f"{said}\nFAIL {how}: the case ended with status {case.returncode}".lstrip()
+        return said, case.returncode == 0
 
-    pool = ThreadPoolExecutor(4)
-    bystander = subprocess.Popen([sys.executable, "-c", BYSTANDER, f"{tmp}/early/log"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    pool, bystander, orphans, left = ThreadPoolExecutor(4), None, "", ""
+    # From here on there is something to remove, so an interrupt waits until the `try` has begun.
+    signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPTS)
+    tmp = Path(tempfile.mkdtemp(prefix="bdev-hidden-", dir=os.path.realpath("/tmp")))
     try:
-        bystander.stdout.readline()
-        assert b"by\xff" in Path(f"/proc/{bystander.pid}/stat").read_bytes(), "the bystander has no such name"
-        for how, (said, ok) in zip(cases, pool.map(run, cases)):
-            print(said, flush=True)
-            failed += [] if ok else [how]
-        if bystander.poll() is not None:
-            failed.append("bystander")
-            print(f"FAIL a process that belongs to no case was ended: {bystander.returncode}")
+        try:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, INTERRUPTS)  # Before any child starts, because it would inherit this.
+            bystander = subprocess.Popen([sys.executable, "-c", BYSTANDER, f"{tmp}/early/log"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            bystander.stdout.readline()
+            assert b"by\xff" in Path(f"/proc/{bystander.pid}/stat").read_bytes(), "the bystander has no such name"
+            for how, (said, ok) in zip(cases, pool.map(run, cases)):
+                failed += [] if ok else [how]
+                print(said, flush=True)
+            if bystander.poll() is not None:
+                failed.append("bystander")
+                print(f"FAIL a process that belongs to no case was ended: {bystander.returncode}", flush=True)
+        finally:
+            ignore_interrupts()
     finally:
-        ignore_interrupts()
-        # After an interrupt, the cases that still run clean up as well, and no other one starts.
-        pool.shutdown(wait=False, cancel_futures=True)
-        for case in running:
-            case.terminate()
-        pool.shutdown()
-        bystander.kill()
-        bystander.communicate()
-        orphans = below(os.getpid())[0]
+        # Nothing is printed before all of this is done, because the output may be closed.
+        try:
+            # After an interrupt, the cases that still run clean up as well. One that is just starting runs to its end.
+            pool.shutdown(wait=False, cancel_futures=True)
+            for case in running:
+                case.terminate()
+            pool.shutdown()
+            if bystander:
+                bystander.kill()
+                bystander.communicate()
+            if found := below(os.getpid())[0]:
+                orphans = describe(found)
+        finally:
+            left = end_children()
+            if not left:
+                shutil.rmtree(tmp, ignore_errors=True)
         if orphans:
             failed.append("orphans")
-            print(f"FAIL a case has left these processes, which are ended now:\n{describe(orphans)}")
-        left = end_children()
-        if not left:
-            shutil.rmtree(tmp, ignore_errors=True)
+            print(f"FAIL these processes were left, and had to be ended here:\n{orphans}", flush=True)
         if tmp.exists():
             failed.append("folder")
-            print(f"FAIL {tmp} was kept. Still running:\n{left or '  no process'}")
+            print(f"FAIL {tmp} was kept. Still running:\n{left or '  no process'}", flush=True)
     return 1 if failed else 0
 
 
@@ -383,9 +400,9 @@ if __name__ == "__main__":
     if sys.platform != "linux":
         print("SKIP nothing to check: only Linux lets a process hide its open files from its own user")
         sys.exit(0)
-    for each in (signal.SIGINT, signal.SIGTERM):
+    for each in INTERRUPTS:
         signal.signal(each, interrupted)
     if len(sys.argv) == 5:  # One case, started by `main`.
         sys.exit(run_case(sys.argv[1], sys.argv[2], Path(sys.argv[3]), sys.argv[4]))
     browser = sys.argv[2] if len(sys.argv) > 2 else shutil.which("google-chrome")
-    sys.exit(main(str(Path(sys.argv[1]).resolve()), browser, Path(tempfile.mkdtemp(prefix="bdev-hidden-", dir="/tmp")).resolve()))
+    sys.exit(main(str(Path(sys.argv[1]).resolve()), browser))
