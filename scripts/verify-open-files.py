@@ -85,27 +85,43 @@ class Daemon:
 
     def __init__(self, bdev, base, name, soft, hard=None):
         self.bdev, self.root, self.conns = bdev, Path(base) / name, []
-        self.state = self.root / "state"
+        self.state, self.limits = self.root / "state", (soft, hard)
+
+    def __enter__(self):
+        try:
+            self.begin()
+        except BaseException:
+            # Python does not call `__exit__` then, and the daemon may already run or still be on its way.
+            self.close_all()
+            self.end()
+            self.kill()
+            raise
+        return self
+
+    def begin(self):
+        soft, hard = self.limits
         self.root.mkdir()
         self.done("tls", "init")
         top = resource.getrlimit(NOFILE)[1]
         self.done("daemon", "start", "--tls", before=lambda: resource.setrlimit(NOFILE, (soft, top if hard is None else hard)))
         self.pid = json.loads((self.state / "daemon.lock").read_text())["pid"]
         self.tls = ssl.create_default_context(cafile=str(self.state / "tls/ca.pem"))
-
-    def __enter__(self):
         self.app = self.run("app")
-        return self
 
     def __exit__(self, *_):
         self.close_all()
+        if not self.end():
+            self.kill()
+
+    def end(self):
         try:
-            stopped = self.cli("daemon", "stop").returncode == 0
+            return self.cli("daemon", "stop").returncode == 0
         except subprocess.TimeoutExpired:
-            stopped = False
-        if not stopped:
-            # Every process of this check names its own folder on the command line.
-            subprocess.run(["pkill", "-9", "-f", f"{self.root}/"], check=False)
+            return False
+
+    def kill(self):
+        # Every process of this check names its own folder on the command line.
+        subprocess.run(["pkill", "-9", "-f", f"{self.root}/"], check=False)
 
     def cli(self, *args, before=None, as_json=True, command=()):
         extra = ["--json"] if as_json else []
