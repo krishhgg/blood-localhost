@@ -154,7 +154,13 @@ def foreign(fx):
         until(lambda: (app.home / "closed").exists())
         with socket.socket() as other:
             other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            other.bind(("127.0.0.1", int((app.home / "port").read_text())))
+            address = ("127.0.0.1", int((app.home / "port").read_text()))
+
+            def bound():
+                with suppress(OSError):
+                    other.bind(address)
+                    return True
+            until(bound)
             other.listen()
             other.settimeout(.2)
 
