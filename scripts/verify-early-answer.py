@@ -87,7 +87,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         text = " ".join(seen) if self.path == "/seen" else self.path
-        seen.append(self.path)
+        if self.path != "/seen":
+            seen.append(self.path)
         self.send_response(200)
         self.send_header("Content-Length", str(len(text)))
         self.end_headers()
@@ -252,16 +253,21 @@ def check_unread(cli, service, trust):
     app.request("POST", "/direct", "GET /direct-inner HTTP/1.1\r\nHost: x\r\n\r\n")
     assert app.getresponse().read() == b"/direct"
     app.close()
-    time.sleep(0.3)
-    app = http.client.HTTPConnection("127.0.0.1", direct, timeout=10)
-    app.request("GET", "/seen")
-    seen = collections.Counter(app.getresponse().read().decode().split())
-    app.close()
-    assert max(seen.values()) == 1, f"handled more than once: {seen}"
-    inner = {path for path in seen if path.endswith("-inner")}
-    # Without them the case would show nothing: the app did get a second request on its connection.
+    # The app may still be at the inner requests when the outer ones have their answers.
     wanted = {f"/{name}-inner" for name in ("http-first", "http-second", "https-first", "https-second", "direct")}
-    assert inner == wanted, f"the app did not handle {sorted(wanted - inner)}"
+    until = time.monotonic() + 10
+    while True:
+        app = http.client.HTTPConnection("127.0.0.1", direct, timeout=10)
+        app.request("GET", "/seen")
+        seen = collections.Counter(app.getresponse().read().decode().split())
+        app.close()
+        inner = {path for path in seen if path.endswith("-inner")}
+        if inner >= wanted or time.monotonic() > until:
+            break
+        time.sleep(0.02)
+    # Without them the case would show nothing: the app did get a second request on its connection.
+    assert inner == wanted, f"the app did not handle {sorted(wanted - inner)}, but {sorted(inner - wanted)}"
+    assert max(seen.values()) == 1, f"handled more than once: {seen}"
     print(f"PASS a request inside a body that the app never read: the app handled all {len(inner)}, and no answer to one reached a client")
 
 
@@ -450,16 +456,17 @@ def main(bdev, home):
             for client in clients:
                 client.start()
             assert all(event.wait(20) for event in ready), "no answer, or an upload that never blocked"
-            began = time.monotonic()
+            took = []
             for one in both if name == "the apps" else (None,):
+                began = time.monotonic()
                 cli(*args, *([one] if one else []))
-            took = time.monotonic() - began
+                took.append(time.monotonic() - began)
             running = name == "the apps"
             began = time.monotonic()
             for client in clients:
                 client.join(12)
-            print(f"     stopping {name} took {took:.1f} s, the last upload was cut {time.monotonic() - began:.1f} s later")
-            assert took < 1.5 * (2 if name == "the apps" else 1), "the stop waited for the uploads"
+            print(f"     stopping {name} took {' and '.join(f'{one:.1f}' for one in took)} s, the last upload was cut {time.monotonic() - began:.1f} s later")
+            assert max(took) < 1.5, "a stop waited for the uploads"
             assert not failed and not any(client.is_alive() for client in clients), "an upload was never cut"
         print("PASS a stop does not wait for an upload whose answer is out, also if the app takes no more of it")
     finally:

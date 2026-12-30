@@ -354,6 +354,8 @@ priv struct ProxyConn {
     dropped_chunks: Option<http.ChunkedDecoder> = .None,
     /// When dropping ends in any case, or 0 before it began. `closing_deadline_ns` is the earlier end after a pause.
     drop_until_ns: u64 = 0u64,
+    /// How many bytes at the start of `req_rx` are the head of the request. Behind them its body begins.
+    head_unread: u64 = 0u64,
     /// The client waits for `100 Continue` and has sent nothing of its body.
     body_held: bool = false,
     /// The client was found to be gone while the app took none of its upload. Until when the app may take what is there. 0: not found.
@@ -868,10 +870,6 @@ priv fn engine_sweep_deadlines<L: LocalHttpHandler + ?Discard, O: RequestObserve
                 refuse_late_body<O>(mut eng, move conn, now_ns, mut observer)
                 continue
             }
-            // A preview request that waited for its admission may still be uploading.
-            let unread = if conn.stage is ExchangeStage.AwaitingAdmission && conn.admission is .Some((parsed, _)) {
-                body_still_to_come(conn, parsed)
-            } else { 0u64 }
             let message = if !(conn.stage is ExchangeStage.AwaitingLocalResponse) {
                 "Timed out awaiting daemon response."
             } else if local_handler.expire_local(conn.conn_idx, conn.conn_id.gen) {
@@ -880,7 +878,7 @@ priv fn engine_sweep_deadlines<L: LocalHttpHandler + ?Discard, O: RequestObserve
                 "Timed out awaiting daemon response. The daemon still finishes the request."
             }
             refuse_local_request<O>(
-                mut eng, move conn, now_ns, unread,
+                mut eng, move conn, now_ns,
                 local_error_response(503u16, "BUSY", message),
                 TerminalOutcome.TimedOut, mut observer,
             )
@@ -1379,6 +1377,13 @@ priv fn drive_reading_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?D
     conn.expected_ws_accept = parsed.expected_ws_accept.clone()
     conn.ws_protocols = parsed.ws_protocols.clone()
     conn.req_target = parsed.target.clone()
+    // Known before the route is, so that every answer from here on can tell what is left of the body.
+    conn.req_body_mode = if parsed.head.chunked { ReqBodyMode.Chunked { decoder: http.ChunkedDecoder.new() } }
+        else if parsed.head.content_length > 0u64 { ReqBodyMode.Sized { remaining: parsed.head.content_length } }
+        else { ReqBodyMode.Empty }
+    conn.head_unread = head_end
+    conn.body_held = parsed.head.expect_continue && conn.req_rx.len() == head_end
+    conn.upload_off = false
     conn.resp_phase = RespPhase.ReadingHead
     conn.downstream_keep_alive = false
     conn.client_read_eof = read_status is ReadPumpStatus.Eof
@@ -1416,7 +1421,6 @@ priv fn route_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, 
     now_ns: u64, mut resolver: R, mut local_handler: L, mut observer: O,
 ) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let request_id = conn.request_id.clone()
-    let head_end = parsed.end
     let connected = conn.upstream is UpstreamSide.Open { .. }
     let resuming = conn.stage is ExchangeStage.AwaitingAdmission
     let route_req = RouteRequest {
@@ -1462,12 +1466,10 @@ priv fn route_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, 
             return
         },
         RouteDecision.Respond { status, content_type, extra_headers, body } => {
-            let unread = body_still_to_come(conn, parsed)
             refuse_local_request<O>(
                 mut eng,
                 move conn,
                 now_ns,
-                unread,
                 LocalHttpResponse { status, content_type, extra_headers, body },
                 if status < 400u16 { TerminalOutcome.Clean } else { TerminalOutcome.Aborted },
                 mut observer,
@@ -1479,9 +1481,7 @@ priv fn route_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, 
             conn.local_req_hostname = parsed.hostname.clone()
             conn.local_req_headers = extract_request_headers(conn.req_rx.view_of(), parsed.head)
             conn.local_body_expected = parsed.head.content_length
-            let unread = body_still_to_come(conn, parsed)
-            conn.req_rx.consume(head_end)
-            conn.req_scan = 0u64
+            take_head(mut conn)
             // Whoever may not ask learns that first, and none of their body is kept.
             let refusal: Option<LocalHttpResponse> = if local_handler.judge_local_head(local_request(eng, conn, "")) is .Some(resp) {
                 .Some(resp.clone())
@@ -1491,7 +1491,7 @@ priv fn route_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, 
                 .Some(local_error_response(413u16, "PAYLOAD_TOO_LARGE", "Request body exceeds maximum local control API payload size."))
             } else { .None }
             if refusal is .Some(resp) {
-                refuse_local_request<O>(mut eng, move conn, now_ns, unread, resp, TerminalOutcome.Aborted, mut observer)
+                refuse_local_request<O>(mut eng, move conn, now_ns, resp, TerminalOutcome.Aborted, mut observer)
                 return
             }
             // The daemon can have been suspended after its wake-up, so the time of that says nothing about when it read the head.
@@ -1563,24 +1563,14 @@ priv fn route_head<R: RouteResolver + ?Discard, L: LocalHttpHandler + ?Discard, 
         )
         return
     }
-    conn.req_rx.consume(head_end)
-    conn.req_scan = 0u64
-
+    take_head(mut conn)
     if conn.req_is_ws_upgrade {
         conn.req_body_mode = ReqBodyMode.Upgrade
         if conn.req_rx.len() > 0u64 {
             conn.client_post_upgrade.push_bytes(conn.req_rx.view_of())
             conn.req_rx.clear()
         }
-    } else if parsed.head.chunked {
-        conn.req_body_mode = ReqBodyMode.Chunked { decoder: http.ChunkedDecoder.new() }
-    } else if parsed.head.content_length > 0u64 {
-        conn.req_body_mode = ReqBodyMode.Sized { remaining: parsed.head.content_length }
-    } else {
-        conn.req_body_mode = ReqBodyMode.Empty
     }
-    conn.body_held = parsed.head.expect_continue && conn.req_rx.len() == 0u64
-    conn.upload_off = false
 
     let dial_res: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
         Result.Ok(std.sys.Net.connect_start(target.addr)?)
@@ -1735,31 +1725,31 @@ priv fn local_error_response(status: u16, code: str, message: str) -> LocalHttpR
     }
 }
 
-/// How much of a request body the client may still send. The length of a chunked body is not known, so
-/// its end is the end of the connection. Once an app is connected the head has left the buffer.
-priv fn body_still_to_come(conn: ProxyConn, parsed: ParsedRequestHead) -> u64 {
-    let head = if conn.upstream is UpstreamSide.Open { .. } { 0u64 } else { parsed.end }
-    if parsed.head.expect_continue && conn.req_rx.len() <= head { return 0u64 }
-    if parsed.head.chunked { std.u64.MAX } else { less(parsed.head.content_length, less(conn.req_rx.len(), head)) }
+/// Takes the head of the request off `req_rx`, if it is still there. What is left is the beginning of the body.
+priv fn take_head(mut conn: ProxyConn) {
+    if conn.head_unread == 0u64 { return }
+    conn.req_rx.consume(conn.head_unread)
+    conn.head_unread = 0u64
+    conn.req_scan = 0u64
+    if conn.req_rx.len() > 0u64 { conn.body_held = false }
 }
 
 /// `a - b`, or 0 if `b` is larger. A plain subtraction would end the daemon then.
 priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0u64 } }
 
-/// Answers a request while `unread` bytes of its body may still arrive. Closing on them would reset
-/// the connection and could destroy the answer, so they are read and dropped, within the close timeout.
+/// Answers a request while its body may still arrive. Closing on that would reset the connection and
+/// could destroy the answer, so the rest is read and dropped, within the close timeout.
 priv fn refuse_local_request<O: RequestObserver + ?Discard>(
     mut eng: Engine,
     move conn: ProxyConn,
     now_ns: u64,
-    unread: u64,
     resp: LocalHttpResponse,
     outcome: TerminalOutcome,
     mut observer: O,
 ) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    note_unread_upload(mut eng, mut conn)
     conn.req_rx.clear()
-    conn.local_body_unread = unread
-    if unread > 0u64 { conn.closing_deadline_ns = now_ns + eng.config.tls_close_timeout_ms * NS_PER_MS }
+    if conn.local_body_unread > 0u64 { conn.closing_deadline_ns = now_ns + eng.config.tls_close_timeout_ms * NS_PER_MS }
     let req_id = conn.request_id.clone()
     queue_local_response_and_drain<O>(
         mut eng, move conn, now_ns, resp.status, resp.content_type, req_id, resp.extra_headers, resp.body, outcome, mut observer,
@@ -1770,9 +1760,8 @@ priv fn refuse_late_body<O: RequestObserver + ?Discard>(
     mut eng: Engine, move conn: ProxyConn, now_ns: u64, mut observer: O,
 ) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
     conn.local_wait_deadline_ns = 0u64
-    let unread = less(conn.local_body_expected, conn.req_rx.len())
     refuse_local_request<O>(
-        mut eng, move conn, now_ns, unread,
+        mut eng, move conn, now_ns,
         local_error_response(408u16, "REQUEST_BODY_TIMEOUT", "The request body did not arrive in time."),
         TerminalOutcome.TimedOut, mut observer,
     )
@@ -1780,7 +1769,9 @@ priv fn refuse_late_body<O: RequestObserver + ?Discard>(
 
 /// For an answer that is complete while the client may still upload, because the app did not wait for
 /// the whole body or bdev itself answers: what is left of the body is dropped before the connection closes.
+/// Every answer that can come before the end of the body goes through this, once.
 priv fn note_unread_upload(mut eng: Engine, mut conn: ProxyConn) needs { std.sys.Net } {
+    take_head(mut conn)
     look_for_held_body(mut conn)
     if conn.client_read_eof || conn.body_held { return }
     match conn.req_body_mode {
@@ -1999,6 +1990,7 @@ priv fn drive_reading_local_body<L: LocalHttpHandler + ?Discard, O: RequestObser
     if body_len > 0u64 {
         conn.req_rx.consume(body_len)
     }
+    conn.req_body_mode = ReqBodyMode.Empty
 
     match local_handler.submit_local(conn.conn_idx, conn.conn_id.gen, local_request(eng, conn, body_str)) {
         LocalDispatchOutcome.Immediate(resp) => {
