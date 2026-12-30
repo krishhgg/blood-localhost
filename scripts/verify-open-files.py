@@ -33,7 +33,7 @@ class App(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/reset":
             self.close_connection = True
-        elif self.path == "/ws":
+        elif self.path in ("/ws", "/deaf"):
             key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
             self.send_response(101)
             self.send_header("Upgrade", "websocket")
@@ -41,6 +41,8 @@ class App(http.server.BaseHTTPRequestHandler):
             self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())
             self.end_headers()
             self.close_connection = True
+            while self.path == "/deaf" and os.path.isdir(sys.argv[1]):
+                time.sleep(1)
             self.connection.recv(1)
         elif self.path == "/quiet":
             self.close_connection = True
@@ -173,8 +175,9 @@ class Daemon:
         try:
             if kind == "https":
                 conn = self.conns[-1] = self.tls.wrap_socket(conn, server_hostname=url.hostname)
-            ask = {"/ws": "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
-                          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"}.get(path, "" if keep else "Connection: close\r\n")
+            upgrade = ("Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+                       "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+            ask = upgrade if path in ("/ws", "/deaf") else "" if keep else "Connection: close\r\n"
             conn.sendall(f"GET {path} HTTP/1.1\r\nHost: {url.netloc}\r\n{ask}\r\n".encode())
             got = b""
             while b"\r\n\r\n" not in got or (path == "/" and not got.endswith(b"ok") and got[9:12] == b"200"):
@@ -426,6 +429,10 @@ def left(bdev, base):
                     conn.close()
                 return conn, got
             there = [d.open("/stream", kind)[0], d.open("/ws", kind)[0], quiet("stay")[0]]
+            if kind == "http":
+                # Its client has ended its side, and the app takes no notice. Over TLS an end without a word ends a WebSocket.
+                there.append(d.open("/deaf")[0])
+                there[-1].shutdown(socket.SHUT_WR)
             got = [quiet("reset")[1] for _ in range(PLACES + 40)]
             assert set(got) == {200}, (kind, "after a reset", got.index("closed"))
             begin = time.monotonic()
@@ -447,7 +454,7 @@ def left(bdev, base):
             for i in range(20):
                 assert quiet(ways[i % len(ways)])[1] == 200 and d.page(kind) == 200, (kind, i)
             assert flows(there[0]) and all(flows(conn) for conn, _ in more), kind
-            assert not ended(there[1], 0) and not ended(there[2], 0), (kind, "somebody who was there")
+            assert not any(ended(conn, 0) for conn in there[1:]), (kind, "somebody who was there")
     with ThreadPoolExecutor(2) as pool:
         list(pool.map(one, ("http", "https")))
     return "streams that were left made room, over HTTP and over HTTPS, and nobody lost a place who was there"
@@ -574,6 +581,9 @@ CASES = {case.__name__: case for case in (raised, kept, full, reused, silent, le
 
 
 def main():
+    if not ssl.HAS_TLSv1_3:
+        sys.exit(f"error: this script needs a Python whose ssl module speaks TLS 1.3. {sys.executable} ({sys.version.split()[0]}, "
+                 f"{ssl.OPENSSL_VERSION}) does not. Apple's own python3 is one of these. Use Python 3.7 or newer with OpenSSL 1.1.1 or newer.")
     bdev = str(Path(sys.argv[1]).resolve())
     top = resource.getrlimit(NOFILE)[1]
     resource.setrlimit(NOFILE, (8192 if top == resource.RLIM_INFINITY else min(8192, top), top))
