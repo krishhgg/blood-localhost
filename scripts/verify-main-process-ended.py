@@ -23,8 +23,9 @@ import os, socket, subprocess, sys, threading, time
 home = sys.argv[1]
 def asked(name): return os.path.exists(os.path.join(home, name))
 WAITS = "import os, sys, time\\nwhile not os.path.exists(sys.argv[1] + '/end'): time.sleep(.02)"
-def start(env=None):
-    child = subprocess.Popen([sys.executable, "-c", WAITS, home], env=env)
+HIDES = "import ctypes; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\\n"  # Nobody may read its files or environment.
+def start(env=None, first=""):
+    child = subprocess.Popen([sys.executable, "-c", first + WAITS, home], env=env)
     with open(home + "/new", "w") as out: out.write(str(child.pid))
     os.replace(home + "/new", home + "/child")
     return child
@@ -36,6 +37,7 @@ def leave():
     os._exit(7)
 mode = sys.argv[2]
 if mode == "stays": start()
+elif mode == "hides": start(first=HIDES)
 elif mode != "unseen": threading.Thread(target=short, args=(mode,), daemon=True).start()
 threading.Thread(target=leave, daemon=True).start()
 server = socket.socket()
@@ -119,14 +121,25 @@ class Fixture:
         assert snap["ready"] and self.request()[0] == 200, snap
         return snap["process"]["pid"]
 
-    def without_main(self):
+    def without_main(self, mode="stays"):
         """A ready app whose main process is killed while its child stays. Returns the child's PID."""
-        root = self.app("stays")
+        root = self.app(mode)
         child = self.child()
+        if mode == "hides":
+            until(lambda: not readable(f"/proc/{child}/environ"))
+            time.sleep(1.5)  # Once the main process has ended, bdev knows such a child only from an earlier look.
         os.kill(root, signal.SIGKILL)
         until(lambda: self.service()["state"] != "ready")
         until(lambda: (self.service()["failure"] or {}).get("code") != "SERVICE_IDENTITY_UNREADABLE")
         return child
+
+
+def readable(path):
+    try:
+        Path(path).read_bytes()
+        return True
+    except PermissionError:
+        return False
 
 
 def until(predicate, seconds=10):
@@ -152,8 +165,8 @@ def short(fx, seconds):
     return f"{KILLS} crashes with a child of {seconds} s: always failed, never orphaned, started again (slowest {slowest:.1f} s)"
 
 
-def stays(fx):
-    child = fx.without_main()
+def stays(fx, mode="stays"):
+    child = fx.without_main(mode)
     def check():
         service = fx.service()
         assert service["state"] == "starting" and service["failure"]["code"] == ENDED, service
@@ -173,7 +186,8 @@ def stays(fx):
     service = fx.service()  # The user ended it, so the crash before that is no failure any more.
     assert service["state"] == "stopped" and service["failure"] is None, service
     fx.starts_again()
-    return "a child that stays: 503 and a refused start name it, no signal, and a stop ends it"
+    kind = "that stays" if mode == "stays" else "whose files nobody may read"
+    return f"a child {kind}: 503 and a refused start name it, no signal, and a stop ends it"
 
 
 def ends(fx):
@@ -222,6 +236,7 @@ def unverified(fx):
 
 CASES = {
     "short-60ms": lambda fx: short(fx, "0.06"), "short-400ms": lambda fx: short(fx, "0.4"), "stays": stays, "ends": ends,
+    **({"hides": lambda fx: stays(fx, "hides")} if sys.platform == "linux" else {}),
     "removed": removed, "daemon-stop": daemon_stop, "unverified": unverified,
 }
 
