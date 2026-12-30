@@ -18,7 +18,7 @@ Contract and worktree identity lets a user inspect the machine-readable `blood-l
 - Run `bdev --version` or `bdev -V` in a terminal.
 - Run `bdev contract [--json] [--schema-version VER]` in a terminal.
 - Run `bdev register [--path DIR] [--service NAME] [--state-dir DIR] [--json]` inside or targeting a Git worktree.
-- Run `bdev list [--state-dir DIR] [--json]` to inspect all registered previews and tombstones. As text, `list` and `status` show the whole address with `http://` and the port. Without a daemon, `list` takes the port from the saved `proxy-ports.json` and shows only the host if there is none. The JSON does not change.
+- Run `bdev list [--state-dir DIR] [--json]` to inspect all registered previews and tombstones. As text, `list` and `status` show the whole address with `http://` and the port. Without a daemon, `list` takes the port from the saved `proxy-ports.json` and shows only the host if there is none. The JSON does not change. Every command answers an unknown target with the hint to run `bdev list`.
 - Run `bdev resolve <preview_id|worktree_id|host|branch> [--state-dir DIR] [--json]` to look up a single preview.
 
 ## Driving it with scripts/verify-e2e.sh
