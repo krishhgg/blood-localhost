@@ -215,7 +215,8 @@ def check_stored(cli, service, trust):
 def check_unread(cli, service, trust):
     """A body holds a whole request, and the app does not read bodies. The app then handles that request, as it does without
     bdev. But its answer must not reach the client, whose next request on the connection gets the answer that belongs to it."""
-    host = service["host"]
+    host, look_up = service["host"], socket.getaddrinfo
+    socket.getaddrinfo = lambda name, *rest, **more: look_up("127.0.0.1" if name == host else name, *rest, **more)
     direct = cli("inspect", service["preview_id"])["endpoint"]["port"]
     for scheme, key in (("http", "url"), ("https", "https_url")):
         port = urlsplit(service[key]).port
