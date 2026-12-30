@@ -27,6 +27,9 @@ def stop(*_):
     os._exit(0)
 signal.signal(signal.SIGTERM, stop)
 with open(home + "/starts", "a") as f: f.write("x")
+if sys.argv[2:] == ["fork"] and os.fork():
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+    while True: time.sleep(1)
 class App(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"ok")
@@ -79,8 +82,11 @@ def main(bdev, home, older):
     subprocess.run(["git", "init", "-q", "-b", "main", repo], check=True)
     subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q",
                     "--allow-empty", "-m", "x"], check=True)
-    ran = subprocess.run([bdev, "run", "--cwd", repo, "--adapter", "custom", "--sleep-after", "2s", "--state-dir", state,
-                          "--json", "--", "python3", "app.py", home], text=True, capture_output=True, timeout=60)
+    def run(*extra):
+        return subprocess.run([bdev, "run", "--cwd", repo, "--adapter", "custom", "--sleep-after", "2s", "--state-dir", state,
+                               "--json", "--", "python3", "app.py", home, *extra], text=True, capture_output=True, timeout=60)
+
+    ran = run()
     try:
         assert ran.returncode == 0, ran.stderr
         snap = json.loads(ran.stdout)
@@ -124,7 +130,31 @@ def main(bdev, home, older):
         cli("daemon", "start")
         assert page() == (503, "SERVICE_NOT_READY") and seen()["state"] == "stopped" and starts() == 4
         passed("stopped while asleep: it stays stopped, also under a new daemon")
-        cli("start", snap["preview_id"])
+
+        # The server is a child here. The main process ends with the first signal, and the daemon is killed before the child ends.
+        for name in ("stopping", "hold"):
+            (home / name).unlink(missing_ok=True)
+        again = run("fork")
+        assert again.returncode == 0, again.stderr
+        (home / "hold").touch()
+        end = time.monotonic() + 15
+        while not (home / "stopping").exists():
+            assert time.monotonic() < end, "no sleep of the second app"
+            time.sleep(0.02)
+        kill_daemon()
+        cli("daemon", "start")
+        expect("orphaned")
+        assert page() == (503, "SERVICE_ORPHANED") and "SERVICE_ORPHANED" in cli("start", snap["preview_id"], fails=True) and starts() == 5
+        (home / "hold").unlink()
+        end = time.monotonic() + 15
+        while "SERVICE_ORPHANED" in (said := subprocess.run([bdev, "start", snap["preview_id"], "--state-dir", state], text=True,
+                                                            capture_output=True, timeout=60)).stderr:
+            assert time.monotonic() < end, said.stderr
+            time.sleep(0.1)
+        assert said.returncode == 0 and starts() == 6, said.stderr
+        expect("sleeping")
+        assert page() == (200, "ok") and starts() == 7
+        passed("given up while it was being put to sleep: no page starts a second one, and once it has ended it starts, sleeps and wakes")
         expect("sleeping")
     finally:
         stopped = subprocess.run([bdev, "daemon", "stop", "--state-dir", state], text=True, capture_output=True, timeout=60)
