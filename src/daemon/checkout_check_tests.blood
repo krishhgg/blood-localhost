@@ -51,3 +51,153 @@ test "a checkout waits while either of its devices is being checked" {
         assert rt.checkout_devices.is_empty() && rt.checkout_wanted.is_empty()
     }
 }
+
+/// Runs an app in a linked worktree, lets `how` happen to it, and returns what its page and the commands say then.
+priv fn say_after(how: str) -> str needs {
+    std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+    std.tasks.Tasks, PeerAuth, bdev.identity.Store,
+} fails { Error, std.sys.IoError, std.sys.Nonzero } {
+    let tmp = std.r#test.TempDir.with_prefix("bdev-said-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    let state_dir = std.path.join(root, "state")
+    let repo = std.path.join(root, "main")
+    let linked = std.path.join(root, "linked")
+    init_test_git_repo(repo, "main")?
+    let _ = test_run_cmd(["git", "-C", repo.clone(), "worktree", "add", "-q", "-b", "feature", linked.clone()])?
+    let writer_exe = prepare_segmenting_test_log_writer(root)?
+    let host_env = bdev.runtime.snapshot_host_environ()
+    let quit = std.path.join(root, "quit")
+    let py = ends_with_its_test(root, "import http.server,os,socketserver,sys\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\nsocketserver.TCPServer.allow_reuse_address = True\nwith socketserver.TCPServer(('127.0.0.1',int(os.environ['PORT'])),H) as s:\n    s.timeout = 0.03\n    while not os.path.exists(sys.argv[1]): s.handle_request()\n")
+    let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+    defer close_server_ctrl_ch(move ctrl_ch)
+    let said: Result<str, TestFail> = Result.Err(TestFail { msg: "daemon did not start" })
+    scope {
+        let srv_task = fork {
+            errdefer ctrl_ch.close()
+            let (srv, ctrl) = Server.bind(ServerConfig {
+                state_dir: state_dir.clone(), enable_tls: false, install_signals: false,
+                inherited_env: host_env.clone(), log_writer: writer_exe.clone(),
+            })?
+            send_server_ctrl(ctrl_ch, move ctrl)
+            srv.run(.None)
+        }
+        let ctrl_opt = recv_server_ctrl(ctrl_ch)
+        match move ctrl_opt {
+            .None => (),
+            .Some(ctrl) => {
+                defer stop_and_release_server_ctrl(move ctrl)
+                said = try { Result.Ok(say_while_running(ctrl.http_port(), state_dir, repo, linked, py, quit, how)?) } catch {
+                    tf => Result.Err(tf),
+                }
+            },
+        }
+        let _ = srv_task.join()?
+    }
+    let text = match said { Result.Ok(text) => text, Result.Err(tf) => return tf.msg }
+    if how != "listed" { return text }
+    // The daemon has ended, and its saved port is all that is left of it.
+    let (_, listed, _) = try { run_cli_captured(["list", "--state-dir", state_dir.clone()])? } catch { std.Malformed { .. } => (1u8, "", "") }
+    "${text.lines()[1u64]}, offline ${listed.contains(text.lines()[0u64])}"
+}
+
+priv fn say_while_running(
+    http_port: u16, state_dir: str, repo: str, linked: str, py: str, quit: str, how: str,
+) -> str needs {
+    std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+    std.tasks.Tasks, PeerAuth, bdev.identity.Store,
+} fails { TestFail } {
+    try {
+        let client = Client.discover_live(state_dir)?
+        let snap = client.run_service(RunServiceRequest {
+            cwd: linked.clone(), adapter: .Some("custom"), command: ["python3", "-u", "-c", py.clone(), quit.clone()],
+            port: .Some(own_app_port()?), ready_path: .Some("/"), ready_timeout_ms: .Some(8_000u64),
+        })?
+        must_be_ready(snap)?
+        let .Some(app) = recorded_root(state_dir) else { return "no recorded process" }
+        let ask = "GET / HTTP/1.1\r\nHost: ${snap.host}:${http_port}\r\nConnection: close\r\n\r\n"
+        let journal = std.path.join(state_dir, "journal.jsonl")
+        let until = std.sys.Clock.now() + 15_000_000_000u64
+        if how == "listed" {
+            let (_, listed, _) = run_cli_captured(["list", "--state-dir", state_dir.clone()])?
+            let (_, status, _) = run_cli_captured(["status", "--state-dir", state_dir.clone()])?
+            let address = "\thttp://${snap.host}:${http_port}\t"
+            return "${address}\nlist ${listed.contains(address)}, status ${status.contains(address)}"
+        }
+        if how == "stopped, then folder removed" {
+            let _ = client.stop_service(StopServiceRequest { target: snap.preview_id.clone() })?
+        }
+        if how.contains("folder removed") {
+            let _ = test_run_cmd(["git", "-C", repo.clone(), "worktree", "remove", "--force", linked.clone()])?
+        }
+        if how == "bdev remove" {
+            let _ = client.remove_worktree(RemoveWorktreeRequest { target: snap.preview_id.clone() })?
+        }
+        if how.ends_with("app ended") {
+            std.sys.write_text(quit, "")?
+            while bdev.runtime.is_process_identity_alive(app.pid, app.start_unix, app.start_usec) == .Some(true)
+                && std.sys.Clock.now() < until { wait_ms_helper(10i64) }
+            // No page is asked for here, so the first one already has to know it.
+            let news = if how.contains("folder removed") { "tombstone_worktree" } else { "SERVICE_EXITED" }
+            while !read_text_tf(journal)?.contains(news) && std.sys.Clock.now() < until { wait_ms_helper(10i64) }
+        }
+        let page = send_tcp_http_raw(http_port, ask)?
+        if how == "stopped, then folder removed" {
+            while !page.contains("410 Gone") && std.sys.Clock.now() < until {
+                wait_ms_helper(50i64)
+                page = send_tcp_http_raw(http_port, ask)?
+            }
+        }
+        let (_, _, started) = run_cli_captured(["start", snap.preview_id.clone(), "--state-dir", state_dir.clone()])?
+        let line = for text in page.lines() { if text.contains("\"message\"") { break text.trim() } } else { "no message" }
+        let text = "${page.lines()[0u64].trim()} ${line}\n${started}"
+        text.replace(snap.preview_id, "PREVIEW").replace(snap.host, "HOST").replace(linked, "FOLDER")
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } | std.Malformed { .. } => fail TestFail { msg: "io error" },
+        TestFail { msg } => fail TestFail { msg },
+        e => fail TestFail { msg: e.message() },
+    }
+}
+
+priv const SAID_GONE: str = "HTTP/1.1 410 Gone \"message\": \"Preview 'PREVIEW' (HOST) was removed. Reason: The registered checkout was removed or replaced.\",\nerror [WORKTREE_REMOVED]: Preview 'PREVIEW' of 'FOLDER' was removed. Reason: The registered checkout was removed or replaced.\nhint: Run 'bdev run' in a checkout to get a new preview with a new address.\n"
+
+test "the page says that the folder is gone also when the app ended by itself first" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+        std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
+    } { assert say_after("folder removed, then app ended")? == SAID_GONE }
+}
+
+test "the page says that the folder is gone also when the app was stopped before" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+        std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
+    } { assert say_after("stopped, then folder removed")? == SAID_GONE }
+}
+
+test "after a removal by hand nothing says that the folder is gone" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+        std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        assert say_after("bdev remove")?
+            == SAID_GONE.replace("The registered checkout was removed or replaced.", "Requested with 'bdev remove' or the control API.")
+    }
+}
+
+test "the page of an app that was ready and then ended does not say that it never became ready" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+        std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        let said = say_after("app ended")?
+        assert said.starts_with("HTTP/1.1 503 Service Unavailable \"message\": \"Service 'PREVIEW' (HOST) was ready, but its app has ended.\",\n")
+    }
+}
+
+test "list and status show an address that can be opened" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys,
+        std.tasks.PoolTasks, PeerAuth.Live, bdev.identity.Store.Live,
+    } { assert say_after("listed")? == "list true, status true, offline true" }
+}
