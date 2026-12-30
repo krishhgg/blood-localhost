@@ -45,7 +45,7 @@ The [Builds](.github/workflows/builds.yml) workflow packs `bdev` for three syste
 
 The script picks the archive for your system, checks its SHA-256 sum and installs `~/.local/bin/bdev`. It never uses sudo, and at the end it says how to remove `bdev` again. On any other system it stops and installs nothing. The sum shows that a file is damaged. It does not prove who built it.
 
-The Mac binary is not signed with a developer certificate and not notarized.
+The Mac binary is not signed with a developer certificate and not notarized. Archives fetched with `curl` install and start without a warning. An archive that a browser downloaded is marked by macOS, and the installed `bdev` keeps that mark. macOS then rates it as rejected and can refuse to open it, because it cannot check it for malware. [Apple describes](https://support.apple.com/en-us/102445) what you see then and how to allow it.
 
 ## Development status
 

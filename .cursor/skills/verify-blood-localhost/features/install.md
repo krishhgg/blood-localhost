@@ -47,4 +47,4 @@ Preconditions: Python 3. The second and third step also need Blood and Clang.
 - `verify-installed.py` stops on a system where Blood or Clang works, because it would prove nothing there. On a Mac it turns the compiler stubs of the Command Line Tools off for the run.
 - There is no release yet, so the script without `--from` ends with a download error. `verify-install-script.py` checks the addresses it asks for with a pretended `curl`.
 - `SHA256SUMS` comes from the same place as the archives. It finds damage, not a forged archive.
-- A binary that a browser downloaded to a Mac is quarantined, and the binary is not notarized.
+- The Mac binary is not notarized. On a hosted macOS 15 runner, an archive fetched with `curl` had no quarantine mark, and `bdev` started without a warning. With the mark of a browser, `install.sh` keeps the mark on the installed file and `spctl --assess` says `rejected`. The runner still started it, which does not show what a user's Mac does. Do not remove the mark in the script.
