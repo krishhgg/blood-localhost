@@ -423,6 +423,17 @@ def large_checkout(at, name, files):
 
 def slow_checkout(at):
     """Git needs seconds for the revision of one checkout, because it has to read gigabytes of files again."""
+    # Git would write down what it learns about a file with a new time. A small checkout is read at once.
+    small = json.loads(at.done(at.run("small", "serves")))["preview_id"]
+    git = ["git", "-C", at.root / "small"]
+    subprocess.run([*git, "add", "app.py"], check=True)
+    subprocess.run([*git, "checkout", "-q", "-b", "looked"], check=True)
+    os.utime(at.root / "small" / "app.py", (1, 1))
+    untouched = (at.root / "small" / ".git" / "index").read_bytes()
+    seen = [one for one in json.loads(at.done(at.cli("list"), 9))["services"] if one["preview_id"] == small]
+    # Only a new reading knows the new branch.
+    assert [(one["revision"]["branch"], one["failure"]) for one in seen] == [("looked", None)], seen
+    assert (at.root / "small" / ".git" / "index").read_bytes() == untouched, "a look wrote the index of a small checkout"
     slow = large_checkout(at, "slow", LARGE)["preview_id"]
     index = at.root / "slow" / ".git" / "index"
     before = index.read_bytes()
