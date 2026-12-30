@@ -11,6 +11,7 @@ import collections
 import hashlib
 import http.client
 import json
+import select
 import shutil
 import signal
 import socket
@@ -176,6 +177,44 @@ def one_connection(client):
     return client
 
 
+def wait_until(what, ready):
+    """Asks until it is so. The app needs a moment for it, and nothing tells when it is done."""
+    until = time.monotonic() + 10
+    while not ready():
+        assert time.monotonic() < until, f"after 10 seconds still not so: {what}"
+        time.sleep(0.02)
+
+
+def refuses(address):
+    try:
+        socket.create_connection(address, timeout=1).close()
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def stays_out(address, waiting):
+    """Takes one more place of a listener that accepts nobody. True once a connection gets none for half a second."""
+    one = socket.socket()
+    waiting.append(one)
+    one.setblocking(False)
+    one.connect_ex(address)
+    return not select.select([], [one], [], 0.5)[1]
+
+
+def answer_line(client):
+    """The first line of the answer, however many pieces it comes in."""
+    data, until = b"", time.monotonic() + 10
+    while b"\r\n" not in data:
+        assert time.monotonic() < until, f"no whole status line after 10 seconds, only {data}"
+        part = client.recv(4096)
+        assert part, f"the connection ended after {data}"
+        data += part
+    return data
+
+
 def check_stored(cli, service, trust):
     """Every way of sending goes to the app directly and through bdev, and the hash of what the app stored has to match."""
     host, look_up = service["host"], socket.getaddrinfo
@@ -315,14 +354,11 @@ def check_own_errors(cli, home, trust):
         inner, waiting = ("127.0.0.1", cli("inspect", service["preview_id"])["endpoint"]["port"]), []
         if kind in ("closed", "full"):
             urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"http://{inner[0]}:{inner[1]}/fail", timeout=5).read()
-            time.sleep(0.4)
+        if kind == "closed":
+            wait_until("nobody listens on the port of the app", lambda: refuses(inner))
         if kind == "full":
             # These take the few places that the system keeps for connections nobody accepted yet.
-            for _ in range(8):
-                waiting.append(socket.socket())
-                waiting[-1].setblocking(False)
-                waiting[-1].connect_ex(inner)
-            time.sleep(0.3)
+            wait_until("the app has no place for another connection", lambda: stays_out(inner, waiting))
         jobs = {f"{name} over {key.removesuffix('url').rstrip('_') or 'http'}": (client, f"{service[key].rstrip('/')}/{kind}")
                 for key in ("url", "https_url") for name, client in clients.items()}
         got = {name: [] for name in jobs}
@@ -416,7 +452,7 @@ def main(bdev, home):
         def keep_uploading(answered):
             with socket.create_connection(("127.0.0.1", ports["http"]), timeout=10) as client:
                 client.sendall(f"POST /upload HTTP/1.1\r\nHost: {host}:{ports['http']}\r\nContent-Length: 99999999\r\n\r\n".encode())
-                assert client.recv(4096).startswith(b"HTTP/1.1 413 ")
+                assert answer_line(client).startswith(b"HTTP/1.1 413 ")
                 answered.set()
                 try:
                     while True:
@@ -429,7 +465,7 @@ def main(bdev, home):
             """Has its answer and sends until nobody has taken anything for half a second. Then it waits to be cut."""
             with socket.create_connection(("127.0.0.1", ports["http"]), timeout=10) as client:
                 client.sendall(f"POST /upload HTTP/1.1\r\nHost: {held_host}:{ports['http']}\r\nContent-Length: 99999999\r\n\r\n".encode())
-                assert client.recv(4096).startswith(b"HTTP/1.1 202 ")
+                assert answer_line(client).startswith(b"HTTP/1.1 202 ")
                 client.settimeout(0.5)
                 try:
                     while True:

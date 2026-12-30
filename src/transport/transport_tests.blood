@@ -4831,10 +4831,12 @@ priv struct ErrorsResolver {
     waker: std.sys.Waker,
     app: u16,
     open: bool = false,
+    asked_upgrade: bool = false,
 }
 
 impl RouteResolver for ErrorsResolver {
     fn resolve(mut r: ErrorsResolver, req: RouteRequest) -> RouteDecision {
+        if req.is_upgrade { r.asked_upgrade = true }
         if req.target == "/go" {
             r.open = true
             r.waker.wake()
@@ -4844,7 +4846,7 @@ impl RouteResolver for ErrorsResolver {
             return RouteDecision.Respond { status: 410u16, content_type: "application/json", extra_headers: [], body: "{}" }
         }
         if req.target == "/local" { return RouteDecision.HandleLocal { max_body_bytes: 100u64 } }
-        if req.target == "/app" || req.target == "/long" {
+        if req.target == "/app" || req.target == "/long" || req.target == "/ws-app" {
             return RouteDecision.Forward(RouteTarget {
                 addr: std.sys.SocketAddr.localhost(r.app), linkage: TraceLinkage { preview_id: "prv_test", generation: 1u64 },
             })
@@ -4861,6 +4863,17 @@ priv fn answer_five(listener: std.os.Fd) needs { std.sys.Net } {
     while !(raw.to_str() ?? "").ends_with("hello") { if (std.sys.Net.recv_upto(fd, mut raw, 4096u64) ?? 0u64) == 0u64 { return } }
     send_all(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") ?? ()
     while (std.sys.Net.recv_upto(fd, mut raw, 4096u64) ?? 0u64) > 0u64 { () }
+}
+
+/// Accepts one WebSocket upgrade, sends two bytes through it and closes.
+priv fn answer_upgrade(listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    if !(readable_within(listener.borrow().raw_fd(), 5_000u64) ?? false) { return }
+    let fd = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => return }
+    defer std.sys.Net.close_quiet(move fd)
+    let raw = std.bytes.Bytes.new()
+    let _ = read_head_from_fd(fd, mut raw) ?? 0u64
+    let accept = http.websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    send_all(fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n{}") ?? ()
 }
 
 priv fn ask_for_go(port: u16, secure: Option<LocalTlsBundle>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
@@ -4888,6 +4901,11 @@ priv fn send_to_error(secure: Option<LocalTlsBundle>, path: str, how: str) -> st
     let times = if how.contains("no body") { 0u64 } else if how.contains("short") { 1u64 } else { 256u64 }
     let length = if chunked { "Transfer-Encoding: chunked\r\n" } else if times == 0u64 { "" } else { "Content-Length: ${part.len() * times}\r\n" }
     let head = "POST $path HTTP/1.1\r\nHost: web.bdev.localhost\r\n$length"
+    let upgrade = path.starts_with("/ws")
+    if upgrade {
+        if times == 0u64 { length = "Content-Length: 0\r\n" }
+        head = "GET $path HTTP/1.1\r\nHost: web.bdev.localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n$length"
+    }
     if how.contains("gives up waiting") { head = "${head}Expect: 100-continue\r\n" }
     if path == "/long" {
         // The proxy takes this head. What it adds for the app makes it too long.
@@ -4924,18 +4942,23 @@ priv fn send_to_error(secure: Option<LocalTlsBundle>, path: str, how: str) -> st
                 proxy.run_with_local<ErrorsResolver, LateLocalHandler, SharedObserver>(mut res, mut loc, mut obs)?
                 Result.Ok(())
             } catch { err => Result.Err(err) }
-            let ErrorsResolver { waker: used, app: _, open: _ } = move res
+            let ErrorsResolver { waker: used, app: _, open: _, asked_upgrade } = move res
             std.sys.Waker.release(move used)
             assert run_res.is_ok()
+            asked_upgrade
         }
-        let app_task = fork { if how.contains("second") { answer_five(app) } }
+        let app_task = fork {
+            if how.contains("second") { answer_five(app) }
+            if upgrade && times == 0u64 { answer_upgrade(app) }
+        }
         let ctrl_opt = recv_control_opt(ctrl_ch)
         match move ctrl_opt {
             .None => (),
             .Some(control) => {
                 defer stop_and_release_control(move control)
                 seen = try {
-                    let ended: u64 = 1u64
+                    // A WebSocket whose app has left ends only once its client leaves too.
+                    let ended: u64 = if upgrade && times == 0u64 { 0u64 } else { 1u64 }
                     let d0 = open_client(control.port(), secure)?
                     if how.contains("second") {
                         ended = 2u64
@@ -4964,15 +4987,22 @@ priv fn send_to_error(secure: Option<LocalTlsBundle>, path: str, how: str) -> st
                     // The client stays until the proxy has let go of the connection.
                     while closed_count(store) < ended && std.sys.Clock.now() - from < 8_000_000_000u64 { std.sys.Clock.sleep(std.time.millis(2)) }
                     let ms = (std.sys.Clock.now() - from) / 1_000_000u64
+                    let let_go = closed_count(store) >= ended
                     last.close()
-                    if all < part.len() * times { "could not send all, $end" } else {
+                    let asked_app = upgrade && times > 0u64 && (readable_within(app.borrow().raw_fd(), 0u64) ?? true)
+                    if !let_go { "never let go, ${closed_count(store)} of $ended ended" }
+                    else if asked_app { "the app got a connection" }
+                    else if upgrade && times > 0u64 && !(raw.to_str() ?? "").contains("websocket-with-body") { "another answer: ${short_answer(raw)}" }
+                    else if all < part.len() * times { "could not send all, $end" } else {
                         "${short_answer(raw)[0u64..3u64]} ${if has_whole_answer(raw) { "whole" } else { "cut" }}, $end, ${if ms < 1_500u64 { "at once" } else { "after the pause" }}"
                     }
                 } catch { std.sys.IoError { kind, .. } => io_error_name(kind) }
             },
         }
         let _ = std.tasks.Task.join(move app_task)
-        let _ = std.tasks.Task.join(move proxy_task)
+        // An upgrade with a body must not even be asked about: that alone could look at a checkout.
+        let asked = std.tasks.Task.join(move proxy_task)
+        if times > 0u64 && (asked is Result.Ok(true)) { seen = "the resolver was asked" }
     }
     seen
 }
@@ -5012,14 +5042,19 @@ test "every error of the proxy after the head reaches a client that still upload
             ("/local", "chunked", "400"),
             // The whole body was taken, and the answer comes too late.
             ("/local", "short", "503"),
+            // An upgrade with a body is refused before anybody is asked for its route.
+            ("/ws-app", "sends on", "400"),
+            ("/ws-app", "chunked", "400"),
+            ("/ws-app", "no body", "101"),
         ]
         let seen: Vec<str> = []
         let wanted: Vec<str> = []
         let all: Vec<(Option<LocalTlsBundle>, str, str)> = []
         for secure in [false, true] {
             for (path, how, status) in cases {
-                // Over HTTPS the proxy does not see where the body ends.
-                let held = secure && !how.contains("no body") && how != "short"
+                // Over HTTPS the proxy does not see where the body ends. And when an app leaves a WebSocket,
+                // its client can still send for a while.
+                let held = secure && (status == "101" || !how.contains("no body") && how != "short")
                 wanted.push("${if secure { "https" } else { "http" }} $path, $how: $status whole, clean end, ${if held { "after the pause" } else { "at once" }}")
                 all.push((if secure { .Some(bundle.clone()) } else { .None }, path.clone(), how.clone()))
             }
