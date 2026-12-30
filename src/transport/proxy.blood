@@ -354,6 +354,8 @@ priv struct ProxyConn {
     drop_until_ns: u64 = 0u64,
     /// The client waits for `100 Continue` and has sent nothing of its body.
     body_held: bool = false,
+    /// The client was found to be gone while the app took none of its upload. Until when the app may take what is there. 0: not found.
+    gone_until_ns: u64 = 0u64,
     /// The app gets no more of the request body: it closed its side, or the client did.
     upload_off: bool = false,
     local_tx: std.bytes.Bytes,
@@ -403,6 +405,8 @@ priv struct Engine {
     chunk_scratch: std.bytes.Bytes,
     /// When the events now handled were read.
     now_ns: u64,
+    /// When to look next at the clients that nothing else watches.
+    client_check_ns: u64 = 0u64,
 }
 
 /// Runs the non-blocking poller loop until `ProxyControl.stop()` is called or `Poll.wait` fails.
@@ -527,6 +531,7 @@ pub fn BoundProxy.run_with_local<R: RouteResolver + ?Discard, L: LocalHttpHandle
         let resume_ns = std.sys.Clock.now()
         eng.now_ns = resume_ns
         engine_sweep_deadlines<L, O>(mut eng, resume_ns, mut local_handler, mut observer)
+        engine_check_unwatched_clients<O>(mut eng, resume_ns, mut observer)
         if !woke { continue }
         engine_abort_revoked<O>(mut eng, resolver.take_revoked_runs(), mut observer)
         for i in 0u64..eng.conns.len_linear() {
@@ -736,6 +741,10 @@ priv fn engine_next_timeout_ns(eng: Engine, now_ns: u64) -> Option<u64> {
                     min_dl = conn.closing_deadline_ns
                     has_dl = true
                 }
+                if eng.client_check_ns < min_dl && client_is_unwatched(eng, conn) {
+                    min_dl = eng.client_check_ns
+                    has_dl = true
+                }
             },
         }
     }
@@ -748,6 +757,50 @@ priv fn engine_next_timeout_ns(eng: Engine, now_ns: u64) -> Option<u64> {
     } else {
         .Some(min_dl - now_ns)
     }
+}
+
+/// Whether nothing tells the proxy that this client is gone: the app takes no more of the upload, so nothing is read from the
+/// client, and there is nothing to send to it. The poller cannot help. It would report a client that is gone again and again,
+/// and on macOS it reports one that only ended its upload in the same way.
+priv fn client_is_unwatched(eng: Engine, conn: ProxyConn) -> bool {
+    if !(conn.stage is ExchangeStage.Proxying) || !(conn.client is ClientSide.Open { .. }) || !upload_goes_on(conn) { return false }
+    let (want_read, want_write) = client_interest(eng, conn)
+    !want_read && !want_write
+}
+
+/// Ends requests whose client is gone and whose app takes no more of the upload. What is there may be the whole upload, so the
+/// app gets `client_gone_ms` to go on with it. Once it does, reading from the client shows the end.
+priv fn engine_check_unwatched_clients<O: RequestObserver + ?Discard>(
+    mut eng: Engine, now_ns: u64, mut observer: O,
+) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    if now_ns < eng.client_check_ns { return }
+    eng.client_check_ns = now_ns + eng.config.client_check_ms * NS_PER_MS
+    for i in 0u64..eng.conns.len_linear() {
+        let unwatched = match eng.conns.view_linear()[i] {
+            ConnSlot.Empty => false,
+            ConnSlot.Live { conn } => client_is_unwatched(eng, conn),
+        }
+        if !unwatched { continue }
+        let .Some(conn) = take_conn(mut eng, i.to_u32()) else { continue }
+        // The system names the reset only once, so it is noted.
+        if conn.gone_until_ns == 0u64 && client_was_reset(conn) {
+            conn.gone_until_ns = now_ns + eng.config.client_gone_ms * NS_PER_MS
+        }
+        if conn.gone_until_ns > 0u64 && now_ns >= conn.gone_until_ns {
+            teardown_conn<O>(mut eng, move conn, true, TerminalOutcome.Aborted, mut observer)
+        } else {
+            put_conn(mut eng, move conn)
+        }
+    }
+}
+
+/// Only a reset counts. A client that ended its upload in the usual way may still wait for its answer.
+priv fn client_was_reset(conn: ProxyConn) -> bool needs { std.os.Libc } {
+    let ClientSide.Open { duplex } = conn.client else { return false }
+    let fd = std.os.from_raw(duplex.fd())
+    let code = try { std.os.get_option(fd, std.os.SOL_SOCKET, std.os.SO_ERROR)? } catch { std.os.Errno { code } => code }
+    let _ = std.os.into_raw(move fd)
+    code != 0i32
 }
 
 priv fn engine_sweep_deadlines<L: LocalHttpHandler + ?Discard, O: RequestObserver + ?Discard>(
@@ -1726,7 +1779,8 @@ priv fn refuse_late_body<O: RequestObserver + ?Discard>(
 
 /// For an answer that is complete while the client may still upload, because the app did not wait for
 /// the whole body or bdev itself answers: what is left of the body is dropped before the connection closes.
-priv fn note_unread_upload(mut eng: Engine, mut conn: ProxyConn) {
+priv fn note_unread_upload(mut eng: Engine, mut conn: ProxyConn) needs { std.sys.Net } {
+    look_for_held_body(mut conn)
     if conn.client_read_eof || conn.body_held { return }
     match conn.req_body_mode {
         ReqBodyMode.Empty | ReqBodyMode.Upgrade => (),
@@ -1737,6 +1791,27 @@ priv fn note_unread_upload(mut eng: Engine, mut conn: ProxyConn) {
             note_dropped(mut eng, mut conn)
         },
     }
+}
+
+/// A client that waits for `100 Continue` may send without it at any time, also while nobody reads. So before `body_held`
+/// counts, this looks once, without waiting, whether something of the body is there.
+priv fn look_for_held_body(mut conn: ProxyConn) needs { std.sys.Net } {
+    if !conn.body_held { return }
+    let client = std.mem.replace<ClientSide>(mut conn.client, ClientSide.Closed)
+    match move client {
+        ClientSide.Open { duplex } => {
+            // A TLS record can hold no text, so this goes on until there is some, or nothing is left to read.
+            let (next, flow) = loop (d: http.Duplex = move duplex) {
+                let (d2, got) = duplex_flush_then_read(move d, mut conn.req_rx, 4096u64)
+                if got is http.DuplexFlow.Moved { n } && n == 0u64 { continue(move d2) }
+                break (move d2, move got)
+            }
+            if flow is http.DuplexFlow.Ended { conn.client_read_eof = true }
+            set_client_side(mut conn, ClientSide.Open { duplex: move next })
+        },
+        other => set_client_side(mut conn, move other),
+    }
+    if conn.req_rx.len() > 0u64 { conn.body_held = false }
 }
 
 /// Counts the bytes in `req_rx` as dropped. Bytes that are no valid chunks have no end, so the limits decide.
@@ -2815,6 +2890,7 @@ priv fn pump_upstream_response_head<O: RequestObserver + ?Discard>(
 
         // Case C: Final HTTP response (status >= 200).
         // A client that waits for `100 Continue` sends no body after a final answer.
+        look_for_held_body(mut conn)
         if conn.body_held || conn.req_is_ws_upgrade { stop_upload(mut conn) }
         // Some clients end their upload when an early answer says that the connection closes, so it says so only if it will.
         let next_keep_alive = conn.req_keep_alive
@@ -3621,39 +3697,46 @@ priv fn begin_graceful_client_close<O: RequestObserver + ?Discard>(
 // Poll interest synchronization & observer helpers
 // ---------------------------------------------------------------------------
 
+/// Whether the proxy waits to read from an open client, and whether it waits to write to it.
+priv fn client_interest(eng: Engine, conn: ProxyConn) -> (bool, bool) {
+    let ClientSide.Open { duplex } = conn.client else { return (false, false) }
+    let want_read = match conn.stage {
+        ExchangeStage.ReadingRequestHead => conn.req_rx.len() < eng.config.max_head_bytes + 4u64,
+        ExchangeStage.ReadingLocalBody => conn.req_rx.len() < conn.local_body_expected,
+        ExchangeStage.UpstreamConnecting => false,
+        ExchangeStage.AwaitingLocalResponse | ExchangeStage.AwaitingAdmission => conn.req_rx.len() + conn.client_post_upgrade.len() < eng.config.max_head_bytes,
+        ExchangeStage.Proxying => {
+            !conn.client_read_eof
+                && !conn.upload_off
+                && req_body_needs_more(conn.req_body_mode)
+                && conn.req_rx.len() == 0u64
+                && conn.c2u.available() > 0u64
+        },
+        ExchangeStage.Tunneling => {
+            conn.client_post_upgrade.len() == 0u64
+                && !conn.client_read_eof
+                && !conn.upstream_write_shutdown
+                && conn.c2u.available() > 0u64
+        },
+        ExchangeStage.DrainingError | ExchangeStage.DrainingLocalResponse => false,
+        ExchangeStage.Closing => conn.local_body_unread > 0u64,
+    }
+    // While something is left to write nothing is read, so asking for it would wake the loop again at once.
+    want_read = want_read && (conn.stage is ExchangeStage.Tunneling || !duplex.wants_write())
+    let want_write = match conn.stage {
+        ExchangeStage.DrainingLocalResponse => {
+            conn.local_tx_off < conn.local_tx.len() || duplex.wants_write()
+        },
+        _ => conn.u2c.pending() > 0u64 || duplex.wants_write(),
+    }
+    (want_read, want_write)
+}
+
 priv fn sync_interests(mut eng: Engine, conn: ProxyConn) needs { std.sys.Poll } {
     if conn.client_slot != INVALID_POLL_SLOT {
         match conn.client {
-            ClientSide.Open { duplex } => {
-                let want_read = match conn.stage {
-                    ExchangeStage.ReadingRequestHead => conn.req_rx.len() < eng.config.max_head_bytes + 4u64,
-                    ExchangeStage.ReadingLocalBody => conn.req_rx.len() < conn.local_body_expected,
-                    ExchangeStage.UpstreamConnecting => false,
-                    ExchangeStage.AwaitingLocalResponse | ExchangeStage.AwaitingAdmission => conn.req_rx.len() + conn.client_post_upgrade.len() < eng.config.max_head_bytes,
-                    ExchangeStage.Proxying => {
-                        !conn.client_read_eof
-                            && !conn.upload_off
-                            && req_body_needs_more(conn.req_body_mode)
-                            && conn.req_rx.len() == 0u64
-                            && conn.c2u.available() > 0u64
-                    },
-                    ExchangeStage.Tunneling => {
-                        conn.client_post_upgrade.len() == 0u64
-                            && !conn.client_read_eof
-                            && !conn.upstream_write_shutdown
-                            && conn.c2u.available() > 0u64
-                    },
-                    ExchangeStage.DrainingError | ExchangeStage.DrainingLocalResponse => false,
-                    ExchangeStage.Closing => conn.local_body_unread > 0u64,
-                }
-                // While something is left to write nothing is read, so asking for it would wake the loop again at once.
-                want_read = want_read && (conn.stage is ExchangeStage.Tunneling || !duplex.wants_write())
-                let want_write = match conn.stage {
-                    ExchangeStage.DrainingLocalResponse => {
-                        conn.local_tx_off < conn.local_tx.len() || duplex.wants_write()
-                    },
-                    _ => conn.u2c.pending() > 0u64 || duplex.wants_write(),
-                }
+            ClientSide.Open { .. } => {
+                let (want_read, want_write) = client_interest(eng, conn)
                 let _ = eng.poll_table.update(
                     mut eng.poller,
                     conn.client_slot,

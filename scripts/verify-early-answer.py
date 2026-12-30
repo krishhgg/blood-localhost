@@ -12,6 +12,7 @@ import hashlib
 import http.client
 import json
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -49,6 +50,19 @@ def serve(conn):
 listener = socket.create_server(("127.0.0.1", int(os.environ["PORT"])))
 while True:
     threading.Thread(target=serve, args=(listener.accept()[0],), daemon=True).start()
+"""
+# Answers once it has the head, stays connected and never reads the upload.
+HOLD = """
+import os, socket
+
+listener, conns = socket.create_server(("127.0.0.1", int(os.environ["PORT"]))), []
+while True:
+    conn = listener.accept()[0]
+    conns.append(conn)
+    data = b""
+    while b"\\r\\n\\r\\n" not in data and (part := conn.recv(1024)):
+        data += part
+    conn.sendall(b"HTTP/1.1 202 Accepted\\r\\nContent-Length: 2\\r\\n\\r\\nok")
 """
 # Answers once it has the head and then stores the upload. `/slow` first pauses for longer than any limit for dropping.
 # A GET returns the hash of every upload that arrived whole, and how many connections are open besides its own.
@@ -154,6 +168,13 @@ const old = () => new Promise(done => {
 """
 
 
+def one_connection(client):
+    """http.client would open a new connection without a word once the old one is closed. Now it fails instead."""
+    client.connect()
+    client.auto_open = 0
+    return client
+
+
 def check_stored(cli, service, trust):
     """Every way of sending goes to the app directly and through bdev, and the hash of what the app stored has to match."""
     host, look_up = service["host"], socket.getaddrinfo
@@ -176,7 +197,7 @@ def check_stored(cli, service, trust):
 
     def send(way):
         # One connection for all of them where the app keeps it open: a leftover of one upload would break the next request.
-        client = connect(way)
+        client = one_connection(connect(way))
         for name, data in (("sized", body), ("chunked", iter(parts)), ("slow", body), ("paused", paused())):
             path = f"/{name}-{way}"
             client.request("POST", path, data, {"Content-Length": str(len(body))} if data is body else {}, encode_chunked=data is not body)
@@ -221,6 +242,7 @@ def check_unread(cli, service, trust):
     for scheme, key in (("http", "url"), ("https", "https_url")):
         port = urlsplit(service[key]).port
         client = http.client.HTTPSConnection(host, port, timeout=10, context=trust) if scheme == "https" else http.client.HTTPConnection(host, port, timeout=10)
+        one_connection(client)
         for path in (f"/{scheme}-first", f"/{scheme}-second"):
             client.request("POST", path, f"GET {path}-inner HTTP/1.1\r\nHost: x\r\n\r\n")
             got = client.getresponse().read().decode()
@@ -236,8 +258,11 @@ def check_unread(cli, service, trust):
     seen = collections.Counter(app.getresponse().read().decode().split())
     app.close()
     assert max(seen.values()) == 1, f"handled more than once: {seen}"
-    inner = sorted(path for path in seen if path.endswith("-inner"))
-    print(f"PASS a request inside a body that the app never read: its answer reaches no client, the app handled {inner}")
+    inner = {path for path in seen if path.endswith("-inner")}
+    # Without them the case would show nothing: the app did get a second request on its connection.
+    wanted = {f"/{name}-inner" for name in ("http-first", "http-second", "https-first", "https-second", "direct")}
+    assert inner == wanted, f"the app did not handle {sorted(wanted - inner)}"
+    print(f"PASS a request inside a body that the app never read: the app handled all {len(inner)}, and no answer to one reached a client")
 
 
 def check_own_errors(cli, home, trust):
@@ -315,22 +340,27 @@ def check_own_errors(cli, home, trust):
 
 
 def main(bdev, home):
-    state, app = home / "state", home / "app"
+    state = home / "state"
 
     def cli(*args, command=()):
         ran = subprocess.run([bdev, *args, "--state-dir", state, "--json", *command], text=True, capture_output=True, timeout=60)
         assert ran.returncode == 0, ran.stderr
         return json.loads(ran.stdout)
 
-    app.mkdir()
-    (app / "app.py").write_text(APP)
-    (home / "upload").write_bytes(BODY)
-    subprocess.run(["git", "init", "-qb", "main"], cwd=app, check=True)
-    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "fixture", "--allow-empty"], cwd=app, check=True)
-    cli("tls", "init")
+    def fixture(name, code, file="app.py"):
+        (home / name).mkdir()
+        (home / name / file).write_text(code)
+        subprocess.run(["git", "init", "-qb", "main"], cwd=home / name, check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "fixture", "--allow-empty"], cwd=home / name, check=True)
+        return cli("run", "--cwd", home / name, "--adapter", "custom", command=("--", "node" if file.endswith(".js") else sys.executable, file))
+
+    running = False
     try:
+        (home / "upload").write_bytes(BODY)
+        cli("tls", "init")
+        running = True
         cli("daemon", "start", "--tls")
-        service = cli("run", "--cwd", app, "--adapter", "custom", command=("--", sys.executable, "app.py"))
+        service = fixture("app", APP)
         trust = ssl.create_default_context(cafile=str(state / "tls" / "ca.pem"))
         host = service["host"]
         # Not every system knows that names below localhost are local.
@@ -349,10 +379,10 @@ def main(bdev, home):
             except (OSError, http.client.HTTPException) as err:
                 return str(getattr(err, "reason", err))
 
-        def check(name, answers):
+        def check(name, answers, wanted=TRIES):
             seen = collections.Counter(answers)
             print(f"     {name}: {dict(seen)}")
-            assert set(seen) == {"413 too large"}, f"{name} lost the answer"
+            assert seen == {"413 too large": wanted}, f"{name} lost an answer, {wanted} were asked for"
 
         for scheme in ports:
             check(f"Python over {scheme}", [python_client(scheme) for _ in range(TRIES)])
@@ -364,26 +394,18 @@ def main(bdev, home):
         if shutil.which("node"):
             ran = subprocess.run(["node", "-e", NODE, "--", f"http://{host}:{ports['http']}/upload", str(TRIES), str(len(BODY))], text=True, capture_output=True, timeout=60)
             assert ran.returncode == 0, ran.stderr
-            check("Node.js, two clients", json.loads(ran.stdout))
+            check("Node.js, two clients", json.loads(ran.stdout), 2 * TRIES)
         print("PASS every client gets the answer that comes before its upload has ended")
 
         if shutil.which("node"):
-            store = home / "store"
-            store.mkdir()
-            (store / "app.js").write_text(STORE)
-            subprocess.run(["git", "init", "-qb", "main"], cwd=store, check=True)
-            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "fixture", "--allow-empty"], cwd=store, check=True)
-            keeps = cli("run", "--cwd", store, "--adapter", "custom", command=("--", "node", "app.js"))
-            check_stored(cli, keeps, trust)
+            check_stored(cli, fixture("store", STORE, "app.js"), trust)
         else:
             print("     no Node.js, so storing after the answer was not checked")
-        unread = home / "unread"
-        unread.mkdir()
-        (unread / "app.py").write_text(UNREAD)
-        subprocess.run(["git", "init", "-qb", "main"], cwd=unread, check=True)
-        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "fixture", "--allow-empty"], cwd=unread, check=True)
-        check_unread(cli, cli("run", "--cwd", unread, "--adapter", "custom", command=("--", sys.executable, "app.py")), trust)
+        check_unread(cli, fixture("unread", UNREAD), trust)
         check_own_errors(cli, home, trust)
+
+        holds = fixture("hold", HOLD)
+        held_host = holds["host"]
 
         def keep_uploading(answered):
             with socket.create_connection(("127.0.0.1", ports["http"]), timeout=10) as client:
@@ -397,29 +419,57 @@ def main(bdev, home):
                 except OSError:
                     pass
 
-        for name, args in (("the app", ("stop", service["preview_id"])), ("the daemon", ("daemon", "stop"))):
+        def blocked_upload(blocked):
+            """Has its answer and sends until nobody has taken anything for half a second. Then it waits to be cut."""
+            with socket.create_connection(("127.0.0.1", ports["http"]), timeout=10) as client:
+                client.sendall(f"POST /upload HTTP/1.1\r\nHost: {held_host}:{ports['http']}\r\nContent-Length: 99999999\r\n\r\n".encode())
+                assert client.recv(4096).startswith(b"HTTP/1.1 202 ")
+                client.settimeout(0.5)
+                try:
+                    while True:
+                        client.send(BODY[:65536])
+                except TimeoutError:
+                    blocked.set()
+                client.settimeout(10)
+                try:
+                    while client.send(BODY[:65536]):
+                        pass
+                except TimeoutError:
+                    failed.append("a blocked upload was never cut")
+                except OSError:
+                    pass
+
+        failed = []
+        for name, args in (("the apps", ("stop",)), ("the daemon", ("daemon", "stop"))):
+            both = (service["preview_id"], holds["preview_id"])
             if name == "the daemon":
-                cli("start", service["preview_id"])
-            answered = [threading.Event() for _ in range(10)]
-            clients = [threading.Thread(target=keep_uploading, args=(event,)) for event in answered]
+                for one in both:
+                    cli("start", one)
+            ready = [threading.Event() for _ in range(10)]
+            clients = [threading.Thread(target=keep_uploading if number < 6 else blocked_upload, args=(event,)) for number, event in enumerate(ready)]
             for client in clients:
                 client.start()
-            assert all(event.wait(10) for event in answered), "no answer"
+            assert all(event.wait(20) for event in ready), "no answer, or an upload that never blocked"
             began = time.monotonic()
-            cli(*args)
+            for one in both if name == "the apps" else (None,):
+                cli(*args, *([one] if one else []))
             took = time.monotonic() - began
+            running = name == "the apps"
             began = time.monotonic()
             for client in clients:
-                client.join(10)
+                client.join(12)
             print(f"     stopping {name} took {took:.1f} s, the last upload was cut {time.monotonic() - began:.1f} s later")
-            assert took < 1.5, "the stop waited for the uploads"
-            assert not any(client.is_alive() for client in clients), "an upload was never cut"
-        print("PASS a stop does not wait for an upload whose answer is out")
+            assert took < 1.5 * (2 if name == "the apps" else 1), "the stop waited for the uploads"
+            assert not failed and not any(client.is_alive() for client in clients), "an upload was never cut"
+        print("PASS a stop does not wait for an upload whose answer is out, also if the app takes no more of it")
     finally:
-        subprocess.run([bdev, "daemon", "stop", "--state-dir", state, "--json"], capture_output=True, timeout=60)
+        if running:
+            ran = subprocess.run([bdev, "daemon", "stop", "--state-dir", state, "--json"], text=True, capture_output=True, timeout=60)
+            assert ran.returncode == 0, f"the daemon did not stop: {ran.stdout} {ran.stderr}"
 
 
 if __name__ == "__main__":
     assert len(sys.argv) == 2, __doc__
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("ended from outside"))
     with tempfile.TemporaryDirectory(prefix="bdev-early-", dir="/tmp") as folder:
         main(str(Path(sys.argv[1]).resolve()), Path(folder).resolve())
