@@ -44,11 +44,15 @@ class Fixture:
         self.root.mkdir()
 
     def __enter__(self):
-        self.main = self.root / "main"
-        git("init", "-q", "-b", "main", self.main)
-        git("-C", self.main, "commit", "-q", "--allow-empty", "-m", "start")
-        (self.root / "app.py").write_text(APP)
-        self.boot()
+        try:
+            self.main = self.root / "main"
+            git("init", "-q", "-b", "main", self.main)
+            git("-C", self.main, "commit", "-q", "--allow-empty", "-m", "start")
+            (self.root / "app.py").write_text(APP)
+            self.boot()
+        except BaseException:  # Without this, `__exit__` does not run.
+            self.__exit__()
+            raise
         return self
 
     def __exit__(self, *_):

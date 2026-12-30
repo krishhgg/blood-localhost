@@ -65,7 +65,11 @@ class Fixture:
         self.jobs, self.conns = [], []
 
     def __enter__(self):
-        self.other = json.loads(self.done(self.run("other", "serves")))["url"]
+        try:
+            self.other = json.loads(self.done(self.run("other", "serves")))["url"]
+        except BaseException:  # Without this, `__exit__` does not run.
+            self.__exit__()
+            raise
         return self
 
     def __exit__(self, *_):
