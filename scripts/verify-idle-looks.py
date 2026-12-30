@@ -30,8 +30,9 @@ server.listen(16)
 server.settimeout(.05)  # Linux keeps a closed listener open while an accept waits on it.
 open(home + "/port", "w").write(os.environ["PORT"])
 HELPER = "import os, sys, time; to = sys.argv[1] + '/' + sys.argv[2]; open(to + '.new', 'w').write(str(os.getpid())); os.replace(to + '.new', to); time.sleep(60)"
-# Outlives the main process for as long as its last argument says. Its threads make its own end slower.
-CHILD = "import os, sys, threading, time; main = os.getppid(); [threading.Thread(target=time.sleep, args=(60,), daemon=True).start() for _ in range(16)]\\nto = sys.argv[1] + '/child'; open(to + '.new', 'w').write(str(os.getpid())); os.replace(to + '.new', to)\\nwhile os.getppid() == main: time.sleep(.002)\\ntime.sleep(float(sys.argv[2])); os._exit(0)"
+# Outlives the main process for as long as its second argument says. Its threads make its own end slower.
+# With "holds" it only writes down that it was asked to end.
+CHILD = "import os, signal, sys, threading, time; main = os.getppid(); sys.argv[3] == 'holds' and signal.signal(signal.SIGTERM, lambda *_: open(sys.argv[1] + '/asked', 'w').close()); [threading.Thread(target=time.sleep, args=(60,), daemon=True).start() for _ in range(16)]\\nto = sys.argv[1] + '/child'; open(to + '.new', 'w').write(str(os.getpid())); os.replace(to + '.new', to)\\nwhile os.getppid() == main: time.sleep(.002)\\ntime.sleep(float(sys.argv[2])); os._exit(0)"
 def start(name, **kind): subprocess.Popen([sys.executable, "-c", HELPER, home, name], **kind)
 def orders():
     while True:
@@ -40,9 +41,9 @@ def orders():
             os.dup2(os.open("/dev/null", os.O_RDWR), server.fileno())
             os.replace(home + "/close", home + "/closed")
         if os.path.exists(home + "/start-child"):
-            seconds = open(home + "/start-child").read()
+            order = open(home + "/start-child").read().split()
             os.remove(home + "/start-child")
-            subprocess.Popen([sys.executable, "-c", CHILD, home, seconds])
+            subprocess.Popen([sys.executable, "-c", CHILD, home, *order])
         if os.path.exists(home + "/start-helpers"):
             os.remove(home + "/start-helpers")
             start("own-session", start_new_session=True)
@@ -91,10 +92,10 @@ class App:
         self.snap = self.snap.get("service", self.snap)
         assert self.snap["ready"], self.snap
 
-    def with_child(self, seconds):
+    def with_child(self, seconds, asked_to_end="ends"):
         """Starts a child that lives for `seconds` after the main process has ended. Returns both PIDs."""
         (self.home / "child").unlink(missing_ok=True)
-        (self.home / "order").write_text(str(seconds))
+        (self.home / "order").write_text(f"{seconds} {asked_to_end}")
         os.replace(self.home / "order", self.home / "start-child")
         until(lambda: (self.home / "child").exists())
         return self.snap["process"]["pid"], int((self.home / "child").read_text())
@@ -212,6 +213,47 @@ def stays(fx):
     return f"two starts beside a child that stays were refused after {took:.1f} s and named it, another app answered within {slowest * 1000:.0f} ms"
 
 
+def stopping(fx):
+    """The child holds its SIGTERM, so a stop takes some seconds. No start may wait for the child then."""
+    def refused(done, code):
+        assert done.returncode != 0 and code in done.stderr, done
+
+    def without_main(app):
+        old, child = app.with_child(60, "holds")
+        os.kill(old, signal.SIGKILL)
+        until(lambda: old not in fx.left())
+        return child
+
+    def stopped(app, stop):
+        done = stop.result()
+        assert done.returncode == 0 and not fx.left(app.home) and fx.state_of(app) == "stopped", done
+        app.ready(app.run())
+
+    with ThreadPoolExecutor(2) as pool:
+        app = fx.apps[0]
+        child, times = without_main(app), []
+        stop = pool.submit(fx.run, "stop", app.preview, "--json")
+        until(lambda: (app.home / "asked").exists())
+        for number in range(4):
+            begun = time.monotonic()
+            refused(fx.run("start", app.preview, "--json") if number % 2 else app.run(), "SERVICE_STOP_PENDING")
+            times.append(time.monotonic() - begun)
+        assert not stop.done() and fx.left(app.home) == [child], (stop.done(), fx.left(app.home), child)
+        # A start that looks again needs half a second each time. One slow answer can be the machine.
+        assert sorted(times)[1] < .3, f"starts during a stop took {[round(one, 2) for one in times]} s"
+        stopped(app, stop)
+
+        app = fx.apps[1]
+        child = without_main(app)
+        start = pool.submit(fx.run, "start", app.preview, "--json")
+        time.sleep(.15)
+        stop = pool.submit(fx.run, "stop", app.preview, "--json")
+        refused(start.result(), "LAUNCH_CANCELLED")
+        assert not stop.done() and fx.left(app.home) == [child], (stop.done(), fx.left(app.home), child)
+        stopped(app, stop)
+    return f"four starts during a stop were refused within {max(times) * 1000:.0f} ms, one that already waited was cancelled by it, and nothing was started"
+
+
 def foreign(fx):
     """Another program takes the port between two looks. No request may reach it, and the service is not ready soon."""
     asked, times = [], []
@@ -262,7 +304,7 @@ def helper(fx):
     return f"{APPS} stopped apps left none of the two helpers behind that each had started just before"
 
 
-CASES = {"crashed": crashed, "ending": ending, "killed": killed, "stays": stays, "foreign": foreign, "helper": helper}
+CASES = {"crashed": crashed, "ending": ending, "killed": killed, "stays": stays, "stopping": stopping, "foreign": foreign, "helper": helper}
 
 
 def main():
