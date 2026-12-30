@@ -3127,9 +3127,13 @@ impl LocalHttpHandler for JudgingHandler {
 }
 
 priv fn answers_within(fd: std.os.Fd, ms: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    readable_within(fd.borrow().raw_fd(), ms)?
+}
+
+priv fn readable_within(fd: i32, ms: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
-    std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+    std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
     let ready: Vec<std.sys.PollEvent> = []
     std.sys.Poll.wait(mut poller, mut ready, .Some(ms * 1_000_000u64))?
     !ready.is_empty()
@@ -3238,6 +3242,109 @@ test "a local request is judged by its head, its body has a deadline, and a refu
     }
 }
 
+/// The real clock, and what `TimePassesAfterRead` has added to it.
+priv layer AddedClock(move added_ns: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 {
+        std.sys.Clock.now() + std.sync.Shared.with_mutex<u64, u64>(added_ns, |mut n: u64| -> u64 { n })
+    }
+    ..
+}
+
+/// Right after a read that ends with `late` 5 seconds pass, and after one that ends with `soon` 2 seconds.
+priv layer TimePassesAfterRead(move added_ns: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Net needs { std.sys.Net } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        let text = (into.to_str() ?? "").trim()
+        let passes = if n == 0u64 { 0u64 } else if text.ends_with("late") { 5_000_000_000u64 } else if text.ends_with("soon") { 2_000_000_000u64 } else { 0u64 }
+        std.sync.Shared.with_mutex<u64, ()>(added_ns, |mut total: u64| { total += passes })
+        n
+    }
+    ..
+}
+
+test "a control request has its time from the read of its head, and is not carried out if the time is over at the check of its body" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+        let handed = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex<u64>(move handed)
+        let added_ns = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex<u64>(move added_ns)
+        let seen: Vec<str> = []
+
+        scope {
+            let proxy_task = fork {
+                let no_tls: Option<tls.TlsServer> = .None
+                let (proxy, ctrl) = BoundProxy.bind(ProxyConfig {
+                    bind_port: 0u16, bind_ipv6: false, local_body_timeout_ms: 5_000u64,
+                }, move no_tls)?
+                match ctrl_ch.try_send(move ctrl) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { item.stop(); item.release() },
+                }
+                let res = LocalOrRespondResolver { upstream_port: 1u16 }
+                let loc = JudgingHandler { handed: handed.share() }
+                let obs = NoopObserver {}
+                let run_res: Result<(), std.sys.IoError> = provide { AddedClock(added_ns.share()), TimePassesAfterRead(added_ns.share()) } {
+                    try {
+                        proxy.run_with_local<LocalOrRespondResolver, JudgingHandler, NoopObserver>(mut res, mut loc, mut obs)?
+                        Result.Ok(())
+                    } catch { err => Result.Err(err) }
+                }
+                let JudgingHandler { handed: h } = move loc
+                std.sync.Shared.release_mutex<u64>(move h)
+                assert run_res.is_ok()
+            }
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let port = control.port()
+                    let post = "POST /v1/a HTTP/1.1\r\nHost: bdev.localhost:${port}\r\nContent-Length: 6\r\n\r\n"
+                    for word in ["late", "soon"] {
+                        seen.push("$word, last bytes: ${ask_in_parts(port, [post.clone(), "ab", word.clone()])}")
+                        seen.push("$word, with the head: ${ask_in_parts(port, ["${post}ab${word}"])}")
+                        // Time that passes before the daemon has the head does not count.
+                        let before_the_rest = post.replace("\r\n\r\n", "\r\nX-Gap: ${word}\r\n\r\n")
+                        seen.push("$word, before the rest: ${ask_in_parts(port, [before_the_rest, "ab", "soon"])}")
+                        seen.push("$word, no body: ${ask_in_parts(port, ["GET /v1/a HTTP/1.1\r\nHost: bdev.localhost:${port}\r\nX-Gap: ${word}\r\n\r\n"])}")
+                    }
+                },
+            }
+            let _ = std.tasks.Task.join(move proxy_task)
+        }
+        assert std.text.join(seen, "\n") == std.text.join([
+            "late, last bytes: 408 REQUEST_BODY_TIMEOUT",
+            "late, with the head: 200 handed ablate",
+            "late, before the rest: 200 handed absoon",
+            "late, no body: 200 handed",
+            "soon, last bytes: 200 handed absoon",
+            "soon, with the head: 200 handed absoon",
+            "soon, before the rest: 200 handed absoon",
+            "soon, no body: 200 handed",
+        ], "\n")
+        assert std.sync.Shared.with_mutex<u64, u64>(handed, |mut n: u64| -> u64 { n }) == 7u64
+    }
+}
+
+/// Sends the parts 60 ms apart. Returns the status with the error code or the body.
+priv fn ask_in_parts(port: u16, parts: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        for i in 0u64..parts.len() {
+            if i > 0u64 { std.sys.Clock.sleep(std.time.millis(60)) }
+            send_all(fd, parts[i])?
+        }
+        if !answers_within(fd, 5_000u64)? { return "no answer" }
+        let text = read_until_eof(fd)?.to_str() ?? "not UTF-8"
+        let cut = text.find("\r\n\r\n") ?? 0u64
+        let body = text[(cut + 4u64)..text.len()].trim()
+        "${text[9u64..12u64]} ${if body.contains("\"REQUEST_BODY_TIMEOUT\"") { "REQUEST_BODY_TIMEOUT" } else { body }}"
+    } catch { std.sys.IoError { .. } => "the connection broke" }
+}
+
 /// Lets a request wait once, sends it to a live app, and refuses it at the check that follows the connect.
 /// It never lets `/never` through, and `/later` waits in vain after the connect.
 priv struct GoneAfterConnectResolver {
@@ -3329,5 +3436,403 @@ test "a request that is refused after its app was connected, or that waited in v
             "/never true true", "/never true true", "/never true true",
             "/later true true", "/later true true", "/later true true",
         ], "\n")
+    }
+}
+
+/// Takes a request and never answers it, like a start that takes its time.
+priv struct SilentLocalHandler {
+    pub limit_ms: u64,
+    pub asked: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+impl LocalHttpHandler for SilentLocalHandler {
+    fn submit_local(mut h: SilentLocalHandler, _conn_idx: u32, _conn_gen: u32, _req: LocalHttpRequest) -> LocalDispatchOutcome {
+        std.sync.Shared.with<std.sync.WaitFlag, ()>(h.asked, |wf: std.sync.WaitFlag| { wf.notify_all() })
+        LocalDispatchOutcome.Pending { timeout_ms: .Some(h.limit_ms) }
+    }
+
+    fn drain_local_completions(mut _h: SilentLocalHandler) -> Vec<LocalHttpCompletion> {
+        []
+    }
+}
+
+priv fn release_flag(move flag: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with<std.sync.WaitFlag>(move flag, |move wf: std.sync.WaitFlag| { std.sync.WaitFlag.close(move wf) })
+}
+
+test "a client that leaves while its control request runs is let go at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+        let asked = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        defer release_flag(move asked)
+        let (left, stayed) = ("not read", "not read")
+        scope {
+            let proxy_task = fork {
+                let no_tls: Option<tls.TlsServer> = .None
+                let (proxy, ctrl) = BoundProxy.bind(ProxyConfig { bind_port: 0u16, bind_ipv6: false }, move no_tls)?
+                match ctrl_ch.try_send(move ctrl) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => {
+                        item.stop()
+                        item.release()
+                    },
+                }
+                let res = LocalOrRespondResolver { upstream_port: 1u16 }
+                let loc = SilentLocalHandler { limit_ms: 2_000u64, asked: asked.share() }
+                let obs = NoopObserver {}
+                let run_res: Result<(), std.sys.IoError> = try {
+                    proxy.run_with_local<LocalOrRespondResolver, SilentLocalHandler, NoopObserver>(mut res, mut loc, mut obs)?
+                    Result.Ok(())
+                } catch { err => Result.Err(err) }
+                let SilentLocalHandler { limit_ms: _, asked: flag } = move loc
+                release_flag(move flag)
+                assert run_res is Result.Ok(_)
+            }
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let port = control.port()
+                    let head = "POST /v1/previews/start HTTP/1.1\r\nHost: bdev.localhost:${port}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                    let asked: Result<(), std.sys.IoError> = try {
+                        let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                        defer std.sys.Net.close_quiet(move c1)
+                        send_all(c1, head)?
+                        let _ = std.sync.Shared.with<std.sync.WaitFlag, bool>(
+                            asked, |wf: std.sync.WaitFlag| -> bool { wf.wait_timeout(5_000_000_000u64) },
+                        )
+                        std.sys.Net.shutdown_write(c1)?
+                        left = read_until_eof(c1)?.to_str() ?? ""
+                        // A client that stays gets its answer, here the one for a request that took too long.
+                        let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                        defer std.sys.Net.close_quiet(move c2)
+                        send_all(c2, head)?
+                        stayed = read_until_eof(c2)?.to_str() ?? ""
+                        Result.Ok(())
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    assert asked is Result.Ok(_)
+                },
+            }
+            let run_res = proxy_task.join()
+            assert run_res is Result.Ok(_)
+        }
+        assert left == ""
+        assert stayed.starts_with("HTTP/1.1 50")
+    }
+}
+
+/// Leaves every request waiting: a control request for its answer, any other for its admission.
+@derive(Copy)
+priv struct WaitingResolver {}
+
+impl RouteResolver for WaitingResolver {
+    fn resolve(mut _r: WaitingResolver, req: RouteRequest) -> RouteDecision {
+        if req.hostname == "bdev.localhost" { return RouteDecision.HandleLocal { max_body_bytes: 65_536u64 } }
+        RouteDecision.WaitForAdmission { timeout_ms: 60_000u64 }
+    }
+}
+
+/// Nothing can be sent, so what TLS has to send stays there.
+priv layer FullNet: std.sys.Net needs { std.sys.Net } {
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.WouldBlock, "full")
+    }
+    ..
+}
+
+/// Sends `request` and the end of its side in one write. Whether the proxy closes the connection within five seconds.
+priv fn is_let_go(port: u16, host: str, request: str, bundle: LocalTlsBundle) -> str needs { std.sys.Host } {
+    let sent: Option<std.os.Fd> = try {
+        let conn = connect_tls_client(std.sys.SocketAddr.localhost(port), host, bundle)?
+        let wire = provide { FullNet } {
+            let (waiting, _) = conn.write(request)
+            waiting.close_notify()
+        }
+        let size = wire.pending_write()
+        let flushed = wire.flush() is tls.io.Flush.Done
+        let fd = wire.into_fd()
+        if !flushed || size <= request.len() {
+            std.sys.Net.close_quiet(move fd)
+            return "nothing was sent"
+        }
+        .Some(move fd)
+    } catch {
+        std.sys.IoError { .. } | tls.Error.Io { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | TlsSetupError.TrustStoreFailed | TlsSetupError.RandomFailed | TlsSetupError.CertWrite { .. } | TlsSetupError.BadSan { .. } | TlsSetupError.EmptySanList | TlsSetupError.InvalidCaCert | TlsSetupError.CaKeyMismatch | TlsSetupError.ServerConfig { .. } | tls.BadServerName { .. } => .None,
+    }
+    match move sent {
+        .None => "no connection",
+        .Some(fd) => {
+            defer std.sys.Net.close_quiet(move fd)
+            let raw = std.bytes.Bytes.new()
+            try {
+                loop {
+                    if !answers_within(fd, 5_000u64)? { break "still open" }
+                    if std.sys.Net.recv_upto(fd, mut raw, 65_536u64)? == 0u64 { break "let go" }
+                }
+            } catch { std.sys.IoError { .. } => "let go" }
+        },
+    }
+}
+
+test "a client that ends its side in one packet with its request is let go while the request waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let bundle = mint_default_tls_bundle()?
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+        let asked = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        defer release_flag(move asked)
+        let got: Vec<str> = []
+        scope {
+            let proxy_task = fork {
+                let server = try { bundle.build_server()? } catch {
+                    _ => fail std.sys.io(std.sys.IoKind.Invalid, "tls server build failed"),
+                }
+                let (proxy, ctrl) = BoundProxy.bind(ProxyConfig { bind_port: 0u16, bind_ipv6: false }, .Some(move server))?
+                match ctrl_ch.try_send(move ctrl) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { item.stop(); item.release() },
+                }
+                let res = WaitingResolver {}
+                let loc = SilentLocalHandler { limit_ms: 60_000u64, asked: asked.share() }
+                let obs = NoopObserver {}
+                let run_res: Result<(), std.sys.IoError> = try {
+                    proxy.run_with_local<WaitingResolver, SilentLocalHandler, NoopObserver>(mut res, mut loc, mut obs)?
+                    Result.Ok(())
+                } catch { err => Result.Err(err) }
+                let SilentLocalHandler { limit_ms: _, asked: flag } = move loc
+                release_flag(move flag)
+                assert run_res is Result.Ok(_)
+            }
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let port = control.port()
+                    for (host, head) in [("bdev.localhost", "POST /v1/services/run"), ("web-4c91e0b2.bdev.localhost", "GET /")] {
+                        got.push(is_let_go(port, host, "$head HTTP/1.1\r\nHost: $host:$port\r\nContent-Length: 2\r\n\r\n{}", bundle))
+                    }
+                },
+            }
+            let run_res = proxy_task.join()
+            assert run_res is Result.Ok(_)
+        }
+        assert std.text.join(got, ", ") == "let go, let go"
+        bundle.wipe_key()
+    }
+}
+
+/// How far a round of the test below is: 1 the app has the request head, 2 the daemon has the body in TLS and is held there,
+/// 3 the app has sent its early reply. `held` is how many more writes to the client find no room.
+priv struct HeldWrites {
+    moment: std.sync.Atomic<u64>,
+    held: std.sync.Atomic<u64>,
+    /// When the round began, and when each side gives up waiting.
+    began: u64,
+    until: u64,
+    /// The file with what each side did and when, told if the round goes wrong.
+    steps: str,
+}
+
+priv fn note_step(state: std.sync.Shared<HeldWrites>, what: str) needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    let (steps, began) = std.sync.Shared.with<HeldWrites, (str, u64)>(state, |s: HeldWrites| -> (str, u64) { (s.steps.clone(), s.began) })
+    // One write at the end of the file, so what two sides do at the same time does not mix.
+    append_line(steps, "  ${(now - began) / 1_000_000u64} ms $what") ?? ()
+}
+
+priv fn append_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, "$line\n")?
+}
+
+priv fn ms_left(state: std.sync.Shared<HeldWrites>) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let until = std.sync.Shared.with<HeldWrites, u64>(state, |s: HeldWrites| -> u64 { s.until })
+    if until > now { (until - now) / 1_000_000u64 } else { 0u64 }
+}
+
+priv fn reach_moment(state: std.sync.Shared<HeldWrites>, moment: u64) {
+    std.sync.Shared.with<HeldWrites, ()>(state, |s: HeldWrites| { s.moment.store(moment, std.sync.Ordering.Release) })
+}
+
+priv fn wait_for_moment(state: std.sync.Shared<HeldWrites>, want: u64) -> bool needs { std.sys.Clock } {
+    loop {
+        let now = std.sync.Shared.with<HeldWrites, u64>(state, |s: HeldWrites| -> u64 { s.moment.load(std.sync.Ordering.Acquire) })
+        if now >= want { break true }
+        if ms_left(state) == 0u64 { break false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// The real network, but once a record of the body is read the app's early reply is there too, and writes of TLS then fail
+/// `held` times as if the client had taken nothing.
+priv layer HoldingNet(move state: std.sync.Shared<HeldWrites>): std.sys.Net needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        // The app waits for this moment before it sends anything, so what is read here is the body.
+        let first = n > 4_000u64 && std.sync.Shared.with<HeldWrites, bool>(state, |s: HeldWrites| -> bool {
+            s.moment.compare_exchange(1u64, 2u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire).1
+        })
+        if first {
+            note_step(state, "daemon: held with $n bytes of the body")
+            note_step(state, "daemon: goes on, early reply sent: ${wait_for_moment(state, 3u64)}")
+        }
+        n
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let left = std.sync.Shared.with<HeldWrites, u64>(state, |s: HeldWrites| -> u64 {
+            let left = s.held.load(std.sync.Ordering.Acquire)
+            if left > 0u64 { s.held.store(left - 1u64, std.sync.Ordering.Release) }
+            left
+        })
+        if left > 0u64 {
+            note_step(state, "daemon: a write finds no room, ${left - 1u64} more will")
+            fail std.sys.io(std.sys.IoKind.WouldBlock, "held")
+        }
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    ..
+}
+
+/// What the daemon waits for in its loop.
+priv layer NotedPoll(move state: std.sync.Shared<HeldWrites>): std.sys.Poll needs { std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        note_step(state, "daemon: watches ${token.raw} for${if interest.contains(std.sys.InterestFlag.Readable) { " reads" } else { "" }}${if interest.contains(std.sys.InterestFlag.Writable) { " writes" } else { "" }}")
+        std.sys.Poll.modify(mut p, fd, token, interest)?
+    }
+    ..
+}
+
+/// Reads until the daemon ends the connection or the round gives up.
+priv fn tls_read_all(move stream: tls.io.Stream, state: std.sync.Shared<HeldWrites>, mut out: std.bytes.Bytes) -> tls.io.Stream needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs,
+} fails { tls.Error } {
+    loop (cur: tls.io.Stream = move stream) {
+        let before = out.len()
+        let (next, flow) = cur.read(mut out)
+        match flow {
+            tls.io.Flow.Moved { .. } => {
+                if before == 0u64 { note_step(state, "client: first bytes") }
+                continue(move next)
+            },
+            tls.io.Flow.Blocked => {
+                let came: Result<bool, std.sys.IoError> = try { Result.Ok(readable_within(next.borrow_fd().raw_fd(), ms_left(state))?) } catch { err => Result.Err(err) }
+                if came is Result.Ok(true) { continue(move next) }
+                note_step(state, "client: gives up after ${out.len()} bytes")
+                break move next
+            },
+            tls.io.Flow.Ended => {
+                note_step(state, "client: the end after ${out.len()} bytes")
+                break move next
+            },
+            tls.io.Flow.Failed { error } => {
+                next.close()
+                fail error
+            },
+        }
+    }
+}
+
+test "an HTTPS upload goes on when its client takes a waiting reply between two looks at it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let bundle = mint_default_tls_bundle()?
+        let body = std.text.repeat("x", 12_000u64)
+        let tmp = std.r#test.TempDir.with_prefix("bdev-upload-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let wrong = ""
+        // It depends on the number of writes that find no room at which point of the loop the client takes the reply.
+        for held in 0u64..8u64 {
+            // A round that went wrong may have used up its time, and the test has only 30 s.
+            if !wrong.is_empty() { break }
+            let (up_listener, up_port) = bind_test_upstream()?
+            defer std.sys.Net.close_quiet(move up_listener)
+            let obs_store = new_event_store()
+            defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+            let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+            defer close_ctrl_channel(move ctrl_ch)
+            let began = std.sys.Clock.now()
+            let state = std.sync.Shared.new<HeldWrites>(HeldWrites {
+                moment: std.sync.Atomic.new<u64>(0u64), held: std.sync.Atomic.new<u64>(0u64),
+                began, until: began + 10_000_000_000u64, steps: "${tmp.path()}/$held",
+            })
+            defer std.sync.Shared.release<HeldWrites>(move state)
+            // The buffer is smaller than the body, so most of the body stays in TLS.
+            let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false, leg_buffer_bytes: 1024u64 }
+            let target = RouteTarget {
+                addr: std.sys.SocketAddr.localhost(up_port), linkage: TraceLinkage { preview_id: "web-4c91e0b2", generation: 1u64 },
+            }
+            scope {
+                let proxy_task = fork {
+                    provide { NotedPoll(state.share()) } {
+                        provide { HoldingNet(state.share()) } { run_tls_proxy_worker(cfg, bundle, target, ctrl_ch, obs_store)? }
+                    }
+                }
+                let up_task = fork {
+                    if !answers_within(up_listener, ms_left(state))? { fail std.sys.io(std.sys.IoKind.TimedOut, "no connection") }
+                    let conn = std.sys.Net.accept(up_listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    note_step(state, "app: accepted")
+                    let rx = std.bytes.Bytes.new()
+                    if !answers_within(conn, ms_left(state))? { fail std.sys.io(std.sys.IoKind.TimedOut, "no head") }
+                    let head = read_head_from_fd(conn, mut rx)?
+                    note_step(state, "app: has the head")
+                    reach_moment(state, 1u64)
+                    let is_held = wait_for_moment(state, 2u64)
+                    send_all(conn, "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n")?
+                    note_step(state, "app: early reply sent, daemon held: $is_held")
+                    std.sync.Shared.with<HeldWrites, ()>(state, |s: HeldWrites| { s.held.store(held, std.sync.Ordering.Release) })
+                    reach_moment(state, 3u64)
+                    while rx.len() < head + body.len() && answers_within(conn, 1_000u64)? {
+                        if std.sys.Net.recv_upto(conn, mut rx, 65_536u64)? == 0u64 { break }
+                    }
+                    note_step(state, "app: has ${rx.len() - head} bytes of the body")
+                    send_all(conn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                    note_step(state, "app: answered")
+                    if is_held { rx.len() - head } else { 0u64 }
+                }
+                let ctrl_opt = recv_control_opt(ctrl_ch)
+                let status = match move ctrl_opt {
+                    .None => "no proxy",
+                    .Some(control) => {
+                        defer stop_and_release_control(move control)
+                        try {
+                            let host = "web-4c91e0b2.bdev.localhost"
+                            let conn = connect_tls_client(std.sys.SocketAddr.localhost(control.port()), host, bundle)?
+                            note_step(state, "client: connected")
+                            conn = tls_write_all(move conn, "POST /up HTTP/1.1\r\nHost: $host\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")?
+                            // The body waits for the app, so that the daemon never reads it together with the head.
+                            note_step(state, "client: head sent, app has it: ${wait_for_moment(state, 1u64)}")
+                            conn = tls_write_all(move conn, body)?
+                            note_step(state, "client: body sent")
+                            let said = std.bytes.Bytes.new()
+                            conn = tls_read_all(move conn, state, mut said)?
+                            conn.close()
+                            said.to_str() ?? "not UTF-8"
+                        } catch {
+                            std.sys.IoError { .. } | tls.Error.Io { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | TlsSetupError.TrustStoreFailed | TlsSetupError.RandomFailed | TlsSetupError.CertWrite { .. } | TlsSetupError.BadSan { .. } | TlsSetupError.EmptySanList | TlsSetupError.InvalidCaCert | TlsSetupError.CaKeyMismatch | TlsSetupError.ServerConfig { .. } | tls.BadServerName { .. } => "the connection broke",
+                        }
+                    },
+                }
+                let up_res = std.tasks.Task.join(move up_task)
+                let proxy_res = std.tasks.Task.join(move proxy_task)
+                assert proxy_res is Result.Ok(_)
+                note_step(state, "daemon: ended")
+                let n = match up_res { Result.Ok(n) => n, Result.Err(_) => 0u64 }
+                let took = (std.sys.Clock.now() - began) / 1_000_000u64
+                if n != body.len() || !status.contains("HTTP/1.1 200 OK") || ms_left(state) == 0u64 {
+                    let steps = std.sys.Fs.read_text("${tmp.path()}/$held") ?? ""
+                    wrong = "round $held took $took ms, the app got $n bytes, the client got '${status.trim()}'\n$steps"
+                }
+            }
+        }
+        // An assertion would cut the text off.
+        if !wrong.is_empty() { std.test.fail_msg(wrong) }
+        bundle.wipe_key()
     }
 }
