@@ -7676,7 +7676,8 @@ priv fn stop_unverifiable(
         for i in 0u64..spec.args.len() { command.push(spec.args[i].clone()) }
         let run = RunServiceRequest {
             cwd: repo.clone(), adapter: .Some("custom"), command, port: .Some(port), ready_path: .Some("/"),
-            ready_timeout_ms: .Some(if mode == "start" { 3_000u64 } else { 8_000u64 }),
+            // A start has to see the app's processes and then lose sight of them before its deadline.
+            ready_timeout_ms: .Some(if mode == "start" { 10_000u64 } else { 8_000u64 }),
         }
         let reg = client.register_worktree(repo, "default")?
         let slot = std.sync.Shared.new_mutex<str>("")
@@ -7713,8 +7714,8 @@ priv fn stop_unverifiable(
             steps = "tracked=${tracked} hidden=${hidden}"
             let _ = start.join()
         }
-        let .Some(app) = recorded_root(state_dir) else { return "no record" }
         let first = std.sync.Shared.with_mutex<str, str>(slot, |mut s: str| -> str { s.clone() })
+        let .Some(app) = recorded_root(state_dir) else { return "no record ${steps} start=${first}" }
         steps = "${steps} start=${if first.contains("process ${app.pid})") { "unconfirmed" } else { first }}"
         if mode != "start" {
             steps = "${steps} stop=${unconfirmed_answer(client, reg.preview_id, "stop", app.pid)}"
@@ -9026,10 +9027,10 @@ test "startup early-exit and readiness-timeout transition to failed with zero no
 }
 
 test "only a run or a start may wait longer than a minute for its answer over HTTP" {
-    assert control_bridge_timeout_ms("/v1/services/run") is .None
-    assert control_bridge_timeout_ms("/v1/services/start") is .None
-    assert control_bridge_timeout_ms("/v1/services/stop") == .Some(60_000u64)
-    assert control_bridge_timeout_ms("/v1/state") == .Some(60_000u64)
+    assert control_bridge_timeout_ms("/v1/services/run", 60_000u64) is .None
+    assert control_bridge_timeout_ms("/v1/services/start", 60_000u64) is .None
+    assert control_bridge_timeout_ms("/v1/services/stop", 60_000u64) == .Some(60_000u64)
+    assert control_bridge_timeout_ms("/v1/state", 60_000u64) == .Some(60_000u64)
 }
 
 test "a wait of years is split into steps that the system accepts" {
@@ -10729,4 +10730,213 @@ test "diagnostics do not read files from a checkout that could not be verified, 
             }
         }
     }
+}
+
+/// What a test sees of a daemon whose workers are held.
+priv struct HeldDaemon {
+    state_dir: str,
+    root: str,
+    port: u16,
+    token: str,
+    held: std.sync.Shared<std.sync.Atomic<u64>>,
+    release: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+/// A `POST` with a body over HTTP. Returns the whole answer.
+priv fn HeldDaemon.post(d: HeldDaemon, target: str, body: str) -> str needs { std.sys.Net } {
+    send_tcp_http_raw(d.port, "POST ${target} HTTP/1.1\r\nHost: bdev.localhost:${d.port}\r\nConnection: close\r\nOrigin: http://bdev.localhost:${d.port}\r\nX-Bdev-Control-Token: ${d.token}\r\nContent-Length: ${body.len()}\r\n\r\n${body}") ?? "no answer"
+}
+
+/// Waits until `count` requests are held.
+priv fn HeldDaemon.wait_held(d: HeldDaemon, count: u64) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 5_000_000_000u64
+    loop {
+        let now = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(d.held, |c: std.sync.Atomic<u64>| -> u64 { c.load(std.sync.Ordering.SeqCst) })
+        if now >= count { return true }
+        if std.sys.Clock.now() >= until { return false }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+}
+
+/// What an answer says: that the daemon ends, that it was too late, the error code, or its first line.
+priv fn short_answer(text: str) -> str {
+    if text.contains("store reconciliation") { return "store trouble" }
+    if text.contains("daemon is shutting down") { return "ends" }
+    if text.contains("had not begun and is not carried out") { return "too late" }
+    if text.contains("still finishes the request") { return "goes on" }
+    let lines = text.split("\r\n")
+    if lines.is_empty() { "nothing" } else { lines[0u64].clone() }
+}
+
+priv fn ask_held(d: HeldDaemon, target: str, body: str) -> str needs { std.sys.Net } { short_answer(d.post(target, body)) }
+
+/// Fills every worker, lets one more request of each kind wait over HTTP and over the Unix socket, and asks the daemon to
+/// end. Returns what everybody was told, and the shutdown's answer if it was wrong or late.
+priv fn shutdown_while_held(d: HeldDaemon, over_http: bool) -> str needs {
+    std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Process, bdev.runtime.OsProcSys, PeerAuth,
+    std.tasks.Tasks,
+} {
+    let held = std.path.join(d.root, "held")
+    let late = std.path.join(d.root, "late")
+    let started: Result<(str, Client), Error> = try {
+        let client = Client.discover_live(d.state_dir)?
+        Result.Ok((client.register_worktree(std.path.join(d.root, "app"), "default")?.preview_id, client))
+    } catch { err => Result.Err(err) }
+    let (app, client) = match started {
+        Result.Ok(pair) => pair,
+        Result.Err(err) => return "not registered: ${err.message()}",
+    }
+    let register = "{\"path\":\"${held}\"}"
+    let run = "{\"cwd\":\"${held}\",\"adapter\":\"custom\",\"command\":[\"sleep\",\"30\"]}"
+    let told = ""
+    scope {
+        let asked: std.Vec<std.tasks.Task<str, std.tasks.NoError>> = std.Vec.new()
+        for _ in 0u64..CONTROL_WORKERS_PER_KIND {
+            asked.push(fork { ask_held(d, "/v1/worktrees/register?hold=http", register) })
+            asked.push(fork { ask_held(d, "/v1/worktrees/remove?hold=http", "{\"target\":\"${app}\"}") })
+            asked.push(fork { ask_held(d, "/v1/services/run?hold=http", run) })
+        }
+        if !d.wait_held(3u64 * CONTROL_WORKERS_PER_KIND) { told = " not held" }
+        asked.push(fork { ask_held(d, "/v1/worktrees/register", register.replace(held, late)) })
+        asked.push(fork { ask_held(d, "/v1/services/stop", "{\"target\":\"${app}\"}") })
+        asked.push(fork { ask_held(d, "/v1/services/run", run.replace(held, late)) })
+        asked.push(fork { try { client.register_worktree(late, "default")?.preview_id } catch { e => short_answer(e.message()) } })
+        asked.push(fork {
+            try { client.stop_service(StopServiceRequest { target: app.clone() })?.preview_id } catch { e => short_answer(e.message()) }
+        })
+        asked.push(fork {
+            try {
+                client.run_service(RunServiceRequest { cwd: late.clone(), adapter: .Some("custom"), command: ["sleep", "30"] })?.preview_id
+            } catch { e => short_answer(e.message()) }
+        })
+        std.sys.Clock.sleep(std.time.millis(300i64))
+        let began = std.sys.Clock.now()
+        let said = if over_http { d.post("/v1/daemon/shutdown", "") } else {
+            try { "shutting_down\": ${client.shutdown(ShutdownRequest {})?.shutting_down}" } catch { e => e.message() }
+        }
+        let took = (std.sys.Clock.now() - began) / 1_000_000u64
+        if !said.contains("shutting_down\": true") || took >= 2_000u64 { told = "${told} ${said} after ${took} ms" }
+        std.Vec.drain_with<std.tasks.Task<str, std.tasks.NoError>>(move asked) { move t =>
+            if t.join() is Result.Ok(text) { told = "${told} ${text}" }
+        }
+    }
+    told.trim()
+}
+
+/// Lets a registration and a shutdown wait until their time is over, and only then lets the daemon go on. Returns what the held
+/// ones and these two were told, and what the daemon says then. While it is held it owns the runtime state, as a slow `list`
+/// does, so the daemon's main loop has no turn either.
+priv fn expire_while_held(d: HeldDaemon, locked: bool) -> str needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.FsSys, bdev.runtime.OsProcSys, std.tasks.Tasks } {
+    let told = ""
+    let workers = if locked { 1u64 } else { CONTROL_WORKERS_PER_KIND }
+    scope {
+        let asked: std.Vec<std.tasks.Task<str, std.tasks.NoError>> = std.Vec.new()
+        for _ in 0u64..workers {
+            asked.push(fork { ask_held(d, "/v1/worktrees/register?hold=http", "{\"path\":\"${std.path.join(d.root, "held")}\"}") })
+        }
+        if !d.wait_held(workers) { told = "not held " }
+        if locked {
+            // The main loop may just take the first one. The second one waits behind it.
+            let _ = d.post("/v1/daemon/shutdown", "{\"expected_daemon_id\":\"another\"}")
+            told = "${told}${ask_held(d, "/v1/daemon/shutdown", "")}"
+        } else {
+            told = "${told}${ask_held(d, "/v1/worktrees/register", "{\"path\":\"${std.path.join(d.root, "late")}\"}")}"
+        }
+        std.sync.Shared.with<std.sync.WaitFlag, ()>(d.release, |wf: std.sync.WaitFlag| { wf.notify_all() })
+        std.Vec.drain_with<std.tasks.Task<str, std.tasks.NoError>>(move asked) { move t =>
+            if t.join() is Result.Ok(text) { told = "${text}, ${told}" }
+        }
+        // Time for the main loop to take what waited for it.
+        if locked { std.sys.Clock.sleep(std.time.millis(300i64)) }
+        // This one waits behind the late one, so the late one had its turn.
+        told = "${told}, ${ask_held(d, "/v1/worktrees/register", "{\"path\":\"${std.path.join(d.root, "app")}\"}")}"
+    }
+    told
+}
+
+/// Runs a daemon that holds every request with `hold=http`, and `what` against it. Returns what that says, and the name and
+/// state of every preview that the daemon leaves behind.
+priv fn with_held_daemon(what: str, answer_within_ms: Option<u64>) -> str needs {
+    std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, PeerAuth, std.tasks.Tasks, bdev.identity.Store,
+} fails { std.sys.IoError, std.sys.Nonzero, bdev.daemon.Error, bdev.identity.Error } {
+    let host_env = bdev.runtime.snapshot_host_environ()
+    let tmp = std.r#test.TempDir.with_prefix("bdev-held-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    let state_dir = std.path.join(root, "state")
+    for name in ["app", "held", "late"] { init_test_git_repo(std.path.join(root, name), name)? }
+    let entered = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let release = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let held = std.sync.Shared.new_atomic<u64>(0u64)
+    defer {
+        release_shared_waitflag(move entered)
+        release_shared_waitflag(move release)
+        std.sync.Shared.release_atomic<u64>(move held)
+    }
+    let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
+    defer close_server_ctrl_ch(move ctrl_ch)
+    let seen = "daemon did not start"
+    scope {
+        let srv_task = fork {
+            let (srv, ctrl) = Server.bind(ServerConfig {
+                state_dir: state_dir.clone(), install_signals: false, inherited_env: host_env.clone(),
+            })?
+            let barrier = ControlTestBarrier {
+                target_path: ANY_BARRIER_PATH,
+                http_entered: entered.share(), http_release: release.share(),
+                https_entered: entered.share(), https_release: release.share(),
+                timeout_ns: 6_000_000_000u64, held: .Some(held.share()), answer_within_ms, locked: what == "expire locked",
+            }
+            send_server_ctrl(ctrl_ch, move ctrl)
+            run_server_with_barrier(move srv, .None, .Some(move barrier))
+        }
+        let ctrl_opt = recv_server_ctrl(ctrl_ch)
+        match move ctrl_opt {
+            .None => (),
+            .Some(ctrl) => {
+                defer stop_and_release_server_ctrl(move ctrl)
+                let daemon = HeldDaemon {
+                    state_dir: state_dir.clone(), root: root.clone(), port: ctrl.http_port(), token: ctrl.control_token(),
+                    held: held.share(), release: release.share(),
+                }
+                seen = if what.starts_with("expire") { expire_while_held(daemon, what == "expire locked") } else { shutdown_while_held(daemon, what == "end over http") }
+                let HeldDaemon { state_dir: _, root: _, port: _, token: _, held: count, release: flag } = move daemon
+                std.sync.Shared.release_atomic<u64>(move count)
+                release_shared_waitflag(move flag)
+            },
+        }
+        let srv_res = srv_task.join()
+        let _ = srv_res?
+    }
+    for left in bdev.identity.list(state_dir)?.services { seen = "${seen}, ${left.revision.branch ?? "?"} ${left.state.wire_name()}" }
+    seen
+}
+
+test "the daemon ends on request although all its workers are held, and begins nothing that it held or that waited" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.FsSys, std.sys.ProcSys,
+        bdev.runtime.OsProcSys, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        let all = std.text.join(Vec.filled<str>(18u64, "ends"), " ")
+        for what in ["end over http", "end"] { assert with_held_daemon(what, .None)? == "${all}, app stopped" }
+    }
+}
+
+test "a request whose time ran out while it waited is not carried out later" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.sys.FsSys, std.sys.ProcSys,
+        bdev.runtime.OsProcSys, PeerAuth.Live, bdev.identity.Store.Live,
+    } {
+        assert with_held_daemon("expire", .Some(700u64))?
+            == "goes on, goes on, goes on, goes on, too late, HTTP/1.1 200 OK, held stopped, app stopped"
+        // A shutdown that was given up does not end the daemon either.
+        assert with_held_daemon("expire locked", .Some(700u64))? == "goes on, too late, HTTP/1.1 200 OK, held stopped, app stopped"
+    }
+}
+
+test "waiting and running control requests leave places for quick ones" {
+    let most = SLOW_KINDS * (SLOW_MAX_PENDING + CONTROL_WORKERS_PER_KIND)
+    assert SLOW_MAX_PENDING > CONTROL_WORKERS_PER_KIND
+    assert CLIENTS_KEPT_FREE > 0u64
+    assert most + CLIENTS_KEPT_FREE <= MAX_CLIENTS
 }
