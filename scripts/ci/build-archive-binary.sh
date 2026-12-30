@@ -33,7 +33,9 @@ if [[ "$map_flag" == -map ]]; then
 else
   files="$(grep -oE '/[^ :]+\.(o|oS|a\([^)]*\))' "${work}/map" | sort -u)"
 fi
-from_blood="$(grep -c '/k2-objects/' <<<"$files" || true)"
+# Blood's own files: the compiled modules, its prebuilt standard library, and an object that it writes for x86-64.
+own='/k2-objects/|/std-archive/libblood_std-[0-9a-f]+\.a[[(]|/\.blood-link-[^/]*\.rosetta\.o$'
+from_blood="$(grep -cE "$own" <<<"$files" || true)"
 if [[ "$from_blood" -eq 0 ]]; then
   echo "error: the linker map names no file from Blood" >&2
   exit 1
@@ -47,5 +49,5 @@ while IFS= read -r file; do
     echo "error: THIRD-PARTY.md does not name ${file##*/}" >&2
     unknown=1
   fi
-done < <(grep -v '/k2-objects/' <<<"$files" || true)
+done < <(grep -vE "$own" <<<"$files" || true)
 exit "$unknown"
