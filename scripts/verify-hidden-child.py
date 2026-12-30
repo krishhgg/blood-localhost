@@ -119,10 +119,21 @@ def below(root):
     return found[1:], list(filter(is_hidden, found[1:]))
 
 
+def ignore_interrupts():
+    """An interrupt must not end a clean-up that has begun."""
+    for each in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(each, signal.SIG_IGN)
+
+
+def adopt_orphans():
+    """From now on, a process below this one becomes our child when its parent ends."""
+    assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, "PR_SET_CHILD_SUBREAPER failed"
+
+
 def end_children():
     """Ends everything that this process has started, directly or not. Returns a description of what is still there
-    after ten seconds. When a child ends, its own children become ours, because of PR_SET_CHILD_SUBREAPER. A child keeps
-    its PID until we wait for it, so a signal cannot reach another process."""
+    after ten seconds. When a child ends, its own children become ours, because of `adopt_orphans`. A child keeps its PID
+    until we wait for it, so a signal cannot reach another process."""
     end = time.monotonic() + 10
     while True:
         try:
@@ -273,8 +284,7 @@ def check(bdev, home, chrome, how):
             unstopped = "" if stopped.returncode == 0 else f"{stopped.stdout} {stopped.stderr}"
         except (OSError, subprocess.TimeoutExpired) as err:
             unstopped = f"{type(err).__name__} {err}"
-        left = end_children()
-        assert not unstopped and not left, f"daemon stop failed: {unstopped or 'no'}. Still running:\n{left or '  none'}"
+        assert not unstopped, f"daemon stop failed: {unstopped}"
 
 
 # Outlives every `daemon stop`: a process in its own session whose parents have ended. The clean-up has to find it.
@@ -283,23 +293,30 @@ LEFTOVER = "import os, time\nif os.fork(): os._exit(0)\nos.setsid()\nif os.fork(
 
 def run_case(bdev, chrome, home, how):
     """Runs one case in this process, which everything that the case starts stays below, also after a double fork or
-    setsid. The folder is removed when nothing of it is left."""
-    assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, "PR_SET_CHILD_SUBREAPER failed"
+    setsid. Whatever ends the case, an interrupt too, its processes are ended last."""
+    adopt_orphans()
+    said, ok = f"FAIL {how}: interrupted", False
     alive, held = os.pipe()
-    subprocess.run([sys.executable, "-c", LEFTOVER], pass_fds=[held], stdout=subprocess.DEVNULL, check=True)
-    os.close(held)
     try:
+        try:
+            subprocess.run([sys.executable, "-c", LEFTOVER], pass_fds=[held], stdout=subprocess.DEVNULL, check=True)
+        finally:
+            os.close(held)
         said = check(bdev, home, chrome, how)
-        # The pipe ends with the last process that holds it.
-        assert select.select([alive], [], [], 0)[0], "the clean-up did not end a process whose parents had ended"
         said, ok = f"{'NOTE' if said.startswith(HIDES_NOTHING) else 'PASS'} {how}: {said}", True
     except Exception as err:
-        # A failed clean-up must not hide what failed before it.
+        # A failed `daemon stop` must not hide what failed before it.
         first = f"\n  after {type(err.__context__).__name__} {err.__context__}" if err.__context__ and not err.__suppress_context__ else ""
-        said, ok = f"FAIL {how}: {type(err).__name__} {err}{first}", False
-    print(said, flush=True)
-    if not below(os.getpid())[0]:
-        shutil.rmtree(home)
+        said = f"FAIL {how}: {type(err).__name__} {err}{first}"
+    finally:
+        ignore_interrupts()
+        left = end_children()
+        # The pipe ends with the last process that holds it.
+        if not left and not select.select([alive], [], [], 0)[0]:
+            left = "  a process whose parents had ended"
+        if left:
+            said, ok = f"{said}\nFAIL {how}: the clean-up did not end\n{left}", False
+        print(said, flush=True)
     return 0 if ok else 1
 
 
@@ -308,47 +325,67 @@ BYSTANDER = r"import ctypes, sys; ctypes.CDLL(None).prctl(15, b'by\xff', 0, 0, 0
 
 
 def main(bdev, chrome, tmp):
+    adopt_orphans()  # Those of a case that is killed itself.
     cases = ["early", "early apart", "late", "late apart", "only", "only apart"]
     if chrome:
         cases += ["early browser", "late browser", "early browser grouped", "late browser grouped"]
     else:
         print("NOTE no Chrome found, so the browser cases did not run")
+    running, failed = [], []
 
     def run(how):
-        home = tmp / how.replace(" ", "-")
-        done = subprocess.run([sys.executable, __file__, bdev, chrome or "", home, how], text=True, stdout=subprocess.PIPE)
-        said = done.stdout.rstrip() or f"FAIL {how}: the case ended with {done.returncode} and said nothing"
-        if home.exists():
-            said += f"\nFAIL {how}: {home} was kept, because processes of this case may still be there"
-        return said, done.returncode == 0 and not home.exists()
+        with subprocess.Popen([sys.executable, __file__, bdev, chrome or "", tmp / how.replace(" ", "-"), how],
+                              text=True, stdout=subprocess.PIPE) as case:
+            running.append(case)
+            said = case.communicate()[0].rstrip()
+        return said or f"FAIL {how}: the case ended with {case.returncode} and said nothing", case.returncode == 0
 
+    pool = ThreadPoolExecutor(4)
     bystander = subprocess.Popen([sys.executable, "-c", BYSTANDER, f"{tmp}/early/log"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     try:
         bystander.stdout.readline()
         assert b"by\xff" in Path(f"/proc/{bystander.pid}/stat").read_bytes(), "the bystander has no such name"
-        with ThreadPoolExecutor(4) as pool:
-            results = list(pool.map(run, cases))
+        for how, (said, ok) in zip(cases, pool.map(run, cases)):
+            print(said, flush=True)
+            failed += [] if ok else [how]
         if bystander.poll() is not None:
-            results.append((f"FAIL a process that belongs to no case was ended: {bystander.returncode}", False))
+            failed.append("bystander")
+            print(f"FAIL a process that belongs to no case was ended: {bystander.returncode}")
     finally:
+        ignore_interrupts()
+        # After an interrupt, the cases that still run clean up as well, and no other one starts.
+        pool.shutdown(wait=False, cancel_futures=True)
+        for case in running:
+            case.terminate()
+        pool.shutdown()
         bystander.kill()
         bystander.communicate()
-    for line, _ in results:
-        print(line, flush=True)
-    return 0 if all(ok for _, ok in results) else 1
+        orphans = below(os.getpid())[0]
+        if orphans:
+            failed.append("orphans")
+            print(f"FAIL a case has left these processes, which are ended now:\n{describe(orphans)}")
+        left = end_children()
+        if not left:
+            shutil.rmtree(tmp, ignore_errors=True)
+        if tmp.exists():
+            failed.append("folder")
+            print(f"FAIL {tmp} was kept. Still running:\n{left or '  no process'}")
+    return 1 if failed else 0
+
+
+def interrupted(number, _):
+    """Ends this process through its clean-up."""
+    ignore_interrupts()
+    sys.exit(128 + number)
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     if sys.platform != "linux":
         print("SKIP nothing to check: only Linux lets a process hide its open files from its own user")
         sys.exit(0)
+    for each in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(each, interrupted)
     if len(sys.argv) == 5:  # One case, started by `main`.
         sys.exit(run_case(sys.argv[1], sys.argv[2], Path(sys.argv[3]), sys.argv[4]))
     browser = sys.argv[2] if len(sys.argv) > 2 else shutil.which("google-chrome")
-    scratch = Path(tempfile.mkdtemp(prefix="bdev-hidden-", dir="/tmp")).resolve()
-    try:
-        sys.exit(main(str(Path(sys.argv[1]).resolve()), browser, scratch))
-    finally:
-        if not any(scratch.iterdir()):  # Otherwise a case has kept its folder and has failed.
-            scratch.rmdir()
+    sys.exit(main(str(Path(sys.argv[1]).resolve()), browser, Path(tempfile.mkdtemp(prefix="bdev-hidden-", dir="/tmp")).resolve()))
