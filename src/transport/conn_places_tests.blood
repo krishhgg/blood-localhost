@@ -29,6 +29,49 @@ test "places run out, come back, and are counted together" {
     other.release()
 }
 
+test "an older shortage of files does not hide a newer one" {
+    let places = ConnPlaces.new(1u64)
+    let other = places.share()
+    places.note_short(7u64)
+    other.note_short(5u64)
+    assert places.short_ns() == 7u64
+    other.note_short(9u64)
+    assert places.short_ns() == 9u64
+    other.release()
+    places.release()
+}
+
+test "clients that find no place never hide a free one from others" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let places = ConnPlaces.new(1u64)
+        defer places.release()
+        let done = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic<bool>(move done)
+        let most_seen = 0u64
+        match take_place(places) {
+            .None => std.test.fail_msg("no first place"),
+            .Some(held) => {
+                scope {
+                    let refused = fork {
+                        for _ in 0u64..300_000u64 {
+                            match take_place(places) { .Some(more) => give_back_place(move more), .None => () }
+                        }
+                        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(done, |f: std.sync.Atomic<bool>| { f.store(true, std.sync.Ordering.SeqCst) })
+                    }
+                    // Looks for as long as the other one tries.
+                    while !std.sync.Shared.with<std.sync.Atomic<bool>, bool>(done, |f: std.sync.Atomic<bool>| -> bool { f.load(std.sync.Ordering.SeqCst) }) {
+                        let now = places_taken(places)
+                        if now > most_seen { most_seen = now }
+                    }
+                    let _ = refused.join()
+                }
+                give_back_place(move held)
+            },
+        }
+        assert most_seen == 1u64
+    }
+}
+
 /// Sends a request to an app that is not there, leaves one waiting, or forwards it.
 @derive(Copy)
 priv struct EndingsResolver { up_port: u16, gone_port: u16 }
@@ -251,7 +294,10 @@ test "the listeners rest after an accept that failed for lack of files, and then
             assert short
         }
         // The rest begins after the failure, so the 150 ms that each of them takes do not count for it.
-        assert ask_after_failures(std.os.EMFILE, 3u64, 150i64).1 >= 740u64
+        let (got, took_ms, short) = ask_after_failures(std.os.EMFILE, 3u64, 150i64)
+        assert got == "HTTP/1.1 400"
+        assert took_ms >= 740u64
+        assert short
     }
 }
 
@@ -398,5 +444,190 @@ test "a queue of clients that find no place does not hold up an open stream, and
         assert at_stream > 0u64
         assert at_stream < queued
         assert turned_away == queued
+    }
+}
+
+/// What a test and a proxy tell each other about one round of the proxy that takes long. `step`: 1 it is stopped and the next
+/// round is being prepared, 2 it goes on, 3 it is in that round, 4 the time passes and it goes on.
+priv struct LongRound {
+    step: std.sync.Atomic<u64>,
+    takes_ns: u64,
+    added_ns: std.sync.Atomic<u64>,
+    /// The time after the delay.
+    after_ns: std.sync.Atomic<u64>,
+    accepted: std.sync.Atomic<u64>,
+    /// The first accept after the delay fails for lack of files.
+    accept_fails: std.sync.Atomic<bool>,
+}
+
+priv fn round_number(round: std.sync.Shared<LongRound>, what: str) -> u64 {
+    std.sync.Shared.with<LongRound, u64>(round, |r: LongRound| -> u64 {
+        match what {
+            "step" => r.step.load(std.sync.Ordering.SeqCst),
+            "accepted" => r.accepted.load(std.sync.Ordering.SeqCst),
+            "added" => r.added_ns.load(std.sync.Ordering.SeqCst),
+            _ => r.after_ns.load(std.sync.Ordering.SeqCst),
+        }
+    })
+}
+
+priv fn round_reaches(round: std.sync.Shared<LongRound>, what: str, want: u64) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..5_000u64 {
+        if round_number(round, what) >= want { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+priv fn move_round(round: std.sync.Shared<LongRound>, to: u64) {
+    std.sync.Shared.with<LongRound, ()>(round, |r: LongRound| { r.step.store(to, std.sync.Ordering.SeqCst) })
+}
+
+priv layer LongRoundClock(move round: std.sync.Shared<LongRound>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() + round_number(round, "added") }
+    ..
+}
+
+/// The real network, but a read that ends with "hold" stops the proxy, and after one that ends with "slow" much time has passed.
+priv layer LongRoundNet(move round: std.sync.Shared<LongRound>): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        let text = into.to_str() ?? ""
+        if n > 0u64 && text.ends_with("hold") {
+            move_round(round, 1u64)
+            let _ = round_reaches(round, "step", 2u64)
+        } else if n > 0u64 && text.ends_with("slow") {
+            move_round(round, 3u64)
+            let _ = round_reaches(round, "step", 4u64)
+            let now = std.sys.Clock.now()
+            std.sync.Shared.with<LongRound, ()>(round, |r: LongRound| {
+                r.added_ns.store(r.takes_ns, std.sync.Ordering.SeqCst)
+                r.after_ns.store(now + r.takes_ns, std.sync.Ordering.SeqCst)
+            })
+        }
+        n
+    }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let fails_now = std.sync.Shared.with<LongRound, bool>(round, |r: LongRound| -> bool {
+            r.after_ns.load(std.sync.Ordering.SeqCst) > 0u64
+                && r.accept_fails.compare_exchange(true, false, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1
+        })
+        if fails_now { fail std.sys.io(std.sys.IoKind.Other { code: std.os.EMFILE }, "accept") }
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        std.sync.Shared.with<LongRound, ()>(round, |r: LongRound| { let _ = r.accepted.fetch_add(1u64, std.sync.Ordering.SeqCst) })
+        move fd
+    }
+    ..
+}
+
+/// What a client without a request gets within five seconds.
+priv fn what_comes(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll } {
+    try {
+        if !answers_within(fd, 5_000u64)? { return "nothing for 5 s" }
+        let got = std.bytes.Bytes.new()
+        if std.sys.Net.recv_upto(fd, mut got, 12u64)? == 0u64 { return "ended" }
+        got.to_str() ?? "not UTF-8"
+    } catch { std.sys.IoError { .. } => "broke" }
+}
+
+/// One round of the proxy takes `takes_ns`, and a client whose connect is there at its beginning is accepted at its end.
+/// Before that, `early` clients connected that send nothing. With `asks`, the first of them sends its request during the delay.
+/// Returns what the late client, a further one and the first early one get, and whether a shortage was noted after the delay.
+priv fn run_long_round(
+    takes_ns: u64, most: u64, early: u64, asks: bool, accept_fails: bool, further: bool, tls: Option<LocalTlsBundle>,
+) -> str needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } {
+    let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+    defer close_ctrl_channel(move ctrl_ch)
+    let places = ConnPlaces.new(most)
+    defer places.release()
+    let round = std.sync.Shared.new<LongRound>(LongRound {
+        step: std.sync.Atomic.new<u64>(0u64), takes_ns, added_ns: std.sync.Atomic.new<u64>(0u64), after_ns: std.sync.Atomic.new<u64>(0u64),
+        accepted: std.sync.Atomic.new<u64>(0u64), accept_fails: std.sync.Atomic.new<bool>(accept_fails),
+    })
+    defer std.sync.Shared.release<LongRound>(move round)
+    let seen = "no proxy"
+    scope {
+        let proxy_task = fork {
+            errdefer ctrl_ch.close()
+            let server: Option<tls.TlsServer> = match tls {
+                .Some(bundle) => try { .Some(bundle.build_server()?) } catch {
+                    _ => fail std.sys.io(std.sys.IoKind.Invalid, "tls server build failed"),
+                },
+                .None => .None,
+            }
+            let (unlimited, ctrl) = BoundProxy.bind(ProxyConfig { bind_port: 0u16, bind_ipv6: false }, move server)?
+            let proxy = unlimited.limit_conns(places.share())
+            match ctrl_ch.try_send(move ctrl) {
+                .Ok(_) => (),
+                .Err(.Full { item }) | .Err(.Closed { item }) => { item.stop(); item.release() },
+            }
+            let res = EndingsResolver { up_port: 1u16, gone_port: 1u16 }
+            let obs = NoopObserver {}
+            provide { LongRoundClock(round.share()), LongRoundNet(round.share()) } { proxy.run<EndingsResolver, NoopObserver>(mut res, mut obs)? }
+        }
+        match move recv_control_opt(ctrl_ch) {
+            .None => (),
+            .Some(control) => {
+                defer stop_and_release_control(move control)
+                let addr = std.sys.SocketAddr.localhost(control.port())
+                let clients: Vec<std.os.Fd> = []
+                defer close_all_quiet(move clients)
+                seen = try {
+                    for _ in 0u64..early + 2u64 { clients.push(std.sys.Net.connect(addr, .None)?) }
+                    if !round_reaches(round, "accepted", early + 2u64) { fail std.sys.io(std.sys.IoKind.TimedOut, "not accepted") }
+                    // Parts of requests, so these two keep their places. The next round begins with both of what follows.
+                    send_all(clients[early], "GET /ok HTTP/1.1\r\nX: hold")?
+                    if !round_reaches(round, "step", 1u64) { fail std.sys.io(std.sys.IoKind.TimedOut, "not held") }
+                    send_all(clients[early + 1u64], "GET /ok HTTP/1.1\r\nX: slow")?
+                    clients.push(std.sys.Net.connect(addr, .None)?)
+                    move_round(round, 2u64)
+                    if !round_reaches(round, "step", 3u64) { fail std.sys.io(std.sys.IoKind.TimedOut, "no slow round") }
+                    if asks { send_all(clients[0u64], "nonsense\r\n\r\n")? }
+                    move_round(round, 4u64)
+                    let late = early + 2u64
+                    let words: Vec<str> = []
+                    if further {
+                        if !round_reaches(round, "accepted", late + 1u64) { fail std.sys.io(std.sys.IoKind.TimedOut, "late one not accepted") }
+                        clients.push(std.sys.Net.connect(addr, .None)?)
+                        if tls is .None { words.push("further ${what_comes(clients[late + 1u64])}") } else if !round_reaches(round, "accepted", late + 2u64) {
+                            words.push("further not accepted")
+                        }
+                        words.push(if answers_within(clients[late], 0u64)? { "late closed" } else { "late open" })
+                    } else { words.push("late ${what_comes(clients[late])}") }
+                    if asks { words.push("early ${what_comes(clients[0u64])}") }
+                    words.push(if places.short_ns() == 0u64 { "no shortage" } else if places.short_ns() >= round_number(round, "after") { "shortage now" } else { "shortage long ago" })
+                    std.text.join(words, ", ")
+                } catch { std.sys.IoError { path, .. } => "failed: $path" }
+                move_round(round, 4u64)
+            },
+        }
+        let _ = proxy_task.join()
+    }
+    seen
+}
+
+priv fn close_all_quiet(move fds: Vec<std.os.Fd>) needs { std.sys.Net } { for fd in move fds { std.sys.Net.close_quiet(move fd) } }
+
+test "a client that is accepted late in a long round has only begun to wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        // With the time of the poll it would seem to have waited 11 seconds for nothing and would make room.
+        assert run_long_round(11_000_000_000u64, 3u64, 0u64, false, false, true, .None) == "further ended, late open, shortage now"
+        // Nor is the time for its TLS handshake over.
+        let bundle = mint_default_tls_bundle()?
+        assert run_long_round(11_000_000_000u64, 50u64, 0u64, false, false, true, .Some(bundle.clone())) == "late open, no shortage"
+        bundle.wipe_key()
+    }
+}
+
+test "a shortage of files at the end of a long round is told from then on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        assert run_long_round(61_000_000_000u64, 2u64, 0u64, false, false, false, .None) == "late ended, shortage now"
+        assert run_long_round(61_000_000_000u64, 50u64, 0u64, false, true, true, .None) == "further nothing for 5 s, late open, shortage now"
+    }
+}
+
+test "a client whose first request came during a long round is not closed for another" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        assert run_long_round(11_000_000_000u64, 3u64, 1u64, true, false, false, .None) == "late ended, early HTTP/1.1 400, shortage now"
     }
 }

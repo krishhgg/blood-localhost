@@ -124,7 +124,9 @@ class Daemon:
 
     def kill(self):
         # Every process of this check names its own folder on the command line.
-        subprocess.run(["pkill", "-9", "-f", f"{self.root}/"], check=False)
+        # `pkill` reads the folder as a pattern, and `TMPDIR` can hold any character.
+        folder = re.sub(r"([][(){}.*+?^$|\\])", r"\\\1", f"{self.root}/")
+        subprocess.run(["pkill", "-9", "-f", "--", folder], check=False)
 
     def cli(self, *args, limits=None, as_json=True, command=()):
         extra = ["--json"] if as_json else []
