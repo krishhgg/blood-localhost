@@ -609,6 +609,27 @@ def linux_nss_no_names(fx):
         if hidden:
             break
     assert hidden == 2, "both commands say it of the same database"
+    # The same with a record that bdev trusted ours under its own name, which is gone. It cannot say that ours is gone too.
+    saved, kept = fx.state / "tls/tls-state.json", fx.home / "hidden"
+    unknown = saved.read_bytes()
+    shutil.copytree(fx.db, kept)
+    database()
+    assert fx.tls("trust")["action"] == "trusted" and saved.read_bytes() != unknown
+    shutil.rmtree(fx.db)
+    shutil.copytree(kept, fx.db)
+    for command in ("untrust", "trust"):
+        code, message = fx.refused(command)
+        assert code == "TLS_TRUST_CONFLICT" and "cannot show all" in message and fx.certutil("-L") == before, (code, message)
+    fx.shows(None, False, "cannot show all")
+    # Our name can also belong to one with another subject. Then certutil does not print ours for it.
+    for trust in ("C,,", ",,"):
+        before = database((trust, "elsewhere", True), ("C,,", fx.nick, False))
+        fx.shows(True, trust == "C,,", *([] if trust == "C,," else ["'elsewhere'"]))
+        for command in ("untrust", "trust"):
+            assert fx.refused(command)[0] == "STORE_CORRUPT" and fx.certutil("-L") == before, command
+    database(("C,,", fx.nick, False))
+    fx.shows(False, False, "expected fingerprint")
+    saved.write_bytes(unknown)
     # As long as none of them is trusted for TLS, they do not stand in the way.
     database((",,", "", False), ("p,,", "", False), (",C,", "", False))
     assert fx.tls("untrust")["action"] == "already_untrusted"
