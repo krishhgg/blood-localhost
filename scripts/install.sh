@@ -223,7 +223,7 @@ report() {
       say "  export PATH=$(quote "$bin_dir"):\"\$PATH\""
       ;;
   esac
-  say "To remove it (if you ran '${NAME} tls trust', run '${NAME} tls untrust' first):"
+  say "To remove it (if you ran '${NAME} tls trust', first run ${run} tls untrust):"
   say "  ${full} daemon stop"
   say "  rm ${full}"
   say "Its saved previews and logs are in ~/.local/state/blood-localhost. Delete that folder too if you do not want them."
@@ -278,7 +278,7 @@ main() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
   # Without a template, macOS ignores TMPDIR.
-  work_dir="$(mktemp -d "${TMPDIR:-/tmp}/${NAME}-install.XXXXXX")"
+  work_dir="$(mktemp -d -- "${TMPDIR:-/tmp}/${NAME}-install.XXXXXX")"
   fetch SHA256SUMS
   choose_archive
   fetch "$archive"

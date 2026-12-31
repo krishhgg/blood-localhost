@@ -13,7 +13,6 @@
 - `install-update`: a new version replaces the old one in one step, and only after it has started once.
 - `install-report`: the output names the installed file, the archive, a missing `PATH` entry, how to remove `bdev` and where its state stays. The printed commands are quoted for the shell, so they also work for a folder with `$`, quotes or a backslash. After an update they use the full path if `bdev` in `PATH` is another file.
 - `install-interrupted`: Ctrl-C, `TERM` and `HUP` leave no temporary folder and no half-installed file.
-- `no-comments-in-commands`: `scripts/ci/check-repo-hygiene.sh` refuses a `#` comment in a command block of any Markdown file. Interactive zsh does not know comments and would run its words as arguments.
 
 ## How to get to it (user POV)
 

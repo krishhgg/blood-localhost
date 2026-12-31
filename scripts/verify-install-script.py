@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -32,6 +33,12 @@ def program(text):
 
 def quoted(path):
     return "'" + str(path).replace("'", "'\\''") + "'"
+
+
+def default_signals():
+    """A signal that is ignored where this runs, as HUP under nohup, stays ignored in a shell, and no trap changes that."""
+    for one in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(one, signal.SIG_DFL)
 
 
 def version_line(version, target):
@@ -83,7 +90,8 @@ class Case:
 
     def run(self, *args, script=None, local=True, typed=""):
         command = [*SHELL, str(script or SCRIPT), *(["--from", str(self.dist)] if local else []), *args]
-        done = subprocess.run(command, env=self.env, cwd=self.home, input=typed, capture_output=True, text=True, timeout=60)
+        done = subprocess.run(command, env=self.env, cwd=self.home, input=typed, capture_output=True, text=True, timeout=60,
+                              preexec_fn=default_signals)
         assert not list(self.tmp.iterdir()), f"temporary files were left: {list(self.tmp.iterdir())}"
         if self.bin.is_dir():
             extra = [p.name for p in self.bin.iterdir() if p.name != NAME]
@@ -259,6 +267,7 @@ def other_folder(c):
     assert f"'{NAME}' runs {c.tools}/{NAME}" in done.stdout, done.stdout
     full = quoted(folder / NAME)
     assert f"To change over: {full} daemon stop && {full} daemon start\n" in done.stdout, done.stdout
+    assert f"first run {full} tls untrust" in done.stdout, done.stdout
 
 
 @case("a relative folder, also one that is called - or starts with it")
@@ -297,10 +306,24 @@ def printed_commands(c):
     assert not installed.exists(), "the printed rm did not remove it"
 
 
+@case("it works inside TMPDIR, also when that name starts with -")
+def temporary_folder(c):
+    c.archive("linux-x86_64")
+    tar = shutil.which("tar", path="/usr/bin:/bin")
+    c.tool("tar", f'ls -- "$TMPDIR" >"{c.root}/seen"\nexec {tar} "$@"')
+    for folder, given in ((c.tmp, str(c.tmp)), (c.home / "-tmp", "-tmp")):
+        folder.mkdir(exist_ok=True)
+        c.tmp, c.env["TMPDIR"] = folder, given
+        done = c.run()
+        assert done.returncode == 0, f"{given}: {done.stderr}"
+        seen = (c.root / "seen").read_text().split()
+        assert len(seen) == 1 and seen[0].startswith(f"{NAME}-install."), f"{given} held {seen} while it ran"
+
+
 @case("a signal in the middle leaves nothing behind")
 def signals(c):
     c.archive("linux-x86_64")
-    for name, status in (("HUP", 129), ("TERM", 143)):
+    for name, status in (("HUP", 129), ("INT", 130), ("TERM", 143)):
         c.tool("mv", f'kill -s {name} "$PPID"; sleep 0.2')
         done = c.run()
         assert done.returncode == status, f"{name}: ended with {done.returncode}: {done.stderr}"
