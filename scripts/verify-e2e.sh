@@ -1414,6 +1414,10 @@ python3 "${REPO_ROOT}/scripts/verify-daemon-stop.py" "${BDEV_BIN}" | tee "${EVID
 record_scenario "drive-12-daemon-stop" "Stop answers checked against the processes that still run, slow apps, and a crash during a stop" 0 "passed" \
   "49-daemon-stop.txt"
 
+python3 "${REPO_ROOT}/scripts/verify-hidden-child.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-hidden-child.txt"
+record_scenario "drive-12-hidden-child" "On Linux, readiness beside a child whose open files nobody may read, and beside a browser" 0 "passed" \
+  "49-hidden-child.txt"
+
 python3 "${REPO_ROOT}/scripts/verify-control-requests.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-control-requests.txt"
 record_scenario "drive-12-control-requests" "Control requests refused by their head, late and large bodies, HEAD and hosts that are no preview, over HTTP and HTTPS" 0 "passed" \
   "49-control-requests.txt"
@@ -1421,6 +1425,14 @@ record_scenario "drive-12-control-requests" "Control requests refused by their h
 python3 "${REPO_ROOT}/scripts/verify-slow-launches.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-slow-launches.txt"
 record_scenario "drive-12-slow-launches" "Other previews, status, stop and daemon stop during six slow starts and six slow stops, and a client that leaves" 0 "passed" \
   "49-slow-launches.txt"
+
+python3 "${REPO_ROOT}/scripts/verify-early-answer.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-early-answer.txt"
+record_scenario "drive-12-early-answer" "Answers that come before the upload has ended reach Python, curl and Node.js, an app that stores the upload after its answer gets all of it, an error of the proxy itself arrives too, and a stop does not wait" 0 "passed" \
+  "49-early-answer.txt"
+
+python3 "${REPO_ROOT}/scripts/verify-open-files.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-open-files.txt"
+record_scenario "drive-12-open-files" "The limit on open files: raised, reached with 80 and 416 connections, reused, refused with a reason, failing accepts and recovery" 0 "passed" \
+  "49-open-files.txt"
 
 python3 "${REPO_ROOT}/scripts/verify-checkout-offline.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-checkout-offline.txt"
 record_scenario "drive-12-checkout-offline" "Checkouts deleted, replaced, moved, unmounted, unreadable or renumbered while no daemon ran" 0 "passed" \
