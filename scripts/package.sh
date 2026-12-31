@@ -8,6 +8,8 @@ if [[ $# -ne 4 ]]; then
   exit 2
 fi
 binary="$1" target="$2" blood_dir="$3" out_dir="$4"
+# Without a slash, the shell would look for it in PATH.
+if [[ "$binary" != */* ]]; then binary="./${binary}"; fi
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 command_name="$(sed -nE 's/^NAME="([a-z]+)"$/\1/p' "${repo_root}/scripts/install.sh")"
 

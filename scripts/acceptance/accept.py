@@ -286,7 +286,7 @@ def uninstall(report, before):
     check(tool(WORK, "daemon", "stop")[0] == 0, "daemon stop"); time.sleep(1)
     left = processes(); check(not left, "no process is left", left)
     BIN.unlink(); shutil.rmtree(HOME / STATE)
-    check(f'rm "{BIN}"' in report and STATE in report, "the report of the install script names both, the command and the state folder")
+    check(f"rm '{BIN}'" in report and STATE in report, "the report of the install script names both, the command and the state folder")
     own = [f for f in files(HOME) if not f.startswith(str(WORK))]
     kinds = sorted({"/".join(Path(f).relative_to(HOME).parts[:3 if "Library" in f else 1]) for f in own})
     say(f"      other files in the home folder come from: {kinds}")
