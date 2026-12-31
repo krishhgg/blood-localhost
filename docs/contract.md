@@ -179,7 +179,7 @@ If `bdev` itself has to answer a request to a preview, for example because the a
 - A request that prefers HTML gets the same status and a short page (`text/html; charset=utf-8`) instead. It shows the code, what happened, and what to do if `bdev` knows that. Browsers ask like this when somebody opens an address. It is for people: its text and form can change, so programs should ask for JSON.
 - A request prefers HTML if its `Accept` header names `text/html` with a higher weight than JSON. With the same weight it gets the page only if JSON is not named itself and only `*/*` or `application/*` covers it. Every other request gets the JSON, also one without an `Accept` header and a WebSocket upgrade. So does a request whose head the proxy cannot read.
 - The page contains no script and no style, and loads nothing. Its `Content-Security-Policy` forbids that too.
-- Answers of the app are never changed, whatever their status is. `bdev.localhost`, the host of the control API, always answers errors with JSON.
+- Answers of the app are never changed, whatever their status is. `bdev.localhost`, the host of the control API, always answers errors with JSON, also if the `Host` header names a wrong port.
 
 ## Control API access
 
