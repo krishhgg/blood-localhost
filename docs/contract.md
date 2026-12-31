@@ -118,11 +118,12 @@ Valid `state` values are `"stopped"`, `"starting"`, `"ready"`, `"draining"`, `"s
 - `"ready"` must provide a non-null `process_run_id`, non-null `process`, and non-null `readiness` where `process_verified`, `listener_verified`, and `probe_passed` are all `true`.
 - `"failed"` must provide a non-null `failure` object.
 - `"removed"` is a permanent tombstone (`410 WORKTREE_REMOVED`). Deleting a nested worktree inside a parent repository marks the entry `removed` and never falls back to the parent repository. Creating a new checkout at the same path requires a new registration and never resurrects a tombstoned route.
-- A route becomes `removed` only when it is certain that its checkout is gone. Requests, the check at daemon start, `bdev resolve` and `bdev list` use the same rule:
+- A route becomes `removed` only when it is certain that its checkout is gone. Requests, the check at daemon start, the check after an app ended by itself, `bdev resolve` and `bdev list` use the same rule:
   - **Gone (`410`).** Another folder on the same device took the path of the checkout or of its Git folder, the Git folder no longer has the registered ID file, the checkout is an empty folder, or the checkout or its Git folder is missing. A missing folder counts only if its parent (or, if Git's `worktrees` folder is gone too, the nearest folder left up to the one that contains the repository) is still on the device that held it.
   - **Not certain (`503 WORKTREE_METADATA_UNAVAILABLE`).** A folder or its metadata cannot be read, the path is on another device (a disk may not be mounted), the parent folder is missing too, Git has the missing worktree marked as locked, or only `.git` is missing from a checkout that still has files. Nothing is saved, and the route works again once the folder is back. If the folder is gone for good, `bdev remove <preview_id>` ends the route. The message says so.
+  - **Seen twice.** The daemon believes a removal or a move that it finds by itself or for a request only if a second look about 0.1 seconds later finds the same. So a checkout that `git worktree move` is just moving gets a `503` and not a final `410`.
   - **Same checkout, new device number.** After a restart or a new mount, a folder can have another device number. If its file number and the registered ID file still match, bdev saves the new number and keeps the preview ID and URL. Without the ID file (a read-only Git folder) that cannot be proven and the route stays at `503` until `bdev remove`.
-- A daemon checks every registered checkout once when it starts. Until the check of a service is done, its route answers `503`. Checkouts on different devices are checked separately, up to three devices at a time, so one mount that hangs does not hold up the others.
+- A daemon checks every registered checkout once when it starts. Until the check of a service is done, its route answers `503`. It also checks a checkout when its app ended by itself, and at most once a second while requests come for a service that is not ready. So the page of a removed checkout says `410` also if its app had ended before. Requests during such a check still get the `503` of the service, or wait if its app is just starting. The `hint` of the `503` names the next command: `bdev start`, `bdev logs` if the app ended or did not start, or `bdev run` if the service has no saved command. The message of the `410`, and of commands that name the preview, gives the reason. A given reason must not contain control characters (U+0000 to U+001F, U+007F to U+009F). `bdev remove --reason` then fails with `INVALID_VALUE`, and `POST /v1/worktrees/remove` answers `400`; nothing is stopped or saved. Checkouts on different devices are checked separately, up to three devices at a time, so one mount that hangs does not hold up the others.
 
 ### Process, metrics, eviction, isolation, wait, and guards
 
@@ -183,6 +184,15 @@ An app may answer a request before it has the whole body, for example with a `41
 - A stop of the app or the daemon treats the rest of the upload like any other running upload.
 - If the app resets its connection, its answer can be lost, as it can without the proxy.
 - An error of the proxy itself for a request whose head it could read, such as `502` or `504`, reaches a client that is still sending in the same way: the rest of the body is read and dropped within the limits above. This does not hold yet for a head that is too long as the client sent it, or that the proxy cannot read: the connection may break before the client has the `400` or `431`.
+
+## Error answers of a preview
+
+If `bdev` itself has to answer a request to a preview, for example because the app is stopped, removed or cannot be reached, the answer is JSON.
+
+- A request that prefers HTML gets the same status and a short page (`text/html; charset=utf-8`) instead. It shows the code, what happened, and what to do if `bdev` knows that. Browsers ask like this when somebody opens an address. It is for people: its text and form can change, so programs should ask for JSON.
+- A request prefers HTML if its `Accept` header names `text/html` with a higher weight than JSON. With the same weight it gets the page only if JSON is not named itself and only `*/*` or `application/*` covers it. Every other request gets the JSON, also one without an `Accept` header and a WebSocket upgrade. So does a request whose head the proxy cannot read.
+- The page contains no script and no style, and loads nothing. Its `Content-Security-Policy` forbids that too.
+- Answers of the app are never changed, whatever their status is. `bdev.localhost`, the host of the control API, always answers errors with JSON, also if the `Host` header names a wrong port.
 
 ## Control API access
 
