@@ -24,13 +24,24 @@ Installs ${NAME} into ~/.local/bin, without sudo.
 EOF
 }
 
+# echo would read a backslash in a path in some shells.
+say() {
+  printf '%s\n' "$*"
+}
+
 die() {
-  echo "error: $*" >&2
+  say "error: $*" >&2
   exit 1
 }
 
+# quote TEXT: prints TEXT so that a shell reads it as one word.
+quote() {
+  quoted="$(say "$1" | LC_ALL=C sed "s/'/'\\\\''/g")"
+  say "'${quoted}'"
+}
+
 unsupported() {
-  echo "error: ${NAME} does not run on this system: $*" >&2
+  say "error: ${NAME} does not run on this system: $*" >&2
   echo "Supported: macOS ${MIN_MACOS} or newer on Apple silicon, and Linux on x86-64 or arm64 with glibc ${MIN_GLIBC} or newer." >&2
   echo "Nothing was installed." >&2
   exit 1
@@ -82,6 +93,10 @@ detect_target() {
         *) unsupported "it has no glibc (Alpine and other musl systems)" ;;
       esac
       at_least "${libc#glibc }" "$MIN_GLIBC" || unsupported "it has ${libc}"
+      # uname names the kernel. The programs on it can still be 32-bit, as on some Raspberry Pi systems.
+      if [ "$(getconf LONG_BIT 2>/dev/null || true)" = 32 ]; then
+        unsupported "it is a 32-bit system on a 64-bit kernel"
+      fi
       if [ "$target" = linux-x86_64 ]; then
         need_cpu_flags avx2 bmi2 fma
       else
@@ -152,6 +167,11 @@ install_binary() {
   unpacked="${work_dir}/${folder}/${NAME}"
   if [ -L "$unpacked" ] || [ ! -f "$unpacked" ]; then die "${folder}/${NAME} in ${archive} is not a plain file"; fi
 
+  # "cd -" goes somewhere else, also after "--".
+  case "$bin_dir" in
+    /*) ;;
+    *) bin_dir="./${bin_dir}" ;;
+  esac
   mkdir -p -- "$bin_dir" || die "cannot create ${bin_dir}"
   bin_dir="$(CDPATH='' cd -- "$bin_dir" && pwd)"
   installed="${bin_dir}/${NAME}"
@@ -160,7 +180,7 @@ install_binary() {
     if [ -L "$installed" ] || [ ! -f "$installed" ]; then
       die "${installed} is not a plain file, so it was left as it is. Remove it or use --bin-dir."
     fi
-    replaced="$("$installed" --version 2>/dev/null || true)"
+    replaced="$("$installed" --version 2>/dev/null </dev/null || true)"
     case "$replaced" in
       "${NAME} "*"(blood-localhost/"*) ;;
       *) die "${installed} is another program, so it was left as it is. Remove it or use --bin-dir." ;;
@@ -171,36 +191,42 @@ install_binary() {
   staged="${bin_dir}/.${NAME}.new.$$"
   cp -- "$unpacked" "$staged" || die "cannot write to ${bin_dir}"
   chmod 755 "$staged"
-  now="$("$staged" --version 2>&1)" || die "the downloaded ${NAME} does not start here. Nothing was installed.
+  now="$("$staged" --version 2>&1 </dev/null)" || die "the downloaded ${NAME} does not start here. Nothing was installed.
 ${now}"
   mv -f -- "$staged" "$installed"
   staged=""
 }
 
 report() {
-  echo "Installed ${now}"
-  echo "  to   ${installed}"
-  echo "  from ${archive} (SHA-256 checked)"
+  full="$(quote "$installed")"
+  first="$(command -v "$NAME" || true)"
+  # What to type for this file. An entry in PATH can end with a slash.
+  case "$first" in
+    "$installed" | "${bin_dir}//${NAME}") run="$NAME" ;;
+    *) run="$full" ;;
+  esac
+  say "Installed ${now}"
+  say "  to   ${installed}"
+  say "  from ${archive} (SHA-256 checked)"
   if [ -n "$replaced" ]; then
-    echo "It replaces ${replaced}. A daemon that already runs still uses the old one."
-    echo "To change over: ${NAME} daemon stop && ${NAME} daemon start"
+    say "It replaces ${replaced}. A daemon that already runs still uses the old one."
+    say "To change over: ${run} daemon stop && ${run} daemon start"
   fi
   case ":${PATH}:" in
-    *":${bin_dir}:"*)
-      first="$(command -v "$NAME" || true)"
-      if [ "$first" != "$installed" ]; then
-        echo "Note: '${NAME}' runs ${first}, which comes first in your PATH."
+    *":${bin_dir}:"* | *":${bin_dir}/:"*)
+      if [ "$run" != "$NAME" ]; then
+        say "Note: '${NAME}' runs ${first}, which comes first in your PATH."
       fi
       ;;
     *)
-      echo "${bin_dir} is not in your PATH. Add this line to your shell profile:"
-      echo "  export PATH=\"${bin_dir}:\$PATH\""
+      say "${bin_dir} is not in your PATH. Add this line to your shell profile:"
+      say "  export PATH=$(quote "$bin_dir"):\"\$PATH\""
       ;;
   esac
-  echo "To remove it (if you ran '${NAME} tls trust', run '${NAME} tls untrust' first):"
-  echo "  \"${installed}\" daemon stop"
-  echo "  rm \"${installed}\""
-  echo "Its saved previews and logs are in ~/.local/state/blood-localhost. Delete that folder too if you do not want them."
+  say "To remove it (if you ran '${NAME} tls trust', run '${NAME} tls untrust' first):"
+  say "  ${full} daemon stop"
+  say "  rm ${full}"
+  say "Its saved previews and logs are in ~/.local/state/blood-localhost. Delete that folder too if you do not want them."
 }
 
 main() {
@@ -213,7 +239,17 @@ main() {
         if [ $# -lt 2 ] || [ -z "$2" ]; then die "$1 needs a value"; fi
         case "$1" in
           --from) from_dir="$2" ;;
-          --version) version="${2#v}" ;;
+          --version)
+            version="${2#v}"
+            # grep looks at each line, so other characters are refused first, also a line break.
+            case "$version" in
+              *[!0-9.]*) valid=no ;;
+              *) valid=yes ;;
+            esac
+            if [ "$valid" = no ] || ! say "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              die "'$2' is not a version like 0.1.0"
+            fi
+            ;;
           --bin-dir) bin_dir="$2" ;;
         esac
         shift 2
@@ -228,9 +264,6 @@ main() {
         ;;
     esac
   done
-  if [ -n "$version" ] && ! printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-    die "'${version}' is not a version like 0.1.0"
-  fi
   if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ]; then
     die "do not use sudo. ${NAME} belongs to one user, so run this as that user."
   fi
@@ -241,9 +274,11 @@ main() {
 
   detect_target
   trap cleanup EXIT
+  trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  work_dir="$(mktemp -d)"
+  # Without a template, macOS ignores TMPDIR.
+  work_dir="$(mktemp -d "${TMPDIR:-/tmp}/${NAME}-install.XXXXXX")"
   fetch SHA256SUMS
   choose_archive
   fetch "$archive"

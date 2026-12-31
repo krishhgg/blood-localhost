@@ -9,9 +9,11 @@
 - `linked-parts`: `scripts/ci/build-archive-binary.sh` builds with a linker map and lists every file that is linked in and does not come from Blood. It fails if `THIRD-PARTY.md` does not name one of them.
 - `binary-needs`: the binary needs only `libSystem` and macOS 15, or only `libc.so.6` and glibc 2.34. `scripts/ci/check-binary-needs.sh` compares this with the limits in `install.sh`.
 - `install-choice`: the script picks the archive by system and CPU, also in a shell under Rosetta, and by `--version` if the folder holds several versions.
-- `install-refusal`: an Intel Mac, macOS 14, glibc before 2.34, musl, an old CPU and any other system get an error that lists what is supported. So do a wrong sum, a missing archive, sudo, and another program or a link in the place of `bdev`. Nothing changes then.
+- `install-refusal`: an Intel Mac, macOS 14, glibc before 2.34, musl, a 32-bit system on a 64-bit kernel, an old CPU and any other system get an error that lists what is supported. So do a wrong sum, a missing archive, a `--version` that is not `X.Y.Z`, sudo, and another program or a link in the place of `bdev`. Nothing changes then.
 - `install-update`: a new version replaces the old one in one step, and only after it has started once.
-- `install-report`: the output names the installed file, the archive, a missing `PATH` entry, how to remove `bdev` and where its state stays.
+- `install-report`: the output names the installed file, the archive, a missing `PATH` entry, how to remove `bdev` and where its state stays. The printed commands are quoted for the shell, so they also work for a folder with `$`, quotes or a backslash. After an update they use the full path if `bdev` in `PATH` is another file.
+- `install-interrupted`: Ctrl-C, `TERM` and `HUP` leave no temporary folder and no half-installed file.
+- `no-comments-in-commands`: `scripts/ci/check-repo-hygiene.sh` refuses a `#` comment in a command block of any Markdown file. Interactive zsh does not know comments and would run its words as arguments.
 
 ## How to get to it (user POV)
 
@@ -22,7 +24,7 @@
 
 Preconditions: Python 3. The second and third step also need Blood and Clang.
 
-1. Run `python3 scripts/verify-install-script.py`. It pretends to be each supported and refused system, with archives of its own. Every line starts with `ok:`.
+1. Run `python3 scripts/verify-install-script.py`. It pretends to be each supported and refused system, with archives of its own. Every line starts with `ok:`, except the last one with the count. Add a shell to run the script with it, for example `dash`, `bash` or `zsh --emulate sh`.
 2. Build, check and pack the real binary, here on Linux arm64:
 
    ```sh

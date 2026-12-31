@@ -68,8 +68,33 @@ while IFS= read -r -d '' tracked_path; do
   check_path "$tracked_path"
 done < "$files_list"
 
+# Interactive zsh, the shell of macOS, does not know comments. "rm -r folder  # its logs" also deletes ./logs there.
+check_commands() {
+  awk '
+    /^[ \t>]*(```|~~~)/ {
+      if (fenced) { fenced = 0; next }
+      fenced = 1
+      language = $0
+      sub(/^[ \t>]*(```+|~~~+)[ \t]*/, "", language)
+      shell = language ~ /^(sh|bash|zsh|shell|console)?([^a-z]|$)/
+      next
+    }
+    fenced && shell && /(^|[ \t])#/ {
+      printf "error: %s:%d: put the comment into the text, not into the command block: %s\n", file, FNR, $0
+      found = 1
+    }
+    END { exit found }
+  ' file="$1" "${repo_root}/$1" >&2
+}
+
+while IFS= read -r -d '' tracked_path; do
+  if [[ "$tracked_path" == *.md && -f "${repo_root}/${tracked_path}" ]] && ! check_commands "$tracked_path"; then
+    violations=$((violations + 1))
+  fi
+done < "$files_list"
+
 if (( violations > 0 )); then
-  echo "error: repository hygiene check failed with ${violations} forbidden tracked file(s)" >&2
+  echo "error: repository hygiene check failed for ${violations} tracked file(s)" >&2
   exit 1
 fi
 
