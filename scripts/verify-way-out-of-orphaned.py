@@ -59,10 +59,10 @@ while True:
 """
 
 
-def until(done, seconds=10):
+def until(done, seconds=10, late="timed out"):
     end = time.monotonic() + seconds
     while not done():
-        assert time.monotonic() < end, "timed out"
+        assert time.monotonic() < end, late
         time.sleep(.02)
 
 
@@ -157,6 +157,14 @@ class Fixture:
         self.json("daemon", "start")
         assert self.service()["state"] == "orphaned", self.service()
         return server
+
+    def end_with_log_writer(self, server):
+        """Ends the server and waits for the app's log writer, which then ends by itself. `refused` compares the processes."""
+        lines = subprocess.run(["ps", "-axww", "-o", "pid=,command="], text=True, capture_output=True).stdout.splitlines()
+        writers = [int(line.split()[0]) for line in lines if " __log-writer " in line and f"{self.root}/" in line]
+        assert len(writers) == 1, f"not exactly one log writer: {writers}"
+        end(server)
+        until(lambda: not self.left(writers[0]), late=f"the log writer {writers[0]} has not ended 10 seconds after the server")
 
     def from_another_system_start(self):
         """Changes the saved launch as if the system had started again since. No daemon may run."""
@@ -253,7 +261,7 @@ def together(fx):
 
 
 def port(fx):
-    end(fx.given_up())
+    fx.end_with_log_writer(fx.given_up())
     number = fx.number("port")
     with socket.socket() as other:
         other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -269,7 +277,7 @@ def port(fx):
 
 
 def helper(fx):
-    end(fx.given_up("plain"))
+    fx.end_with_log_writer(fx.given_up("plain"))
     fx.refused(f"process {fx.helper} (", "still runs")
     end(fx.helper)
     fx.runs_again("start", fx.preview)
@@ -277,7 +285,7 @@ def helper(fx):
 
 
 def unreadable(fx):
-    end(fx.given_up("unreadable"))
+    fx.end_with_log_writer(fx.given_up("unreadable"))
     fx.refused(f"process {fx.helper} (", "could not read")
     end(fx.helper)
     fx.runs_again("start", fx.preview)
@@ -286,7 +294,7 @@ def unreadable(fx):
 
 def restart(fx):
     # Nothing is left after a restart of the system, so a process that looks like a leftover is none.
-    end(fx.given_up("unreadable" if LINUX else "plain"))
+    fx.end_with_log_writer(fx.given_up("unreadable" if LINUX else "plain"))
     fx.refused(f"process {fx.helper} (")
     fx.kill_daemon()
     fx.from_another_system_start()
