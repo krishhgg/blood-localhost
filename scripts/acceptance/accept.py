@@ -3,13 +3,13 @@ in two worktrees each, look at them in a browser, and remove the tool.
 
 usage: accept.py RELEASE_DIR   (one archive or more, SHA256SUMS and install.sh)
 needs: Python 3, Git, Node 22 with npm, network for npm. pnpm is installed into the test folder. ACCEPT_CHROME names a Chrome or Chromium.
-ACCEPT_PROJECTS chooses the projects (default vite:npm,next:npm,vite:pnpm,next:pnpm), ACCEPT_JOBS how many run at the same time (default 4).
+ACCEPT_PROJECTS chooses the projects (default vite:npm,next:npm,vite:pnpm,next:pnpm), ACCEPT_JOBS how many are made at the same time (default 4).
 Everything lives in a new folder with a home folder of its own. No admin rights, no keychain, no trust store.
 """
 import concurrent.futures as cf, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
-STATE = os.environ.get("ACCEPT_STATE", ".local/state/blood-localhost")  # the folder that the README names
+STATE = ".local/state/blood-localhost"  # the folder that the README names
 CREATE_VITE, VITE, PLUGIN, CREATE_NEXT, PNPM = "9.4.2", "8.4.6", "6.4.0", "16.5.3", os.environ.get("ACCEPT_PNPM", "12.31.0")
 PNPM_INSTALLS = int(PNPM.split(".")[0]) >= 11   # "pnpm dev" then installs what is missing by itself
 PROJECTS = [x.split(":") for x in os.environ.get("ACCEPT_PROJECTS", "vite:npm,next:npm,vite:pnpm,next:pnpm").split(",")]
@@ -151,7 +151,9 @@ def project(kind, pm):
 def start(p, where="main"):
     d = p[where]; c, out = tool(d, "run", "--", *p["dev"])
     m = re.search(r"https?://\S+", out)
-    check(c == 0 and m, f"{d.name}: starts and prints a link", out)
+    if not check(c == 0 and m, f"{d.name}: starts and prints a link", out):
+        failed = re.search(r"preview_id: (\S+)", out)
+        if failed: tool(d, "logs", failed[1])
     return m[0].rstrip("/") if m else None
 
 
@@ -201,7 +203,9 @@ try:
     making = [pool.submit(project, *x) for x in PROJECTS]
     report = install(); PS = [m.result() for m in making]
     say(f"== 2. {len(PS)} projects, two worktrees each"); check(tool(WORK, "daemon", "start")[0] == 0, "daemon start")
-    list(pool.map(side_by_side, PS)); tool(WORK, "list")
+    # One after another, like a user. The first page of a Next.js app needs much CPU, and "run" waits 15 seconds for it.
+    for p in PS: side_by_side(p)
+    tool(WORK, "list")
     uninstall(report, before)
 except BaseException as e:
     FAILED.append(repr(e)); say(f"FAIL: the test itself ended: {e!r}"); import traceback; traceback.print_exc()
