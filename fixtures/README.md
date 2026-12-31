@@ -14,9 +14,9 @@ Run one from its own folder:
 ```sh
 npm ci
 PORT=4100 npm run dev
-# or
-npm run dev -- --port 4100
 ```
+
+`npm run dev -- --port 4100` does the same.
 
 Node.js 22.13 or later and Git are required. Each fixture has to live inside a Git checkout, because it reports the branch it is serving.
 
@@ -72,14 +72,17 @@ node check-copies.mjs
 
 A run creates databases and Redis keys whose names start with `fixture_` and a random ID, and removes only those. Anything it could not remove is printed as `NOT REMOVED` and fails the run. Ctrl-C or `SIGTERM` stops the servers and runs the same cleanup. A second one of either exits at once and leaves running servers, databases and keys behind, and so can Ctrl-C or `SIGTERM` in the two scripts below. Use disposable servers.
 
-Two more scripts check the checker:
+Two more scripts check the checker. `services-check.mjs` checks that existing data survives, and that nothing is left behind when a server is unreachable:
 
 ```sh
-# Existing data survives, and nothing is left behind when a server is unreachable
 CHECK_REDIS_URL=redis://127.0.0.1:6379 \
   CHECK_POSTGRES_URL=postgres://user:password@127.0.0.1:5432/postgres \
   node --test services-check.mjs
-# Breaks a copy of a fixture in 20 ways. Each must fail at the check meant for it.
+```
+
+`breaks.mjs` breaks a copy of a fixture in 20 ways. Each must fail at the check meant for it:
+
+```sh
 node breaks.mjs --redis-url redis://127.0.0.1:6379
 ```
 
