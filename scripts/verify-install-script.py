@@ -300,18 +300,21 @@ def printed_commands(c):
     change = next(line for line in lines if line.startswith("To change over: ")).removeprefix("To change over: ")
     done = pasted(change)
     assert done.stdout.count(version_line("0.1.0", "linux-x86_64")) == 2, f"{change!r}: {done.stderr}"
-    for line in lines[lines.index(next(line for line in lines if line.startswith("To remove it"))) + 1:][:2]:
+    start = next(i for i, line in enumerate(lines) if line.startswith("To remove it"))
+    untrust = lines[start].partition("first run ")[2].removesuffix("):")
+    assert untrust.endswith(" tls untrust"), lines[start]
+    for line in (untrust, *lines[start + 1:start + 3]):
         done = pasted(line)
         assert done.returncode == 0, f"{line!r}: {done.stderr}"
     assert not installed.exists(), "the printed rm did not remove it"
 
 
-@case("it works inside TMPDIR, also when that name starts with -")
+@case("it works inside TMPDIR, also when that name starts with - or holds =")
 def temporary_folder(c):
     c.archive("linux-x86_64")
     tar = shutil.which("tar", path="/usr/bin:/bin")
     c.tool("tar", f'ls -- "$TMPDIR" >"{c.root}/seen"\nexec {tar} "$@"')
-    for folder, given in ((c.tmp, str(c.tmp)), (c.home / "-tmp", "-tmp")):
+    for folder, given in ((c.tmp, str(c.tmp)), (c.home / "-tmp", "-tmp"), (c.home / "a=b", "a=b")):
         folder.mkdir(exist_ok=True)
         c.tmp, c.env["TMPDIR"] = folder, given
         done = c.run()

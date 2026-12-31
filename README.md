@@ -75,7 +75,7 @@ This folder is the same on macOS and Linux, and `XDG_STATE_HOME` does not change
 
 ## Archives and install script
 
-The [Builds](.github/workflows/builds.yml) workflow packs `bdev` for three systems, and installs and uses each archive on a system without Blood and Clang. It runs by hand or for a version tag. It stores and publishes nothing yet.
+The [Builds](.github/workflows/builds.yml) workflow packs `bdev` for three systems, and installs and uses each archive on a system without Blood and Clang. It runs by hand or for a version tag. A run by hand also starts real Vite and Next.js projects with the installed `bdev`, looks at them in a browser and removes `bdev` again. It stores and publishes nothing yet.
 
 | Archive | Oldest system | CPU | Needs |
 | --- | --- | --- | --- |
