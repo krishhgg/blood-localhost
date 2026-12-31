@@ -213,6 +213,8 @@ If `bdev` itself has to answer a request to a preview, for example because the a
 
 `bdev tls init`, `trust` and `untrust` hold one exclusive lock per state directory, on `tls/tls.lock`, from their first read to their last write. They never wait for it: a second command fails with `TLS_BUSY` and changes nothing. The programs they start inherit the lock, so it also outlives a killed `trust` for as long as its password question can still install the certificate. The file is never deleted. `bdev tls status` and the daemon take no lock.
 
+On Linux, `bdev tls trust` and `untrust` never run `certutil` and never open the certificate database of a browser. `trust` writes a copy of the certificate and answers with the action `exported`, `untrust` removes the copy, and both say in `trust_instructions` what the user has to do in the browsers. There, `trust_installed` is about the copy, and `trusted` is always false, because bdev does not know what a browser trusts. Only an isolated store (`--trust-store-dir`) is different.
+
 `bdev tls init --renew` fails with `TLS_CA_KEY_MISMATCH` and changes nothing if `ca.key.pem` is not the key of `ca.pem`.
 
 ## Cross-project interoperability

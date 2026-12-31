@@ -4,6 +4,95 @@ Open the branch you mean. Keep the rest of your projects available without runni
 
 Blood Localhost (`bdev`) is a native [Blood](https://github.com/anomalyco/blood) runtime in active development for managing multi-worktree local development environments.
 
+## Quick start
+
+There is no published release yet, so build `bdev` yourself with [Blood](https://github.com/anomalyco/blood) `0.0.23` and Clang 16 or newer. The last line copies it to a folder that should be in your `PATH`:
+
+```sh
+git clone https://github.com/krishhgg/blood-localhost.git
+cd blood-localhost
+blood pkg fetch && blood build -o bdev
+mkdir -p ~/.local/bin && cp bdev ~/.local/bin/
+```
+
+If your terminal does not find `bdev` then, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile and open a new terminal.
+
+Then go to any Git checkout with a dev server:
+
+```sh
+bdev run -- npm run dev
+```
+
+It prints the address of this checkout. Open it in your browser. The other commands:
+
+| Command | What it does |
+| --- | --- |
+| `bdev list` | shows every checkout and its state |
+| `bdev logs <preview_id>` | shows what the app printed |
+| `bdev stop <preview_id>` | stops this app, its address stays the same |
+| `bdev start <preview_id>` | starts it again |
+| `bdev daemon stop` | stops everything |
+
+`bdev run` starts the daemon if it is not running. The daemon stays in the background.
+
+Vite and Next.js get their port by themselves. Any other server must listen on `127.0.0.1` and the port in `PORT`.
+
+### A second worktree
+
+A new worktree has no `node_modules`, so install them first:
+
+```sh
+git worktree add ../my-feature -b my-feature
+cd ../my-feature
+npm install
+bdev run -- npm run dev
+```
+
+Both checkouts now run side by side, each with an address of its own. After `git worktree remove`, the app keeps running until somebody opens its address, you run `bdev remove <preview_id>` or the daemon starts again. Then `bdev` stops the app, and its address answers `410`. A new worktree gets a new address.
+
+### Good to know
+
+- After a crash, `bdev stop` or a restart of the daemon, `bdev start <preview_id>` or the same `bdev run` starts the app again. Its address stays the same.
+- If an app does not start, look at `bdev logs <preview_id>`. It starts with the oldest line and stops after 200 lines. `--limit 4096` shows more, and that is the most.
+- The addresses are tested in Chrome. A tool that cannot find names under `localhost` can connect to `127.0.0.1` with the same port and send the host of the address in the `Host` header.
+
+### Remove `bdev`
+
+If you ran `bdev tls trust`, run `bdev tls untrust` first. Then stop everything and delete the command:
+
+```sh
+bdev daemon stop
+rm ~/.local/bin/bdev
+```
+
+The saved addresses and logs are in a folder of their own. Delete it too if you do not want them:
+
+```sh
+rm -r ~/.local/state/blood-localhost
+```
+
+This folder is the same on macOS and Linux, and `XDG_STATE_HOME` does not change it. If you used `--state-dir` or `BLOOD_LOCALHOST_HOME`, stop the daemon with the same setting and delete that folder instead.
+
+## Archives and install script
+
+The [Builds](.github/workflows/builds.yml) workflow packs `bdev` for three systems, and installs and uses each archive on a system without Blood and Clang. It runs by hand or for a version tag. It stores and publishes nothing yet.
+
+| Archive | Oldest system | CPU | Needs |
+| --- | --- | --- | --- |
+| `macos-arm64` | macOS 15 | Apple silicon | only the system library |
+| `linux-x86_64` | glibc 2.34, such as Ubuntu 22.04 or RHEL 9 | with AVX2, since about 2013 (Intel Haswell, AMD Zen) | only `libc.so.6` |
+| `linux-arm64` | glibc 2.34, such as Ubuntu 22.04 or RHEL 9 | ARMv8.2 with the dot product instructions (`asimddp`), such as AWS Graviton2 or Raspberry Pi 5 | only `libc.so.6` |
+
+`scripts/ci/build-archive-binary.sh` and `scripts/package.sh` make an archive on your own machine. Put the archive for your system, `SHA256SUMS` and `install.sh` into one folder, and run there:
+
+```sh
+sh install.sh --from .
+```
+
+The script picks the archive for your system, checks its SHA-256 sum and installs `~/.local/bin/bdev`. It never uses sudo, and at the end it says how to remove `bdev` again. On any other system it stops and installs nothing. The sum shows that a file is damaged. It does not prove who built it.
+
+The Mac binary is not signed with a developer certificate and not notarized. Archives fetched with `curl` install and start without a warning. An archive that a browser downloaded is marked by macOS, and the installed `bdev` keeps that mark. macOS then rates it as rejected and can refuse to open it, because it cannot check it for malware. [Apple describes](https://support.apple.com/en-us/102445) what you see then and how to allow it.
+
 ## Development status
 
 Blood Localhost is being built in vertical milestones. Only the features listed under "Implemented today" work in the current `bdev` binary.
@@ -75,8 +164,9 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 
 **Local HTTPS on Linux**
 
-- With an NSS certificate database, `bdev tls trust` and `untrust` need `certutil` (package `libnss3-tools` on Debian and Ubuntu). If the database has a password, run `trust` in a terminal, where `certutil` asks for it. Without a terminal it fails.
-- Without an NSS certificate database, `bdev tls trust` only copies the certificate to a folder. No browser trusts it from there.
+- `bdev tls trust` only writes a copy of the certificate to `~/.local/share/ca-certificates` and shows how to import it: a `certutil` command for Chrome and Chromium, and the steps in the settings of Firefox. `bdev` never runs `certutil` and never opens the certificate database of a browser. The command needs the package `libnss3-tools`, `nss-tools` or `nss`.
+- `bdev tls untrust` removes the copy and shows how to remove the certificate from the browser. Until you do that, the browser goes on trusting it.
+- `bdev tls status` can only say that the copy is there. It does not know whether a browser trusts the certificate, and never says `trusted: true` for it.
 
 **Local HTTPS on macOS**
 
@@ -93,6 +183,8 @@ The items below are target architecture and are not implemented yet:
 - **Preview grid UI and MCP server.** Expose the shared control and snapshot contract through a local `bdev.localhost` browser UI and a stdio MCP server.
 
 ## Requirements
+
+To build and test:
 
 - [Blood](https://github.com/anomalyco/blood) `0.0.23` (`blood --version`)
 - Clang 16+ (Xcode Command Line Tools on macOS arm64, Clang on Linux x86-64 / arm64)
@@ -112,8 +204,9 @@ blood build -o bdev
 ./bdev contract --json
 python3 scripts/validate-contract.py --bdev ./bdev
 ./scripts/verify-e2e.sh
+python3 scripts/verify-install-script.py
 ```
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). A built `bdev` also contains library code of Blood and, on Linux, small start files of glibc and GCC. [THIRD-PARTY.md](THIRD-PARTY.md) names them and their licenses.
