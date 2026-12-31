@@ -93,7 +93,7 @@ Valid `state` values are `"stopped"`, `"starting"`, `"ready"`, `"draining"`, `"s
   - At most 32 requests can wait for one app and 96 for all apps together. HTTP and HTTPS count together. With few open files it is at most half of the places for connections to previews (see **Open files**), rounded down, but at least one: 40 of 80 with 256 files. With 1024 files it is 96 of 416. The other places are never taken by requests that wait for a start. The next one gets `503 DAEMON_BUSY` with `Retry-After: 1` and does not wait.
   - Nothing of the request goes to the app before the app is ready, and it is sent once at most.
   - A WebSocket does not wait. During a start it gets `503`.
-  - When the daemon sees that a waiting client has left, the place is free again. If the client has sent more than 64 KiB, the daemon may not notice, and the place can stay taken until the wait ends.
+  - When the daemon sees that a waiting client has left, the place is free again. If the client has sent more than 64 KiB, the daemon may not notice. Then the place can stay taken until the wait ends, and the request can still go to the app when it is ready.
 - Allowlisted hot-module-replacement WebSocket upgrades, and the background HTTP probes an open tab sends while that socket is down, are refused while `"draining"` (both internal `Draining` and `Stopping`), `"sleeping"`, `"stopped"`, `"starting"`, or `"failed"` so open browser tabs never cancel drains or trigger wake loops.
 - `"stopped"`, `"sleeping"`, and `"removed"` must set `process: null`, `process_run_id: null`, and `readiness: null`.
 - `"ready"` must provide a non-null `process_run_id`, non-null `process`, and non-null `readiness` where `process_verified`, `listener_verified`, and `probe_passed` are all `true`.
