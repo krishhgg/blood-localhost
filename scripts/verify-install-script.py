@@ -1,4 +1,7 @@
-"""Check scripts/install.sh against local archives and pretended systems. Needs no built binary and no network."""
+"""Check scripts/install.sh against local archives and pretended systems. Needs no built binary and no network.
+
+usage: verify-install-script.py [SHELL [ARGS...]]   (runs install.sh with /bin/sh, or for example with: zsh --emulate sh)
+"""
 
 import hashlib
 import io
@@ -6,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -13,6 +17,7 @@ import tempfile
 
 SCRIPT = Path(__file__).resolve().parent / "install.sh"
 NAME = re.search(r'^NAME="(.+)"$', SCRIPT.read_text(), re.M)[1]
+SHELL = [shutil.which(sys.argv[1]) or sys.argv[1], *sys.argv[2:]] if len(sys.argv) > 1 else ["/bin/sh"]
 TARGETS = ("macos-arm64", "linux-x86_64", "linux-arm64")
 RELEASES = "https://github.com/krishhgg/blood-localhost/releases"
 X86 = "flags\t\t: fpu sse4_2 fma avx avx2 bmi1 bmi2\n"
@@ -24,6 +29,16 @@ LINUX_ARM = {"os": "Linux", "arch": "aarch64", "libc": "glibc 2.39", "cpu": ARM}
 
 def program(text):
     return f"#!/bin/sh\n{text}\n"
+
+
+def quoted(path):
+    return "'" + str(path).replace("'", "'\\''") + "'"
+
+
+def default_signals():
+    """A signal that is ignored where this runs, as HUP under nohup, stays ignored in a shell, and no trap changes that."""
+    for one in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(one, signal.SIG_DFL)
 
 
 def version_line(version, target):
@@ -38,7 +53,7 @@ class Case:
     """One pretended system with its own home, temporary folder and archives."""
 
     def __init__(self, root, system):
-        self.root = Path(root)
+        self.root = Path(root).resolve()
         self.home, self.tmp, self.dist, self.tools = (self.root / n for n in ("home", "tmp", "dist", "tools"))
         for folder in (self.home, self.tmp, self.dist, self.tools):
             folder.mkdir()
@@ -48,7 +63,7 @@ class Case:
         self.tool("uname", f'case "$1" in -s) echo {system["os"]} ;; -m) echo {system["arch"]} ;; esac')
         self.tool("sw_vers", f'echo {system.get("macos", "none")}')
         self.tool("sysctl", f'echo {system.get("sysctl", 0)}')
-        self.tool("getconf", f'echo "{system["libc"]}"' if "libc" in system else "exit 1")
+        self.tool("getconf", f'case "$1" in LONG_BIT) echo {system.get("bits", 64)} ;; *) echo "{system["libc"]}" ;; esac' if "libc" in system else "exit 1")
         # install.sh reads the CPU flags with grep from /proc/cpuinfo, which a test cannot replace.
         (self.root / "cpuinfo").write_text(system.get("cpu", ""))
         grep = shutil.which("grep", path="/usr/bin:/bin")
@@ -73,9 +88,10 @@ class Case:
         self.sums.append(f"{listed_sum or real}  {folder}.tar.gz\n")
         (self.dist / "SHA256SUMS").write_text("".join(self.sums))
 
-    def run(self, *args, script=None, local=True):
-        command = ["/bin/sh", str(script or SCRIPT), *(["--from", str(self.dist)] if local else []), *args]
-        done = subprocess.run(command, env=self.env, capture_output=True, text=True, timeout=60)
+    def run(self, *args, script=None, local=True, typed=""):
+        command = [*SHELL, str(script or SCRIPT), *(["--from", str(self.dist)] if local else []), *args]
+        done = subprocess.run(command, env=self.env, cwd=self.home, input=typed, capture_output=True, text=True, timeout=60,
+                              preexec_fn=default_signals)
         assert not list(self.tmp.iterdir()), f"temporary files were left: {list(self.tmp.iterdir())}"
         if self.bin.is_dir():
             extra = [p.name for p in self.bin.iterdir() if p.name != NAME]
@@ -88,7 +104,7 @@ class Case:
         target = self.bin / NAME
         assert target.is_file() and target.stat().st_mode & 0o777 == 0o755, f"{NAME} is not an executable file"
         assert subprocess.check_output([target], text=True).strip() == line, "another archive was installed"
-        for part in (str(target), "SHA-256 checked", f'rm "{target}"', "daemon stop", ".local/state/blood-localhost"):
+        for part in (str(target), "SHA-256 checked", f"rm {quoted(target)}", "daemon stop", ".local/state/blood-localhost"):
             assert part in done.stdout, f"the report does not say {part!r}: {done.stdout}"
         return done
 
@@ -151,6 +167,7 @@ for label, system, says in (
     ("a system without glibc", {k: v for k, v in LINUX.items() if k != "libc"}, "no glibc"),
     ("an x86-64 CPU without AVX2", LINUX | {"cpu": X86.replace("avx2 ", "")}, "'avx2'"),
     ("an arm64 CPU without atomics", LINUX_ARM | {"cpu": ARM.replace("atomics ", "")}, "'atomics'"),
+    ("a 32-bit system on a 64-bit kernel", LINUX_ARM | {"bits": 32}, "32-bit"),
     ("Linux on RISC-V", LINUX | {"arch": "riscv64"}, "riscv64"),
     ("FreeBSD", {"os": "FreeBSD", "arch": "amd64"}, "FreeBSD"),
 ):
@@ -204,7 +221,8 @@ def versions(c):
     c.archive("linux-x86_64", "0.2.0")
     c.refuses(says="Choose one with --version")
     c.refuses("--version", "0.3.0", says="in version 0.3.0")
-    c.refuses("--version", "0.1", says="not a version")
+    for wrong in ("0.1", "v", "0.1.0\n0.2.0", "vv0.1.0"):
+        c.refuses("--version", wrong, says="not a version")
     first = c.installs("--version", "0.1.0", line=version_line("0.1.0", "linux-x86_64"))
     assert "It replaces" not in first.stdout, "a first install claims to replace something"
     done = c.installs("--version", "v0.2.0", line=version_line("0.2.0", "linux-x86_64"))
@@ -239,9 +257,86 @@ def other_folder(c):
     done = c.run("--bin-dir", str(folder))
     assert done.returncode == 0 and (folder / NAME).is_file(), done.stderr
     assert "PATH" not in done.stdout, done.stdout
+    assert f"To change over: {NAME} daemon stop" not in done.stdout, "a first install tells how to change over"
+    c.env["PATH"] += "/"
+    done = c.run("--bin-dir", str(folder))
+    assert "PATH" not in done.stdout, f"a slash at the end of the PATH entry: {done.stdout}"
+    assert f"To change over: {NAME} daemon stop && {NAME} daemon start\n" in done.stdout, done.stdout
     c.tool(NAME, "echo other")
     done = c.run("--bin-dir", str(folder))
     assert f"'{NAME}' runs {c.tools}/{NAME}" in done.stdout, done.stdout
+    full = quoted(folder / NAME)
+    assert f"To change over: {full} daemon stop && {full} daemon start\n" in done.stdout, done.stdout
+    assert f"first run {full} tls untrust" in done.stdout, done.stdout
+
+
+@case("a relative folder, also one that is called - or starts with it")
+def relative_folder(c):
+    c.archive("linux-x86_64")
+    c.env["OLDPWD"] = str(c.tools)
+    for name in ("-", "-P", "tools/here"):
+        done = c.run("--bin-dir", name)
+        assert done.returncode == 0 and (c.home / name / NAME).is_file(), f"{name}: {done.stderr}"
+        assert f"to   {c.home / name / NAME}\n" in done.stdout, done.stdout
+
+
+@case("the printed commands work for a folder with characters that a shell reads")
+def printed_commands(c):
+    c.archive("linux-x86_64")
+    folder = c.home / """a "b" $HOME `id` \\n it's"""
+    installed = folder / NAME
+
+    def pasted(line):
+        return subprocess.run([*SHELL, "-c", line], env=c.env, cwd=c.home, capture_output=True, text=True, timeout=60)
+
+    for _ in range(2):
+        done = c.run("--bin-dir", str(folder))
+        assert done.returncode == 0 and installed.is_file(), done.stderr
+        assert f"to   {installed}\n" in done.stdout, done.stdout
+    lines = done.stdout.splitlines()
+    export = next(line for line in lines if line.startswith("  export PATH="))
+    found = pasted(f"{export}\ncommand -v {NAME}").stdout
+    assert found == f"{installed}\n", f"{export!r} finds {found!r}"
+    change = next(line for line in lines if line.startswith("To change over: ")).removeprefix("To change over: ")
+    done = pasted(change)
+    assert done.stdout.count(version_line("0.1.0", "linux-x86_64")) == 2, f"{change!r}: {done.stderr}"
+    for line in lines[lines.index(next(line for line in lines if line.startswith("To remove it"))) + 1:][:2]:
+        done = pasted(line)
+        assert done.returncode == 0, f"{line!r}: {done.stderr}"
+    assert not installed.exists(), "the printed rm did not remove it"
+
+
+@case("it works inside TMPDIR, also when that name starts with -")
+def temporary_folder(c):
+    c.archive("linux-x86_64")
+    tar = shutil.which("tar", path="/usr/bin:/bin")
+    c.tool("tar", f'ls -- "$TMPDIR" >"{c.root}/seen"\nexec {tar} "$@"')
+    for folder, given in ((c.tmp, str(c.tmp)), (c.home / "-tmp", "-tmp")):
+        folder.mkdir(exist_ok=True)
+        c.tmp, c.env["TMPDIR"] = folder, given
+        done = c.run()
+        assert done.returncode == 0, f"{given}: {done.stderr}"
+        seen = (c.root / "seen").read_text().split()
+        assert len(seen) == 1 and seen[0].startswith(f"{NAME}-install."), f"{given} held {seen} while it ran"
+
+
+@case("a signal in the middle leaves nothing behind")
+def signals(c):
+    c.archive("linux-x86_64")
+    for name, status in (("HUP", 129), ("INT", 130), ("TERM", 143)):
+        c.tool("mv", f'kill -s {name} "$PPID"; sleep 0.2')
+        done = c.run()
+        assert done.returncode == status, f"{name}: ended with {done.returncode}: {done.stderr}"
+        assert c.bin_state() == {}, f"{name}: something was installed"
+
+
+@case("the binary cannot read what is typed or piped into the script")
+def keeps_input(c):
+    line = version_line("0.1.0", "linux-x86_64")
+    c.archive("linux-x86_64", text=program(f"[ -z \"$(cat)\" ] || exit 1\necho '{line}'"))
+    for _ in range(2):
+        done = c.run(typed="the rest of a script\n")
+        assert done.returncode == 0, done.stderr
 
 
 @case("a script that was cut off runs nothing")
