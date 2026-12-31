@@ -13,6 +13,7 @@
 - `install-update`: a new version replaces the old one in one step, and only after it has started once.
 - `install-report`: the output names the installed file, the archive, a missing `PATH` entry, how to remove `bdev` and where its state stays. The printed commands are quoted for the shell, so they also work for a folder with `$`, quotes or a backslash. After an update they use the full path if `bdev` in `PATH` is another file.
 - `install-interrupted`: Ctrl-C, `TERM` and `HUP` leave no temporary folder and no half-installed file.
+- `real-projects`: a Builds run by hand also installs the archive, runs new Vite and Next.js projects with npm and pnpm in two worktrees each, looks at them in a browser, changes a file, and removes `bdev`.
 
 ## How to get to it (user POV)
 
@@ -21,7 +22,7 @@
 
 ## Driving it with archives in a local folder
 
-Preconditions: Python 3. The second and third step also need Blood and Clang.
+Preconditions: Python 3. The second step also needs Blood and Clang.
 
 1. Run `python3 scripts/verify-install-script.py`. It pretends to be each supported and refused system, with archives of its own. Every line starts with `ok:`, except the last one with the count. Add a shell to run the script with it, for example `dash`, `bash` or `zsh --emulate sh`.
 2. Build, check and pack the real binary, here on Linux arm64:
@@ -41,6 +42,14 @@ Preconditions: Python 3. The second and third step also need Blood and Clang.
    ```
 
    It installs `bdev`, asks for its version and contract, starts the daemon and a small server, opens the page, stops both and removes `bdev`.
+
+4. Use it with real projects, as an ordinary user. This needs Git, Node 22 with npm, the npm registry, and Chrome or Chromium. `ACCEPT_CHROME` names the browser:
+
+   ```sh
+   ACCEPT_CHROME=/usr/bin/google-chrome python3 scripts/acceptance/accept.py dist
+   ```
+
+   It works in a new folder with a home folder of its own. The last line is `0 failed: []`, and the folder is then removed.
 
 ## Gotchas
 

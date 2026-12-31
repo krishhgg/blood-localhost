@@ -61,7 +61,6 @@ at_least() {
 }
 
 need_cpu_flags() {
-  # shellcheck disable=SC2013 # one word per flag is wanted
   for flag in "$@"; do
     grep -Eiq "^(flags|features)[[:space:]]*:.*[[:space:]]${flag}([[:space:]]|\$)" /proc/cpuinfo \
       || unsupported "this CPU has no '${flag}', it is too old"
@@ -145,7 +144,7 @@ choose_archive() {
       if (rest !~ /^[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9_-]+\.tar\.gz$/) next
       found = rest; sub(/-.*$/, "", found)
       if (rest == found "-" target ".tar.gz" && (version == "" || found == version)) print $1, name
-    }' "${work_dir}/SHA256SUMS")"
+    }' <"${work_dir}/SHA256SUMS")"
   case "$chosen" in
     "") die "SHA256SUMS lists no archive for ${target}${version:+ in version ${version}}" ;;
     *"
