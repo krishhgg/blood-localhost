@@ -1426,6 +1426,10 @@ python3 "${REPO_ROOT}/scripts/verify-main-process-ended.py" "${BDEV_BIN}" | tee 
 record_scenario "drive-12-main-process-ended" "Apps whose main process ended while a process it started still ran, short ones, one that stays and one that cannot be verified" 0 "passed" \
   "49-main-process-ended.txt"
 
+python3 "${REPO_ROOT}/scripts/verify-idle-looks.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-idle-looks.txt"
+record_scenario "drive-12-idle-looks" "Eight idle apps that crash, are killed as a whole, leave a child behind, lose their port or are stopped between two looks of the daemon" 0 "passed" \
+  "49-idle-looks.txt"
+
 python3 "${REPO_ROOT}/scripts/verify-control-requests.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-control-requests.txt"
 record_scenario "drive-12-control-requests" "Control requests refused by their head, late and large bodies, HEAD and hosts that are no preview, over HTTP and HTTPS" 0 "passed" \
   "49-control-requests.txt"
