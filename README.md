@@ -53,7 +53,7 @@ Both checkouts now run side by side, each with an address of its own. After `git
 ### Good to know
 
 - After a crash, `bdev stop` or a restart of the daemon, `bdev start <preview_id>` or the same `bdev run` starts the app again. Its address stays the same.
-- If an app does not start, look at `bdev logs <preview_id>`. It starts with the oldest line and stops after 200 lines. `--limit 4096` shows more, and that is the most.
+- If an app does not start, look at `bdev logs <preview_id>`. It shows the last 200 lines. `--limit N` sets how many, up to 4,096 lines and 256 KiB.
 - The addresses are tested in Chrome. A tool that cannot find names under `localhost` can connect to `127.0.0.1` with the same port and send the host of the address in the `Host` header.
 
 ### Remove `bdev`
@@ -156,6 +156,7 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 
 **Logs and diagnostics**
 
+- `bdev logs <target>` shows the last 200 lines, or the last N with `--limit N`, up to 4,096 lines and 256 KiB.
 - `bdev logs` shows `?` for every byte that is not valid UTF-8. The original byte is only in the log files.
 - `bdev inspect` looks for hardcoded addresses only in the top folder of the checkout, and only in the first 128 KiB of a file.
 
