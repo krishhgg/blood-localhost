@@ -117,6 +117,8 @@ class Fixture:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return False
+            # Closing is not enough: a process that another case starts just now has a copy of the open file until its exec.
+            fcntl.flock(lock, fcntl.LOCK_UN)
         return True
 
     def linked(self, name):
