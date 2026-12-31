@@ -4,6 +4,7 @@
 Usage: verify-start-errors.py <bdev>
 """
 
+import html
 import http.client
 import json
 import os
@@ -49,14 +50,15 @@ def main(bdev, home):
     def service(repo):
         return next(s for s in json.loads(cli("list", "--json").stdout)["services"] if s["worktree_path"] == str(repo))
 
-    def ask(repo):
-        """Sends one request to the link of the app and returns the status and the JSON of the answer."""
+    def ask(repo, page=False):
+        """Sends one request to the link of the app and returns the status and the JSON of the answer, or the page for a browser."""
         host = service(repo)["url"].split("//")[1]
         link = http.client.HTTPConnection("127.0.0.1", int(host.rsplit(":", 1)[1]), timeout=60)
         try:
-            link.request("GET", "/page", headers={"Host": host})
+            link.request("GET", "/page", headers={"Host": host, **({"Accept": "text/html,*/*;q=0.8"} if page else {})})
             answer = link.getresponse()
-            return answer.status, json.loads(answer.read())
+            text = answer.read().decode()
+            return answer.status, text if page else json.loads(text)
         finally:
             link.close()
 
@@ -85,6 +87,7 @@ def main(bdev, home):
         assert got and got[0][0] == 503 and got[0][1]["error"]["code"] == "SERVICE_FAILED", got
         failure = json.loads(out)["failure"]
         assert got[0][1]["failure"]["code"] == failure["code"] and got[0][1]["failure"]["message"] == failure["message"], (got, out, err)
+        assert got[0][1]["error"]["hint"].startswith("Run 'bdev logs "), got
         return failure["message"]
 
     repo = make("app", {"loud.py": LOUD, "quiet.py": "import sys; sys.exit(4)", "plain.txt": "x",
@@ -127,7 +130,19 @@ def main(bdev, home):
             status, answer = ask(repo)
             assert status == 503 and answer["error"]["code"] == "SERVICE_FAILED" and said in answer["failure"]["message"], answer
             assert answer["failure"]["message"] == now["failure"]["message"], answer
+            # Nothing ran, so the page must not send anybody to a log.
+            assert answer["error"]["hint"].startswith(f"Run 'bdev start {target}' to try again"), answer
         print("ok: a program that cannot be started is named, also in the list and to a request")
+
+        odd = "./a <b>'folder'</b> & \"more\"/" + "long-name/" * 40 + "start.sh"
+        run(repo, odd)
+        reason = service(repo)["failure"]["message"]
+        assert reason.startswith(f"The program '{odd}' does not exist in '{repo}'"), reason
+        status, page = ask(repo, page=True)
+        assert status == 503 and "<b>'" not in page and "&lt;b&gt;&#39;folder&#39;&lt;/b&gt; &amp; &quot;more&quot;/" in page, page
+        shown = f"<p><b>Reason:</b> {reason} (LAUNCH_SPAWN_FAILED)</p>"
+        assert shown in html.unescape(page), page
+        print("ok: a browser gets the whole reason, and nothing in it is markup")
 
         ran = run(repo, sys.executable, "deaf.py", options=["--ready-timeout-ms", "1500"])
         assert re.search(r"does not listen on port \d+\. It must listen on the port in the environment variable PORT, on 127\.0\.0\.1\.", ran.stdout), ran
