@@ -46,19 +46,23 @@ def main(bdev, home):
         return done.stdout
 
     def seen():
-        """The words of both commands and the reasons in the JSON of both."""
-        lines = [next(line for line in cli(name).splitlines() if target in line) for name in ("list", "status")]
-        words = {line.partition("\tin use: ")[2] for line in lines}
-        reasons = [json.loads(cli(name, "--json"))["services"][0]["eviction"]["blockers"] for name in ("list", "status")]
-        assert len(words) == 1 and reasons[0] == reasons[1], (lines, reasons)
-        return words.pop(), reasons[0]
+        """The words of both commands and the reasons in the JSON of both. These are four readings, one after the other."""
+        got = {}
+        for name in ("list", "status"):
+            line = next(line for line in cli(name).splitlines() if target in line)
+            got[name] = line.partition("\tin use: ")[2]
+        for name in ("list", "status"):
+            got[f"{name} --json"] = json.loads(cli(name, "--json"))["services"][0]["eviction"]["blockers"]
+        return got
 
-    def expect(step, *want):
+    def expect(step, words, reasons):
+        """A request can begin or end between two readings, so all four are read again until they say what is wanted."""
+        want = {"list": words, "status": words, "list --json": reasons, "status --json": reasons}
         end = time.monotonic() + 10
-        while (got := seen()) != want and time.monotonic() < end:
+        while (got := seen()) != want:
+            assert time.monotonic() < end, f"{step}: {got}, not {want}"
             time.sleep(0.05)
-        assert got == want, f"{step}: {got}, not {want}"
-        print(f"PASS {step}: {want[0] or 'nothing'}", flush=True)
+        print(f"PASS {step}: {words or 'nothing'}", flush=True)
 
     def visit(path):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)

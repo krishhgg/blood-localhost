@@ -32,7 +32,9 @@ if sys.argv[2:] == ["fork"] and os.fork():
     while True: time.sleep(1)
 class App(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"ok")
+        self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.flush()
+        while self.path == "/open" and not os.path.exists(home + "/seen"): time.sleep(.02)
+        self.wfile.write(b"ok")
     def log_message(self, *args): pass
 http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_forever()
 """
@@ -56,12 +58,13 @@ def main(bdev, home, older):
             time.sleep(0.05)
         return got
 
-    def page():
+    def page(path="/page", while_open=lambda: None):
         snap = seen()
         port = int(snap["url"].rstrip("/").rpartition(":")[2])
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
-        conn.request("GET", "/page", headers={"Host": f"{snap['host']}:{port}"})
+        conn.request("GET", path, headers={"Host": f"{snap['host']}:{port}"})
         reply = conn.getresponse()
+        while_open()
         text = reply.read().decode()
         conn.close()
         return reply.status, text if reply.status == 200 else json.loads(text)["error"]["code"]
@@ -98,11 +101,19 @@ def main(bdev, home, older):
             raise AssertionError("the app still runs")
         except ProcessLookupError:
             passed("it sleeps, and its process has ended")
-        assert page() == (200, "ok") and starts() == 2 and seen()["state"] == "ready"
-        passed("a page wakes it and gets its answer")
-
+        # Both before the page, because the app may sleep again 2 seconds after it.
         (home / "stopping").unlink()
         (home / "hold").touch()
+
+        def awake():
+            """The open page keeps the app awake while this looks."""
+            state_now = seen()["state"]
+            (home / "seen").touch()
+            assert state_now == "ready", state_now
+
+        assert page("/open", awake) == (200, "ok") and starts() == 2
+        passed("a page wakes it and gets its answer")
+
         end = time.monotonic() + 15
         while not (home / "stopping").exists():
             assert time.monotonic() < end, "no second sleep"
@@ -134,9 +145,9 @@ def main(bdev, home, older):
         # The server is a child here. The main process ends with the first signal, and the daemon is killed before the child ends.
         for name in ("stopping", "hold"):
             (home / name).unlink(missing_ok=True)
+        (home / "hold").touch()  # Before the run, because the app may sleep 2 seconds after it.
         again = run("fork")
         assert again.returncode == 0, again.stderr
-        (home / "hold").touch()
         end = time.monotonic() + 15
         while not (home / "stopping").exists():
             assert time.monotonic() < end, "no sleep of the second app"
