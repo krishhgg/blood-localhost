@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks that many connections never take the files that the daemon needs for its own work: it raises its own limit,
 closes connections that only wait for their next request before it refuses new ones, says why it refused, goes on with
-status, stops and starts meanwhile, does not spin when an accept fails, and recovers by itself.
+status, stops and starts meanwhile, keeps places free for apps that run while others start, does not spin when an accept fails, and recovers by itself.
 
 Usage: verify-open-files.py <bdev> [case ...]
 """
@@ -26,6 +26,8 @@ NOFILE = resource.RLIMIT_NOFILE
 SMALL, PLACES = 256, 80  # With 256 files the daemon keeps 96, and a proxied connection needs two.
 APP = """import base64, hashlib, http.server, os, pathlib, resource, socketserver, sys, time
 pathlib.Path(sys.argv[1], f"limit-{sys.argv[2]}").write_text(str(resource.getrlimit(resource.RLIMIT_NOFILE)[0]))
+while pathlib.Path(sys.argv[1], f"hold-{sys.argv[2]}").exists():
+    time.sleep(0.02)
 class App(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def do_GET(self):
@@ -394,6 +396,89 @@ def silent(bdev, base):
         return "80 silent clients made room after 10 seconds"
 
 
+def starting(bdev, base):
+    """Requests that wait for a start take half of the places at most, over HTTP and HTTPS together. The others still serve
+    an app that runs. A client that leaves and a start that ends make room for the next one."""
+    with Daemon(bdev, base, "starting", SMALL, SMALL) as d, ThreadPoolExecutor(2) as pool:
+        names = ("first", "second")
+        for name in names:
+            (d.root / f"hold-{name}").touch()
+        runs = [pool.submit(d.run, name) for name in names]
+        try:
+            until, apps = time.monotonic() + 10, []
+            while len(apps) < 2:
+                assert time.monotonic() < until, "the apps do not start"
+                time.sleep(0.05)
+                now = json.loads(d.done("status"))["services"]
+                apps = [s for name in names for s in now if s["state"] == "starting" and s["worktree_path"].endswith(f"/{name}")]
+
+            def ask(app, kind):
+                url = urlsplit(app["https_url" if kind == "https" else "url"])
+                conn = socket.create_connection(("127.0.0.1", url.port), timeout=10)
+                d.conns.append(conn)
+                if kind == "https":
+                    conn = d.conns[-1] = d.tls.wrap_socket(conn, server_hostname=url.hostname)
+                conn.sendall(f"GET / HTTP/1.1\r\nHost: {url.netloc}\r\nConnection: close\r\n\r\n".encode())
+                return conn
+
+            def answer(conn):
+                got = b""
+                while more := conn.recv(4096):
+                    got += more
+                return got
+
+            def answered(conns, limit=0.5):
+                # `select` cannot take file numbers above 1023, and other cases run beside this one.
+                poll = select.poll()
+                for conn in conns:
+                    poll.register(conn, select.POLLIN)
+                return bool(poll.poll(limit * 1000))
+
+            def refused(conn):
+                assert answered([conn], 5), "it waits, but should be refused"
+                got = answer(conn)
+                assert got.startswith(b"HTTP/1.1 503 ") and b"DAEMON_BUSY" in got and b"Retry-After: 1\r\n" in got, got
+                return True
+
+            def next_waits():
+                """A new request waits once there is room."""
+                end = time.monotonic() + 5
+                while answered([conn := ask(apps[1], "http")]):
+                    assert refused(conn) and time.monotonic() < end, "no room"
+                    conn.close()
+                    time.sleep(0.02)
+                return conn
+
+            half = PLACES // 2
+            asked = [(app, ask(app, kind)) for _ in range(half // 4) for kind in ("http", "https") for app in apps]
+            waits = [conn for _, conn in asked]
+            assert not answered(waits), "one of the first 40 does not wait"
+            assert all(refused(ask(apps[0], kind)) for kind in ("http", "https"))
+            pages = [d.page(kind) for kind in ("http", "https") * 10]
+            assert set(pages) == {200}, pages
+            # Not only one after the other: the other half of the places is free for apps that run.
+            streams = [d.open("/stream", kind) for kind in ("http", "https") * (half // 2)]
+            assert [got for _, got in streams] == [200] * half, [got for _, got in streams]
+            for conn, _ in streams:
+                conn.close()
+            assert not answered(waits, 0), "one of the 40 no longer waits"
+            waits[1].close()  # The first one that waits for the second app.
+            again = next_waits()
+            assert refused(ask(apps[1], "https"))
+            (d.root / "hold-first").unlink()
+            got = [answer(conn) for app, conn in asked if app is apps[0]]
+            assert all(text.endswith(b"ok") for text in got), got
+            more = next_waits()
+        finally:
+            for name in names:
+                (d.root / f"hold-{name}").unlink(missing_ok=True)
+        rest = [conn for app, conn in asked[2:] if app is apps[1]] + [again, more]
+        got = [answer(conn) for conn in rest]
+        assert all(text.endswith(b"ok") for text in got), got
+        assert all(run.result()["ready"] for run in runs)
+        return f"{half} of {PLACES} places wait at most, and an app that runs still has the others"
+
+
 def failing(bdev, base):
     """Accepts fail while clients wait: nothing spins, and everything works again once files are free."""
     if not hasattr(resource, "prlimit"):
@@ -428,7 +513,7 @@ def tiny(bdev, base):
         return "connections at once: " + ", ".join(pool.map(one, (200, 128, 64)))
 
 
-CASES = {case.__name__: case for case in (raised, kept, full, reused, silent, failing, tiny)}
+CASES = {case.__name__: case for case in (raised, kept, full, reused, silent, starting, failing, tiny)}
 
 
 def main():

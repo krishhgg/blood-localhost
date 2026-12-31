@@ -257,16 +257,21 @@ test "every connection gives its place back once, however it ends" {
     }
 }
 
-/// The real network, but `left` accepts fail with `code`, each after `slow_ms`.
-priv layer FailingAcceptNet(move left: std.sync.Shared<std.sync.Atomic<u64>>, code: i32, slow_ms: i64): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+/// The real network, but the first accept waits for `open`, and `left` accepts fail with `code`, each after `slow_ms`.
+priv layer FailingAcceptNet(
+    move open: std.sync.Shared<std.sync.Atomic<bool>>, move left: std.sync.Shared<std.sync.Atomic<u64>>, code: i32, slow_ms: i64,
+): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
     fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        while !std.sync.Shared.with<std.sync.Atomic<bool>, bool>(open, |o: std.sync.Atomic<bool>| -> bool { o.load(std.sync.Ordering.SeqCst) }) {
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
         let fails_now = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(left, |n: std.sync.Atomic<u64>| -> bool {
             if n.load(std.sync.Ordering.SeqCst) == 0u64 { return false }
             let _ = n.fetch_sub(1u64, std.sync.Ordering.SeqCst)
             true
         })
         if fails_now && slow_ms > 0i64 { std.sys.Clock.sleep(std.time.millis(slow_ms)) }
-        if fails_now { fail std.sys.io(std.sys.IoKind.Other { code }, "accept") }
+        if fails_now { fail std.sys.io_of(code, "accept") }
         std.sys.Net.accept_nonblocking(listener)?
     }
     ..
@@ -275,6 +280,13 @@ priv layer FailingAcceptNet(move left: std.sync.Shared<std.sync.Atomic<u64>>, co
 /// A client asks while `times` accepts fail with `code`, each after `slow_ms`. Returns its answer, after how many milliseconds it came, and
 /// whether a shortage of files was noted.
 priv fn ask_after_failures(code: i32, times: u64, slow_ms: i64) -> (str, u64, bool) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } {
+    ask_after(code, times, slow_ms, 0u64)
+}
+
+/// The same, after `resets` clients have connected and reset their connections before the proxy accepts the first one.
+priv fn ask_after(code: i32, times: u64, slow_ms: i64, resets: u64) -> (str, u64, bool) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } {
+    let open = std.sync.Shared.new_atomic<bool>(resets == 0u64)
+    defer std.sync.Shared.release_atomic<bool>(move open)
     let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
     defer close_ctrl_channel(move ctrl_ch)
     let places = ConnPlaces.new(5u64)
@@ -293,15 +305,18 @@ priv fn ask_after_failures(code: i32, times: u64, slow_ms: i64) -> (str, u64, bo
             }
             let res = EndingsResolver { up_port: 1u16, gone_port: 1u16 }
             let obs = NoopObserver {}
-            provide { FailingAcceptNet(left.share(), code, slow_ms) } { proxy.run<EndingsResolver, NoopObserver>(mut res, mut obs)? }
+            provide { FailingAcceptNet(open.share(), left.share(), code, slow_ms) } { proxy.run<EndingsResolver, NoopObserver>(mut res, mut obs)? }
         }
         match move recv_control_opt(ctrl_ch) {
             .None => (),
             .Some(control) => {
                 defer stop_and_release_control(move control)
+                let all_reset = resets == 0u64 || reset_clients(control.port(), resets)
+                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(open, |o: std.sync.Atomic<bool>| { o.store(true, std.sync.Ordering.SeqCst) })
                 let began = std.sys.Clock.now()
                 got = end_one(control.port(), "nonsense\r\n\r\n", true)
                 took_ms = (std.sys.Clock.now() - began) / 1_000_000u64
+                if !all_reset { got = "the clients could not be reset" }
             },
         }
         let _ = proxy_task.join()
@@ -329,6 +344,23 @@ test "the listeners rest after an accept that failed for lack of files, and then
 test "clients that left before they were accepted do not hold up the next one" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let (got, took_ms, short) = ask_after_failures(std.os.ECONNABORTED, 50u64, 0i64)
+        assert got == "HTTP/1.1 400"
+        // A rest after each of them would take five seconds.
+        assert took_ms < 2_500u64
+        assert !short
+    }
+}
+
+/// Whether so many clients connected and then reset their connections. `std` cannot do that, so Python does.
+priv fn reset_clients(port: u16, count: u64) -> bool needs { std.sys.Process } {
+    let py = "import socket, struct, sys\nfor _ in range(int(sys.argv[2])):\n    c = socket.create_connection(('127.0.0.1', int(sys.argv[1])), 5)\n    c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))\n    c.close()\n"
+    try { let _ = std.sys.Process.run(std.sys.argv_command(["python3", "-c", py, "$port", "$count"]))?; true } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => false }
+}
+
+/// On macOS the accept of such a client fails with `EINVAL`, on Linux it works.
+test "clients that reset their connections before they were accepted do not hold up the next one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let (got, took_ms, short) = ask_after(0i32, 0u64, 0i64, 50u64)
         assert got == "HTTP/1.1 400"
         // A rest after each of them would take five seconds.
         assert took_ms < 2_500u64
@@ -490,11 +522,15 @@ priv struct LongRound {
     late_fd: std.sync.Atomic<u64>,
 }
 
-/// Lets each request wait once, wakes the proxy at once, and then answers it.
+/// Lets each request wait once, wakes the proxy at once, and then answers it. Nothing ends the wait of these two paths.
 priv struct WokenResolver { pub waker: std.sys.Waker }
 
 impl RouteResolver for WokenResolver {
     fn resolve(mut r: WokenResolver, req: RouteRequest) -> RouteDecision {
+        if req.target == "/check" { return RouteDecision.WaitForAdmission { timeout_ms: 2_000u64 } }
+        if req.target == "/start" {
+            return RouteDecision.WaitForStart { timeout_ms: 2_000u64, timed_out: local_error_response(504u16, "SLOW", "The start took too long.") }
+        }
         if !req.resuming {
             r.waker.wake()
             return RouteDecision.WaitForAdmission { timeout_ms: 2_000u64 }
@@ -603,10 +639,12 @@ priv fn what_comes_over_tls(move fd: std.os.Fd, bundle: LocalTlsBundle) -> str n
 /// One round of the proxy takes `takes_ns`, and a client whose connect is there at its beginning is accepted at its end.
 /// Before that, `early` clients connected that send nothing. With `asks`, the first of them sends its request during the delay.
 /// With `late_asks`, the whole request of the late client is there when the proxy reads from it.
+/// With `slow_path`, the client that is read when the time passes asks for it, and the end of its request is there right after.
+/// Then its answer comes first and says whether it had to wait for two seconds.
 /// Returns what the late client, a further one and the first early one get, and whether a shortage was noted after the delay.
 priv fn run_long_round(
     takes_ns: u64, most: u64, early: u64, asks: bool, accept_fails: bool, further: bool, tls: Option<LocalTlsBundle>,
-    late_asks: bool, request: str = LATE_REQUEST,
+    late_asks: bool, slow_path: str, request: str = LATE_REQUEST,
 ) -> str needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } {
     let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
     defer close_ctrl_channel(move ctrl_ch)
@@ -663,15 +701,21 @@ priv fn run_long_round(
                     // Parts of requests, so these two keep their places. The next round begins with both of what follows.
                     send_all(clients[early], "GET /ok HTTP/1.1\r\nX: hold")?
                     if !round_reaches(round, "step", 1u64) { fail std.sys.io(std.sys.IoKind.TimedOut, "not held") }
-                    send_all(clients[early + 1u64], "GET /ok HTTP/1.1\r\nX: slow")?
+                    send_all(clients[early + 1u64], "GET ${if slow_path == "" { "/ok" } else { slow_path }} HTTP/1.1\r\nHost: web.bdev.localhost\r\nX: slow")?
                     clients.push(std.sys.Net.connect(addr, .None)?)
                     if late_asks && tls is .None { send_all(clients[early + 2u64], request)? }
                     move_round(round, 2u64)
                     if !round_reaches(round, "step", 3u64) { fail std.sys.io(std.sys.IoKind.TimedOut, "no slow round") }
                     if asks { send_all(clients[0u64], "nonsense\r\n\r\n")? }
+                    if slow_path != "" { send_all(clients[early + 1u64], "\r\n\r\n")? }
+                    let goes_on = std.sys.Clock.now()
                     move_round(round, 4u64)
                     let late = early + 2u64
                     let words: Vec<str> = []
+                    if slow_path != "" {
+                        let got = what_comes(clients[early + 1u64])
+                        words.push("slow $got ${if std.sys.Clock.now() - goes_on >= 1_900_000_000u64 { "after its time" } else { "too soon" }}")
+                    }
                     if further {
                         if !round_reaches(round, "accepted", late + 1u64) { fail std.sys.io(std.sys.IoKind.TimedOut, "late one not accepted") }
                         clients.push(std.sys.Net.connect(addr, .None)?)
@@ -713,34 +757,43 @@ priv fn close_all_quiet(move fds: Vec<std.os.Fd>) needs { std.sys.Net } { for fd
 test "a client that is accepted late in a long round has only begun to wait" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         // With the time of the poll it would seem to have waited 11 seconds for nothing and would make room.
-        assert run_long_round(11_000_000_000u64, 3u64, 0u64, false, false, true, .None, false) == "further ended, late open, shortage now"
+        assert run_long_round(11_000_000_000u64, 3u64, 0u64, false, false, true, .None, false, "") == "further ended, late open, shortage now"
         // Nor is the time for its TLS handshake over.
         let bundle = mint_default_tls_bundle()?
-        assert run_long_round(11_000_000_000u64, 50u64, 0u64, false, false, true, .Some(bundle.clone()), false) == "late open, no shortage"
+        assert run_long_round(11_000_000_000u64, 50u64, 0u64, false, false, true, .Some(bundle.clone()), false, "") == "late open, no shortage"
         bundle.wipe_key()
     }
 }
 
 test "a shortage of files at the end of a long round is told from then on" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
-        assert run_long_round(61_000_000_000u64, 2u64, 0u64, false, false, false, .None, false) == "late ended, shortage now"
-        assert run_long_round(61_000_000_000u64, 50u64, 0u64, false, true, true, .None, false) == "further nothing for 5 s, late open, shortage now"
+        assert run_long_round(61_000_000_000u64, 2u64, 0u64, false, false, false, .None, false, "") == "late ended, shortage now"
+        assert run_long_round(61_000_000_000u64, 50u64, 0u64, false, true, true, .None, false, "") == "further nothing for 5 s, late open, shortage now"
     }
 }
 
 test "a client whose first request came during a long round is not closed for another" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
-        assert run_long_round(11_000_000_000u64, 3u64, 1u64, true, false, false, .None, false) == "late ended, early HTTP/1.1 400, shortage now"
+        assert run_long_round(11_000_000_000u64, 3u64, 1u64, true, false, false, .None, false, "") == "late ended, early HTTP/1.1 400, shortage now"
     }
 }
 
 test "a request that is there when its client is accepted late in a long round has its whole time" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         // It may wait for two seconds, and the round took longer than that before the request was read.
-        assert run_long_round(5_000_000_000u64, 50u64, 0u64, false, false, false, .None, true) == "late HTTP/1.1 200, no shortage"
+        assert run_long_round(5_000_000_000u64, 50u64, 0u64, false, false, false, .None, true, "") == "late HTTP/1.1 200, no shortage"
         let bundle = mint_default_tls_bundle()?
-        assert run_long_round(5_000_000_000u64, 50u64, 0u64, false, false, false, .Some(bundle.clone()), true) == "late HTTP/1.1 200, no shortage"
+        assert run_long_round(5_000_000_000u64, 50u64, 0u64, false, false, false, .Some(bundle.clone()), true, "") == "late HTTP/1.1 200, no shortage"
         bundle.wipe_key()
+    }
+}
+
+test "a request that begins to wait after a slow read still has its whole time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        for (path, status) in [("/start", 504u64), ("/check", 503u64)] {
+            assert run_long_round(11_000_000_000u64, 50u64, 0u64, false, false, false, .None, true, path)
+                == "slow HTTP/1.1 $status after its time, late HTTP/1.1 200, no shortage"
+        }
     }
 }
 
@@ -748,11 +801,11 @@ priv const LATE_REFUSED_UPLOAD: str = "GET / HTTP/1.1\r\nHost: web.bdev.localhos
 
 test "an upload that is refused late in a long round is still taken" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
-        assert run_long_round(1_000_000u64, 50u64, 0u64, false, false, false, .None, true, LATE_REFUSED_UPLOAD) == "late HTTP/1.1 400, upload taken 5, no shortage"
-        assert run_long_round(5_000_000_000u64, 50u64, 0u64, false, false, false, .None, true, LATE_REFUSED_UPLOAD) == "late HTTP/1.1 400, upload taken 5, no shortage"
+        assert run_long_round(1_000_000u64, 50u64, 0u64, false, false, false, .None, true, "", LATE_REFUSED_UPLOAD) == "late HTTP/1.1 400, upload taken 5, no shortage"
+        assert run_long_round(5_000_000_000u64, 50u64, 0u64, false, false, false, .None, true, "", LATE_REFUSED_UPLOAD) == "late HTTP/1.1 400, upload taken 5, no shortage"
         // The proxy needs several goes for this one, all in the same round.
         let large = LATE_REFUSED_UPLOAD.replace("Content-Length: 1000", "Content-Length: 50000")
         large.push("x".repeat(48_000u64))
-        assert run_long_round(5_000_000_000u64, 50u64, 0u64, false, false, false, .None, true, large) == "late HTTP/1.1 400, upload taken 5, no shortage"
+        assert run_long_round(5_000_000_000u64, 50u64, 0u64, false, false, false, .None, true, "", large) == "late HTTP/1.1 400, upload taken 5, no shortage"
     }
 }
