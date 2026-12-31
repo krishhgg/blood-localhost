@@ -1402,6 +1402,10 @@ python3 "${REPO_ROOT}/scripts/verify-linked-ports.py" "${BDEV_BIN}" "${LIVE_PROX
 record_scenario "drive-12-linked-ports" "Concurrent linked previews with an occupied preferred port and reuse on restart" 0 "passed" \
   "49-linked-ports.txt"
 
+python3 "${REPO_ROOT}/scripts/verify-in-use.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-in-use.txt"
+record_scenario "drive-12-in-use" "What an app is in use for, in words and in JSON, also under a new daemon" 0 "passed" \
+  "49-in-use.txt"
+
 python3 "${REPO_ROOT}/scripts/verify-cli-worktrees.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-cli-worktrees.txt"
 record_scenario "drive-12-cli-worktrees" "Caller-relative run, guarded offline removal and read-only targeted queries" 0 "passed" \
   "49-cli-worktrees.txt"
