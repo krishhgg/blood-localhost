@@ -8,9 +8,10 @@
 ///   refused fail-closed) and wiped from memory immediately after disk persistence or TLS load.
 /// - Leaf renewal (`--renew`) re-signs using the existing CA without rotating the CA unless
 ///   `--rotate-ca` is explicitly requested.
-/// - Trust & untrust support both real user-level OS backends (macOS login keychain / Linux
-///   user NSS) AND a deterministic isolated trust-store directory (`--trust-store-dir` or
-///   `BDEV_TLS_TRUST_STORE_DIR`) so tests and CI never mutate the developer/runner keychain.
+/// - Trust & untrust support the macOS login keychain AND a deterministic isolated trust-store
+///   directory (`--trust-store-dir` or `BDEV_TLS_TRUST_STORE_DIR`) so tests and CI never mutate the
+///   developer/runner keychain. On Linux they only write and remove a copy of the certificate and
+///   print the commands for the browsers, whose certificate databases bdev never opens.
 /// - `init`, `trust` and `untrust` hold one lock from their first read to their last write, so none
 ///   of them acts on a state that another one is changing. `status` takes no lock.
 /// - `untrust` targets ONLY our exact tracked CA SHA-256 fingerprint and never removes
@@ -42,8 +43,6 @@ priv const TLS_STAT_DIR_TYPE: u16 = 16384u16
 priv const TLS_STAT_LNK_TYPE: u16 = 40960u16
 priv const TLS_STAT_PERM_MASK: u16 = 511u16
 priv const TLS_MAX_PEM_READ_BYTES: u64 = 1_048_576u64
-/// An NSS folder without this file has no database that current programs use.
-priv const NSS_DATABASE_FILE: str = "cert9.db"
 priv const TLS_NS_PER_SEC: i64 = 1_000_000_000i64
 
 /// Persisted metadata stored in `<state_home>/tls/tls-state.json` (`0600`).
@@ -96,11 +95,14 @@ pub struct TlsStatusResponse {
     pub trust_target: Option<str>,
     pub trust_bundle_path: Option<str>,
     /// Whether our certificate is in the trust target right now. `null` if that cannot be checked.
+    /// On Linux the target is the folder of the copy, not a browser.
     pub trust_installed: Option<bool>,
     /// The certificate is in the target and the target treats it as trusted, checked on every call.
     pub trusted: bool,
     /// Why an installed or tracked certificate is not trusted, and what to do.
     pub trust_problem: Option<str>,
+    /// What the user has to do in the browsers. Only `trust` and `untrust` on Linux set it.
+    pub trust_instructions: Option<str> = .None,
     pub action: str,
 }
 
@@ -386,8 +388,8 @@ pub fn load_tls_server_for_daemon(
 /// - When `--trust-store-dir` or `BDEV_TLS_TRUST_STORE_DIR` is set, installs into that
 ///   isolated trust-store directory (`bdev-ca-<fp16>.pem` + rebuilt `ca-bundle.pem`) without
 ///   touching any host OS keychain or system directory.
-/// - Otherwise uses the current user's OS trust store (macOS login keychain via `security`,
-///   or Linux user NSS/CA dir).
+/// - Otherwise uses the macOS login keychain via `security`. On Linux it only copies the certificate
+///   to the user's CA folder and says how to import it.
 /// - Idempotent when called repeatedly.
 pub fn tls_trust(
     state_dir: str,
@@ -513,18 +515,20 @@ pub fn tls_trust(
     }
 
     if std.os.target() is .Linux {
-        let (backend, target, already) = linux_user_trust_ca(tls_dir, trusted_ca_path, ca_pem.view_of(), ca_fp, euid, rec)?
-        let updated = TlsStateRecord {
-            trusted: backend != "linux-user-ca-dir",
-            trust_backend: .Some(backend),
-            trust_target: .Some(target),
+        let home = linux_home("TLS_TRUST_FAILED")?
+        let (dir, _) = export_ca(tls_dir, linux_user_ca_dir(home), ca_pem.view_of(), ca_fp, euid, rec)?
+        let steps = linux_import_steps(home, std.path.join(dir, linux_exported_ca_filename(ca_fp)), ca_fp)
+        save_tls_state(tls_dir, TlsStateRecord {
+            trusted: false,
+            trust_backend: .Some("linux-user-ca-dir"),
+            trust_target: .Some(dir),
             trusted_ca_fingerprint: .Some(ca_fp),
             updated_at: now_rfc,
             ..rec
-        }
-        save_tls_state(tls_dir, updated)?
-        let action = if already { "already_trusted" } else { "trusted" }
-        return build_tls_status_response(verified_home.path, tls_dir, euid, .None, action)?
+        })?
+        let answer = build_tls_status_response(verified_home.path, tls_dir, euid, .None, "exported")?
+        answer.trust_instructions = .Some(steps)
+        return answer
     }
 
     fail Error.SupervisorFailed {
@@ -601,10 +605,23 @@ pub fn tls_untrust(
     }
 
     if std.os.target() is .Linux {
-        let removed = linux_user_untrust_ca(target_fp, euid, rec)?
+        let home = linux_home("TLS_UNTRUST_FAILED")?
+        // Saved by an earlier bdev, which put the certificate into this database itself.
+        if rec.trust_backend == .Some("linux-user-nss") && rec.trust_target is .Some(nss_dir) {
+            forget_trusted_ca(tls_dir, rec, euid, now_rfc)?
+            let answer = build_tls_status_response(verified_home.path, tls_dir, euid, .None, "untracked")?
+            answer.trust_installed = .None
+            answer.trust_problem = .Some("An earlier version of bdev put the certificate into the database '${nss_dir}'. bdev did not remove it from there, and it no longer tracks it.")
+            answer.trust_instructions = .Some(linux_removal_steps(nss_dir, target_fp))
+            return answer
+        }
+        let steps = linux_removal_steps(browser_database(home) ?? home_database(home), target_fp)
+        let removed = remove_exported_ca(linux_user_ca_dir(home), target_fp, euid, rec)?
         forget_trusted_ca(tls_dir, rec, euid, now_rfc)?
-        let action = if removed { "untrusted" } else { "already_untrusted" }
-        return build_tls_status_response(verified_home.path, tls_dir, euid, .None, action)?
+        let answer = build_tls_status_response(verified_home.path, tls_dir, euid, .None,
+            if removed { "copy_removed" } else { "copy_already_removed" })?
+        answer.trust_instructions = .Some(steps)
+        return answer
     }
 
     fail Error.SupervisorFailed {
@@ -691,7 +708,7 @@ priv fn build_tls_status_response(
             }
             // The action names what was reached, which can be less than what was asked for.
             let reached = if check.trusted || !(action == "trusted" || action == "already_trusted") { action.clone() }
-                else if rec.trust_backend == .Some("linux-user-ca-dir") { "exported" } else { "installed" }
+                else { "installed" }
             TlsStatusResponse {
                 schema: bdev.contract.SCHEMA_VERSION,
                 state_dir: state_dir.clone(),
@@ -773,13 +790,9 @@ priv fn check_user_trust(rec: TlsStateRecord, tls_dir: str, euid: u32) -> TrustC
     }
     try {
         if backend == "linux-user-nss" {
-            let .Some(flags) = nss_trust_flags(target, fp)? else { return missing }
-            let trusted = nss_flags_trust_tls(flags)
             return TrustCheck {
-                installed: .Some(true), trusted,
-                problem: if trusted { .None } else {
-                    .Some("The NSS database has the certificate but does not trust it. Run 'bdev tls trust' again.")
-                },
+                installed: .None, trusted: false,
+                problem: .Some("An earlier version of bdev put the certificate into the database '${target}'. bdev does not read browser databases any more, so it does not know whether the certificate is still there or trusted. Run 'bdev tls untrust' to see the command that removes it."),
             }
         }
         if backend == "macos-login-keychain" {
@@ -806,7 +819,7 @@ priv fn check_user_trust(rec: TlsStateRecord, tls_dir: str, euid: u32) -> TrustC
         verify_managed_certificate(path, euid, fp)?
         TrustCheck {
             installed: .Some(true), trusted: false,
-            problem: .Some("The certificate was only copied to '${target}'. Browsers and other programs do not read that folder by themselves. Import '${path}' where you need it."),
+            problem: .Some("The certificate was only copied to '${path}'. bdev does not know whether a browser trusts it. 'bdev tls trust' shows how to import it."),
         }
     } catch {
         err => TrustCheck {
@@ -1211,89 +1224,54 @@ priv fn nss_nickname(ca_fp: str) -> str { "Blood Localhost Dev CA (${ca_fp[0u64.
 
 priv fn linux_exported_ca_filename(ca_fp: str) -> str { "bdev-ca-${ca_fp[0u64..16u64]}.crt" }
 
-/// Runs `certutil` on one database. A failure says which of the two is the problem.
-priv fn run_certutil(nss_dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Error } {
-    let argv: Vec<str> = ["certutil", "-d", "sql:${nss_dir}"]
-    for arg in args { argv.push(arg.clone()) }
-    try { std.sys.Process.run(reading_command(argv))?.stdout } catch {
-        std.sys.IoError { kind, .. } if kind == std.sys.IoKind.NotFound => fail Error.SupervisorFailed {
-            code: "TLS_CERTUTIL_MISSING",
-            message: "There is an NSS certificate database in '${nss_dir}', but the 'certutil' command is not installed, so bdev can neither read nor change it. Install certutil (package libnss3-tools, nss-tools or nss) and run the command again. To only write the certificate to a folder, use 'bdev tls trust --trust-store-dir DIR'.",
-        },
-        std.sys.IoError { kind, .. } => fail Error.SupervisorFailed {
-            code: "TLS_CERTUTIL_FAILED", message: "The 'certutil' command could not be run (${kind}).",
-        },
-        std.sys.Nonzero { output } => fail Error.SupervisorFailed {
-            code: "TLS_CERTUTIL_FAILED",
-            message: "certutil failed on the NSS database '${nss_dir}': ${output.stderr.trim()}${if output.stderr.contains("SEC_ERROR_TOKEN_NOT_LOGGED_IN") { " The database has a password. Run the command in a terminal, where certutil can ask for it." } else { "" }}",
-        },
+/// The absolute path of the home folder, so that a command we print works in any folder.
+priv fn linux_home(code: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let home = std.sys.home_dir() ?? fail Error.SupervisorFailed { code: code.clone(), message: "Cannot determine the user's home directory." }
+    if home.starts_with("/") { return home }
+    let here = try { std.sys.Fs.resolve(".")? } catch {
+        std.sys.IoError { .. } => fail Error.SupervisorFailed { code: code.clone(), message: "Cannot determine the user's home directory." },
+    }
+    std.path.join(here, home)
+}
+
+/// The database that we name when a browser has none yet. A new Chrome or Chromium would by itself
+/// create `pki/nssdb` in the data folder, but every version takes this one once it exists.
+priv fn home_database(home: str) -> str { std.path.join(std.path.join(home, ".pki"), "nssdb") }
+
+/// The folder that Chrome and Chromium keep their certificates in. They take `~/.pki/nssdb` if that
+/// folder exists, and newer versions otherwise one in the data folder. Only looks whether they exist.
+priv fn browser_database(home: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let old = home_database(home)
+    if browser_sees_folder(old) { return .Some(old) }
+    let data = match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(path) if path.starts_with("/") => path,
+        _ => std.path.join(std.path.join(home, ".local"), "share"),
+    }
+    let new = std.path.join(std.path.join(data, "pki"), "nssdb")
+    if browser_sees_folder(new) { .Some(new) } else { .None }
+}
+
+/// Follows links, and takes every error as "not there", as Chromium does.
+priv fn browser_sees_folder(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is std.sys.FileKind.Dir } catch {
+        std.sys.IoError { .. } => false,
     }
 }
 
-/// The trust flags of our certificate, or `.None` if the database certainly does not have it.
-/// `certutil -L -n` fails the same way for a missing name and a broken database, so list all.
-priv fn nss_trust_flags(nss_dir: str, ca_fp: str) -> Option<str> needs { std.os.Libc, std.sys.Process } fails { Error } {
-    if !tls_path_exists(std.path.join(nss_dir, NSS_DATABASE_FILE))? { return .None }
-    let nick = nss_nickname(ca_fp)
-    let lines = run_certutil(nss_dir, ["-L"])?.lines()
-    for i in 0u64..lines.len() {
-        if !lines[i].starts_with("${nick} ") { continue }
-        let flags = lines[i][nick.len()..lines[i].len()].trim().clone()
-        let pem = run_certutil(nss_dir, ["-L", "-a", "-n", nick.clone()])?
-        // Prints every certificate with the same subject, so also the CA of another state folder.
-        if certificate_in(pem, ca_fp)?.is_some() { return .Some(flags) }
-        fail Error.StoreCorrupt {
-            path: nss_dir.clone(), line: .None,
-            reason: "the certificate named '${nick}' does not have the expected fingerprint",
-        }
+/// One word for a shell.
+priv fn shell_quoted(word: str) -> str { "'${word.replace("'", "'\\''")}'" }
+
+priv fn linux_import_steps(home: str, copy: str, ca_fp: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let found = browser_database(home)
+    let dir = found ?? home_database(home)
+    let create = if found.is_some() { "" } else {
+        "  mkdir -p -m 700 -- ${shell_quoted(dir)}\n  certutil -d ${shell_quoted("sql:${dir}")} -N --empty-password\n"
     }
-    .None
+    "bdev does not change the certificates of a browser on Linux. To trust the certificate, import it yourself.\n\nChrome and Chromium: run this and start the browser again. certutil is in the package libnss3-tools, nss-tools or nss.\n${create}  certutil -d ${shell_quoted("sql:${dir}")} -A -t C,, -n ${shell_quoted(nss_nickname(ca_fp))} -i ${shell_quoted(copy)}\nA browser from Snap or Flatpak has its own database. Import the file in its settings instead.\n\nFirefox: open Settings, Privacy & Security, View Certificates, Authorities, Import. Choose this file and allow it to identify websites.\n  ${copy}"
 }
 
-/// The first of the three groups is for TLS. `C` marks a CA trusted for servers.
-priv fn nss_flags_trust_tls(flags: str) -> bool { flags.split(",")[0].contains("C") }
-
-priv fn linux_user_trust_ca(
-    tls_dir: str,
-    ca_cert_path: str,
-    ca_pem: [u8],
-    ca_fp: str,
-    euid: u32,
-    rec: TlsStateRecord,
-) -> (str, str, bool) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Random, std.sys.Process } fails { Error } {
-    let .Some(home) = std.sys.home_dir() else {
-        fail Error.SupervisorFailed {
-            code: "TLS_TRUST_FAILED",
-            message: "cannot determine user home directory for Linux user trust store",
-        }
-    }
-    let nss_dir = std.path.join(std.path.join(home, ".pki"), "nssdb")
-    let tracked = rec.trusted_ca_fingerprint.is_some()
-    let nss_exists = tls_path_exists(nss_dir)? && tls_path_exists(std.path.join(nss_dir, NSS_DATABASE_FILE))?
-    if tracked && rec.trust_backend == .Some("linux-user-ca-dir") && nss_exists {
-        fail Error.BadRequest {
-            code: "TLS_TRUST_CONFLICT",
-            message: "The certificate was only copied to a folder before, and there is an NSS database now. Run 'bdev tls untrust' and then 'bdev tls trust' to use it.",
-        }
-    }
-    if nss_exists || (tracked && rec.trust_backend == .Some("linux-user-nss")) {
-        require_trust_target(rec, "linux-user-nss", nss_dir)?
-        let flags = nss_trust_flags(nss_dir, ca_fp)?
-        if flags is .Some(f) && nss_flags_trust_tls(f) { return ("linux-user-nss", nss_dir, true) }
-        // Saved first, so that `untrust` knows the target if anything stops in between.
-        record_pending_trust(tls_dir, rec, "linux-user-nss", nss_dir)?
-        let nick = nss_nickname(ca_fp)
-        if flags.is_some() {
-            let _ = run_certutil(nss_dir, ["-M", "-t", "C,,", "-n", nick])?
-        } else {
-            let _ = run_certutil(nss_dir, ["-A", "-t", "C,,", "-n", nick, "-i", ca_cert_path.clone()])?
-        }
-        return ("linux-user-nss", nss_dir, false)
-    }
-
-    // Without an NSS database there is nothing to trust it in. Copy it for the user to import.
-    let (dir, already) = export_ca(tls_dir, linux_user_ca_dir(home), ca_pem, ca_fp, euid, rec)?
-    ("linux-user-ca-dir", dir, already)
+priv fn linux_removal_steps(dir: str, ca_fp: str) -> str {
+    "bdev does not change the certificates of a browser on Linux. If you imported the certificate, remove it yourself.\n\nChrome and Chromium: run this and start the browser again.\n  certutil -d ${shell_quoted("sql:${dir}")} -D -n ${shell_quoted(nss_nickname(ca_fp))}\n\nFirefox and a browser from Snap or Flatpak: delete '${bdev.transport.DEFAULT_CA_COMMON_NAME}' in the list of authorities in its settings."
 }
 
 priv fn linux_user_ca_dir(home: str) -> str {
@@ -1305,6 +1283,12 @@ priv fn linux_user_ca_dir(home: str) -> str {
 priv fn export_ca(
     tls_dir: str, folder: str, ca_pem: [u8], ca_fp: str, euid: u32, rec: TlsStateRecord,
 ) -> (str, bool) needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Process } fails { Error } {
+    if rec.trusted_ca_fingerprint.is_some() && rec.trust_backend == .Some("linux-user-nss") {
+        fail Error.BadRequest {
+            code: "TLS_TRUST_CONFLICT",
+            message: "An earlier version of bdev put the certificate into a browser database. Run 'bdev tls untrust' first. It shows the command that removes the certificate.",
+        }
+    }
     let dir = try {
         std.sys.Fs.make_dir_all(folder)?
         std.sys.Fs.resolve(folder)?
@@ -1334,25 +1318,6 @@ priv fn remove_exported_ca(folder: str, ca_fp: str, euid: u32, rec: TlsStateReco
     }
     require_trust_target(rec, "linux-user-ca-dir", dir)?
     remove_managed_certificate(std.path.join(dir, linux_exported_ca_filename(ca_fp)), euid, ca_fp)?
-}
-
-/// Returns false if the certificate was already gone.
-priv fn linux_user_untrust_ca(
-    ca_fp: str,
-    euid: u32,
-    rec: TlsStateRecord,
-) -> bool needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process } fails { Error } {
-    let .Some(home) = std.sys.home_dir() else {
-        fail Error.SupervisorFailed { code: "TLS_UNTRUST_FAILED", message: "Cannot resolve user home directory." }
-    }
-    if rec.trust_backend == .Some("linux-user-nss") {
-        let nss_dir = std.path.join(std.path.join(home, ".pki"), "nssdb")
-        require_trust_target(rec, "linux-user-nss", nss_dir)?
-        if nss_trust_flags(nss_dir, ca_fp)?.is_none() { return false }
-        let _ = run_certutil(nss_dir, ["-D", "-n", nss_nickname(ca_fp)])?
-        return true
-    }
-    remove_exported_ca(linux_user_ca_dir(home), ca_fp, euid, rec)?
 }
 
 priv fn verify_existing_private_tls_dir(dir: str, expected_uid: u32) needs { std.os.Libc } fails { Error } {
