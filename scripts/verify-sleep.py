@@ -36,6 +36,8 @@ class App(http.server.BaseHTTPRequestHandler):
         while self.path == "/open" and not os.path.exists(home + "/seen"): time.sleep(.02)
         self.wfile.write(b"ok")
     def log_message(self, *args): pass
+# The usual one looks up a host name first, which can take longer than the app has to start.
+http.server.HTTPServer.server_bind = __import__("socketserver").TCPServer.server_bind
 http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_forever()
 """
 
@@ -91,7 +93,7 @@ def main(bdev, home, older):
 
     ran = run()
     try:
-        assert ran.returncode == 0, ran.stderr
+        assert ran.returncode == 0, ran.stdout + ran.stderr
         snap = json.loads(ran.stdout)
         assert "goes to sleep after 2 seconds without use" in cli("status"), cli("status")
         slept = expect("sleeping")
@@ -147,7 +149,7 @@ def main(bdev, home, older):
             (home / name).unlink(missing_ok=True)
         (home / "hold").touch()  # Before the run, because the app may sleep 2 seconds after it.
         again = run("fork")
-        assert again.returncode == 0, again.stderr
+        assert again.returncode == 0, again.stdout + again.stderr
         end = time.monotonic() + 15
         while not (home / "stopping").exists():
             assert time.monotonic() < end, "no sleep of the second app"

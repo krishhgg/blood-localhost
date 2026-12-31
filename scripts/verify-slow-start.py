@@ -53,7 +53,7 @@ def main(bdev, home):
 
     def preview(name):
         ran, _ = run(checkout(name), "python3", "app.py", delay, limit=("--ready-timeout-ms", LIMIT_MS))
-        assert ran.returncode == 0, ran.stderr
+        assert ran.returncode == 0, ran.stdout + ran.stderr
         target = json.loads(ran.stdout)["preview_id"]
         stopped = cli("stop", target, "--state-dir", state)
         assert stopped.returncode == 0, stopped.stderr
@@ -61,7 +61,7 @@ def main(bdev, home):
 
     def by_cli(target):
         done = cli("start", target, "--state-dir", state, "--json")
-        assert done.returncode == 0, done.stderr
+        assert done.returncode == 0, done.stdout + done.stderr
         return json.loads(done.stdout)
 
     def by_http(target):

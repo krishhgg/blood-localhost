@@ -84,7 +84,7 @@ def main(bdev, home):
     ran = subprocess.run([bdev, "run", "--cwd", repo, "--adapter", "custom", "--state-dir", state, "--json", "--",
                           "python3", "app.py", home], text=True, capture_output=True, timeout=60)
     try:
-        assert ran.returncode == 0, ran.stderr
+        assert ran.returncode == 0, ran.stdout + ran.stderr
         snap = json.loads(ran.stdout)
         target, port = snap["preview_id"], int(snap["url"].rstrip("/").rpartition(":")[2])
         expect("a ready app that nobody uses", "", [])
