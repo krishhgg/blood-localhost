@@ -1,18 +1,21 @@
 """Check what `bdev tls trust`, `status` and `untrust` say about the user's own trust store.
 
 Every case uses its own throwaway HOME, so no real keychain or database is read or changed. On Linux
-the NSS cases need `certutil` on PATH, and CI fails without it. On macOS a stand-in replaces the `security` command.
+bdev must never run `certutil`, so a stand-in tells if it did. One case runs the commands that bdev prints with the
+real `certutil` on a throwaway database, and CI fails without it. On macOS a stand-in replaces `security`.
 
 `--real-keychain` checks the search, the status and the removal of a certificate that is not
 trusted in the real login keychain. It adds certificates there, so it runs only on a GitHub-hosted
 machine, which is thrown away afterwards."""
 
 import base64
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -22,17 +25,10 @@ import time
 
 REAL = shutil.which("certutil")
 
-# Runs instead of certutil. It can fail one step, wait in it like a password question, or kill bdev just before
-# or after it.
-WRAPPER = """#!/bin/sh
-plan=$(cat "$HOME/plan" 2>/dev/null)
-case " $* " in *" ${plan#* } "*) step=${plan% *} ;; *) step= ;; esac
-[ "$step" = fail ] && { echo "certutil: planned failure" >&2; exit 255; }
-[ "$step" = before ] && kill -9 $PPID && exit 1
-[ "$step" = wait ] && touch "$HOME/asking" && while [ -e "$HOME/plan" ]; do sleep 0.05; done
-"$REAL_CERTUTIL" "$@"; code=$?
-[ "$step" = after ] && kill -9 $PPID
-exit $code
+# Runs instead of certutil and tells that somebody did, in one place for every HOME that a case sets.
+CERTUTIL = """#!/bin/sh
+echo "$*" >>%s
+exit 1
 """
 
 # Knows one certificate and, apart from it, its trust settings. `refuse` is a user who cancels.
@@ -72,11 +68,11 @@ class Fixture:
     def __init__(self, binary, home):
         self.binary, self.home, self.state = binary, home, home / "state"
         self.db, self.export = home / ".pki/nssdb", home / ".local/share/ca-certificates"
-        self.tools, self.begun = home / "tools", []
-        self.unrelated_first = False
+        self.tools, self.begun, self.cwd = home / "tools", [], None
         self.tools.mkdir(parents=True)
-        self.env = {"HOME": str(home), "PATH": f"{self.tools}:/usr/bin:/bin", "REAL_CERTUTIL": str(REAL),
+        self.env = {"HOME": str(home), "PATH": f"{self.tools}:/usr/bin:/bin",
                     **{key: os.environ[key] for key in ("LD_LIBRARY_PATH", "TMPDIR") if key in os.environ}}
+        self.tool("certutil", CERTUTIL % shlex.quote(str(home / "certutil-was-run")))
         self.fp = self.tls("init")["ca_fingerprint_sha256"]
         self.nick = f"Blood Localhost Dev CA ({self.fp[:16]})"
 
@@ -86,7 +82,7 @@ class Fixture:
 
     def raw(self, *args):
         return subprocess.run([self.binary, "tls", *args, "--state-dir", str(self.state)],
-                              env=self.env, text=True, capture_output=True, timeout=30,
+                              env=self.env, cwd=self.cwd, text=True, capture_output=True, timeout=30,
                               start_new_session=True)  # No terminal, so nothing can wait for an answer.
 
     def tls(self, *args):
@@ -115,13 +111,6 @@ class Fixture:
         assert not trusted or now["trust_problem"] is None, self.brief(now)
         return now
 
-    def nss(self):
-        self.tool("certutil", WRAPPER)
-        self.db.mkdir(parents=True)
-        self.certutil("-N", "--empty-password")
-        self.certutil("-A", "-t", "C,,", "-n", "unrelated", "-i", self.other())
-        return self
-
     def stand_in(self):
         """Replaces `security`. Gives its certificate, its trust settings and the user's refusal."""
         shutil.copy(self.other(), self.home / "unrelated.pem")
@@ -138,14 +127,23 @@ class Fixture:
             shutil.copy(spare / "tls/ca.pem", path)
         return path
 
-    def certutil(self, *args):
-        return subprocess.run([REAL, "-d", f"sql:{self.db}", *map(str, args)], check=True, text=True,
-                              capture_output=True, env=self.env).stdout
+    def printed(self, answer):
+        """The commands in what bdev tells the user to do."""
+        lines = answer["trust_instructions"].splitlines()
+        return [line.strip() for line in lines if line.startswith(("  certutil ", "  mkdir "))]
 
-    def names(self):
-        listed = self.certutil("-L")
-        assert "unrelated" in listed, "an unrelated certificate was removed"
-        return self.nick in listed
+    def in_shell(self, command):
+        """Runs a printed command as the user would, with the real certutil."""
+        path = f"{Path(REAL).parent}:/usr/bin:/bin"
+        subprocess.run(["/bin/sh", "-c", command], check=True, env={**self.env, "PATH": path}, capture_output=True)
+
+    def database(self, folder=None):
+        """The flags and the fingerprint of every certificate in a real database, by name."""
+        def certutil(*args):
+            return subprocess.run([REAL, "-d", f"sql:{folder or self.db}", *args], check=True, text=True,
+                                  capture_output=True, env=self.env).stdout
+        names = re.findall(r"^(\S.*?)\s+([a-zA-Z]*,[a-zA-Z]*,[a-zA-Z]*)\s*$", certutil("-L"), re.M)
+        return {name: (flags, fingerprints(certutil("-L", "-a", "-n", name))) for name, flags in names}
 
     def plan(self, step, flag):
         (self.home / "plan").write_text(f"{step} {flag}")
@@ -177,7 +175,7 @@ class Fixture:
 
     def asked(self):
         """Starts `trust` and returns once it waits for the user's answer."""
-        self.plan("wait", "add-trusted-cert" if sys.platform == "darwin" else "-A")
+        self.plan("wait", "add-trusted-cert")
         (self.home / "asking").unlink(missing_ok=True)
         proc = self.begin("trust")
         until(lambda: (self.home / "asking").exists() or proc.poll() is not None)
@@ -221,20 +219,13 @@ class Fixture:
         return state
 
     def installed(self):
-        """The fingerprint of our certificate that the user's store trusts now."""
+        """The fingerprint of our certificate that the user's store has now. On Linux that is only the copy."""
         if sys.platform == "darwin":
             trusted = self.home / "chain.trusted"
             return trusted.read_text().strip().lower() if trusted.exists() else None
-        if not self.names():
-            return None
-        # NSS prints every certificate with this subject name, newest first, so "unrelated" can come before ours.
-        unrelated, = fingerprints(self.other().read_text())
-        found = fingerprints(self.certutil("-L", "-a", "-n", self.nick))
-        assert found.count(unrelated) == 1 and len(found) == 2, \
-            f"expected the unrelated certificate {unrelated} once and one other: {found}"
-        assert not self.unrelated_first or found[0] == unrelated, "the unrelated certificate did not come first"
-        found.remove(unrelated)
-        return found[0]
+        copies = [fingerprints(path.read_text()) for path in self.export.glob("bdev-ca-*")]
+        assert len(copies) < 2 and all(len(found) == 1 for found in copies), copies
+        return copies[0][0] if copies else None
 
 
 def fingerprints(text):
@@ -253,12 +244,6 @@ def until(true, seconds=10):
 def user_store(fx):
     if sys.platform == "darwin":
         fx.stand_in()
-        return
-    # The unrelated CA gets a later second than ours, because NSS then prints it first.
-    second = int(time.time())
-    until(lambda: int(time.time()) > second)
-    fx.nss()
-    fx.unrelated_first = True
 
 
 def rotate_while_asked(fx):
@@ -292,10 +277,12 @@ def trust_while_renewing(fx):
     finally:
         proc.send_signal(signal.SIGCONT)
     fx.ended(proc)
-    assert fx.tls("trust")["trusted"] and fx.matches()["trusted_ca_fingerprint"] == fx.installed() == fx.fp
+    assert fx.tls("trust")["trusted"] is (sys.platform == "darwin")
+    assert fx.matches()["trusted_ca_fingerprint"] == fx.installed() == fx.fp
     fx.tls("init", "--renew")
     assert fx.matches()["trusted_ca_fingerprint"] == fx.fp
-    assert fx.tls("untrust")["action"] == "untrusted" and fx.installed() is None
+    done = fx.tls("untrust")["action"]
+    assert done == ("untrusted" if sys.platform == "darwin" else "copy_removed") and fx.installed() is None
 
 
 def untrust_while_asked(fx):
@@ -339,6 +326,17 @@ def renew_twice(fx):
     fx.matches()
 
 
+def lock_held(fx):
+    user_store(fx)
+    before = fx.matches()
+    with open(fx.state / "tls/tls.lock") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for args in (["init", "--renew"], ["init", "--rotate-ca"], ["trust"], ["untrust"]):
+            fx.busy(*args)
+        fx.shows(False, False)
+    assert fx.matches() == before and fx.installed() is None
+
+
 def lock_file(fx):
     lock = fx.state / "tls/tls.lock"
     assert lock.stat().st_mode & 0o7777 == 0o600
@@ -376,140 +374,197 @@ def linux_export_only(fx):
     (fx.export / "other.crt").write_text("not ours")
     done = fx.tls("trust")
     assert done["action"] == "exported" and done["trust_backend"] == "linux-user-ca-dir", fx.brief(done)
-    fx.shows(True, False, "only copied")
+    fx.shows(True, False, "only copied", "does not know whether a browser trusts it")
+    assert fx.tls("status")["trust_instructions"] is None
     text = fx.raw("status").stdout
     assert "trust_installed: true\ntrusted: false\n" in text and "trust_problem: The certificate was only copied" in text
     copy = next(fx.export.glob("bdev-ca-*"))
     kept = copy.read_bytes()
+    assert copy.stat().st_mode & 0o7777 == 0o644 and fx.installed() == fx.fp
+    again = fx.tls("trust")
+    assert again["action"] == "exported" and again["trust_instructions"] == done["trust_instructions"]
+    assert again["trust_instructions"] in fx.raw("trust").stdout
     copy.unlink()
     fx.shows(False, False, "no longer")
     copy.write_bytes(fx.other().read_bytes())
     fx.shows(False, False, "fingerprint")
+    assert fx.refused("untrust")[0] == fx.refused("trust")[0] == "STORE_CORRUPT" and copy.exists()
     copy.write_bytes(kept)
-    assert fx.tls("untrust")["action"] == "untrusted" and not copy.exists()
+    done = fx.tls("untrust")
+    assert done["action"] == "copy_removed" and not copy.exists() and fx.printed(done), fx.brief(done)
     fx.shows(False, False)
+    assert fx.tls("untrust")["action"] == "already_untrusted"
     assert fx.export.stat().st_mode & 0o7777 == 0o775 and (fx.export / "other.crt").read_text() == "not ours"
     # A folder that is gone takes nothing with it, and `trust` makes a new one.
     fx.tls("trust")
     shutil.rmtree(fx.export)
-    assert fx.tls("untrust")["action"] == "already_untrusted" and not fx.export.exists()
+    done = fx.tls("untrust")
+    assert done["action"] == "copy_already_removed" and not fx.export.exists() and fx.printed(done), fx.brief(done)
     assert fx.tls("trust")["action"] == "exported" and fx.export.stat().st_mode & 0o022 == 0
 
-
-def linux_certutil_missing(fx):
-    fx.nss()
-    before = (fx.state / "tls/tls-state.json").read_bytes()
-    (fx.tools / "certutil").unlink()
-    # A certutil of the machine itself must not answer instead.
-    for name in ("sh", "uname"):
-        (fx.tools / name).symlink_to(shutil.which(name))
-    fx.env["PATH"] = str(fx.tools)
-    code, message = fx.refused("trust")
-    assert code == "TLS_CERTUTIL_MISSING" and "libnss3-tools" in message, message
-    assert not fx.export.exists() and (fx.state / "tls/tls-state.json").read_bytes() == before
-    fx.shows(False, False)
-    fx.tool("certutil", WRAPPER)
-    fx.env["PATH"] += ":/usr/bin:/bin"
-    done = fx.tls("trust")
-    assert done["action"] == "trusted", fx.brief(done)
-    fx.env["PATH"] = str(fx.tools)
-    (fx.tools / "certutil").unlink()
-    fx.shows(None, False, "not installed")
-    assert fx.refused("untrust")[0] == "TLS_CERTUTIL_MISSING"
-
-
-def linux_nss(fx):
-    fx.nss()
-    done = fx.tls("trust")
-    assert done["action"] == "trusted" and done["trusted"] and fx.names(), fx.brief(done)
-    fx.shows(True, True)
-    assert fx.tls("trust")["action"] == "already_trusted"
-    fx.certutil("-M", "-t", ",,", "-n", fx.nick)
-    fx.shows(True, False, "does not trust")
-    assert fx.tls("trust")["trusted"]
-    fx.certutil("-D", "-n", fx.nick)
-    fx.shows(False, False, "no longer")
-    assert fx.tls("untrust")["action"] == "already_untrusted"
-    assert fx.tls("trust")["trusted"] and fx.tls("untrust")["action"] == "untrusted" and not fx.names()
-    assert fx.tls("untrust")["action"] == "already_untrusted"
-
-
-def linux_nss_other_certificate(fx):
-    fx.nss()
-    fx.tls("trust")
-    fx.certutil("-D", "-n", fx.nick)
-    fx.certutil("-A", "-t", "C,,", "-n", fx.nick, "-i", fx.other("replacement"))
-    fx.shows(False, False, "fingerprint")
-    assert [fx.installed()] == fingerprints(fx.other("replacement").read_text())
-    assert fx.refused("untrust")[0] == "STORE_CORRUPT" and fx.names()
-
-
-def linux_nss_failed_steps(fx):
-    fx.nss()
-    fx.plan("fail", "-A")
-    assert fx.refused("trust")[0] == "TLS_CERTUTIL_FAILED"
-    fx.go_on()
-    fx.shows(False, False)
-    assert fx.tls("untrust")["action"] == "already_untrusted"
-    fx.plan("fail", "-A")
-    fx.refused("trust")
-    fx.go_on()
-    assert fx.tls("trust")["trusted"]
-    fx.plan("fail", "-D")
-    assert "planned failure" in fx.refused("untrust")[1]
-    fx.go_on()
-    fx.shows(True, True)
-    fx.plan("fail", "-L")
-    assert fx.refused("untrust")[0] == "TLS_CERTUTIL_FAILED"
-    fx.shows(None, False, "planned failure")
-    fx.go_on()
-    assert fx.tls("untrust")["action"] == "untrusted" and not fx.names()
-
-
-def linux_nss_crash(fx):
-    fx.nss()
-    for step, there in (("before", False), ("after", True)):
-        for recover in ("untrust", "trust"):
-            fx.plan(step, "-A")
-            fx.killed("trust")
-            fx.go_on()
-            assert fx.names() is there
-            fx.shows(there, there)
-            fx.tls(recover)
-            assert fx.names() is (recover == "trust")
-            fx.tls("untrust")
-            assert not fx.names()
-    for step, there in (("before", True), ("after", False)):
-        for recover in ("untrust", "trust"):
-            fx.tls("trust")
-            fx.plan(step, "-D")
-            fx.killed("untrust")
-            fx.go_on()
-            assert fx.names() is there
-            fx.shows(there, there)
-            fx.tls(recover)
-            assert fx.names() is (recover == "trust")
-            fx.tls("untrust")
-
-
-def linux_nss_broken(fx):
-    fx.nss()
-    fx.tls("trust")
-    db = fx.db / "cert9.db"
-    kept = db.read_bytes()
-    db.write_bytes(b"broken" * 200)
-    fx.shows(None, False, "certutil failed")
-    assert fx.refused("untrust")[0] == fx.refused("trust")[0] == "TLS_CERTUTIL_FAILED"
-    db.write_bytes(kept)
-    fx.shows(True, True)
+    # The copy of an earlier CA goes away by itself, with the command for exactly that certificate.
     fx.tls("init", "--rotate-ca")
-    fx.shows(False, False, "earlier CA")
-    assert fx.refused("trust")[0] == "TLS_TRUST_CONFLICT"
-    assert fx.tls("untrust")["action"] == "untrusted" and not fx.names()
+    fx.shows(False, False, "earlier CA", "bdev tls untrust")
+    assert fx.refused("trust")[0] == "TLS_TRUST_CONFLICT" and fx.installed() == fx.fp
+    done = fx.tls("untrust")
+    assert done["action"] == "copy_removed" and fx.installed() is None and fx.nick in fx.printed(done)[-1]
     fx.tls("trust")
-    shutil.rmtree(fx.db)
-    fx.shows(False, False, "no longer")
-    assert fx.tls("untrust")["action"] == "already_untrusted"
+    assert fx.installed() == fx.tls("status")["ca_fingerprint_sha256"] != fx.fp
+
+
+def linux_database_untouched(fx):
+    """No command opens a browser database, and all work the same when nobody can."""
+    fx.db.mkdir(parents=True)
+    (fx.db / "cert9.db").write_bytes(b"not a database")
+    fx.db.chmod(0)
+    try:
+        for args in (["trust"], ["status"], ["trust"], ["untrust"], ["trust"], ["init", "--renew"], ["untrust"]):
+            done = fx.tls(*args)
+            assert not done["trusted"], fx.brief(done)
+    finally:
+        fx.db.chmod(0o700)
+    assert (fx.db / "cert9.db").read_bytes() == b"not a database" and len(list(fx.db.iterdir())) == 1
+
+
+def linux_browser_folders(fx):
+    """The commands name the database that a browser takes. What is no folder, or cannot be looked at,
+    counts as not there, and stops neither `trust` nor `untrust`."""
+    saved, wrong = fx.state / "tls/tls-state.json", []
+    before = saved.read_bytes()
+
+    def file(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("a file")
+
+    def link(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to("nowhere")
+
+    def closed(path):
+        path.mkdir(parents=True)
+        path.chmod(0)
+
+    old, new = ".pki/nssdb", ".local/share/pki/nssdb"
+    for name, odd, make, data, real in (
+            ("the older database is a file", old, file, None, new),
+            ("the older database is a broken link", old, link, None, new),
+            (".pki is a file", ".pki", file, None, new),
+            (".pki cannot be searched", ".pki", closed, None, new),
+            ("the newer database is a file", new, file, None, None),
+            ("the data folder is /dev/null", None, None, "/dev/null", None),
+            ("the data folder is a file", "data", file, "data", None),
+            ("pki in the data folder is a file", "data/pki", file, "data", None),
+            ("the data folder cannot be searched", "data", closed, "data", None),
+            ("the older database is a link to a folder", None, None, None, old)):
+        home = fx.home / name.replace("/", "")
+        home.mkdir()
+        fx.env["HOME"] = str(home)
+        fx.env.pop("XDG_DATA_HOME", None)
+        if data:
+            fx.env["XDG_DATA_HOME"] = str(home / data)
+        if odd:
+            make(home / odd)
+        if real == old:
+            (home / "elsewhere").mkdir()
+            (home / ".pki").mkdir()
+            (home / old).symlink_to(home / "elsewhere")
+        elif real:
+            (home / real).mkdir(parents=True)
+        saved.write_bytes(before)
+        for step, action, count in (("trust", "exported", 1 if real else 3), ("untrust", "copy_removed", 1)):
+            proc = fx.raw(step, "--json")
+            if proc.returncode:
+                wrong.append(f"{name}: {step} fails with {json.loads(proc.stderr)['error']['code']}")
+                continue
+            done = json.loads(proc.stdout)
+            commands = fx.printed(done)
+            named = shlex.split(commands[-1])[2]
+            if (done["action"], named, len(commands)) != (action, f"sql:{home / (real or old)}", count):
+                wrong.append(f"{name}: {step} gives {done['action']}, {commands}")
+        if list((home / ".local/share/ca-certificates").glob("bdev-ca-*")):
+            wrong.append(f"{name}: the copy is left")
+        if json.loads(saved.read_text())["trusted_ca_fingerprint"]:
+            wrong.append(f"{name}: the record is left")
+        if make is closed:
+            (home / odd).chmod(0o700)
+    assert not wrong, "\n  ".join([""] + wrong)
+
+
+def linux_relative_home(fx):
+    """Every path in the commands is absolute, so they work in any folder."""
+    fx.cwd, fx.env["HOME"] = fx.home, "-foo"
+    home = fx.home / "-foo"
+    make, create, add = map(shlex.split, fx.printed(fx.tls("trust")))
+    db, copy = str(home / ".pki/nssdb"), next((home / ".local/share/ca-certificates").glob("bdev-ca-*"))
+    assert make == ["mkdir", "-p", "-m", "700", "--", db], make
+    assert create[2] == add[2] == f"sql:{db}" and add[-1] == str(copy), (create, add)
+    subprocess.run(make, cwd="/", check=True)
+    assert (home / ".pki/nssdb").stat().st_mode & 0o7777 == 0o700
+    done = fx.tls("untrust")
+    remove, = map(shlex.split, fx.printed(done))
+    assert done["action"] == "copy_removed" and remove[2] == f"sql:{db}" and not copy.exists(), remove
+
+
+def linux_earlier_record(fx):
+    """An earlier bdev wrote to the database itself. This one shows the command and forgets the record."""
+    saved, old = fx.state / "tls/tls-state.json", fx.home / "earlier/nssdb"
+    before = saved.read_text()
+    for rotated in (False, True):
+        saved.write_text(json.dumps({**json.loads(before), "trust_backend": "linux-user-nss", "trust_target": str(old),
+                                     "trusted_ca_fingerprint": fx.fp, "trusted": True}))
+        saved.chmod(0o600)
+        if rotated:
+            fx.tls("init", "--rotate-ca")
+            fx.shows(False, False, "earlier CA", "bdev tls untrust")
+        else:
+            fx.shows(None, False, str(old), "does not know", "bdev tls untrust")
+            code, message = fx.refused("trust")
+            assert code == "TLS_TRUST_CONFLICT" and "bdev tls untrust" in message, message
+        assert fx.installed() is None
+        done = fx.tls("untrust")
+        assert (done["action"], done["trust_installed"], done["trusted"]) == ("untracked", None, False), fx.brief(done)
+        assert "no longer tracks it" in done["trust_problem"] and str(old) in done["trust_problem"], fx.brief(done)
+        command, = fx.printed(done)
+        assert shlex.split(command) == ["certutil", "-d", f"sql:{old}", "-D", "-n", fx.nick], command
+        assert json.loads(saved.read_text())["trusted_ca_fingerprint"] is None and not old.exists()
+        fx.shows(False, False)
+        assert fx.tls("trust")["action"] == "exported" and fx.tls("untrust")["action"] == "copy_removed"
+
+
+def linux_printed_commands(fx):
+    """The printed commands do what they say to a real database, in every folder a browser may use."""
+    odd = fx.home / "it's a home; $HOME"
+    odd.mkdir()
+    other, = fingerprints(fx.other().read_text())
+    for home, data, folder in ((fx.home / "new", None, ".pki/nssdb"), (odd, None, ".pki/nssdb"),
+                               (fx.home / "xdg", None, ".local/share/pki/nssdb"),
+                               (fx.home / "data", "elsewhere", "elsewhere/pki/nssdb"),
+                               (fx.home / "both", None, ".pki/nssdb")):
+        home.mkdir(exist_ok=True)
+        fx.env["HOME"], db = str(home), home / folder
+        fx.env.pop("XDG_DATA_HOME", None)
+        if data:
+            fx.env["XDG_DATA_HOME"] = str(home / data)
+        if home.name in ("xdg", "data", "both"):  # The browser ran before.
+            for made in [db] + [home / ".local/share/pki/nssdb"] * (home.name == "both"):
+                made.mkdir(parents=True)
+                fx.in_shell(f"certutil -d {shlex.quote(f'sql:{made}')} -N --empty-password")
+        commands = fx.printed(fx.tls("trust"))
+        assert len(commands) == (1 if home.name in ("xdg", "data", "both") else 3), commands
+        for command in commands[:-1]:
+            fx.in_shell(command)
+        # The CA of another state folder has the same subject name, and it has to stay.
+        steps = [commands[-1], f"certutil -d {shlex.quote(f'sql:{db}')} -A -t C,, -n unrelated -i {shlex.quote(str(fx.other()))}"]
+        for command in reversed(steps) if home.name in ("new", "xdg") else steps:
+            fx.in_shell(command)
+        found = fx.database(db)
+        assert set(found) == {"unrelated", fx.nick} and found[fx.nick][0] == "C,,", found
+        assert fx.fp in found[fx.nick][1], found
+        removal, = fx.printed(fx.tls("untrust"))
+        fx.in_shell(removal)
+        found = fx.database(db)
+        assert found == {"unrelated": ("C,,", [other])}, found
+    fx.env["HOME"] = str(fx.home)
 
 
 def isolated(fx):
@@ -528,18 +583,6 @@ def isolated(fx):
     fx.shows(True, True)
     shutil.rmtree(store)
     fx.shows(False, False, "missing")
-
-
-def linux_nss_password(fx):
-    fx.tool("certutil", WRAPPER)
-    fx.db.mkdir(parents=True)
-    (fx.home / "password").write_text("not empty\n")
-    fx.certutil("-N", "-f", fx.home / "password")
-    code, message = fx.refused("trust")
-    assert code == "TLS_CERTUTIL_FAILED" and "has a password" in message, message
-    assert not fx.tls("status")["trusted"]
-    fx.tls("untrust")
-    assert fx.nick not in fx.certutil("-L")
 
 
 def macos_stand_in(fx):
@@ -751,30 +794,30 @@ def macos_real_keychain(fx):
 
 
 def main():
-    asking = [rotate_while_asked, trust_while_renewing, untrust_while_asked, killed_while_asked]
-    cases = [isolated, renew_twice, lock_file, foreign_ca_key]
+    cases = [isolated, renew_twice, lock_held, lock_file, foreign_ca_key, trust_while_renewing]
     if sys.argv[2:] == ["--real-keychain"]:
         hosted = os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
         if sys.platform != "darwin" or not hosted:
             sys.exit("refused: --real-keychain runs only on a GitHub-hosted Mac")
         cases = [macos_real_keychain]
     elif sys.platform == "darwin":
-        cases += [macos_stand_in, macos_own_copy, *asking]
+        cases += [macos_stand_in, macos_own_copy, rotate_while_asked, untrust_while_asked, killed_while_asked]
     else:
-        cases.append(linux_export_only)
+        cases += [linux_export_only, linux_database_untouched, linux_browser_folders, linux_relative_home,
+                  linux_earlier_record]
         if REAL:
-            cases += [linux_certutil_missing, linux_nss, linux_nss_other_certificate, linux_nss_failed_steps,
-                      linux_nss_crash, linux_nss_broken, linux_nss_password, *asking]
+            cases.append(linux_printed_commands)
         else:
-            print("SKIP the NSS cases, because certutil is not on PATH", flush=True)
+            print("SKIP the printed commands, because certutil is not on PATH", flush=True)
             if os.environ.get("CI") == "true":
-                sys.exit("FAIL: in CI these cases must run")
+                sys.exit("FAIL: in CI this case must run")
     failed = 0
     for case in cases:
         with tempfile.TemporaryDirectory(prefix="bdev-trust-", dir="/tmp") as home:
             fx = Fixture(str(Path(sys.argv[1]).resolve()), Path(home).resolve())
             try:
                 case(fx)
+                assert not (fx.home / "certutil-was-run").exists(), "bdev ran certutil"
                 print("PASS", case.__name__, flush=True)
             except Exception as err:  # Report every case before failing.
                 failed += 1

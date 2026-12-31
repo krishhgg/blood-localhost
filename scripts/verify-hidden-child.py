@@ -31,7 +31,7 @@ INTERRUPTS = (signal.SIGINT, signal.SIGTERM)
 # HOW: "early" starts the child before the app listens, "late" when `go` exists. "apart" puts it into its own
 # session. "only" leaves the socket to the child alone. "browser" starts a real browser in its own session, as
 # Puppeteer does it, and with "grouped" in the app's own group.
-APP = r'''import ctypes, http.server, os, pathlib, socket, subprocess, sys, threading, time
+APP = r'''import ctypes, http.server, os, pathlib, socket, socketserver, subprocess, sys, threading, time
 how, home, chrome = sys.argv[1].split(), pathlib.Path(sys.argv[2]), sys.argv[3]
 class App(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -40,6 +40,8 @@ class App(http.server.BaseHTTPRequestHandler):
         self.wfile.write(str(os.getpid()).encode())
     def log_message(self, *args):
         pass
+# HTTPServer looks up its own name between bind and listen. That can outlast the readiness deadline.
+http.server.HTTPServer.server_bind = socketserver.TCPServer.server_bind
 server = http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), App, bind_and_activate=False)
 def browser():
     subprocess.Popen([chrome, "--headless", "--disable-gpu", "--no-first-run", "--remote-debugging-port=0",
