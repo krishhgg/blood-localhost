@@ -93,6 +93,7 @@ pub struct RuntimeState {
     /// An inspection of a published launch is running. There is never more than one.
     priv inspecting: bool = false,
     priv trees: TreeSampling = TreeSampling {},
+    priv journal: JournalLength = JournalLength {},
     /// How many files the daemon may have open, and when a connection last found no place. 0 is never.
     priv open_files: u64 = 0u64,
     priv files_short_ns: u64 = 0u64,
@@ -140,6 +141,7 @@ pub fn RuntimeState.health(rt: RuntimeState) -> HealthResponse needs { std.sys.C
         tls_enabled: rt.https_port.is_some(),
         event_cursor: "${rt.store.event_cursor()}",
         capabilities: capabilities_for(proxy_mode_from_ports(rt.http_port, rt.https_port)),
+        store_problem: rt.journal.problem.clone(),
     }
 }
 
@@ -2626,6 +2628,7 @@ priv fn run_server_with_barrier(
                     if rt.needs_store_recovery() && std.sys.Clock.now() >= rt.next_store_recovery_ns {
                         let _ = try_recover_store_sync(mut rt)
                     }
+                    provide { bdev.identity.Store.AlreadyLocked } { shorten_long_journal(mut rt) }
                     if next_ready_inspection(mut rt) is .Some(seen) {
                         rt.inspecting = inspection_ch.try_send(seen) is .Ok(_)
                     }
@@ -3187,6 +3190,14 @@ priv fn launch_failure(code: str, stage: str, message: str) -> bdev.contract.Fai
     }
 }
 
+/// An app that ended by itself, with the exit status of its main process if that is known.
+priv fn exit_failure(handle: bdev.runtime.SupervisedLaunch) -> bdev.contract.FailureDetail {
+    bdev.contract.FailureDetail {
+        exit_code: handle.root_exit_code, signal: handle.root_signal,
+        ..launch_failure("SERVICE_EXITED", "runtime", "Service execution tree exited after readiness.")
+    }
+}
+
 priv fn record_unexpected_exit(
     mut rt: RuntimeState, service_id: str, handle: bdev.runtime.SupervisedLaunch,
     detail: bdev.contract.FailureDetail,
@@ -3362,33 +3373,51 @@ priv fn apply_ready_finding(
             // Root and listener are ours. A partial view of the descendants changes nothing.
             if !(finding.tree is bdev.runtime.TreeExitStatus.Running { .. }) { return .None }
             update_supervisor_launch_quiet(mut rt.supervisor, handle)
-            let tracked = map_descendants_for_store(handle.known_descendants)
-            if tracked != rec.known_descendants {
-                let saved: Result<(), Error> = try {
-                    rt.store.persist_launch_phase(rec.service_id, rec.incarnation, rec.phase, rec.generation,
-                        rec.quarantined_port, tracked)?
-                    Result.Ok(())
-                } catch { err => Result.Err(err) }
-                if saved is Result.Err(_) {
-                    rt.store_sync_degraded = true
-                    schedule_store_recovery_backoff(mut rt)
-                }
-            }
+            save_descendants(mut rt, rec, handle)
             .None
         },
         bdev.runtime.LaunchStanding.Exited => {
-            record_unexpected_exit(mut rt, rec.service_id, handle,
-                launch_failure("SERVICE_EXITED", "runtime", "Service execution tree exited after readiness."))
+            record_unexpected_exit(mut rt, rec.service_id, handle, exit_failure(handle))
         },
         bdev.runtime.LaunchStanding.Unreadable => {
             withdraw_launch_readiness(mut rt, rec.service_id, mut handle, bdev.runtime.ReadinessLoss.IdentityUnreadable)
         },
-        bdev.runtime.LaunchStanding.Lost | bdev.runtime.LaunchStanding.RootExited => {
+        // Its other processes are verified, so the launch stays ours until the last of them has ended.
+        bdev.runtime.LaunchStanding.RootExited => {
+            save_descendants(mut rt, rec, handle)
+            withdraw_launch_readiness(mut rt, rec.service_id, mut handle, ended_root_loss(finding.tree))
+        },
+        bdev.runtime.LaunchStanding.Lost => {
             let _ = bdev.runtime.reap_exited_root(mut handle)
             provide { bdev.identity.Store.AlreadyLocked } {
                 quarantine_launch_with_store(mut rt, rec.service_id, mut handle, ownership_lost_failure())
             }
         },
+    }
+}
+
+priv fn ended_root_loss(tree: bdev.runtime.TreeExitStatus) -> bdev.runtime.ReadinessLoss {
+    match tree {
+        bdev.runtime.TreeExitStatus.Running { surviving_descendants, .. } =>
+            bdev.runtime.readiness_loss_for_ended_root(surviving_descendants),
+        _ => bdev.runtime.ReadinessLoss.IdentityUnreadable,
+    }
+}
+
+/// Saves which processes belong to the launch, so that the next daemon knows them.
+priv fn save_descendants(
+    mut rt: RuntimeState, rec: bdev.identity.PersistedLaunchRecord, handle: bdev.runtime.SupervisedLaunch,
+) needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    let tracked = map_descendants_for_store(handle.known_descendants)
+    if tracked == rec.known_descendants { return }
+    let saved: Result<(), Error> = try {
+        rt.store.persist_launch_phase(rec.service_id, rec.incarnation, rec.phase, rec.generation,
+            rec.quarantined_port, tracked)?
+        Result.Ok(())
+    } catch { err => Result.Err(err) }
+    if saved is Result.Err(_) {
+        rt.store_sync_degraded = true
+        schedule_store_recovery_backoff(mut rt)
     }
 }
 
@@ -3456,7 +3485,7 @@ priv fn finalize_adopted_exited(
     handle: bdev.runtime.SupervisedLaunch,
 ) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Poll } {
     let detail = if tasks[idx].was_ready {
-        launch_failure("SERVICE_EXITED", "runtime", "Service execution tree exited after readiness.")
+        exit_failure(handle)
     } else {
         launch_failure("ADOPTED_PROCESS_EXITED", "revalidation",
             "The service process exited before passing its readiness check.")
@@ -3525,7 +3554,7 @@ priv fn finalize_adopted_timeout_with_store(
         bdev.runtime.LaunchStanding.Exited => {
             finalize_adopted_exited(mut runtime, mut poller, mut conns, mut tasks, idx, handle)
         },
-        bdev.runtime.LaunchStanding.Lost | bdev.runtime.LaunchStanding.RootExited => {
+        bdev.runtime.LaunchStanding.Lost => {
             finalize_adopted_orphaned(mut runtime, mut poller, mut conns, mut tasks, idx, mut handle)
         },
         // A slow or unreadable app is not a lost one. Say why it is not ready and keep checking.
@@ -3536,6 +3565,10 @@ priv fn finalize_adopted_timeout_with_store(
         bdev.runtime.LaunchStanding.Unreadable => {
             let _ = withdraw_launch_readiness(mut runtime, tasks[idx].service_id, mut handle,
                 bdev.runtime.ReadinessLoss.IdentityUnreadable)
+            begin_open_ended_checks(mut tasks[idx])
+        },
+        bdev.runtime.LaunchStanding.RootExited => {
+            let _ = withdraw_launch_readiness(mut runtime, tasks[idx].service_id, mut handle, ended_root_loss(tree))
             begin_open_ended_checks(mut tasks[idx])
         },
     }
@@ -3644,7 +3677,16 @@ priv fn advance_adopted_revalidations(
                 idx += 1u64
                 continue
             },
-            bdev.runtime.LaunchStanding.Lost | bdev.runtime.LaunchStanding.RootExited => {
+            bdev.runtime.LaunchStanding.RootExited => {
+                tasks[idx].unreadable_checks = 0u64
+                if runtime.store.find_launch_record(tasks[idx].service_id) is .Some(rec) {
+                    save_descendants(mut runtime, rec, handle)
+                }
+                retry_blocked_adoption(mut runtime, mut tasks, idx, mut handle, ended_root_loss(tree))
+                idx += 1u64
+                continue
+            },
+            bdev.runtime.LaunchStanding.Lost => {
                 provide { bdev.identity.Store.AlreadyLocked } {
                     finalize_adopted_orphaned(mut runtime, mut poller, mut conns, mut tasks, idx, mut handle)
                 }

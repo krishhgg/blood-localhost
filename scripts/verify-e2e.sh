@@ -1418,6 +1418,10 @@ python3 "${REPO_ROOT}/scripts/verify-hidden-child.py" "${BDEV_BIN}" | tee "${EVI
 record_scenario "drive-12-hidden-child" "On Linux, readiness beside a child whose open files nobody may read, and beside a browser" 0 "passed" \
   "49-hidden-child.txt"
 
+python3 "${REPO_ROOT}/scripts/verify-main-process-ended.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-main-process-ended.txt"
+record_scenario "drive-12-main-process-ended" "Apps whose main process ended while a process it started still ran, short ones, one that stays and one that cannot be verified" 0 "passed" \
+  "49-main-process-ended.txt"
+
 python3 "${REPO_ROOT}/scripts/verify-control-requests.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-control-requests.txt"
 record_scenario "drive-12-control-requests" "Control requests refused by their head, late and large bodies, HEAD and hosts that are no preview, over HTTP and HTTPS" 0 "passed" \
   "49-control-requests.txt"
@@ -1425,6 +1429,10 @@ record_scenario "drive-12-control-requests" "Control requests refused by their h
 python3 "${REPO_ROOT}/scripts/verify-slow-launches.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-slow-launches.txt"
 record_scenario "drive-12-slow-launches" "Other previews, status, stop and daemon stop during six slow starts and six slow stops, and a client that leaves" 0 "passed" \
   "49-slow-launches.txt"
+
+python3 "${REPO_ROOT}/scripts/verify-early-answer.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-early-answer.txt"
+record_scenario "drive-12-early-answer" "Answers that come before the upload has ended reach Python, curl and Node.js, an app that stores the upload after its answer gets all of it, an error of the proxy itself arrives too, and a stop does not wait" 0 "passed" \
+  "49-early-answer.txt"
 
 python3 "${REPO_ROOT}/scripts/verify-open-files.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-open-files.txt"
 record_scenario "drive-12-open-files" "The limit on open files: raised, reached with 80 and 416 connections, reused, refused with a reason, failing accepts and recovery" 0 "passed" \
