@@ -30,11 +30,16 @@ DAEMON_FALLBACK_SOCKET_DIR=""
 LIVE_PROXY_FALLBACK_SOCKET_DIR=""
 ADOPT_FALLBACK_SOCKET_DIR=""
 SLOW_START_PID=""
+SLEEP_PID=""
 
 cleanup_scratch() {
   if [[ -n "${SLOW_START_PID}" ]]; then
     kill "${SLOW_START_PID}" 2>/dev/null || true
     wait "${SLOW_START_PID}" 2>/dev/null || true
+  fi
+  if [[ -n "${SLEEP_PID}" ]]; then
+    kill "${SLEEP_PID}" 2>/dev/null || true
+    wait "${SLEEP_PID}" 2>/dev/null || true
   fi
   if [[ -n "${BDEV_BIN:-}" && -x "${BDEV_BIN}" && -d "${DAEMON_STATE_DIR}" ]]; then
     "${BDEV_BIN}" daemon stop --state-dir "${DAEMON_STATE_DIR}" >/dev/null 2>&1 || true
@@ -1391,9 +1396,11 @@ record_scenario "drive-12-live-proxy-tls-diag-cli" "bdev tls init/renew/trust/un
   "37-tls-before-init.stderr.json" "38-tls-init.json" "39-tls-renew.json" "40-tls-trust-1.json" "41-tls-status.json" "42-live-daemon-start.json" "42-live-discovery.json" "43-live-run-v4.json" "44-live-run-v6.json" "45-curl-https-strict.json" "46-live-proxy-matrix.txt" "47-live-logs.json" "48-live-inspect.json" "49-tls-untrust-1.json" "49-node-after-untrust.txt" "49-curl-positive-control.json" "50-live-stop.json" "51-live-start.json" "53-live-remove.json" "54-live-daemon-stop.json"
 
 # These scripts also print to the terminal, because a failed case is named only in their output.
-# This one waits for over a minute, so it runs next to the others.
+# These two mostly wait, so they run next to the others.
 python3 "${REPO_ROOT}/scripts/verify-slow-start.py" "${BDEV_BIN}" >"${EVIDENCE_DIR}/49-slow-start.txt" 2>&1 &
 SLOW_START_PID=$!
+python3 "${REPO_ROOT}/scripts/verify-sleep.py" "${BDEV_BIN}" >"${EVIDENCE_DIR}/49-sleep.txt" 2>&1 &
+SLEEP_PID=$!
 
 PORT_REPO="${SCRATCH_DIR}/repos/port-main"
 init_repo "${PORT_REPO}" main
@@ -1645,6 +1652,14 @@ cat "${EVIDENCE_DIR}/49-slow-start.txt"
 [[ "${slow_start_rc}" -eq 0 ]] || { echo "error: a slow start did not get its answer" >&2; exit 1; }
 record_scenario "drive-12-slow-start" "Starts that take over a minute within their saved limit, by command line and HTTP" 0 "passed" \
   "49-slow-start.txt"
+
+sleep_rc=0
+wait "${SLEEP_PID}" || sleep_rc=$?
+SLEEP_PID=""
+cat "${EVIDENCE_DIR}/49-sleep.txt"
+[[ "${sleep_rc}" -eq 0 ]] || { echo "error: an app did not sleep or wake as it should" >&2; exit 1; }
+record_scenario "drive-12-sleep" "An app sleeps when nobody uses it and wakes for a page, also through killed and stopped daemons" 0 "passed" \
+  "49-sleep.txt"
 
 python3 - "${EVIDENCE_DIR}" "${RUN_ID}" "${SCENARIOS_LOG}" <<'PY'
 import json, pathlib, sys

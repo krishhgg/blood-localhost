@@ -203,7 +203,7 @@ try:
     making = [pool.submit(project, *x) for x in PROJECTS]
     report = install(); PS = [m.result() for m in making]
     say(f"== 2. {len(PS)} projects, two worktrees each"); check(tool(WORK, "daemon", "start")[0] == 0, "daemon start")
-    # One after another, like a user. The first page of a Next.js app needs much CPU, and "run" waits 15 seconds for it.
+    # One after another, like a user. The first page of a Next.js app needs much CPU, and "run" waits 45 seconds for it.
     for p in PS: side_by_side(p)
     tool(WORK, "list")
     uninstall(report, before)

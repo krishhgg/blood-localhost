@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks that a start waits as long as the limit that the last run saved, also over a minute, by command line and
-over HTTP, and that an app gets 30 seconds if no run gave a limit. Takes a little over a minute, and nearly all of it is
-waiting.
+over HTTP, and that an app gets 30 seconds if no run gave a limit, and a Next.js app 45. Takes a little over a minute,
+and nearly all of it is waiting.
 
 Usage: verify-slow-start.py <bdev>
 """
@@ -46,14 +46,14 @@ def main(bdev, home):
                         "--allow-empty", "-m", "x"], check=True)
         return repo
 
-    def run(repo, *command, limit=()):
+    def run(repo, *command, limit=(), adapter="custom"):
         began = time.monotonic()
-        ran = cli("run", "--cwd", repo, "--adapter", "custom", *limit, "--state-dir", state, "--json", "--", *command)
+        ran = cli("run", "--cwd", repo, "--adapter", adapter, *limit, "--state-dir", state, "--json", "--", *command)
         return ran, time.monotonic() - began
 
     def preview(name):
         ran, _ = run(checkout(name), "python3", "app.py", delay, limit=("--ready-timeout-ms", LIMIT_MS))
-        assert ran.returncode == 0, ran.stderr
+        assert ran.returncode == 0, ran.stdout + ran.stderr
         target = json.loads(ran.stdout)["preview_id"]
         stopped = cli("stop", target, "--state-dir", state)
         assert stopped.returncode == 0, stopped.stderr
@@ -61,7 +61,7 @@ def main(bdev, home):
 
     def by_cli(target):
         done = cli("start", target, "--state-dir", state, "--json")
-        assert done.returncode == 0, done.stderr
+        assert done.returncode == 0, done.stdout + done.stderr
         return json.loads(done.stdout)
 
     def by_http(target):
@@ -93,6 +93,17 @@ def main(bdev, home):
         ran, took = run(checkout("slow-app"), "python3", "app.py", home / "slow")
         assert ran.returncode == 0 and json.loads(ran.stdout)["ready"] and took > 20, (took, ran)
         return f"an app that answers after 20 seconds is ready without a limit of its own ({took:.1f}s)"
+
+    def next_app():
+        """A stand-in for `next` that needs more than the 30 seconds of the other apps. `bdev run` finds the adapter itself."""
+        (home / "cold").write_text("38")
+        repo = checkout("next-app")
+        program = repo / "next"
+        program.write_text(f"#!{sys.executable}\nimport sys\nsys.argv[1:] = [{str(home / 'cold')!r}]\n{APP}")
+        program.chmod(0o755)
+        ran, took = run(repo, program, "dev", adapter="auto")
+        assert ran.returncode == 0 and json.loads(ran.stdout)["ready"] and took > 38, (took, ran)
+        return f"a Next.js app that answers after 38 seconds is ready without a limit of its own ({took:.1f}s)"
 
     def app_that_ends():
         ran, took = run(checkout("ends"), "python3", "-c", "import sys, time; time.sleep(1); sys.exit(4)")
@@ -133,7 +144,7 @@ def main(bdev, home):
         # The daemon starts four apps at a time. The two slow starts leave two of these places to the other cases.
         with ThreadPoolExecutor() as pool, ThreadPoolExecutor(2) as others:
             slow = pool.map(timed, ("bdev start", "HTTP start"), (by_cli, by_http), targets)
-            default = others.map(checked, (app_without_answer, slow_app, app_that_ends))
+            default = others.map(checked, (next_app, app_without_answer, slow_app, app_that_ends))
             passed = [*slow, *default]
     finally:
         stopped = cli("daemon", "stop", "--state-dir", state)

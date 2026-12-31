@@ -109,6 +109,12 @@ pub struct RuntimeState {
     priv files_short_ns: u64 = 0u64,
     /// Every request that one of the two proxies let through to an app and that has not ended.
     priv open_requests: Vec<OpenRequest> = [],
+    /// Runs that a request was open to until just now.
+    priv just_used: Vec<str> = [],
+    priv idle_clocks: Vec<IdleClock> = [],
+    priv next_idle_check_ns: u64 = 0u64,
+    priv wakes: Vec<Wake> = [],
+    priv last_wake: u64 = 0u64,
     pub recovery_report: RecoveryReport,
 }
 
@@ -1079,8 +1085,7 @@ pub fn reconcile_live_launches_against_store_with_store(
     for i in 0u64..snap.launch_records.len() {
         let rec = snap.launch_records[i]
         let is_removed = is_service_removed_in_store(rt.store, rec.service_id)
-        let is_stopping = rec.phase is bdev.identity.PersistedLaunchPhase.Stopping
-            | bdev.identity.PersistedLaunchPhase.Draining
+        let is_stopping = is_being_stopped(rec.phase)
         let is_orphaned = rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned
         if is_removed || is_stopping || is_orphaned {
             to_reconcile.push(rec.clone())
@@ -1093,14 +1098,10 @@ pub fn reconcile_live_launches_against_store_with_store(
         let sid = bdev.kernel.ServiceId { value: rec.numeric_service_id }
         let inc = bdev.kernel.Incarnation { value: rec.incarnation }
         let latest = rt.store.generation_for(rec.service_id)
-        let next_gen = if rec.phase is bdev.identity.PersistedLaunchPhase.Stopping { latest } else { latest + 1u64 }
+        let next_gen = if is_being_stopped(rec.phase) { latest } else { latest + 1u64 }
         let is_removed = is_service_removed_in_store(rt.store, rec.service_id)
         let is_orphaned = rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned
-        let target_final = if is_removed {
-            bdev.contract.LifecycleState.Removed
-        } else {
-            bdev.contract.LifecycleState.Stopped
-        }
+        let target_final = if is_removed { bdev.contract.LifecycleState.Removed } else { end_of_stop(rec.phase) }
 
         if is_orphaned {
             retain_orphan_quarantine(mut rt.supervisor, mut rt.ports, sid, inc, rec.attempt, rec.port)
@@ -1148,7 +1149,7 @@ pub fn reconcile_live_launches_against_store_with_store(
             }
             // The stop worker tries these again at its own pace. Every request comes through here,
             // and claiming the launch would refuse the very stop that the request asks for.
-            if rt.stops_in_background && rec.phase is bdev.identity.PersistedLaunchPhase.Stopping { continue }
+            if rt.stops_in_background && is_being_stopped(rec.phase) { continue }
             let job = claim_stop_with_store(mut rt, rec, handle, next_gen, target_final, failure)?
             queue_stop_with_store(mut rt, job)?
             continue
@@ -1156,7 +1157,7 @@ pub fn reconcile_live_launches_against_store_with_store(
 
         // Taken in earlier, without a place in the supervisor. Its job has the count of the checks.
         if earlier is .Some(stop) {
-            if rt.stops_in_background && rec.phase is bdev.identity.PersistedLaunchPhase.Stopping { continue }
+            if rt.stops_in_background && is_being_stopped(rec.phase) { continue }
             let job = claim_stop_with_store(mut rt, rec, stop.handle, next_gen, target_final, failure)?
             queue_stop_with_store(mut rt, job)?
             continue
@@ -2661,12 +2662,20 @@ priv fn run_server_with_barrier(
                         if !(checkout_ch.try_send(group.clone()) is .Ok(_)) { break }
                         checkout_group_accepted(mut rt, group)
                     }
-                    let next: Option<StopWork> = provide { bdev.identity.Store.AlreadyLocked } { next_stop_work(mut rt) }
+                    let next: Option<StopWork> = provide { bdev.identity.Store.AlreadyLocked } {
+                        claim_idle_apps_with_store(mut rt)
+                        next_stop_work(mut rt)
+                    }
                     if next is .Some(work) && stop_ch.try_send(work.clone()) is .Ok(_) {
                         stop_work_accepted(mut rt, work)
                     }
                     std.mem.replace<Vec<str>>(mut rt.revoked_runs, [])
                 })
+                if test_barrier is .Some(b) && b.open_now is .Some(count) {
+                    let n = std.sync.Shared.with_mutex<RuntimeState, u64>(shared_rt, |mut rt: RuntimeState| -> u64 { rt.open_requests.len() })
+                    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(count, |c: std.sync.Atomic<u64>| { c.store(n, std.sync.Ordering.SeqCst) })
+                }
+                offer_wakes(shared_rt, queues)
                 revoke_streams(http_revoked, http_waker, revoked)
                 revoke_streams(https_revoked, https_waker, revoked)
                 if !control_socket_exists(sock_spec.socket_path) {
@@ -4596,7 +4605,12 @@ priv fn run_control_worker(
         }
 
         item.req.oldest_launch = oldest_launch(arrivals)
-        let _ = answer_control_item(shared_rt, move item, unix_reply_sink)
+        if item.req.wakes is .Some(preview_id) {
+            run_wake(shared_rt, preview_id, arrival)
+            release_control_work_item(move item)
+        } else {
+            let _ = answer_control_item(shared_rt, move item, unix_reply_sink)
+        }
         if is_launch { launch_left(arrivals, arrival) }
         wake_opt_waker(main_waker_opt)
     }
@@ -4745,6 +4759,12 @@ pub fn execute_control_request_shared(
                     message: "Invalid service run request JSON (expected ${expected}).",
                 })
             },
+        }
+        if !is_sleep_time(parsed.sleep_after_ms) {
+            return error_json_response(Error.BadRequest {
+                code: "INVALID_SLEEP_AFTER",
+                message: "sleep_after_ms must be 0 for off, or whole seconds in milliseconds, from 1000 to 31536000000.",
+            })
         }
         return match execute_run_service_shared(shared_rt, parsed, req.arrival) {
             Result.Ok((snap, became_ready)) => encode_launch_snapshot_response(shared_rt, snap, became_ready),
