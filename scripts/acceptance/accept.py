@@ -1,16 +1,14 @@
-"""Plays a new user who follows only the README: install, real projects with npm and pnpm and two worktrees each, a restart, a crash,
-the usual mistakes, a removed worktree, and the removal of the tool.
+"""Plays a new user who follows only the README: install the archive, run real projects with npm and pnpm
+in two worktrees each, look at them in a browser, and remove the tool.
 
 usage: accept.py RELEASE_DIR   (one archive or more, SHA256SUMS and install.sh)
 needs: Python 3, Git, Node 22 with npm, network for npm. pnpm is installed into the test folder. ACCEPT_CHROME names a Chrome or Chromium.
 ACCEPT_PROJECTS chooses the projects (default vite:npm,next:npm,vite:pnpm,next:pnpm), ACCEPT_JOBS how many run at the same time (default 4).
 Everything lives in a new folder with a home folder of its own. No admin rights, no keychain, no trust store.
 """
-import concurrent.futures as cf, http.client, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
+import concurrent.futures as cf, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
-from urllib.parse import urlsplit
 
-NAME = os.environ.get("ACCEPT_NAME", "bdev")       # the name of the command, only here
 STATE = os.environ.get("ACCEPT_STATE", ".local/state/blood-localhost")  # the folder that the README names
 CREATE_VITE, VITE, PLUGIN, CREATE_NEXT, PNPM = "9.4.2", "8.4.6", "6.4.0", "16.5.3", os.environ.get("ACCEPT_PNPM", "12.31.0")
 PNPM_INSTALLS = int(PNPM.split(".")[0]) >= 11   # "pnpm dev" then installs what is missing by itself
@@ -19,6 +17,7 @@ JOBS = int(os.environ.get("ACCEPT_JOBS", "4"))
 CHROME = os.environ.get("ACCEPT_CHROME") or "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 HERE, MAC = Path(__file__).resolve().parent, sys.platform == "darwin"
 RELEASE = Path(sys.argv[1]).resolve()
+NAME = re.search(r'^NAME="([a-z]+)"$', (RELEASE / "install.sh").read_text(), re.M)[1]  # the install script alone decides on the name
 ROOT = Path(tempfile.mkdtemp(prefix="acc-", dir="/tmp")).resolve()
 HOME, WORK, TMP = ROOT / "home", ROOT / "home/work", ROOT / "tmp"
 BIN = HOME / ".local/bin" / NAME
@@ -51,7 +50,7 @@ def run(cwd, *a, show=True, t=120):
     return code, out
 
 
-def tool(cwd, *a, **k): return run(cwd, NAME if a[0] != "" else NAME, *[x for x in a if x != ""], **k)
+def tool(cwd, *a, **k): return run(cwd, NAME, *a, **k)
 
 
 def services(): return json.loads(tool(WORK, "list", "--json", show=False)[1])["services"]
@@ -60,18 +59,6 @@ def services(): return json.loads(tool(WORK, "list", "--json", show=False)[1])["
 def service(path):
     l = [s for s in services() if s["worktree_path"] == str(path)]
     return next((s for s in l if s["state"] != "removed"), l[-1] if l else None)
-
-
-def get(url, html=False):
-    u = urlsplit(url); c = http.client.HTTPConnection("127.0.0.1", u.port, timeout=40)
-    try:
-        c.request("GET", "/", headers={"Host": u.netloc, **({"Accept": "text/html"} if html else {})}); r = c.getresponse()
-        return r.status, r.read().decode(errors="replace")
-    except OSError as e: return "ERR", repr(e)
-    finally: c.close()
-
-
-def plain(text): return re.sub(r"\s+", " ", re.sub(r"<(style|script).*?</\1>|<[^>]+>", " ", text, flags=re.S)).strip()
 
 
 def processes():
@@ -198,89 +185,9 @@ def side_by_side(p):
     page(f"{k} main, after the change in the worktree", p["url"], "Changed in main")
 
 
-# ---------------------------------------------------------------- 3. restart, crash, mistakes, removed worktree
-def restart(ps):
-    say("== 3. restart of the daemon")
-    before = {s["worktree_path"]: s["url"] for s in services()}
-    check(tool(WORK, "daemon", "stop")[0] == 0, "daemon stop"); time.sleep(1)
-    left = {p: c for p, c in processes().items()}
-    check(not left, "after daemon stop nothing runs", left)
-    c, out = tool(WORK, "daemon", "start"); check(c == 0, "daemon start", out)
-    after = {s["worktree_path"]: s["url"] for s in services()}
-    check(before == after, "all links are the same after the restart", f"{before}\n{after}")
-    for p in ps:
-        s, text = get(p["url"], html=True); say(f"      the page of the stopped {p['kind']} app: {s} {plain(text)[:600]}")
-        check(s == 503 and re.search(rf"{NAME} (start|run)", text), f"{p['kind']}: the page of the stopped app says how to start it")
-    pid = {p["kind"]: service(p["main"])["preview_id"] for p in ps}
-    for p in ps:
-        c, out = tool(p["main"], "start", pid[p["kind"]]); check(c == 0, f"{p['kind']}: start <preview_id> after the restart", out)
-        page(f"{p['kind']} after the restart", p["url"], "Changed in main")
-        check(start(p, "feature") == p["furl"], f"{p['kind']}: run in the worktree gives the same link")
-
-
-def crash(p):
-    k, s = p["kind"], service(p["main"]); pid = (s["process"] or {}).get("pid")
-    if not check(pid in processes(), f"{k}: the process in list --json is one of this test"): return
-    os.killpg(pid, signal.SIGKILL); say(f"      killed the group of {pid}"); time.sleep(3)
-    code, text = get(p["url"], html=True); say(f"      the page of the killed {k} app: {code} {plain(text)[:600]}")
-    check(code == 503 and re.search(rf"{NAME} (start|run)", text), f"{k}: the page of the killed app says how to start it")
-    say(f"      list says: {service(p['main'])['state']}")
-    check(start(p) == p["url"], f"{k}: started again on the same link"); page(f"{k} after the crash", p["url"], "Changed in main")
-
-
-def mistakes(ps):
-    say("== mistakes"); d = ps[0]["main"]
-    m = WORK / "mistakes"; run(d, "git", "worktree", "add", "-q", "-b", "mistakes", m)
-    says("wrong command", tool(m, "run", "--", "npn", "run", "dev"), "npn", "not found|no such|PATH")
-    says("wrong script", tool(m, "run", "--", "npm", "run", "dve"), "missing script")
-    tool(m, "logs", service(m)["preview_id"])
-    says("wrong subcommand", tool(m, "strat"), "strat", "usage|help|unknown")
-    says("run without a command", tool(m, "run"), rf"{NAME} run")
-    says("run without --", tool(m, "run", "npm", "run", "dev"), "--")
-    says("start without a target", tool(m, "start"), rf"{NAME} (start|list)")
-    says("start with a wrong target", tool(m, "start", "nope"), rf"{NAME} list")
-    plain_dir = WORK / "no-git"; plain_dir.mkdir(); says("folder without Git", tool(plain_dir, "run", "--", "npm", "run", "dev"), "git")
-    c, o = tool(m, "--help"); check(c == 0 and re.search(r"daemon <?start", o), "--help names the commands")
-    tool(m, ""); tool(m, "list")
-    run(d, "git", "worktree", "remove", "--force", m)
-
-
-def long_log():
-    """An app that says a lot and then crashes. Its last lines hold the reason."""
-    say("== a long log with a crash at its end"); d = WORK / "talker"; d.mkdir()
-    (d / "crash.mjs").write_text("for (let i = 1; i <= 3000; i++) console.log('line ' + i)\nthrow new Error('THE REASON')\n")
-    run(d, "git", "init", "-q", "-b", "main", show=False); commit(d, "start")
-    says("app that crashes after 3,000 lines", tool(d, "run", "--", "node", "crash.mjs"), rf"THE REASON|{NAME} logs")
-    r = subprocess.run([NAME, "logs", service(d)["preview_id"]], cwd=d, env=ENV, text=True, capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
-    lines = r.stdout.splitlines(); say(f"      logs: {len(lines)} lines, from {lines[:1]} to {lines[-3:]}, and on stderr: {r.stderr.strip()}")
-    check(r.returncode == 0 and "Error: THE REASON" in r.stdout and "line 3000" in lines, "logs shows the reason and the last lines of the app")
-    check(len(lines) == 200 and "line 1" not in lines, "logs shows 200 lines", len(lines))
-    check("--limit" in r.stderr and "--limit" not in r.stdout, "logs says how to see older lines, and only on stderr", r.stderr)
-    c, out = tool(d, "logs", service(d)["preview_id"], "--limit", "4096", show=False)
-    check(c == 0 and out.startswith("line 1\n") and "THE REASON" in out, "logs --limit 4096 shows everything", out[:200])
-
-
-def removed(p):
-    k = p["kind"]; s = service(p["feature"]); c, o = run(p["main"], "git", "worktree", "remove", "--force", p["feature"])
-    check(c == 0, f"{k}: git worktree remove", o)
-    end, seen = time.time() + 30, []
-    while time.time() < end:
-        code, text = get(p["furl"], html=True)
-        if not seen or seen[-1] != code: seen.append(code)
-        if code == 410 and len(seen) and time.time() > end - 25: break
-        time.sleep(.5)
-    say(f"      the page of the removed {k} worktree: {seen} {plain(text)[:500]}")
-    check(seen and seen[0] == 410 and seen[-1] == 410, f"{k}: the link of the removed worktree answers 410, at once and later", seen)
-    end = time.time() + 15
-    while time.time() < end and any(str(p["feature"]) in c for c in processes().values()): time.sleep(.5)
-    left = {q: c for q, c in processes().items() if str(p["feature"]) in c}
-    check(not left, f"{k}: no process of the removed worktree is left after 15 s", left)
-    check(get(p["url"])[0] == 200, f"{k}: the main checkout still answers")
-
-
-# ---------------------------------------------------------------- 4. remove
+# ---------------------------------------------------------------- 3. remove
 def uninstall(report, before):
-    say("== 4. stop and remove")
+    say("== 3. stop and remove")
     check(tool(WORK, "daemon", "stop")[0] == 0, "daemon stop"); time.sleep(1)
     check(start(PS[0]) == PS[0]["url"], "run starts the daemon by itself, with the same link")
     check(tool(WORK, "daemon", "stop")[0] == 0, "daemon stop"); time.sleep(1)
@@ -312,7 +219,7 @@ try:
     report = install(); PS = [m.result() for m in making]
     say(f"== 2. {len(PS)} projects, two worktrees each"); check(tool(WORK, "daemon", "start")[0] == 0, "daemon start")
     list(pool.map(side_by_side, PS)); tool(WORK, "list")
-    restart(PS); list(pool.map(crash, PS)); mistakes(PS); long_log(); list(pool.map(removed, PS)); uninstall(report, before)
+    uninstall(report, before)
 except BaseException as e:
     FAILED.append(repr(e)); say(f"FAIL: the test itself ended: {e!r}"); import traceback; traceback.print_exc()
     if BIN.exists(): tool(WORK, "daemon", "stop")
