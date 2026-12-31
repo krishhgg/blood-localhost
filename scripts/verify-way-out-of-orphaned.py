@@ -10,6 +10,7 @@ from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import subprocess
@@ -63,6 +64,15 @@ def until(done, seconds=10):
     while not done():
         assert time.monotonic() < end, "timed out"
         time.sleep(.02)
+
+
+def crc32c(data):
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = crc >> 1 ^ (0x82F63B78 if crc & 1 else 0)
+    return crc ^ 0xFFFFFFFF
 
 
 def end(pid):
@@ -147,6 +157,23 @@ class Fixture:
         self.json("daemon", "start")
         assert self.service()["state"] == "orphaned", self.service()
         return server
+
+    def from_another_system_start(self):
+        """Changes the saved launch as if the system had started again since. No daemon may run."""
+        change = lambda text: re.subn(r'("system_start_id":")[0-9A-Fa-f-]{36}"', r'\g<1>11111111-2222-4333-8444-555555555555"', text)
+        snapshot, journal = self.state / "state.json", self.state / "journal.jsonl"
+        changed, lines = 0, []
+        for line in journal.read_text().splitlines():
+            seq, size, op = re.fullmatch(r'\{"seq":(\d+),"len":(\d+),"crc32c":"\w+","op":(.*)\}', line).groups()
+            op, count = change(op)
+            changed += count
+            lines.append(f'{{"seq":{seq},"len":{size},"crc32c":"{crc32c(f"{seq}:{size}:{op}".encode()):08x}","op":{op}}}\n')
+        journal.write_text("".join(lines))
+        if snapshot.exists():
+            text, count = change(snapshot.read_text())
+            changed += count
+            snapshot.write_text(text)
+        assert changed, "no launch was saved with the start of the system"
 
     def refused(self, *texts):
         """Nothing changes, nothing is signaled, and each command says why."""
@@ -257,7 +284,21 @@ def unreadable(fx):
     return "a process that cannot be read, and that may be the app's, keeps everything as it is"
 
 
-CASES = {"start": start, "run": run, "stop": stop, "daemon": daemon, "together": together, "port": port, "helper": helper}
+def restart(fx):
+    # Nothing is left after a restart of the system, so a process that looks like a leftover is none.
+    end(fx.given_up("unreadable" if LINUX else "plain"))
+    fx.refused(f"process {fx.helper} (")
+    fx.kill_daemon()
+    fx.from_another_system_start()
+    fx.json("daemon", "start")
+    service = fx.service()
+    assert service["state"] == "stopped" and service["failure"] is None, service
+    fx.runs_again("start", fx.preview)
+    assert fx.left(fx.helper), "the other process was ended"
+    return "after another start of the system nothing blocks the app"
+
+
+CASES = {"start": start, "run": run, "stop": stop, "daemon": daemon, "together": together, "port": port, "helper": helper, "restart": restart}
 if LINUX:
     CASES["unreadable"] = unreadable
 
