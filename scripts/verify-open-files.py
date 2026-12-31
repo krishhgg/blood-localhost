@@ -340,7 +340,7 @@ def full(bdev, base):
         refused = [d.open(kind=kind)[1] for kind in ("http", "https") * 10]
         assert set(refused) == {"closed"} and time.monotonic() - begin < 5, refused
         said = d.done("status", as_json=False)
-        assert "OPEN_FILES_SHORT" in said and "256 files" in said, said
+        assert "OPEN_FILES_SHORT" in said and "256 files" in said and ("open to '" + d.app["preview_id"]) in said, said
         inspected = json.loads(d.done("inspect", d.app["preview_id"]))["diagnostics"]
         assert [i["code"] for i in inspected] == ["OPEN_FILES_SHORT"], inspected
         assert set(json.loads(d.done("status"))) == {"schema", "daemon_id", "event_cursor", "services"}
