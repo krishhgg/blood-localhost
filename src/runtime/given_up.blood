@@ -11,28 +11,77 @@ pub enum GivenUpLook {
     Unread { what: str },
 }
 
+/// When a launch was saved before its start, and when the system had started, both by the wall clock of then.
+@derive(Copy, Eq)
+pub struct LaunchSaveTime {
+    pub unix: i64,
+    pub booted_unix: i64,
+}
+
+/// A process counts as older than a launch only if it began at least this long before. The times are whole
+/// seconds, and Linux cuts one more off when a process began.
+priv const SURELY_OLDER_S: i64 = 4i64
+/// No clock is that far on. A saved time beyond it is wrong.
+priv const LATEST_UNIX_S: i64 = 0xff_ffff_ffffi64
+
+priv const MAC_BOOT_TIME_NAME: str = "kern.boottime"
+
+pub fn launch_save_time() -> Option<LaunchSaveTime> needs { std.sys.Fs, std.sys.Clock, OsProcSys } {
+    // In this order a clock that is set in between makes the launch older, never younger.
+    let booted_unix = system_start_unix()?
+    .Some(LaunchSaveTime { unix: std.sys.Clock.wall().ns / 1_000_000_000i64, booted_unix })
+}
+
+/// When the system started, by the wall clock of now. Setting the clock moves it by as much.
+priv fn system_start_unix() -> Option<i64> needs { std.sys.Fs, OsProcSys } {
+    if !(std.os.target() is .MacOs) {
+        let (unix, _) = linux_read_btime_and_clk()?
+        return .Some(unix)
+    }
+    let name = Vec.filled<u8>(MAC_BOOT_TIME_NAME.len + 1u64, 0u8)
+    for i in 0u64..MAC_BOOT_TIME_NAME.len { name[i] = MAC_BOOT_TIME_NAME.byte(i) }
+    let buf: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    let got = CSizeOut { val: 16u64 }
+    try {
+        let _ = OsProcSys.sysctl_name_read(name.view_of(), mut buf.items.slice_mut(0u64, 16u64), mut got, .None, 0u64)?
+        if got.val == 16u64 { .Some(read_u64_le(buf.view_of(), 0u64).to_i64()) } else { .None }
+    } catch { std.os.Errno { .. } => .None }
+}
+
+/// The last second in which a process can have begun that is surely older than the launch, or 0 if that is
+/// not known. A clock that was set since can be wrong by as much in either direction.
+priv fn surely_older_until(saved: Option<LaunchSaveTime>, booted_now: Option<i64>) -> i64 {
+    let (.Some(at), .Some(now)) = (saved, booted_now) else { return 0i64 }
+    for t in [at.unix, at.booted_unix, now] { if t <= 0i64 || t > LATEST_UNIX_S { return 0i64 } }
+    let moved = if now > at.booted_unix { now - at.booted_unix } else { at.booted_unix - now }
+    let until = at.unix - moved - SURELY_OLDER_S
+    if until > 0i64 { until } else { 0i64 }
+}
+
 /// Looks at every process and at the port. It cannot see two kinds of leftovers: on macOS a program of
 /// the system hides its environment, and any program can clear it. They count if they were on
 /// record, stay in the process group, listen on the port, or have the app's log open.
-pub fn look_at_given_up_launch(launch: PersistedLaunchHandle) -> GivenUpLook needs {
+pub fn look_at_given_up_launch(launch: PersistedLaunchHandle, saved: Option<LaunchSaveTime>) -> GivenUpLook needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, OsProcSys,
 } {
     // The log writer ends just after the last process that can write to the log. One that stays shows that
     // there still is such a process, also if nothing else does.
     for _ in 0u64..5u64 {
         let scan = os_enumerate_basic_procs()
-        let found = look_once(launch, scan)
-        if !(found is GivenUpLook.Gone) || !log_writer_runs(launch, scan.procs) { return found }
+        // Read after the scan: a clock that is set back between the two must not make a process older.
+        let older_until = surely_older_until(saved, system_start_unix())
+        let found = look_once(launch, older_until, scan)
+        if !(found is GivenUpLook.Gone) || !log_writer_runs(launch, older_until, scan.procs) { return found }
         std.sys.Clock.sleep(std.time.millis(50))
     }
     GivenUpLook.Unread { what: "which process still has the app's log open" }
 }
 
-priv fn log_writer_runs(launch: PersistedLaunchHandle, procs: Vec<BasicProcInfo>) -> bool needs {
+priv fn log_writer_runs(launch: PersistedLaunchHandle, older_until: i64, procs: Vec<BasicProcInfo>) -> bool needs {
     std.sys.Fs, std.sys.Process, OsProcSys,
 } {
     // A daemon that ended while it started the app saved only the nonce of its log writer.
-    if launch.log_writer_pid == 0u32 { return unsaved_log_writer_runs(launch, procs) }
+    if launch.log_writer_pid == 0u32 { return unsaved_log_writer_runs(launch, older_until, procs) }
     match os_read_basic_proc(launch.log_writer_pid) {
         BasicProcRead.Live { info } => !info.is_zombie
             && (info.start_unix, info.start_usec) == (launch.log_writer_start_unix, launch.log_writer_start_usec),
@@ -40,7 +89,7 @@ priv fn log_writer_runs(launch: PersistedLaunchHandle, procs: Vec<BasicProcInfo>
     }
 }
 
-priv fn unsaved_log_writer_runs(launch: PersistedLaunchHandle, procs: Vec<BasicProcInfo>) -> bool needs {
+priv fn unsaved_log_writer_runs(launch: PersistedLaunchHandle, older_until: i64, procs: Vec<BasicProcInfo>) -> bool needs {
     std.sys.Fs, std.sys.Process, OsProcSys,
 } {
     let .Some(nonce) = parse_launch_nonce_value(launch.log_writer_nonce_hex) else { return true }
@@ -52,14 +101,16 @@ priv fn unsaved_log_writer_runs(launch: PersistedLaunchHandle, procs: Vec<BasicP
             NonceReadOutcome.NotPresent => (),
             // Not being able to read it does not show that it has ended.
             NonceReadOutcome.AmbiguousOrMalformed => {
-                if !pid_confirmed_exited_or_zombie(cand.pid) && may_come_from(launch, cand, procs) { return true }
+                // It starts before the app, so only the time when the launch was saved says that one is older.
+                if !is_surely_older(cand, older_until) && !pid_confirmed_exited_or_zombie(cand.pid)
+                    && may_come_from(launch, older_until, cand, procs) { return true }
             },
         }
     }
     false
 }
 
-priv fn look_once(launch: PersistedLaunchHandle, scan: ProcEnumSnapshot) -> GivenUpLook needs {
+priv fn look_once(launch: PersistedLaunchHandle, older_until: i64, scan: ProcEnumSnapshot) -> GivenUpLook needs {
     std.sys.Fs, std.sys.Process, std.os.Libc, OsProcSys,
 } {
     let .Some(nonce) = parse_launch_nonce_value(launch.launch_nonce_hex) else {
@@ -84,7 +135,7 @@ priv fn look_once(launch: PersistedLaunchHandle, scan: ProcEnumSnapshot) -> Give
         if start_on_record(launch, cand.pid) is .Some((unix, usec)) && (unix == 0i64 || (cand.start_unix, cand.start_usec) == (unix, usec)) {
             return GivenUpLook.Left { who: name_process(cand.pid) }
         }
-        if !began_with_or_after(launch, cand) { continue }
+        if launch.root_start_unix > 0i64 && !began_with_or_after(launch, older_until, cand) { continue }
         let in_group = launch.root_pgid != 0u32 && cand.pgid == launch.root_pgid && !group_is_new
         // Processes of other users cannot be read, and an app starts none without help.
         if !in_group && probe_signal_control(cand.pid) != .Some(true) { continue }
@@ -93,7 +144,8 @@ priv fn look_once(launch: PersistedLaunchHandle, scan: ProcEnumSnapshot) -> Give
             _ if in_group => return GivenUpLook.Left { who: name_process(cand.pid) },
             NonceReadOutcome.NotPresent => (),
             NonceReadOutcome.AmbiguousOrMalformed => {
-                if unread.is_none() && !pid_confirmed_exited_or_zombie(cand.pid) && may_come_from(launch, cand, scan.procs) { unread = .Some(cand.pid) }
+                if unread.is_none() && began_with_or_after(launch, older_until, cand) && !pid_confirmed_exited_or_zombie(cand.pid)
+                    && may_come_from(launch, older_until, cand, scan.procs) { unread = .Some(cand.pid) }
             },
         }
     }
@@ -121,21 +173,25 @@ priv fn start_on_record(launch: PersistedLaunchHandle, pid: u32) -> Option<(i64,
     .None
 }
 
-priv fn began_with_or_after(launch: PersistedLaunchHandle, proc: BasicProcInfo) -> bool {
+/// If the main process was never recorded, only the time when the launch was saved is known.
+priv fn began_with_or_after(launch: PersistedLaunchHandle, older_until: i64, proc: BasicProcInfo) -> bool {
+    if launch.root_start_unix <= 0i64 { return !is_surely_older(proc, older_until) }
     start_time_not_before(proc.start_unix, proc.start_usec, launch.root_start_unix, launch.root_start_usec)
 }
+
+priv fn is_surely_older(proc: BasicProcInfo, older_until: i64) -> bool { proc.start_unix > 0i64 && proc.start_unix <= older_until }
 
 /// Whether an unreadable process can come from the launch. Its parents tell: one whose own parent has
 /// ended belongs to PID 1 or to another process above this daemon. Any other parent that is older than the
 /// launch, or that readably is not of the launch, started it itself.
-priv fn may_come_from(launch: PersistedLaunchHandle, proc: BasicProcInfo, all: Vec<BasicProcInfo>) -> bool needs {
+priv fn may_come_from(launch: PersistedLaunchHandle, older_until: i64, proc: BasicProcInfo, all: Vec<BasicProcInfo>) -> bool needs {
     std.sys.Fs, std.sys.Process, OsProcSys,
 } {
     let cur = proc
     for _ in 0u64..MAX_TREE_WALK_ITERS {
         let .Some(parent) = find_proc_in_list(all, cur.ppid) else { return true }
         if parent.pid <= 1u32 { return true }
-        if !began_with_or_after(launch, parent) { return is_above_us(parent.pid, all) }
+        if !began_with_or_after(launch, older_until, parent) { return is_above_us(parent.pid, all) }
         if !(os_read_candidate_launch_nonce(parent.pid) is NonceReadOutcome.AmbiguousOrMalformed) { return false }
         cur = parent
     }
