@@ -146,6 +146,15 @@ priv fn send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { std.sy
     std.sys.Net.send(fd, data)?
 }
 
+priv fn io_error_name(kind: std.sys.IoKind) -> str {
+    match kind {
+        std.sys.IoKind.BrokenPipe => "broken pipe",
+        std.sys.IoKind.TimedOut => "timed out",
+        std.sys.IoKind.Other { code } => "os error ${code}",
+        _ => "another I/O error",
+    }
+}
+
 priv fn read_until_eof(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
     let out = std.bytes.Bytes.new()
     loop {
@@ -1859,6 +1868,8 @@ test "regression: early 413 rejection during active upload completes response cl
             linkage: TraceLinkage { preview_id: "reject-413-app", generation: 1u64 },
         }
         let raw_resp = std.bytes.Bytes.new()
+        // Which call of the client failed, and how. Empty: none did.
+        let failed: str = "no control from the proxy"
 
         scope {
             let proxy_task = fork {
@@ -1877,29 +1888,34 @@ test "regression: early 413 rejection during active upload completes response cl
             }
 
             let ctrl_opt = recv_control_opt(ctrl_ch)
-            let ok = match move ctrl_opt {
-                .None => false,
+            match move ctrl_opt {
+                .None => (),
                 .Some(control) => {
                     defer stop_and_release_control(move control)
                     let proxy_port = control.port()
-                    try {
+                    let doing = "connect"
+                    failed = try {
                         let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
                         defer std.sys.Net.close_quiet(move cli)
+                        doing = "send of the head"
                         send_all(cli, "POST /upload-big HTTP/1.1\r\nHost: web.bdev.localhost\r\nContent-Length: 2097152\r\n\r\n")?
                         let chunk = std.bytes.Bytes.with_capacity(32768u64)
                         for _ in 0u64..32768u64 { chunk.push_byte('x') }
                         // Send one partial chunk (may ignore EPIPE if 413 already closed downstream).
                         std.sys.Net.send(cli, chunk.view_of()) ?? ()
-                        raw_resp = read_until_eof(cli)?
-                        true
+                        doing = "read"
+                        loop {
+                            if std.sys.Net.recv_upto(cli, mut raw_resp, 16384u64)? == 0u64 { break }
+                        }
+                        ""
                     } catch {
-                        std.sys.IoError { .. } => false,
+                        std.sys.IoError { kind, .. } => "${doing}: ${io_error_name(kind)} after ${raw_resp.len()} bytes",
                     }
                 },
             }
             let up_res = std.tasks.Task.join(move up_task)
             let proxy_res = std.tasks.Task.join(move proxy_task)
-            assert ok
+            assert failed == ""
             assert up_res.is_ok()
             assert proxy_res.is_ok()
         }
@@ -3349,6 +3365,81 @@ impl RouteResolver for GoneAfterConnectResolver {
     }
 }
 
+/// Every request waits for a start for 300 ms. `/late` looks again all the time and goes on waiting.
+/// The start of any other ends at once, and its next wait lasts 700 ms.
+priv struct SlowStartResolver { pub waker: std.sys.Waker }
+
+impl RouteResolver for SlowStartResolver {
+    fn resolve(mut r: SlowStartResolver, req: RouteRequest) -> RouteDecision {
+        if !req.resuming {
+            r.waker.wake()
+            return RouteDecision.WaitForStart { timeout_ms: 300u64, timed_out: LocalHttpResponse {
+                status: 503u16, content_type: "application/json", extra_headers: [], body: "still starting\n",
+            } }
+        }
+        if req.target != "/late" { return RouteDecision.WaitForAdmission { timeout_ms: 700u64 } }
+        r.waker.wake()
+        RouteDecision.KeepWaiting
+    }
+}
+
+test "a request that waits for a start gets its own answer when the time is over, and the wait after it has its own limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+        let seen: Vec<str> = []
+        let mib = "0123456789abcdef"
+        while mib.len() < 1_048_576u64 { mib = "${mib}${mib}" }
+        scope {
+            let proxy_task = fork {
+                errdefer ctrl_ch.close()
+                let no_tls: Option<tls.TlsServer> = .None
+                let (proxy, ctrl) = BoundProxy.bind(ProxyConfig { bind_port: 0u16, bind_ipv6: false }, move no_tls)?
+                match ctrl_ch.try_send(move ctrl) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { item.stop(); item.release() },
+                }
+                let waker = try { proxy.waker()? } catch {
+                    err => {
+                        proxy.close()
+                        fail err
+                    },
+                }
+                let res = SlowStartResolver { waker: move waker }
+                let loc = NoopLocalHandler {}
+                let obs = NoopObserver {}
+                let run_res: Result<(), std.sys.IoError> = try {
+                    proxy.run_with_local<SlowStartResolver, NoopLocalHandler, NoopObserver>(mut res, mut loc, mut obs)?
+                    Result.Ok(())
+                } catch { err => Result.Err(err) }
+                let SlowStartResolver { waker: used } = move res
+                std.sys.Waker.release(move used)
+                assert run_res.is_ok()
+            }
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    let host = "Host: p-abcd1234.bdev.localhost"
+                    for path in ["/late", "/ended"] {
+                        for (length, part) in [("Content-Length: 5", "hello"), ("Content-Length: ${mib.len()}", mib.clone())] {
+                            let (got, ms) = ask_local(control.port(), "POST $path HTTP/1.1\r\n$host\r\n$length", [part.clone()], 0u64)
+                            let answer = if got.contains("\"BUSY\"") { "busy" } else { got }
+                            let least = if path == "/late" { 300u64 } else { 700u64 }
+                            seen.push("$path $answer ${ms >= least && ms < least + 350u64}")
+                        }
+                    }
+                },
+            }
+            let _ = std.tasks.Task.join(move proxy_task)
+        }
+        assert std.text.join(seen, "\n") == std.text.join([
+            "/late 503 still starting true", "/late 503 still starting true", "/ended busy true", "/ended busy true",
+        ], "\n")
+    }
+}
+
 test "a request that is refused after its app was connected, or that waited in vain, gets the answer, with and without a body" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let (up_listener, up_port) = bind_test_upstream()?
@@ -4047,5 +4138,1015 @@ test "an HTTPS upload goes on when its client takes a waiting reply between two 
         // An assertion would cut the text off.
         if !wrong.is_empty() { std.test.fail_msg(wrong) }
         bundle.wipe_key()
+    }
+}
+
+/// Answers each request once it has the head, says keep-alive, ends its side and reads on. So it never closes a socket that
+/// still holds data, and a client that meets a broken connection met it in bdev. `/gone` ends without an answer.
+/// `/store` answers first and then reads the upload up to `X-Size` bytes, `/store-slow` only after a pause that is longer
+/// than any limit for dropping, and `/store-asked` asks for it with `100 Continue` in the same write as its answer. Stops after `/last`. Returns a line for each request, with the hash of what it stored.
+priv fn answer_early(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let got: Vec<str> = []
+    loop {
+        // A client that failed before `/last` must not keep the test waiting.
+        if !answers_within(listener, 20_000u64)? { fail std.sys.io(std.sys.IoKind.TimedOut, "no further request") }
+        let conn = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let rx = std.bytes.Bytes.new()
+        let head_end = read_head_from_fd(conn, mut rx)?
+        let head = rx.to_str() ?? ""
+        if head.contains(" /store") {
+            let size = std.num.parse_u64(extract_header_value_from_raw(rx.view_of(), "x-size") ?? "0") ?? 0u64
+            let first = if head.contains(" /store-asked ") { "HTTP/1.1 100 Continue\r\n\r\n" } else { "" }
+            send_all(conn, "${first}HTTP/1.1 202 Accepted\r\nContent-Length: 9\r\n\r\nthank you")?
+            if head.contains(" /store-slow ") { std.sys.Clock.sleep(std.time.millis(2_800)) }
+            rx.consume(head_end)
+            while rx.len() < size {
+                if (std.sys.Net.recv_upto(conn, mut rx, 65536u64) ?? 0u64) == 0u64 { break }
+            }
+            got.push(if rx.len() < size { "cut" } else { sha256_hex_lower(rx.view_of()) })
+            if head.contains("/last") { return got }
+            continue
+        }
+        got.push(if head.contains(" /second ") { "the request behind it" } else { "early" })
+        if !head.contains(" /gone ") {
+            send_all(conn, "HTTP/1.1 413 Payload Too Large\r\nConnection: keep-alive\r\nContent-Length: 9\r\n\r\ntoo large")?
+            std.sys.Net.shutdown_write(conn) ?? ()
+            loop {
+                rx.clear()
+                let n = std.sys.Net.recv_upto(conn, mut rx, 65536u64) ?? 0u64
+                if n == 0u64 { break }
+            }
+        }
+        if head.contains(" /last ") { return got }
+    }
+}
+
+/// The status, what the answer says about the connection, and its body.
+priv fn short_answer(raw: std.bytes.Bytes) -> str {
+    let text = raw.to_str() ?? "not UTF-8"
+    let asked = "HTTP/1.1 100 Continue\r\n\r\n"
+    if text.starts_with(asked) && text.len() > asked.len() {
+        let rest = std.bytes.Bytes.new()
+        rest.push_str(text[asked.len()..text.len()])
+        return "100, ${short_answer(rest)}"
+    }
+    let cut = text.find("\r\n\r\n") ?? 0u64
+    if cut < 12u64 { return "no answer" }
+    "${text[9u64..12u64]} ${extract_header_value_from_raw(raw.view_of(), "connection") ?? "-"} ${text[(cut + 4u64)..text.len()]}"
+}
+
+priv fn closed_count(store: std.sync.Shared<std.sync.Mutex<RecordedEvents>>) -> u64 {
+    std.sync.Shared.with_mutex<RecordedEvents, u64>(store, |mut st: RecordedEvents| -> u64 { st.outcomes.len() })
+}
+
+/// What a client does once it has the whole answer: it sends `parts`, `gap_ms` before each, and then leaves if `leave`.
+priv struct LateUpload {
+    head: str,
+    parts: Vec<str> = [],
+    gap_ms: i64 = 5i64,
+    leave: bool = false,
+}
+
+/// Returns the answer, how the client got on afterwards, and how long bdev held the connection: after the last part, or
+/// after the answer if a part could not be sent. A client that stays keeps its socket open until bdev has let go.
+priv fn upload_after_answer(port: u16, up: LateUpload, store: std.sync.Shared<std.sync.Mutex<RecordedEvents>>) -> (str, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let before = closed_count(store)
+    let raw = std.bytes.Bytes.new()
+    let doing: str = "connect"
+    let from = std.sys.Clock.now()
+    let how = try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        send_all(fd, "${up.head}\r\nHost: web.bdev.localhost\r\n\r\n")?
+        doing = "answer"
+        while !has_whole_answer(raw) {
+            if !answers_within(fd, 5_000u64)? || std.sys.Net.recv_upto(fd, mut raw, 16384u64)? == 0u64 { fail std.sys.io(std.sys.IoKind.UnexpectedEof, "") }
+        }
+        from = std.sys.Clock.now()
+        doing = "send"
+        for part in up.parts {
+            std.sys.Clock.sleep(std.time.millis(up.gap_ms))
+            send_all(fd, part)?
+        }
+        from = std.sys.Clock.now()
+        doing = "read"
+        if up.leave { "left" } else {
+            if !answers_within(fd, 5_000u64)? { fail std.sys.io(std.sys.IoKind.TimedOut, "") }
+            while std.sys.Net.recv_upto(fd, mut raw, 16384u64)? > 0u64 { }
+            wait_until_closed(store, before)
+            "clean end"
+        }
+    } catch { std.sys.IoError { kind, .. } => "$doing: ${io_error_name(kind)}" }
+    wait_until_closed(store, before)
+    ("${short_answer(raw)}, $how", (std.sys.Clock.now() - from) / 1_000_000u64)
+}
+
+priv fn has_whole_answer(raw: std.bytes.Bytes) -> bool {
+    let text = raw.to_str() ?? ""
+    text.contains("\r\n\r\n") && (text.contains("too large") || text.contains("thank you") || text.trim().ends_with("}"))
+}
+
+priv fn wait_until_closed(store: std.sync.Shared<std.sync.Mutex<RecordedEvents>>, before: u64) needs { std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    while closed_count(store) == before && std.sys.Clock.now() - began < 8_000_000_000u64 { std.sys.Clock.sleep(std.time.millis(2)) }
+}
+
+/// The same over HTTPS. "clean end" means that the close message of TLS came after the whole answer.
+priv fn upload_after_answer_tls(port: u16, bundle: LocalTlsBundle, up: LateUpload, store: std.sync.Shared<std.sync.Mutex<RecordedEvents>>) -> (str, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let before = closed_count(store)
+    let raw = std.bytes.Bytes.new()
+    let doing: str = "connect"
+    let from = std.sys.Clock.now()
+    let how: str = try {
+        let s = connect_tls_client(std.sys.SocketAddr.localhost(port), "web.bdev.localhost", bundle)?
+        s = tls_write_all(move s, "${up.head}\r\nHost: web.bdev.localhost\r\n\r\n")?
+        doing = "answer"
+        s = loop (cur: tls.io.Stream = move s) {
+            if has_whole_answer(raw) { break move cur }
+            let (next, alive) = tls_read_some(move cur, mut raw)?
+            if !alive { break move next }
+            continue(move next)
+        }
+        from = std.sys.Clock.now()
+        doing = "send"
+        for part in up.parts {
+            std.sys.Clock.sleep(std.time.millis(up.gap_ms))
+            s = tls_write_all(move s, part)?
+        }
+        from = std.sys.Clock.now()
+        doing = "read"
+        if (raw.to_str() ?? "").contains("thank you") {
+            // The app took the whole upload, so the connection stays open and has no end to wait for.
+            s.close()
+            "left"
+        } else {
+            let (last, more) = tls_read_some(move s, mut raw)?
+            if !up.leave { wait_until_closed(store, before) }
+            last.close()
+            if more { "more bytes" } else { "clean end" }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => "$doing: ${io_error_name(kind)}",
+        tls.Error.Io { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | TlsSetupError.TrustStoreFailed | TlsSetupError.RandomFailed | TlsSetupError.CertWrite { .. } | TlsSetupError.BadSan { .. } | TlsSetupError.EmptySanList | TlsSetupError.InvalidCaCert | TlsSetupError.CaKeyMismatch | TlsSetupError.ServerConfig { .. } | tls.BadServerName { .. } => "$doing: TLS error",
+    }
+    wait_until_closed(store, before)
+    ("${short_answer(raw)}, $how", (std.sys.Clock.now() - from) / 1_000_000u64)
+}
+
+priv fn repeated(part: str, count: u64) -> Vec<str> {
+    let parts: Vec<str> = []
+    for _ in 0u64..count { parts.push(part.clone()) }
+    parts
+}
+
+/// `at once` is less than the pause that `run_late_uploads` allows.
+priv fn held(ms: u64) -> str {
+    if ms < 1_000u64 { "at once" } else if ms < 2_400u64 { "after the pause" } else if ms < 5_000u64 { "at the limit" } else { "too long" }
+}
+
+/// Runs every case against one proxy, over HTTPS if there is a bundle. The last case has to ask for `/last`.
+/// Returns a line for each and what the app has to say.
+priv fn run_late_uploads(secure: Option<LocalTlsBundle>, cases: Vec<(str, LateUpload)>) -> (str, Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError } {
+    let (up_listener, up_port) = bind_test_upstream()?
+    defer std.sys.Net.close_quiet(move up_listener)
+    let obs_store = new_event_store()
+    defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+    let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+    defer close_ctrl_channel(move ctrl_ch)
+    let target = RouteTarget {
+        addr: std.sys.SocketAddr.localhost(up_port),
+        linkage: TraceLinkage { preview_id: "early-answer", generation: 1u64 },
+    }
+    // An upload that is dropped may pause for 1 second and lasts 2.5 seconds at most.
+    let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false, tls_close_timeout_ms: 2_500u64, drop_pause_ms: 1_000u64 }
+    let seen: Vec<str> = []
+    let asked: Vec<str> = []
+    scope {
+        let proxy_task = fork {
+            if secure is .Some(bundle) { run_tls_proxy_worker(cfg, bundle, target, ctrl_ch, obs_store)? } else {
+                run_plain_proxy_worker(cfg, target, ctrl_ch, obs_store)?
+            }
+        }
+        let up_task = fork { answer_early(up_listener)? }
+        let ctrl_opt = recv_control_opt(ctrl_ch)
+        match move ctrl_opt {
+            .None => (),
+            .Some(control) => {
+                defer stop_and_release_control(move control)
+                for (name, up) in cases {
+                    let (got, ms) = if secure is .Some(bundle) { upload_after_answer_tls(control.port(), bundle, up, obs_store) } else {
+                        upload_after_answer(control.port(), up, obs_store)
+                    }
+                    // What the system calls a connection that bdev ended by force differs between systems and moments.
+                    let forced = got.replace("os error 54", "broken pipe").replace("os error 104", "broken pipe")
+                    let short = if got.contains("ambiguous-upstream-failure") {
+                        "${got[0u64..9u64]} by bdev, ${got[(got.len() - 9u64)..got.len()]}"
+                    } else if name == "next request behind it" {
+                        forced.replace("read: broken pipe", "no second answer").replace("clean end", "no second answer")
+                    } else { forced }
+                    seen.push(if name == "slow app" { "$name: $short" } else { "$name: $short, ${held(ms)}" })
+                }
+            },
+        }
+        if std.tasks.Task.join(move up_task) is .Ok(n) { asked = n }
+        let _ = std.tasks.Task.join(move proxy_task)
+    }
+    for outcome in std.sync.Shared.with_mutex<RecordedEvents, Vec<TerminalOutcome>>(obs_store, |mut st: RecordedEvents| -> Vec<TerminalOutcome> { st.outcomes.clone() }) {
+        // Only the request that the app left without an answer may count as failed.
+        if !(outcome is TerminalOutcome.Clean) { seen.push("one failed") }
+    }
+    (std.text.join(seen, "\n"), asked)
+}
+
+test "a client that still uploads when its answer is there can send on, reads a clean end, and holds the connection within limits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let kib = "0123456789abcdef"
+        while kib.len() < 32_768u64 { kib = "${kib}${kib}" }
+        let chunks = repeated("8000\r\n${kib}\r\n", 20u64)
+        chunks.push("0\r\n\r\n")
+        let second = repeated(kib, 20u64)
+        second.push("GET /second HTTP/1.1\r\nHost: web.bdev.localhost\r\n\r\n")
+        // The body never ends, and what is there of it looks like a request.
+        let inside: Vec<str> = [kib.clone(), "GET /second HTTP/1.1\r\nHost: web.bdev.localhost\r\n\r\n"]
+        let sized = "HTTP/1.1\r\nContent-Length: 655360"
+        let long = "HTTP/1.1\r\nContent-Length: 2097152"
+        let (seen, asked) = run_late_uploads(.None, [
+            ("whole body", LateUpload { head: "POST /a $sized", parts: repeated(kib, 20u64) }),
+            ("whole chunked body", LateUpload { head: "POST /a HTTP/1.1\r\nTransfer-Encoding: chunked", parts: chunks }),
+            ("next request behind it", LateUpload { head: "POST /a $sized", parts: second }),
+            ("request inside the body", LateUpload { head: "POST /a $sized", parts: inside }),
+            ("app gone without an answer", LateUpload { head: "POST /gone $sized", parts: repeated(kib, 20u64) }),
+            ("client leaves", LateUpload { head: "POST /a $long", parts: repeated(kib, 5u64), leave: true }),
+            ("waits for 100 Continue", LateUpload { head: "POST /a $long\r\nExpect: 100-continue" }),
+            ("sends nothing more", LateUpload { head: "POST /a $long", parts: [kib.clone()] }),
+            ("a byte now and then", LateUpload { head: "POST /last $long", parts: repeated("x", 70u64), gap_ms: 50i64 }),
+        ])?
+        assert seen == std.text.join([
+            "whole body: 413 keep-alive too large, clean end, at once",
+            "whole chunked body: 413 keep-alive too large, clean end, at once",
+            "next request behind it: 413 keep-alive too large, no second answer, at once",
+            "request inside the body: 413 keep-alive too large, clean end, after the pause",
+            "app gone without an answer: 502 close by bdev, clean end, at once",
+            "client leaves: 413 keep-alive too large, left, at once",
+            "waits for 100 Continue: 413 close too large, clean end, at once",
+            "sends nothing more: 413 keep-alive too large, clean end, after the pause",
+            "a byte now and then: 413 keep-alive too large, send: broken pipe, at the limit",
+            "one failed",
+        ], "\n")
+        assert asked == repeated("early", 9u64)
+    }
+}
+
+test "an HTTPS client that still uploads when its answer is there can send on, reads the close message, and holds the connection within limits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let kib = "0123456789abcdef"
+        while kib.len() < 32_768u64 { kib = "${kib}${kib}" }
+        let second = repeated(kib, 20u64)
+        second.push("GET /second HTTP/1.1\r\nHost: web.bdev.localhost\r\n\r\n")
+        let sized = "HTTP/1.1\r\nContent-Length: 655360"
+        let long = "HTTP/1.1\r\nContent-Length: 2097152"
+        let (seen, asked) = run_late_uploads(.Some(mint_default_tls_bundle()?), [
+            ("whole body", LateUpload { head: "POST /a $sized", parts: repeated(kib, 20u64), leave: true }),
+            // After the close message bdev cannot read the text any more, so it does not see where the body ends.
+            ("whole body, client stays", LateUpload { head: "POST /a $sized", parts: repeated(kib, 20u64) }),
+            ("next request behind it", LateUpload { head: "POST /a $sized", parts: second }),
+            ("app gone without an answer", LateUpload { head: "POST /gone $sized", parts: repeated(kib, 20u64), leave: true }),
+            ("waits for 100 Continue", LateUpload { head: "POST /a $long\r\nExpect: 100-continue" }),
+            ("a byte now and then", LateUpload { head: "POST /last $long", parts: repeated("x", 70u64), gap_ms: 50i64 }),
+        ])?
+        assert seen == std.text.join([
+            "whole body: 413 keep-alive too large, clean end, at once",
+            "whole body, client stays: 413 keep-alive too large, clean end, after the pause",
+            "next request behind it: 413 keep-alive too large, no second answer, after the pause",
+            "app gone without an answer: 502 close by bdev, clean end, at once",
+            "waits for 100 Continue: 413 close too large, clean end, at once",
+            "a byte now and then: 413 keep-alive too large, send: TLS error, at the limit",
+            "one failed",
+        ], "\n")
+        assert asked == repeated("early", 6u64)
+    }
+}
+
+priv fn sha_of(parts: Vec<str>) -> str { sha256_hex_lower(std.text.join(parts, "")) }
+
+/// Uploads whose app answers at once and then stores all of it, over HTTPS if there is a bundle.
+priv fn run_stored_uploads(secure: Option<LocalTlsBundle>) -> str needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError } {
+    let sized: Vec<str> = []
+    let chunked: Vec<str> = []
+    for i in 0u64..64u64 {
+        // Every part differs, so a part that is lost, doubled or moved changes the hash.
+        let part = "part ${i + 100u64} "
+        while part.len() < 32_768u64 { part = "$part$part" }
+        let same = part[0u64..32_768u64].clone()
+        chunked.push("8000\r\n$same\r\n")
+        sized.push(same)
+    }
+    chunked.push("0\r\n\r\n")
+    let cut: Vec<str> = []
+    for i in 0u64..5u64 { cut.push(sized[i].clone()) }
+    let head = "HTTP/1.1\r\nX-Size: 2097152\r\nContent-Length: 2097152"
+    let (seen, stored) = run_late_uploads(secure, [
+        ("sized", LateUpload { head: "POST /store $head", parts: sized.clone(), leave: true }),
+        ("chunked", LateUpload { head: "POST /store HTTP/1.1\r\nX-Size: ${std.text.join(chunked, "").len()}\r\nTransfer-Encoding: chunked", parts: chunked.clone(), leave: true }),
+        ("client leaves", LateUpload { head: "POST /store $head", parts: cut.clone(), leave: true }),
+        ("slow app", LateUpload { head: "POST /store-slow $head", parts: sized.clone(), leave: true }),
+        ("app asks and answers", LateUpload { head: "POST /store-asked $head\r\nExpect: 100-continue", parts: sized.clone(), leave: true }),
+        ("app has a limit", LateUpload { head: "POST /last $head", parts: cut.clone(), leave: true }),
+    ])?
+    let whole = sha_of(sized)
+    let whole_chunked = sha_of(chunked)
+    let lines: Vec<str> = []
+    for line in stored { lines.push(if line == whole { "all" } else if line == whole_chunked { "all chunks" } else { line.clone() }) }
+    "$seen\n${std.text.join(lines, ", ")}"
+}
+
+test "an app that answers first and then stores the upload gets every byte of it, over HTTP and HTTPS" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let expected = std.text.join([
+            "sized: 202 keep-alive thank you, left, at once",
+            "chunked: 202 keep-alive thank you, left, at once",
+            "client leaves: 202 keep-alive thank you, left, at once",
+            "slow app: 202 keep-alive thank you, left",
+            // A `100` counts as asking for the body, also if the answer is right behind it.
+            "app asks and answers: 100, 202 keep-alive thank you, left, at once",
+            "app has a limit: 413 keep-alive too large, left, at once",
+            "all, all chunks, cut, all, all, early",
+        ], "\n")
+        assert run_stored_uploads(.None)? == expected
+        let secured = run_stored_uploads(.Some(mint_default_tls_bundle()?))?.replace("clean end", "left")
+        assert secured == expected
+    }
+}
+
+/// Takes each upload whole, answers as the path says, and then waits for bdev to close: it never ends an answer by closing,
+/// except for `/old-close`. Returns a line for each request with its path, the hash of its body, whether it was told to
+/// close, and whether bdev closed the connection soon.
+priv fn answer_and_stay(listener: std.os.Fd, count: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let got: Vec<str> = []
+    for _ in 0u64..count {
+        let conn = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let rx = std.bytes.Bytes.new()
+        let head_end = read_head_from_fd(conn, mut rx)?
+        let path = ((rx.to_str() ?? "").split(" "))[1u64].clone()
+        let told = extract_header_value_from_raw(rx.view_of(), "connection") ?? "nothing"
+        let size = std.num.parse_u64(extract_header_value_from_raw(rx.view_of(), "content-length") ?? "0") ?? 0u64
+        rx.consume(head_end)
+        while rx.len() < size {
+            if std.sys.Net.recv_upto(conn, mut rx, 65536u64)? == 0u64 { break }
+        }
+        let hash = sha256_hex_lower(rx.view_of())
+        send_all(conn, match path {
+            "/length" => "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone",
+            "/trailers" => "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\n\r\n4\r\ndone\r\n0\r\nX-Sum: 1\r\n\r\n",
+            "/204" => "HTTP/1.1 204 No Content\r\n\r\n",
+            "/304" => "HTTP/1.1 304 Not Modified\r\nContent-Length: 4\r\n\r\n",
+            "/hints" => "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone",
+            "/empty" => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "/says-close" => "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\ndone",
+            "/old" => "HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\ndone",
+            _ => "HTTP/1.0 200 OK\r\n\r\ndone",
+        })?
+        if path == "/old-close" {
+            got.push("$path $hash $told")
+            continue
+        }
+        rx.clear()
+        let soon = answers_within(conn, 1_000u64)? && (std.sys.Net.recv_upto(conn, mut rx, 16u64) ?? 0u64) == 0u64
+        got.push("$path $hash $told, ${if soon { "closed" } else { "left open" }}")
+    }
+    got
+}
+
+/// Sends one upload after the other on one connection, without waiting for the answers, and reads until bdev ends it.
+/// Returns each answer as its status, what it says about the connection, and its body.
+priv fn uploads_in_a_row(port: u16, paths: Vec<str>, body: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    let raw = std.bytes.Bytes.new()
+    let end: str = try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        for i in 0u64..paths.len() {
+            let last = if i + 1u64 == paths.len() && i > 0u64 { "Connection: close\r\n" } else { "" }
+            send_all(fd, "POST ${paths[i]} HTTP/1.1\r\nHost: web.bdev.localhost\r\n${last}Content-Length: ${body.len()}\r\n\r\n$body")?
+        }
+        loop {
+            if !answers_within(fd, 3_000u64)? { break "no end" }
+            if std.sys.Net.recv_upto(fd, mut raw, 16384u64)? == 0u64 { break "clean end" }
+        }
+    } catch { std.sys.IoError { kind, .. } => io_error_name(kind) }
+    let answers: Vec<str> = []
+    for part in (raw.to_str() ?? "not UTF-8").split("HTTP/1.1 ") {
+        if part.len() == 0u64 { continue }
+        let answer = std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 $part"))
+        answers.push(short_answer(answer).replace("\r\n", "|"))
+    }
+    answers.push("$end ${if std.sys.Clock.now() - from < 1_000_000_000u64 { "at once" } else { "late" }}")
+    answers
+}
+
+test "bdev finds the end of an answer to an upload by itself and then closes the app's connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let body = "0123456789abcdef"
+        while body.len() < 65_536u64 { body = "${body}${body}" }
+        let (up_listener, up_port) = bind_test_upstream()?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let obs_store = new_event_store()
+        defer std.sync.Shared.release_mutex<RecordedEvents>(move obs_store)
+        let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+        defer close_ctrl_channel(move ctrl_ch)
+        let target = RouteTarget {
+            addr: std.sys.SocketAddr.localhost(up_port),
+            linkage: TraceLinkage { preview_id: "answer-ends", generation: 1u64 },
+        }
+        let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false }
+        // What the app says about its own connection is no reason to end the client's once the upload is through.
+        let in_a_row: Vec<str> = ["/length", "/trailers", "/204", "/304", "/hints", "/empty", "/says-close", "/old", "/length"]
+        let seen: Vec<str> = []
+        let asked: Vec<str> = []
+        scope {
+            let proxy_task = fork { run_plain_proxy_worker(cfg, target, ctrl_ch, obs_store)? }
+            let up_task = fork { answer_and_stay(up_listener, 10u64)? }
+            let ctrl_opt = recv_control_opt(ctrl_ch)
+            match move ctrl_opt {
+                .None => (),
+                .Some(control) => {
+                    defer stop_and_release_control(move control)
+                    seen.push(std.text.join(uploads_in_a_row(control.port(), in_a_row, body), "\n"))
+                    seen.push(std.text.join(uploads_in_a_row(control.port(), ["/old-close"], body), "\n"))
+                },
+            }
+            if std.tasks.Task.join(move up_task) is .Ok(n) { asked = n }
+            let _ = std.tasks.Task.join(move proxy_task)
+        }
+        assert std.text.join(seen, "\n") == std.text.join([
+            "200 keep-alive done",
+            "200 keep-alive 4|done|0|X-Sum: 1||",
+            "204 keep-alive ",
+            "304 keep-alive ",
+            "100 - ",
+            "103 - ",
+            "200 keep-alive done",
+            "200 keep-alive ",
+            "200 keep-alive done",
+            "200 keep-alive done",
+            "200 close done",
+            "clean end at once",
+            "200 close done",
+            "clean end at once",
+        ], "\n")
+        let hash = sha_of([body.clone()])
+        let expected: Vec<str> = []
+        for path in in_a_row { expected.push("$path $hash nothing, closed") }
+        expected.push("/old-close $hash nothing")
+        assert std.text.join(asked, "\n") == std.text.join(expected, "\n")
+    }
+}
+
+/// Answers with `said` once it has the head and then holds the upload, until `go` is 1: then it reads to the end. 2: it only ends.
+priv fn hold_upload(listener: std.os.Fd, said: str, go: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let conn = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let rx = std.bytes.Bytes.new()
+    let _ = read_head_from_fd(conn, mut rx)?
+    send_all(conn, said)?
+    let began = std.sys.Clock.now()
+    while load_go(go) == 0u64 && std.sys.Clock.now() - began < 20_000_000_000u64 { std.sys.Clock.sleep(std.time.millis(2)) }
+    while load_go(go) == 1u64 {
+        rx.clear()
+        if (std.sys.Net.recv_upto(conn, mut rx, 65536u64) ?? 0u64) == 0u64 { return }
+    }
+}
+
+priv fn load_go(go: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(go, |g: std.sync.Atomic<u64>| -> u64 { g.load(std.sync.Ordering.Acquire) })
+}
+
+priv fn store_go(go: std.sync.Shared<std.sync.Atomic<u64>>, value: u64) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(go, |g: std.sync.Atomic<u64>| { g.store(value, std.sync.Ordering.Release) })
+}
+
+priv fn open_client(port: u16, secure: Option<LocalTlsBundle>) -> http.Duplex needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let id = http.ConnId { slot: 0u32, gen: 1u32 }
+    if secure is .Some(bundle) {
+        let stream = try { connect_tls_client(addr, "web.bdev.localhost", bundle)? } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            _ => fail std.sys.io(std.sys.IoKind.Invalid, "TLS"),
+        }
+        return http.Duplex.from_tls(id, move stream, std.bytes.Bytes.new())
+    }
+    let fd = std.sys.Net.connect(addr, .None)?
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    http.Duplex.from_fd(id, move fd, std.bytes.Bytes.new())
+}
+
+priv fn writable_within(fd: i32, ms: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Writable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut poller, mut ready, .Some(ms * 1_000_000u64))?
+    !ready.is_empty()
+}
+
+/// Sends `text` `times` times without its first `done` bytes, or until nobody has taken anything for 300 ms. Returns how much of
+/// it was taken by then.
+priv fn send_until_blocked(move d: http.Duplex, text: str, times: u64, done: u64) -> (http.Duplex, u64) needs { std.sys.Net, std.sys.Poll } {
+    let sent = done
+    let whole = text.len() * times
+    loop (cur: http.Duplex = move d) {
+        if sent == whole && !cur.wants_write() { break (move cur, sent) }
+        let (next, flow) = if cur.wants_write() {
+            let (flushed, state) = cur.flush()
+            (move flushed, match state {
+                http.DuplexFlush.Done => http.DuplexFlow.Moved { n: 0u64 },
+                http.DuplexFlush.Pending => http.DuplexFlow.Blocked,
+                http.DuplexFlush.Failed { .. } => http.DuplexFlow.Ended,
+            })
+        } else {
+            cur.write(text[(sent % text.len())..text.len()])
+        }
+        match flow {
+            http.DuplexFlow.Moved { n } => {
+                sent += n
+                continue(move next)
+            },
+            http.DuplexFlow.Blocked => if writable_within(next.fd(), 300u64) ?? false { continue(move next) } else { break (move next, sent) },
+            _ => break (move next, sent),
+        }
+    }
+}
+
+/// One word for each request that ended, so none and two show too.
+priv fn name_outcomes(outcomes: Vec<TerminalOutcome>) -> str {
+    let names: Vec<str> = []
+    for one in outcomes {
+        names.push(match one {
+            TerminalOutcome.Clean => "clean",
+            TerminalOutcome.Aborted => "aborted",
+            TerminalOutcome.TimedOut => "timed out",
+        })
+    }
+    "[${std.text.join(names, ", ")}]"
+}
+
+/// An upload to an app that sends `said` and then holds what it gets, and what the client does once nobody takes more of it:
+/// `leaves`, `stays`, `ends its upload`, or `leaves, app goes on`. The proxy ends the request of a client that is gone 1.5
+/// seconds after it saw that. Returns when the request ended and how, or what a client that is still there reads.
+priv fn hold_blocked_upload(secure: Option<LocalTlsBundle>, said: str, then: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError } {
+    let (up_listener, up_port) = bind_test_upstream()?
+    defer std.sys.Net.close_quiet(move up_listener)
+    let store = new_event_store()
+    defer std.sync.Shared.release_mutex<RecordedEvents>(move store)
+    let go = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+    defer std.sync.Shared.release<std.sync.Atomic<u64>>(move go)
+    let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+    defer close_ctrl_channel(move ctrl_ch)
+    let target = RouteTarget {
+        addr: std.sys.SocketAddr.localhost(up_port),
+        linkage: TraceLinkage { preview_id: "held-upload", generation: 1u64 },
+    }
+    let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false, client_check_ms: 50u64, client_gone_ms: 1_500u64 }
+    let part = "0123456789abcdef"
+    while part.len() < 32_768u64 { part = "${part}${part}" }
+    let seen: str = "no proxy"
+    scope {
+        let proxy_task = fork {
+            if secure is .Some(bundle) { run_tls_proxy_worker(cfg, bundle, target, ctrl_ch, store)? } else { run_plain_proxy_worker(cfg, target, ctrl_ch, store)? }
+        }
+        let up_task = fork { hold_upload(up_listener, said, go)? }
+        let ctrl_opt = recv_control_opt(ctrl_ch)
+        match move ctrl_opt {
+            .None => (),
+            .Some(control) => {
+                defer stop_and_release_control(move control)
+                seen = try {
+                    let head = "POST /held HTTP/1.1\r\nHost: web.bdev.localhost\r\nContent-Length: 1073741824\r\n\r\n"
+                    let (d1, _) = send_until_blocked(open_client(control.port(), secure)?, head, 1u64, 0u64)
+                    // The answer stays unread. So the system resets the connection when the client closes it.
+                    let answered = readable_within(d1.fd(), 5_000u64) ?? false
+                    let (d2, sent) = send_until_blocked(move d1, part, 32_768u64, 0u64)
+                    let from = std.sys.Clock.now()
+                    let open: Option<http.Duplex> = if then.starts_with("leaves") {
+                        d2.close()
+                        .None
+                    } else if then == "ends its upload" {
+                        .Some(duplex_plain_half_close(move d2))
+                    } else { .Some(move d2) }
+                    // Long enough for a request that ends to have ended.
+                    let limit = if then == "leaves, app goes on" { 700_000_000u64 } else { 4_000_000_000u64 }
+                    while closed_count(store) == 0u64 && std.sys.Clock.now() - from < limit { std.sys.Clock.sleep(std.time.millis(2)) }
+                    let ms = (std.sys.Clock.now() - from) / 1_000_000u64
+                    let how = if closed_count(store) == 0u64 { "goes on" } else if ms < 1_400u64 { "too early" } else { "in time" }
+                    store_go(go, if then == "leaves, app goes on" { 1u64 } else { 2u64 })
+                    match move open {
+                        .Some(d3) => {
+                            let raw = std.bytes.Bytes.new()
+                            // A TLS record can hold no text.
+                            let d4 = loop (d: http.Duplex = move d3) {
+                                let (next, flow) = duplex_flush_then_read(move d, mut raw, 4096u64)
+                                if flow is http.DuplexFlow.Moved { n } && n == 0u64 { continue(move next) }
+                                // A record of the client can be sent halfway. It goes out now that the app has ended, and is not read before that.
+                                if flow is http.DuplexFlow.Blocked && next.wants_write() && (writable_within(next.fd(), 5_000u64) ?? false) { continue(move next) }
+                                break move next
+                            }
+                            d4.close()
+                            how = "$how, reads ${(raw.to_str() ?? "not UTF-8").split("\r\n")[0u64]}"
+                        },
+                        .None => wait_until_closed(store, 0u64),
+                    }
+                    let outcomes = std.sync.Shared.with_mutex<RecordedEvents, Vec<TerminalOutcome>>(store, |mut st: RecordedEvents| -> Vec<TerminalOutcome> { st.outcomes.clone() })
+                    if then.starts_with("leaves") { how = "$how, ${name_outcomes(outcomes)}" }
+                    if !answered { "no answer" } else if sent == 1_073_741_824u64 { "never blocked" } else { how }
+                } catch { std.sys.IoError { kind, .. } => io_error_name(kind) }
+            },
+        }
+        let _ = std.tasks.Task.join(move up_task)
+        let _ = std.tasks.Task.join(move proxy_task)
+    }
+    seen
+}
+
+test "the request of a client that leaves ends although the app stays and takes no more of the upload, over HTTP and HTTPS" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let whole = "HTTP/1.1 202 Accepted\r\nContent-Length: 9\r\n\r\nthank you"
+        let hints = "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n"
+        let bundle = mint_default_tls_bundle()?
+        let cases: Vec<(Option<LocalTlsBundle>, str, str)> = [
+            (.None, whole.clone(), "leaves"),
+            (.Some(bundle.clone()), whole.clone(), "leaves"),
+            // Without a final answer the upload can block in the same way.
+            (.None, hints, "leaves"),
+            (.None, whole.clone(), "leaves, app goes on"),
+            (.Some(bundle.clone()), whole.clone(), "leaves, app goes on"),
+            (.None, whole.clone(), "stays"),
+            (.Some(bundle.clone()), whole.clone(), "stays"),
+            (.None, whole.clone(), "ends its upload"),
+        ]
+        let seen: Vec<str> = []
+        scope {
+            let runs: Vec<std.tasks.Task<str, std.sys.IoError>> = []
+            for i in 0u64..cases.len() { runs.push(fork { provide { std.tasks.PoolTasks } { hold_blocked_upload(cases[i].0, cases[i].1, cases[i].2)? } }) }
+            std.Vec.drain_with<std.tasks.Task<str, std.sys.IoError>>(move runs) { move t =>
+                seen.push(match std.tasks.Task.join(move t) { .Ok(line) => line.clone(), .Err(_) => "failed" })
+            }
+        }
+        let lines: Vec<str> = []
+        for i in 0u64..cases.len() { lines.push("${cases[i].2}: ${seen[i]}") }
+        assert std.text.join(lines, "\n") == std.text.join([
+            "leaves: in time, [aborted]",
+            "leaves: in time, [aborted]",
+            "leaves: in time, [aborted]",
+            "leaves, app goes on: goes on, [clean]",
+            "leaves, app goes on: goes on, [clean]",
+            "stays: goes on, reads HTTP/1.1 202 Accepted",
+            "stays: goes on, reads HTTP/1.1 202 Accepted",
+            "ends its upload: goes on, reads HTTP/1.1 202 Accepted",
+        ], "\n")
+    }
+}
+
+/// A client that announced `Expect: 100-continue` and stops waiting while the proxy still connects to an app that accepts
+/// nothing: it sends `times` parts of 32 KiB, more than anybody takes before the answer, and reads only once it has sent all.
+/// Returns what it got, and how long the proxy held the connection after that.
+priv fn send_without_continue(secure: Option<LocalTlsBundle>, times: u64) -> str needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError } {
+    let app = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1i32 })?
+    defer std.sys.Net.close_quiet(move app)
+    let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(app)?)
+    // These take the places that the system keeps for connections nobody has accepted.
+    let waiting: Vec<std.os.TcpConnectStart> = []
+    defer std.Vec.drain_with<std.os.TcpConnectStart>(move waiting) { move one => match move one {
+        std.os.TcpConnectStart.Connected { fd } | std.os.TcpConnectStart.InProgress { fd } => std.sys.Net.close_quiet(move fd),
+    } }
+    for _ in 0u64..8u64 { waiting.push(std.sys.Net.connect_start(addr)?) }
+    let store = new_event_store()
+    defer std.sync.Shared.release_mutex<RecordedEvents>(move store)
+    let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+    defer close_ctrl_channel(move ctrl_ch)
+    let target = RouteTarget { addr, linkage: TraceLinkage { preview_id: "never-accepts", generation: 1u64 } }
+    let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false, upstream_connect_timeout_ms: 1_500u64, tls_close_timeout_ms: 5_000u64, drop_pause_ms: 2_500u64 }
+    let part = "0123456789abcdef"
+    while part.len() < 32_768u64 { part = "${part}${part}" }
+    let seen: str = "no proxy"
+    scope {
+        let proxy_task = fork {
+            if secure is .Some(bundle) { run_tls_proxy_worker(cfg, bundle, target, ctrl_ch, store)? } else { run_plain_proxy_worker(cfg, target, ctrl_ch, store)? }
+        }
+        let ctrl_opt = recv_control_opt(ctrl_ch)
+        match move ctrl_opt {
+            .None => (),
+            .Some(control) => {
+                defer stop_and_release_control(move control)
+                seen = try {
+                    let head = "POST /held HTTP/1.1\r\nHost: web.bdev.localhost\r\nExpect: 100-continue\r\nContent-Length: 8388608\r\n\r\n"
+                    let (d1, _) = send_until_blocked(open_client(control.port(), secure)?, head, 1u64, 0u64)
+                    // Only once the proxy has taken the head, or it would see the body together with it.
+                    let from = std.sys.Clock.now()
+                    while std.sync.Shared.with_mutex<RecordedEvents, bool>(store, |mut st: RecordedEvents| -> bool { st.request_ids.is_empty() })
+                        && std.sys.Clock.now() - from < 5_000_000_000u64 { std.sys.Clock.sleep(std.time.millis(1)) }
+                    let (d2, sent) = send_until_blocked(move d1, part, times, 0u64)
+                    let early = readable_within(d2.fd(), 0u64) ?? true
+                    let answered = readable_within(d2.fd(), 5_000u64) ?? false
+                    let (d3, all) = send_until_blocked(move d2, part, times, sent)
+                    from = std.sys.Clock.now()
+                    let raw = std.bytes.Bytes.new()
+                    let end: str = "no end"
+                    let last = loop (d: http.Duplex = move d3) {
+                        let (next, flow) = duplex_flush_then_read(move d, mut raw, 16_384u64)
+                        match flow {
+                            http.DuplexFlow.Moved { .. } => continue(move next),
+                            http.DuplexFlow.Blocked => if readable_within(next.fd(), 5_000u64) ?? false { continue(move next) } else { break move next },
+                            http.DuplexFlow.Ended => end = "clean end",
+                            http.DuplexFlow.Failed { .. } => end = "broken",
+                        }
+                        break move next
+                    }
+                    // The end of the answer comes first. The client stays until the proxy has let go of the connection.
+                    wait_until_closed(store, 0u64)
+                    let ms = (std.sys.Clock.now() - from) / 1_000_000u64
+                    last.close()
+                    let whole = short_answer(raw).contains("upstream-connect-timeout") && has_whole_answer(raw)
+                    if early || !answered { "answered too soon or never" } else if all < 32_768u64 * times { "could not send all" } else {
+                        "${short_answer(raw)[0u64..3u64]} ${if whole { "whole" } else { "cut" }}, $end, ${if ms < 1_500u64 { "at once" } else { "after the pause" }}"
+                    }
+                } catch { std.sys.IoError { kind, .. } => io_error_name(kind) }
+            },
+        }
+        let _ = std.tasks.Task.join(move proxy_task)
+    }
+    seen
+}
+
+test "a client that stops waiting for 100 Continue while the app is being connected still reads the whole 504, over HTTP and HTTPS" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let bundle = mint_default_tls_bundle()?
+        assert send_without_continue(.None, 256u64)? == "504 whole, clean end, at once"
+        // Over HTTPS the proxy does not see where the body ends.
+        assert send_without_continue(.Some(bundle.clone()), 256u64)? == "504 whole, clean end, after the pause"
+        // A client that sent nothing is not waited for.
+        assert send_without_continue(.None, 0u64)? == "504 whole, clean end, at once"
+        assert send_without_continue(.Some(bundle.clone()), 0u64)? == "504 whole, clean end, at once"
+    }
+}
+
+/// Takes a request and does not answer it in time.
+@derive(Copy)
+priv struct LateLocalHandler {}
+
+impl LocalHttpHandler for LateLocalHandler {
+    fn submit_local(mut _h: LateLocalHandler, _conn_idx: u32, _conn_gen: u32, _req: LocalHttpRequest) -> LocalDispatchOutcome {
+        LocalDispatchOutcome.Pending { timeout_ms: .Some(100u64) }
+    }
+
+    fn drain_local_completions(mut _h: LateLocalHandler) -> Vec<LocalHttpCompletion> { [] }
+}
+
+/// Answers most paths with an error of the proxy itself. `/held` waits for that until somebody asks for `/go`.
+priv struct ErrorsResolver {
+    waker: std.sys.Waker,
+    app: u16,
+    open: bool = false,
+    asked_upgrade: bool = false,
+}
+
+impl RouteResolver for ErrorsResolver {
+    fn resolve(mut r: ErrorsResolver, req: RouteRequest) -> RouteDecision {
+        if req.is_upgrade { r.asked_upgrade = true }
+        if req.target == "/go" {
+            r.open = true
+            r.waker.wake()
+        }
+        if req.target == "/held" && !r.open { return RouteDecision.WaitForAdmission { timeout_ms: 20_000u64 } }
+        if req.target == "/respond" {
+            return RouteDecision.Respond { status: 410u16, content_type: "application/json", extra_headers: [], body: "{}" }
+        }
+        if req.target == "/local" { return RouteDecision.HandleLocal { max_body_bytes: 100u64 } }
+        if req.target == "/app" || req.target == "/long" || req.target == "/ws-app" {
+            return RouteDecision.Forward(RouteTarget {
+                addr: std.sys.SocketAddr.localhost(r.app), linkage: TraceLinkage { preview_id: "prv_test", generation: 1u64 },
+            })
+        }
+        RouteDecision.Reject { status: 503u16, code: "not-now", message: "not now" }
+    }
+}
+
+/// Answers one request with 5 bytes of body and keeps the connection until the proxy closes it.
+priv fn answer_five(listener: std.os.Fd) needs { std.sys.Net } {
+    let fd = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => return }
+    defer std.sys.Net.close_quiet(move fd)
+    let raw = std.bytes.Bytes.new()
+    while !(raw.to_str() ?? "").ends_with("hello") { if (std.sys.Net.recv_upto(fd, mut raw, 4096u64) ?? 0u64) == 0u64 { return } }
+    send_all(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") ?? ()
+    while (std.sys.Net.recv_upto(fd, mut raw, 4096u64) ?? 0u64) > 0u64 { () }
+}
+
+/// Accepts one WebSocket upgrade, sends two bytes through it and closes.
+priv fn answer_upgrade(listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    if !(readable_within(listener.borrow().raw_fd(), 5_000u64) ?? false) { return }
+    let fd = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => return }
+    defer std.sys.Net.close_quiet(move fd)
+    let raw = std.bytes.Bytes.new()
+    let _ = read_head_from_fd(fd, mut raw) ?? 0u64
+    let accept = http.websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    send_all(fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n{}") ?? ()
+}
+
+priv fn ask_for_go(port: u16, secure: Option<LocalTlsBundle>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let client = try { open_client(port, secure)? } catch { std.sys.IoError { .. } => return }
+    let (sent, _) = send_until_blocked(move client, "GET /go HTTP/1.1\r\nHost: web.bdev.localhost\r\n\r\n", 1u64, 0u64)
+    let (done, _, _) = read_answer(move sent, "never")
+    done.close()
+}
+
+/// Sends one request whose whole body goes out whatever comes back, and reads only then. `how` can say `chunked`, `short`, `no body`,
+/// `gives up waiting`, for a client that stops waiting for `100 Continue` before the route is known, and `second`, for one
+/// that had another answer on the connection before. Returns what it got, and how long the proxy held the connection.
+priv fn send_to_error(secure: Option<LocalTlsBundle>, path: str, how: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError } {
+    let (app, app_port) = bind_test_upstream()?
+    defer std.sys.Net.close_quiet(move app)
+    let store = new_event_store()
+    defer std.sync.Shared.release_mutex<RecordedEvents>(move store)
+    let ctrl_ch = std.sync.Channel.new<ProxyControl>(1u64)
+    defer close_ctrl_channel(move ctrl_ch)
+    let part = "0123456789abcdef"
+    while part.len() < 32_768u64 { part = "${part}${part}" }
+    let chunked = how.contains("chunked")
+    if chunked { part = "8000\r\n$part\r\n" }
+    if how.contains("short") { part = "hello" }
+    let times = if how.contains("no body") { 0u64 } else if how.contains("short") { 1u64 } else { 256u64 }
+    let length = if chunked { "Transfer-Encoding: chunked\r\n" } else if times == 0u64 { "" } else { "Content-Length: ${part.len() * times}\r\n" }
+    let head = "POST $path HTTP/1.1\r\nHost: web.bdev.localhost\r\n$length"
+    let upgrade = path.starts_with("/ws")
+    if upgrade {
+        if times == 0u64 { length = "Content-Length: 0\r\n" }
+        head = "GET $path HTTP/1.1\r\nHost: web.bdev.localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n$length"
+    }
+    if how.contains("gives up waiting") { head = "${head}Expect: 100-continue\r\n" }
+    if path == "/long" {
+        // The proxy takes this head. What it adds for the app makes it too long.
+        let pad = "0123456789abcdef"
+        while pad.len() < 65_536u64 { pad = "${pad}${pad}" }
+        head = "${head}X-Pad: ${pad[0u64..65_500u64 - head.len()]}\r\n"
+    }
+    head = "$head\r\n"
+    let seen: str = "no proxy"
+    scope {
+        let proxy_task = fork {
+            errdefer ctrl_ch.close()
+            let server: Option<tls.TlsServer> = match secure {
+                .Some(bundle) => try { Option.Some(bundle.build_server()?) } catch { _ => fail std.sys.io(std.sys.IoKind.Invalid, "TLS") },
+                .None => .None,
+            }
+            // The client of a WebSocket waits for this limit itself, so it must end well before that client's own.
+            let close_ms: u64 = if upgrade { 2_500u64 } else { 5_000u64 }
+            let cfg = ProxyConfig { bind_port: 0u16, bind_ipv6: false, tls_close_timeout_ms: close_ms, drop_pause_ms: 2_500u64 }
+            let (proxy, ctrl) = BoundProxy.bind(cfg, move server)?
+            match ctrl_ch.try_send(move ctrl) {
+                .Ok(_) => (),
+                .Err(.Full { item }) | .Err(.Closed { item }) => { item.stop(); item.release() },
+            }
+            let waker = try { proxy.waker()? } catch {
+                err => {
+                    proxy.close()
+                    fail err
+                },
+            }
+            let res = ErrorsResolver { waker: move waker, app: app_port }
+            let loc = LateLocalHandler {}
+            let obs = SharedObserver { state: store.share() }
+            defer obs.release()
+            let run_res: Result<(), std.sys.IoError> = try {
+                proxy.run_with_local<ErrorsResolver, LateLocalHandler, SharedObserver>(mut res, mut loc, mut obs)?
+                Result.Ok(())
+            } catch { err => Result.Err(err) }
+            let ErrorsResolver { waker: used, app: _, open: _, asked_upgrade } = move res
+            std.sys.Waker.release(move used)
+            assert run_res.is_ok()
+            asked_upgrade
+        }
+        let app_task = fork {
+            if how.contains("second") { answer_five(app) }
+            if upgrade && times == 0u64 { answer_upgrade(app) }
+        }
+        let ctrl_opt = recv_control_opt(ctrl_ch)
+        match move ctrl_opt {
+            .None => (),
+            .Some(control) => {
+                defer stop_and_release_control(move control)
+                seen = try {
+                    // A WebSocket whose app has left ends only once its client leaves too.
+                    let ended: u64 = if upgrade && times == 0u64 { 0u64 } else { 1u64 }
+                    let d0 = open_client(control.port(), secure)?
+                    if how.contains("second") {
+                        ended = 2u64
+                        let (d1, _) = send_until_blocked(move d0, "POST /app HTTP/1.1\r\nHost: web.bdev.localhost\r\nContent-Length: 5\r\n\r\nhello", 1u64, 0u64)
+                        let (d2, raw, _) = read_answer(move d1, "ok")
+                        d0 = move d2
+                        assert short_answer(raw).starts_with("200 ")
+                    }
+                    let (d1, _) = send_until_blocked(move d0, head, 1u64, 0u64)
+                    let (d2, sent) = if how.contains("gives up waiting") {
+                        // The body must not come together with the head.
+                        let from = std.sys.Clock.now()
+                        while std.sync.Shared.with_mutex<RecordedEvents, bool>(store, |mut st: RecordedEvents| -> bool { st.request_ids.is_empty() })
+                            && std.sys.Clock.now() - from < 5_000_000_000u64 { std.sys.Clock.sleep(std.time.millis(1)) }
+                        let (blocked, sent) = send_until_blocked(move d1, part, times, 0u64)
+                        assert !(readable_within(blocked.fd(), 0u64) ?? true)
+                        ask_for_go(control.port(), secure)
+                        ended = 2u64
+                        assert readable_within(blocked.fd(), 5_000u64) ?? false
+                        (move blocked, sent)
+                    } else { (move d1, 0u64) }
+                    let (d3, all) = send_until_blocked(move d2, part, times, sent)
+                    let (d4, _) = send_until_blocked(move d3, if chunked { "0\r\n\r\n" } else { "" }, 1u64, 0u64)
+                    let from = std.sys.Clock.now()
+                    let (last, raw, end) = read_answer(move d4, "never")
+                    // The client stays until the proxy has let go of the connection.
+                    while closed_count(store) < ended && std.sys.Clock.now() - from < 8_000_000_000u64 { std.sys.Clock.sleep(std.time.millis(2)) }
+                    let ms = (std.sys.Clock.now() - from) / 1_000_000u64
+                    let let_go = closed_count(store) >= ended
+                    last.close()
+                    let asked_app = upgrade && times > 0u64 && (readable_within(app.borrow().raw_fd(), 0u64) ?? true)
+                    if !let_go { "never let go, ${closed_count(store)} of $ended ended" }
+                    else if asked_app { "the app got a connection" }
+                    else if upgrade && times > 0u64 && !(raw.to_str() ?? "").contains("websocket-with-body") { "another answer: ${short_answer(raw)}" }
+                    else if all < part.len() * times { "could not send all, $end" } else {
+                        "${short_answer(raw)[0u64..3u64]} ${if has_whole_answer(raw) { "whole" } else { "cut" }}, $end, ${if ms < 1_500u64 { "at once" } else { "after the pause" }}"
+                    }
+                } catch { std.sys.IoError { kind, .. } => io_error_name(kind) }
+            },
+        }
+        let _ = std.tasks.Task.join(move app_task)
+        // An upgrade with a body must not even be asked about: that alone could look at a checkout.
+        let asked = std.tasks.Task.join(move proxy_task)
+        if times > 0u64 && (asked is Result.Ok(true)) { seen = "the resolver was asked" }
+    }
+    seen
+}
+
+/// Reads until the text ends with `until`, or the connection ends. Returns what came and how it ended.
+priv fn read_answer(move d: http.Duplex, until: str) -> (http.Duplex, std.bytes.Bytes, str) needs { std.sys.Net, std.sys.Poll } {
+    let raw = std.bytes.Bytes.new()
+    let end: str = "no end"
+    let last = loop (cur: http.Duplex = move d) {
+        let (next, flow) = duplex_flush_then_read(move cur, mut raw, 16_384u64)
+        match flow {
+            http.DuplexFlow.Moved { .. } => if (raw.to_str() ?? "").ends_with(until) { break move next } else { continue(move next) },
+            http.DuplexFlow.Blocked => if readable_within(next.fd(), 5_000u64) ?? false { continue(move next) } else { break move next },
+            http.DuplexFlow.Ended => end = "clean end",
+            http.DuplexFlow.Failed { .. } => end = "broken",
+        }
+        break move next
+    }
+    (move last, move raw, end)
+}
+
+test "every error of the proxy after the head reaches a client that still uploads, over HTTP and HTTPS" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let bundle = mint_default_tls_bundle()?
+        let cases: Vec<(str, str, str)> = [
+            ("/reject", "sends on", "503"),
+            ("/reject", "chunked", "503"),
+            ("/reject", "no body", "503"),
+            ("/reject", "second, sends on", "503"),
+            ("/reject", "second, no body", "503"),
+            ("/long", "sends on", "431"),
+            ("/long", "chunked", "431"),
+            ("/held", "gives up waiting", "503"),
+            ("/held", "gives up waiting, chunked", "503"),
+            ("/respond", "chunked", "410"),
+            ("/local", "sends on", "413"),
+            ("/local", "chunked", "400"),
+            // The whole body was taken, and the answer comes too late.
+            ("/local", "short", "503"),
+            // An upgrade with a body is refused before anybody is asked for its route.
+            ("/ws-app", "sends on", "400"),
+            ("/ws-app", "chunked", "400"),
+            ("/ws-app", "no body", "101"),
+        ]
+        let seen: Vec<str> = []
+        let wanted: Vec<str> = []
+        let all: Vec<(Option<LocalTlsBundle>, str, str)> = []
+        for secure in [false, true] {
+            for (path, how, status) in cases {
+                // Over HTTPS the proxy does not see where the body ends. And when an app leaves a WebSocket,
+                // its client can still send for a while.
+                let held = secure && (status == "101" || !how.contains("no body") && how != "short")
+                wanted.push("${if secure { "https" } else { "http" }} $path, $how: $status whole, clean end, ${if held { "after the pause" } else { "at once" }}")
+                all.push((if secure { .Some(bundle.clone()) } else { .None }, path.clone(), how.clone()))
+            }
+        }
+        scope {
+            let runs: Vec<std.tasks.Task<str, std.sys.IoError>> = []
+            for i in 0u64..all.len() { runs.push(fork { provide { std.tasks.PoolTasks } { send_to_error(all[i].0, all[i].1, all[i].2)? } }) }
+            std.Vec.drain_with<std.tasks.Task<str, std.sys.IoError>>(move runs) { move t =>
+                seen.push(match std.tasks.Task.join(move t) { .Ok(line) => line.clone(), .Err(_) => "failed" })
+            }
+        }
+        let lines: Vec<str> = []
+        for i in 0u64..wanted.len() { lines.push("${wanted[i].split(": ")[0u64]}: ${seen[i]}") }
+        assert std.text.join(lines, "\n") == std.text.join(wanted, "\n")
     }
 }
