@@ -53,7 +53,7 @@ Both checkouts now run side by side, each with an address of its own. After `git
 ### Good to know
 
 - After a crash, `bdev stop` or a restart of the daemon, `bdev start <preview_id>` or the same `bdev run` starts the app again. Its address stays the same.
-- If an app does not start, look at `bdev logs <preview_id>`. It starts with the oldest line and stops after 200 lines. `--limit 4096` shows more, and that is the most.
+- If an app does not start, look at `bdev logs <preview_id>`. It shows the last 200 lines. `--limit N` sets how many, up to 4,096 lines and 256 KiB.
 - The addresses are tested in Chrome. A tool that cannot find names under `localhost` can connect to `127.0.0.1` with the same port and send the host of the address in the `Host` header.
 
 ### Remove `bdev`
@@ -153,6 +153,7 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 - Each request opens a new connection to the app, even when the browser reuses its own.
 - About 400 connections to previews can be open at a time. The daemon raises its limit on open files to 1024 and keeps some for its own work. When no place is left, connections that only wait for their next request are closed first. Then new ones are closed at once, and `bdev status` says why. With a lower hard limit there are fewer: 80 with 256 files. A daemon that may already open more than 1024 files keeps that limit and takes more connections.
 - Apps inherit that limit. On a Mac, where a shell usually has 256, an app sees a soft limit of 1024 open files.
+- `bdev list` and the events can be late about an app that stops working while nobody uses it: about a second with one or two apps, and up to about 4 seconds with eight. Requests, `bdev start` and `bdev run` check the app themselves, so they do not wait for that.
 - If a disk hangs without an error, `bdev list`, `status`, `inspect`, `logs` and the state and diagnostics requests can block all previews until it answers.
 - Control requests over HTTP and HTTPS cannot use chunked transfer encoding. Their body can be at most 1 MiB and must arrive within 10 seconds.
 - Over HTTP, `/v1/events` sends the saved events and then ends. Following new events works only on the control socket.
@@ -161,6 +162,7 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 
 **Logs and diagnostics**
 
+- `bdev logs <target>` shows the last 200 lines, or the last N with `--limit N`, up to 4,096 lines and 256 KiB.
 - `bdev logs` shows `?` for every byte that is not valid UTF-8. The original byte is only in the log files.
 - `bdev inspect` looks for hardcoded addresses only in the top folder of the checkout, and only in the first 128 KiB of a file.
 
