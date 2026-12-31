@@ -9,7 +9,7 @@ Contract and worktree identity lets a user inspect the machine-readable `blood-l
 - `register-clones-and-worktrees` assigns distinct repo IDs to independent clones and shared repo IDs with distinct worktree IDs to linked worktrees.
 - `live-revision-tracking` reflects branch switches, branch renames, dirty working trees, detached HEAD, and unborn branches against real Git state without changing preview IDs.
 - `relocation-and-copy-guard` preserves identity across `git worktree move` and defeats `cp -R` admin-dir copies by minting a fresh identity.
-- `readonly-and-nested-tombstone` registers read-only repos gracefully and permanently tombstones deleted nested worktrees with `WORKTREE_REMOVED` (`410`) without falling back to a parent repo or resurrecting tombstoned routes.
+- `readonly-and-nested-tombstone` registers read-only repos gracefully and permanently tombstones deleted nested worktrees with `WORKTREE_REMOVED` (`410`) without falling back to a parent repo or resurrecting tombstoned routes. The message gives the reason and says how to add the checkout again (`bdev run`). After `bdev remove` it does not say that the folder is gone.
 - `unavailable-is-not-removed` answers `503 WORKTREE_METADATA_UNAVAILABLE`, never a tombstone, while a checkout is unreadable, on another device, locked by Git or missing together with its parent folder, and names `bdev remove <preview_id>`. A checkout that only got a new device number keeps its preview ID and URL if its ID file still matches.
 - `concurrent-and-strict-cli` keeps concurrent registrations consistent under file locking and rejects bogus flags, unknown subcommands, and ambiguous selectors on stderr with nonzero exit codes and empty stdout.
 
@@ -18,7 +18,7 @@ Contract and worktree identity lets a user inspect the machine-readable `blood-l
 - Run `bdev --version` or `bdev -V` in a terminal.
 - Run `bdev contract [--json] [--schema-version VER]` in a terminal.
 - Run `bdev register [--path DIR] [--service NAME] [--state-dir DIR] [--json]` inside or targeting a Git worktree.
-- Run `bdev list [--state-dir DIR] [--json]` to inspect all registered previews and tombstones.
+- Run `bdev list [--state-dir DIR] [--json]` to inspect all registered previews and tombstones. As text, `list` and `status` show the whole address with `http://` and the port. Without a daemon, `list` takes the port from the saved `proxy-ports.json` and shows only the host if there is none. The JSON does not change. Every command answers an unknown target with the hint to run `bdev list`.
 - Run `bdev resolve <preview_id|worktree_id|host|branch> [--state-dir DIR] [--json]` to look up a single preview.
 
 ## Driving it with scripts/verify-e2e.sh
