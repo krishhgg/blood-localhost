@@ -33,6 +33,19 @@ HELPER = "import os, sys, time; to = sys.argv[1] + '/' + sys.argv[2]; open(to + 
 # Outlives the main process for as long as its second argument says. Its threads make its own end slower.
 # With "holds" it only writes down that it was asked to end.
 CHILD = "import os, signal, sys, threading, time; main = os.getppid(); sys.argv[3] == 'holds' and signal.signal(signal.SIGTERM, lambda *_: open(sys.argv[1] + '/asked', 'w').close()); [threading.Thread(target=time.sleep, args=(60,), daemon=True).start() for _ in range(16)]\\nto = sys.argv[1] + '/child'; open(to + '.new', 'w').write(str(os.getpid())); os.replace(to + '.new', to)\\nwhile os.getppid() == main: time.sleep(.002)\\ntime.sleep(float(sys.argv[2])); os._exit(0)"
+# Has the same listening socket, and takes requests from it once the main process has ended.
+HEIR = '''import os, socket, sys, time
+main, home, server = os.getppid(), sys.argv[1], socket.socket(fileno=int(sys.argv[2]))
+server.settimeout(.05)
+open(home + '/heir.new', 'w').write(str(os.getpid())); os.replace(home + '/heir.new', home + '/heir')
+while os.getppid() == main: time.sleep(.002)
+while True:
+    try: conn, _ = server.accept()
+    except OSError: continue
+    open(home + '/forwarded', 'w').close()
+    conn.sendall(b'HTTP/1.1 200 OK\\\\r\\\\nContent-Length: 4\\\\r\\\\nConnection: close\\\\r\\\\n\\\\r\\\\nheir')
+    conn.close()
+'''
 def start(name, **kind): subprocess.Popen([sys.executable, "-c", HELPER, home, name], **kind)
 def orders():
     while True:
@@ -44,6 +57,9 @@ def orders():
             order = open(home + "/start-child").read().split()
             os.remove(home + "/start-child")
             subprocess.Popen([sys.executable, "-c", CHILD, home, *order])
+        if os.path.exists(home + "/start-heir"):
+            os.remove(home + "/start-heir")
+            subprocess.Popen([sys.executable, "-c", HEIR, home, str(server.fileno())], pass_fds=[server.fileno()])
         if os.path.exists(home + "/start-helpers"):
             os.remove(home + "/start-helpers")
             start("own-session", start_new_session=True)
@@ -292,6 +308,29 @@ def foreign(fx):
     return f"{APPS} foreign listeners got no request, and each app was not ready within {max(times) * 1000:.0f} ms"
 
 
+def inherited(fx):
+    """A verified child has the same listening socket and the main process ends. No request may reach the child."""
+    for app in fx.apps:
+        (app.home / "start-heir").touch()
+    until(lambda: all((app.home / "heir").exists() for app in fx.apps))
+    time.sleep(5)  # The daemon has looked at each app once by then, so it knows the child.
+    times, longest = [], 0
+    for app in fx.apps:
+        assert app.request() == (200, "app")
+        old = app.snap["process"]["pid"]
+        os.kill(old, signal.SIGKILL)
+        until(lambda: old not in fx.left(app.home))
+        begun = time.monotonic()
+        answer = app.request()
+        longest = max(longest, time.monotonic() - begun)
+        assert answer[0] == 503 and not (app.home / "forwarded").exists(), answer
+        until(lambda: fx.state_of(app) == "starting", 1.5)
+        times.append(time.monotonic() - begun)
+        assert app.request()[0] == 503 and not (app.home / "forwarded").exists()
+        assert fx.left(app.home) == [int((app.home / "heir").read_text())]
+    return f"{APPS} children that kept the port got no request, their apps answered 503 within {longest * 1000:.0f} ms and were not ready within {max(times) * 1000:.0f} ms"
+
+
 def helper(fx):
     """Processes that were started just before the stop have not been seen by any look yet."""
     for app in fx.apps:
@@ -304,7 +343,7 @@ def helper(fx):
     return f"{APPS} stopped apps left none of the two helpers behind that each had started just before"
 
 
-CASES = {"crashed": crashed, "ending": ending, "killed": killed, "stays": stays, "stopping": stopping, "foreign": foreign, "helper": helper}
+CASES = {"crashed": crashed, "ending": ending, "killed": killed, "stays": stays, "stopping": stopping, "foreign": foreign, "inherited": inherited, "helper": helper}
 
 
 def main():
