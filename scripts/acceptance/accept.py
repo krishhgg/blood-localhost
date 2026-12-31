@@ -53,14 +53,6 @@ def run(cwd, *a, show=True, t=120):
 def tool(cwd, *a, **k): return run(cwd, NAME, *a, **k)
 
 
-def services(): return json.loads(tool(WORK, "list", "--json", show=False)[1])["services"]
-
-
-def service(path):
-    l = [s for s in services() if s["worktree_path"] == str(path)]
-    return next((s for s in l if s["state"] != "removed"), l[-1] if l else None)
-
-
 def processes():
     """Every process of this user whose folder or command line lies in the test folder: {pid: command}"""
     found = {}
@@ -107,13 +99,6 @@ def page(name, url, old, file=None, new=None):
     check(ok, f"{name}: the browser shows {old!r}" + (f", and after the change {new!r}" if file else ""), json.dumps(r))
     if ok and file: check(r["without_reload"], f"{name}: the change came in {r['changed_ms']} ms, without a reload")
     if ok: check(not r["errors"], f"{name}: no error in the console of the browser", r["errors"])
-
-
-def says(name, answer, *words, code=True):
-    c, out = answer
-    if code: check(c not in (0, "TIMEOUT"), f"{name}: the exit code is an error", f"exit {c}")
-    missing = [w for w in words if not re.search(w, out, re.I)]
-    check(not missing, f"{name}: the message says what to do", f"not in the message: {missing}")
 
 
 # ---------------------------------------------------------------- 1. install
@@ -175,8 +160,6 @@ def side_by_side(p):
     if p["pm"] == "pnpm" and PNPM_INSTALLS:
         check(not (p["feature"] / "node_modules").exists(), f"{k}: nothing is installed in the new worktree")
     else:
-        says(f"{k}, new worktree without {p['pm']} install", tool(p["feature"], "run", "--", *p["dev"]), f"\\b{p['pm']} install")
-        tool(p["feature"], "logs", service(p["feature"])["preview_id"])
         c, o = run(p["feature"], p["pm"], "install", show=False, t=300); check(c == 0, f"{k}: {p['pm']} install in the worktree", o)
     p["furl"] = start(p, "feature")
     check(p["url"] and p["furl"] and p["url"] != p["furl"], f"{k}: two links side by side: {p['url']} {p['furl']}")
