@@ -1406,6 +1406,10 @@ python3 "${REPO_ROOT}/scripts/verify-cli-worktrees.py" "${BDEV_BIN}" | tee "${EV
 record_scenario "drive-12-cli-worktrees" "Caller-relative run, guarded offline removal and read-only targeted queries" 0 "passed" \
   "49-cli-worktrees.txt"
 
+python3 "${REPO_ROOT}/scripts/verify-error-pages.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-error-pages.txt"
+record_scenario "drive-12-error-pages" "A readable page for a browser and unchanged JSON for programs when a preview cannot be shown" 0 "passed" \
+  "49-error-pages.txt"
+
 python3 "${REPO_ROOT}/scripts/verify-tree-metrics.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-tree-metrics.txt"
 record_scenario "drive-12-tree-metrics" "Memory and CPU use of an app's whole process tree, checked against the system's own counters" 0 "passed" \
   "49-tree-metrics.txt"
