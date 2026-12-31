@@ -7,6 +7,7 @@ Usage: verify-slow-launches.py <bdev> [case ...]
 """
 
 import http.client
+import itertools
 import json
 import os
 import re
@@ -22,6 +23,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 AT_ONCE, WORKERS = 6, 4
+# Every app gets a port of its own, below those that the system gives to connections and to other daemons. bdev chooses
+# among the latter, and until the app opens it, somebody else can get the same one.
+PORTS = itertools.count(20_000 + os.getpid() % 200 * 50)
 APP = """import http.server, os, pathlib, signal, sys, threading, time
 home, mode = pathlib.Path(sys.argv[1]), sys.argv[2]
 if mode == "holds":
@@ -42,6 +46,17 @@ class App(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer.server_bind = __import__("socketserver").TCPServer.server_bind
 http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_forever()
 """
+
+
+def free_port():
+    """The next of `PORTS` that nobody else on this machine listens on."""
+    for port in PORTS:
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                pass
 
 
 def thread_seconds(pid):
@@ -95,7 +110,10 @@ class Fixture:
 
     def done(self, job, limit=40):
         out, err = job.communicate(timeout=limit)
-        assert job.returncode == 0, (job.args[1:3], job.returncode, " ".join(err.split())[-300:])
+        if job.returncode:
+            logs = "\n".join(f"{log.relative_to(self.root)}: {log.read_text(errors='replace')[-600:]}"
+                             for log in sorted(self.state.rglob("*.log")) if log.stat().st_size)
+            raise AssertionError(job.args[1:3], job.returncode, f"{out} {err}"[-1500:], logs[-3000:])
         return out
 
     def repo(self, name, branch="main"):
@@ -110,7 +128,7 @@ class Fixture:
 
     def run(self, name, mode, limit_ms=60_000):
         repo = self.repo(name)
-        return self.cli("run", "--cwd", repo, "--adapter", "custom", "--ready-timeout-ms", limit_ms, "--state-dir",
+        return self.cli("run", "--cwd", repo, "--adapter", "custom", "--port", free_port(), "--ready-timeout-ms", limit_ms, "--state-dir",
                         self.state, "--json", "--", "python3", "app.py", f"{self.root}/", mode)
 
     def connect(self, limit=10):
@@ -140,7 +158,7 @@ class Fixture:
         return conn
 
     def send_run(self, repo, mode="serves"):
-        return self.send("/v1/services/run", {"cwd": str(repo), "adapter": "custom", "ready_timeout_ms": 20_000,
+        return self.send("/v1/services/run", {"cwd": str(repo), "adapter": "custom", "port": free_port(), "ready_timeout_ms": 20_000,
                                               "command": ["python3", "app.py", f"{self.root}/", mode]})
 
     def arrived(self):
