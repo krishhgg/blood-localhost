@@ -25,9 +25,9 @@ import time
 
 REAL = shutil.which("certutil")
 
-# Runs instead of certutil and tells that somebody did.
+# Runs instead of certutil and tells that somebody did, in one place for every HOME that a case sets.
 CERTUTIL = """#!/bin/sh
-echo "$*" >>"$HOME/certutil-was-run"
+echo "$*" >>%s
 exit 1
 """
 
@@ -68,11 +68,11 @@ class Fixture:
     def __init__(self, binary, home):
         self.binary, self.home, self.state = binary, home, home / "state"
         self.db, self.export = home / ".pki/nssdb", home / ".local/share/ca-certificates"
-        self.tools, self.begun = home / "tools", []
+        self.tools, self.begun, self.cwd = home / "tools", [], None
         self.tools.mkdir(parents=True)
         self.env = {"HOME": str(home), "PATH": f"{self.tools}:/usr/bin:/bin",
                     **{key: os.environ[key] for key in ("LD_LIBRARY_PATH", "TMPDIR") if key in os.environ}}
-        self.tool("certutil", CERTUTIL)
+        self.tool("certutil", CERTUTIL % shlex.quote(str(home / "certutil-was-run")))
         self.fp = self.tls("init")["ca_fingerprint_sha256"]
         self.nick = f"Blood Localhost Dev CA ({self.fp[:16]})"
 
@@ -82,7 +82,7 @@ class Fixture:
 
     def raw(self, *args):
         return subprocess.run([self.binary, "tls", *args, "--state-dir", str(self.state)],
-                              env=self.env, text=True, capture_output=True, timeout=30,
+                              env=self.env, cwd=self.cwd, text=True, capture_output=True, timeout=30,
                               start_new_session=True)  # No terminal, so nothing can wait for an answer.
 
     def tls(self, *args):
@@ -426,6 +426,85 @@ def linux_database_untouched(fx):
     assert (fx.db / "cert9.db").read_bytes() == b"not a database" and len(list(fx.db.iterdir())) == 1
 
 
+def linux_browser_folders(fx):
+    """The commands name the database that a browser takes. What is no folder, or cannot be looked at,
+    counts as not there, and stops neither `trust` nor `untrust`."""
+    saved, wrong = fx.state / "tls/tls-state.json", []
+    before = saved.read_bytes()
+
+    def file(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("a file")
+
+    def link(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to("nowhere")
+
+    def closed(path):
+        path.mkdir(parents=True)
+        path.chmod(0)
+
+    old, new = ".pki/nssdb", ".local/share/pki/nssdb"
+    for name, odd, make, data, real in (
+            ("the older database is a file", old, file, None, new),
+            ("the older database is a broken link", old, link, None, new),
+            (".pki is a file", ".pki", file, None, new),
+            (".pki cannot be searched", ".pki", closed, None, new),
+            ("the newer database is a file", new, file, None, None),
+            ("the data folder is /dev/null", None, None, "/dev/null", None),
+            ("the data folder is a file", "data", file, "data", None),
+            ("pki in the data folder is a file", "data/pki", file, "data", None),
+            ("the data folder cannot be searched", "data", closed, "data", None),
+            ("the older database is a link to a folder", None, None, None, old)):
+        home = fx.home / name.replace("/", "")
+        home.mkdir()
+        fx.env["HOME"] = str(home)
+        fx.env.pop("XDG_DATA_HOME", None)
+        if data:
+            fx.env["XDG_DATA_HOME"] = str(home / data)
+        if odd:
+            make(home / odd)
+        if real == old:
+            (home / "elsewhere").mkdir()
+            (home / ".pki").mkdir()
+            (home / old).symlink_to(home / "elsewhere")
+        elif real:
+            (home / real).mkdir(parents=True)
+        saved.write_bytes(before)
+        for step, action, count in (("trust", "exported", 1 if real else 3), ("untrust", "copy_removed", 1)):
+            proc = fx.raw(step, "--json")
+            if proc.returncode:
+                wrong.append(f"{name}: {step} fails with {json.loads(proc.stderr)['error']['code']}")
+                continue
+            done = json.loads(proc.stdout)
+            commands = fx.printed(done)
+            named = shlex.split(commands[-1])[2]
+            if (done["action"], named, len(commands)) != (action, f"sql:{home / (real or old)}", count):
+                wrong.append(f"{name}: {step} gives {done['action']}, {commands}")
+        if list((home / ".local/share/ca-certificates").glob("bdev-ca-*")):
+            wrong.append(f"{name}: the copy is left")
+        if json.loads(saved.read_text())["trusted_ca_fingerprint"]:
+            wrong.append(f"{name}: the record is left")
+        if make is closed:
+            (home / odd).chmod(0o700)
+    assert not wrong, "\n  ".join([""] + wrong)
+
+
+def linux_relative_home(fx):
+    """Every path in the commands is absolute, so they work in any folder."""
+    fx.cwd, fx.env["HOME"] = fx.home, "-foo"
+    home = fx.home / "-foo"
+    make, create, add = map(shlex.split, fx.printed(fx.tls("trust")))
+    db, copy = str(home / ".pki/nssdb"), next((home / ".local/share/ca-certificates").glob("bdev-ca-*"))
+    assert make == ["mkdir", "-p", "-m", "700", "--", db], make
+    assert create[2] == add[2] == f"sql:{db}" and add[-1] == str(copy), (create, add)
+    subprocess.run(make, cwd="/", check=True)
+    assert (home / ".pki/nssdb").stat().st_mode & 0o7777 == 0o700
+    done = fx.tls("untrust")
+    remove, = map(shlex.split, fx.printed(done))
+    assert done["action"] == "copy_removed" and remove[2] == f"sql:{db}" and not copy.exists(), remove
+
+
 def linux_earlier_record(fx):
     """An earlier bdev wrote to the database itself. This one shows the command and forgets the record."""
     saved, old = fx.state / "tls/tls-state.json", fx.home / "earlier/nssdb"
@@ -724,7 +803,8 @@ def main():
     elif sys.platform == "darwin":
         cases += [macos_stand_in, macos_own_copy, rotate_while_asked, untrust_while_asked, killed_while_asked]
     else:
-        cases += [linux_export_only, linux_database_untouched, linux_earlier_record]
+        cases += [linux_export_only, linux_database_untouched, linux_browser_folders, linux_relative_home,
+                  linux_earlier_record]
         if REAL:
             cases.append(linux_printed_commands)
         else:
