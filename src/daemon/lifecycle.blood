@@ -6,7 +6,8 @@ namespace bdev.daemon
 priv const DEFAULT_RUN_READY_PATH: str = "/"
 priv const DEFAULT_RUN_READY_TIMEOUT_MS: u64 = 15_000u64
 priv const DEFAULT_LOGS_LIMIT: u64 = 200u64
-priv const MAX_LOGS_LIMIT: u64 = 4_096u64
+/// The most lines that one answer holds, whatever limit was asked for.
+pub const MAX_LOGS_LIMIT: u64 = 4_096u64
 priv const MAX_LOGS_READ_BYTES: u64 = 262_144u64
 
 /// Phase-1 result handed off to Phase 2 (readiness wait outside `Mutex<RuntimeState>`).
@@ -312,22 +313,56 @@ pub fn execute_run_service_shared(
     std.sys.ProcSys,
     bdev.runtime.OsProcSys,
 } {
-    let phase1_res: Result<LaunchedForWait, Error> = std.sync.Shared.with_mutex<RuntimeState, Result<LaunchedForWait, Error>>(
-        shared_rt,
-        |mut rt: RuntimeState| -> Result<LaunchedForWait, Error> {
-            try {
-                Result.Ok(phase1_prepare_and_spawn_for_run(mut rt, req, arrival)?)
-            } catch {
-                err => Result.Err(err),
-            }
-        },
-    )
-    let launched = match phase1_res {
-        Result.Ok(l) => l,
-        Result.Err(err) => return Result.Err(err),
+    let looks = StartLooks {}
+    loop {
+        let begun: Result<BegunStart, Error> = std.sync.Shared.with_mutex<RuntimeState, Result<BegunStart, Error>>(
+            shared_rt,
+            |mut rt: RuntimeState| -> Result<BegunStart, Error> {
+                try {
+                    Result.Ok(phase1_prepare_and_spawn_for_run(mut rt, req, arrival, looks)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+            },
+        )
+        match begun {
+            Result.Ok(BegunStart.Launched { launched }) => return finish_launch_shared(shared_rt, launched),
+            Result.Ok(BegunStart.LookFirst { seen }) => {
+                looks = look_now_shared(shared_rt, seen, looks)
+            },
+            Result.Err(err) => return Result.Err(err),
+        }
     }
+}
 
-    finish_launch_shared(shared_rt, launched)
+/// What a start or run came to under the mutex.
+priv enum BegunStart {
+    Launched { launched: LaunchedForWait },
+    /// The app may have ended since the last look, or be about to. So look before saying that it runs.
+    LookFirst { seen: ReadyInspection },
+}
+
+/// Inspects one launch outside the mutex and applies what it finds. Looks after the first one wait before,
+/// also outside the mutex. Another look can find more if the main process has ended or cannot be read, or if
+/// the launch changed meanwhile, for example through a periodic look, and this finding was dropped.
+priv fn look_now_shared(
+    shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>, seen: ReadyInspection, looks: StartLooks,
+) -> StartLooks needs {
+    std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.ProcSys, bdev.runtime.OsProcSys,
+} {
+    if looks.taken > 0u64 { std.sys.Clock.sleep(std.time.millis(ENDING_LOOK_INTERVAL_MS)) }
+    let finding = inspect_ready_launch(seen)
+    let ending = !(finding.standing is bdev.runtime.LaunchStanding.Controlled | bdev.runtime.LaunchStanding.Lost)
+    let next = StartLooks { taken: if ending { looks.taken + 1u64 } else { ENDING_LOOKS }, open: false }
+    // Whether an app that is not ready can be ready again is for its regular checks to say.
+    if !seen.handle.ready_published && !(finding.standing is bdev.runtime.LaunchStanding.Exited
+        | bdev.runtime.LaunchStanding.RootExited) { return next }
+    let applied = std.sync.Shared.with_mutex<RuntimeState, bool>(shared_rt, |mut rt: RuntimeState| -> bool {
+        if !finding_still_fits(rt, finding) { return false }
+        let _ = apply_ready_finding(mut rt, finding)
+        true
+    })
+    if applied { next } else { StartLooks { taken: looks.taken + 1u64, open: true } }
 }
 
 /// Executes a full 3-phase `POST /v1/services/start` for a stopped or failed configured service.
@@ -359,22 +394,26 @@ pub fn execute_start_service_shared(
         Result.Ok(.None) => (),
         Result.Err(err) => return Result.Err(err),
     }
-    let phase1_res: Result<LaunchedForWait, Error> = std.sync.Shared.with_mutex<RuntimeState, Result<LaunchedForWait, Error>>(
-        shared_rt,
-        |mut rt: RuntimeState| -> Result<LaunchedForWait, Error> {
-            try {
-                Result.Ok(phase1_prepare_and_spawn_for_start(mut rt, req, arrival)?)
-            } catch {
-                err => Result.Err(err),
-            }
-        },
-    )
-    let launched = match phase1_res {
-        Result.Ok(l) => l,
-        Result.Err(err) => return Result.Err(err),
+    let looks = StartLooks {}
+    loop {
+        let begun: Result<BegunStart, Error> = std.sync.Shared.with_mutex<RuntimeState, Result<BegunStart, Error>>(
+            shared_rt,
+            |mut rt: RuntimeState| -> Result<BegunStart, Error> {
+                try {
+                    Result.Ok(phase1_prepare_and_spawn_for_start(mut rt, req, arrival, looks)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+            },
+        )
+        match begun {
+            Result.Ok(BegunStart.Launched { launched }) => return finish_launch_shared(shared_rt, launched),
+            Result.Ok(BegunStart.LookFirst { seen }) => {
+                looks = look_now_shared(shared_rt, seen, looks)
+            },
+            Result.Err(err) => return Result.Err(err),
+        }
     }
-
-    finish_launch_shared(shared_rt, launched)
 }
 
 /// Apply the preference before building adapter arguments. The resulting launch
@@ -401,7 +440,8 @@ priv fn phase1_prepare_and_spawn_for_run(
     mut rt: RuntimeState,
     req: RunServiceRequest,
     arrival: u64,
-) -> LaunchedForWait needs {
+    looks: StartLooks,
+) -> BegunStart needs {
     std.sys.Fs,
     std.os.Libc,
     std.sys.Clock,
@@ -437,6 +477,8 @@ priv fn phase1_prepare_and_spawn_for_run(
         }
     }
 
+    provide { bdev.identity.Store.AlreadyLocked } { clear_ended_orphans_with_store(mut rt, reg_snap.service_id)? }
+    if look_before_start(rt, reg_snap.service_id, looks) is .Some(seen) { return BegunStart.LookFirst { seen } }
     ensure_service_not_currently_live(rt, reg_snap.service_id, reg_snap.preview_id)?
 
     // Compute and validate the normalized relative working directory strictly inside the
@@ -525,8 +567,8 @@ priv fn phase1_prepare_and_spawn_for_run(
     let log_dir = service_incarnation_log_dir(rt.store.state_dir(), reg_snap.service_id, min_inc)
 
     provide { bdev.identity.Store.AlreadyLocked } {
-        spawn_prepared_phase1_with_store(mut rt, reg_snap.service_id, reg_snap.preview_id, reg_snap.generation,
-            min_inc, launch_spec, log_dir, now_tick)?
+        BegunStart.Launched { launched: spawn_prepared_phase1_with_store(mut rt, reg_snap.service_id, reg_snap.preview_id, reg_snap.generation,
+            min_inc, launch_spec, log_dir, now_tick)? }
     }
 }
 
@@ -551,7 +593,8 @@ priv fn phase1_prepare_and_spawn_for_start(
     mut rt: RuntimeState,
     req: StartServiceRequest,
     arrival: u64,
-) -> LaunchedForWait needs {
+    looks: StartLooks,
+) -> BegunStart needs {
     std.sys.Fs,
     std.os.Libc,
     std.sys.Clock,
@@ -572,6 +615,8 @@ priv fn phase1_prepare_and_spawn_for_start(
             hint: .None,
         }
     }
+    provide { bdev.identity.Store.AlreadyLocked } { clear_ended_orphans_with_store(mut rt, current.service_id)? }
+    if look_before_start(rt, current.service_id, looks) is .Some(seen) { return BegunStart.LookFirst { seen } }
     ensure_service_not_currently_live(rt, current.service_id, current.preview_id)?
 
     let .Some(saved_spec) = rt.store.find_service_spec(current.service_id) else {
@@ -653,8 +698,8 @@ priv fn phase1_prepare_and_spawn_for_start(
     let log_dir = service_incarnation_log_dir(rt.store.state_dir(), current.service_id, min_inc)
 
     provide { bdev.identity.Store.AlreadyLocked } {
-        spawn_prepared_phase1_with_store(mut rt, current.service_id, current.preview_id, current.generation,
-            min_inc, launch_spec, log_dir, now_tick)?
+        BegunStart.Launched { launched: spawn_prepared_phase1_with_store(mut rt, current.service_id, current.preview_id, current.generation,
+            min_inc, launch_spec, log_dir, now_tick)? }
     }
 }
 
@@ -1226,6 +1271,13 @@ pub fn read_service_logs_locked(
         },
     }
 
+    if req.from_end && req.cursor is .Some(_) {
+        fail Error.BadRequest {
+            code: "INVALID_LOG_CURSOR",
+            message: "A log request can have 'cursor' or 'from_end', not both.",
+        }
+    }
+
     let from_cursor: u64 = match req.cursor {
         .Some(raw) => {
             let trimmed = raw.trim()
@@ -1240,7 +1292,7 @@ pub fn read_service_logs_locked(
                     status: 410u16,
                     code: "CURSOR_EXPIRED",
                     message: "Requested log cursor ${parsed} has expired; earliest available cursor is ${meta.earliest_cursor}.",
-                    hint: .Some("Retry with '--cursor ${meta.earliest_cursor}' or omit '--cursor' to read from the earliest available byte."),
+                    hint: .Some("Retry with '--cursor ${meta.earliest_cursor}' to read from the earliest available byte."),
                 }
             }
             parsed
@@ -1259,7 +1311,11 @@ pub fn read_service_logs_locked(
 
     let secrets = collect_private_secrets_from_runtime(rt)
     let read_res = try {
-        bdev.runtime.read_logs(log_dir, from_cursor, MAX_LOGS_READ_BYTES, secrets)?
+        if req.from_end {
+            bdev.runtime.read_log_end(log_dir, MAX_LOGS_READ_BYTES, limit, secrets)?
+        } else {
+            bdev.runtime.read_logs(log_dir, from_cursor, MAX_LOGS_READ_BYTES, secrets)?
+        }
     } catch {
         bdev.runtime.LogError.CursorExpired { requested_cursor, earliest_available_cursor } => {
             fail Error.HttpRejected {
@@ -1277,7 +1333,8 @@ pub fn read_service_logs_locked(
 
     let (lines, consumed_bytes, hit_limit) = slice_lines_exact_bytes(read_res.bytes.view_of(), limit)
     let actual_next = read_res.from_cursor + consumed_bytes
-    let truncated = hit_limit || actual_next < read_res.available_end_cursor
+    let older_left_out = req.from_end && read_res.from_cursor > read_res.earliest_cursor
+    let truncated = older_left_out || hit_limit || actual_next < read_res.available_end_cursor
 
     ServiceLogsResponse {
         schema: bdev.contract.SCHEMA_VERSION,
@@ -1710,24 +1767,48 @@ priv fn resolve_canonical_dir(path: str, label: str) -> str needs { std.sys.Fs }
     canon
 }
 
+/// How often and how far apart a start looks at an app whose processes may be ending right now.
+priv const ENDING_LOOKS: u64 = 10u64
+priv const ENDING_LOOK_INTERVAL_MS: i64 = 50i64
+
+/// The looks of one start or run so far. There are never more than `ENDING_LOOKS`.
+@derive(Copy)
+priv struct StartLooks {
+    taken: u64 = 0u64,
+    /// No look has told yet whether an app that counts as ready still runs.
+    open: bool = true,
+}
+
+/// The launch that a start has to look at first, after `looks`. One that counts as ready is looked at until
+/// a finding still fit when it was applied. A killed process with several threads needs some time to end, and
+/// until then its app looks like one that left a process behind. So one whose main process has ended gets a few.
+priv fn look_before_start(rt: RuntimeState, service_id: str, looks: StartLooks) -> Option<ReadyInspection> {
+    let .Some(rec) = rt.store.find_launch_record(service_id) else { return .None }
+    if looks.taken >= ENDING_LOOKS { return .None }
+    if looks.open && inspection_of(rt, rec) is .Some(seen) { return .Some(seen) }
+    if !(rec.phase is bdev.identity.PersistedLaunchPhase.Starting
+        | bdev.identity.PersistedLaunchPhase.Running) { return .None }
+    let .Some(handle) = active_launch(rt, rec) else { return .None }
+    if handle.orphaned || handle.confirmed_exited || running_stop(rt, service_id).is_some()
+        || !matches_launch_record(rec, handle) { return .None }
+    if handle.readiness_loss is .Some(bdev.runtime.ReadinessLoss.MainProcessEnded { .. })
+        | .Some(bdev.runtime.ReadinessLoss.IdentityUnreadable) {
+        .Some(ReadyInspection { rec: rec.clone(), handle })
+    } else { .None }
+}
+
 priv fn ensure_service_not_currently_live(
     rt: RuntimeState,
     service_id: str,
     preview_id: str,
 ) fails { Error } {
     // Any record that is left blocks the next launch, also when only the store knows it. So a service
-    // never gets a second one. `bdev stop` ends each of them, and `bdev remove` an orphaned one.
+    // never gets a second one. `bdev stop` ends each of them. An orphaned one has just been looked at again.
     let .Some(rec) = rt.store.find_launch_record(service_id) else {
         if rt.store.has_launch_intent(service_id) { fail unresolved_launch_error(service_id) }
         return
     }
-    if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned {
-        fail Error.Conflict {
-            code: "SERVICE_ORPHANED",
-            message: "Service '${preview_id}' has an unresolved orphaned process tree on quarantined port ${rec.port}.",
-            hint: .Some("End its process yourself if it still runs. Then run 'bdev remove ${preview_id}' and register the checkout again."),
-        }
-    }
+    if rec.phase is bdev.identity.PersistedLaunchPhase.Orphaned { fail orphaned_service_error(service_id) }
     if running_stop(rt, service_id).is_some()
         || rec.phase is bdev.identity.PersistedLaunchPhase.Stopping | bdev.identity.PersistedLaunchPhase.Draining {
         fail stop_in_progress_error(service_id, pid_being_stopped(rt, rec))

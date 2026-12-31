@@ -53,7 +53,7 @@ Both checkouts now run side by side, each with an address of its own. After `git
 ### Good to know
 
 - After a crash, `bdev stop` or a restart of the daemon, `bdev start <preview_id>` or the same `bdev run` starts the app again. Its address stays the same.
-- If an app does not start, look at `bdev logs <preview_id>`. It starts with the oldest line and stops after 200 lines. `--limit 4096` shows more, and that is the most.
+- If an app does not start, look at `bdev logs <preview_id>`. It shows the last 200 lines. `--limit N` sets how many, up to 4,096 lines and 256 KiB.
 - The addresses are tested in Chrome. A tool that cannot find names under `localhost` can connect to `127.0.0.1` with the same port and send the host of the address in the `Host` header.
 
 ### Remove `bdev`
@@ -121,7 +121,7 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 - `package.json` is not read if it is a symbolic link. `bdev` reads only its first 128 KiB. A larger file is cut off there, normally cannot be read as JSON, and the app then counts as `custom`.
 - The app must listen on `127.0.0.1` or `[::1]` only. If it listens on every address or on a network address, the start fails with `READINESS_TIMEOUT`, and the message says so.
 - `bdev start` waits as long as the `--ready-timeout-ms` of the last `bdev run` allows, 15 seconds by default. If the daemon itself hangs, the command waits until you press Ctrl-C. Ctrl-C ends only the command. The daemon goes on with the start.
-- The command must stay running as long as its server does. If a wrapper exits before the server is ready, the start fails. If it exits later while the server still runs, previews answer `503`, `bdev start` is refused with `SERVICE_PROCESS_EXITED`, and `bdev stop` ends the server. If the daemon also restarted after the wrapper had exited, the service is `orphaned`: then end that process yourself.
+- The command must stay running as long as its server does. If a wrapper exits before the server is ready, the start fails. If it exits later while the server still runs, previews answer `503`, `bdev start` is refused with `SERVICE_PROCESS_EXITED`, and `bdev stop` ends the server. If the daemon also restarted after the wrapper had exited, the service is `orphaned`: then end that process yourself and start the app again.
 - On macOS, `bdev` cannot start an app through a shell that keeps running. macOS hides the environment of its own programs, such as `/bin/sh`, `/bin/bash` and `/bin/zsh`, so `bdev` cannot confirm that the process is the one it started.
   - This fails: a `#!/bin/sh` script or a `sh -c "…"` command that starts the server without `exec`, or that first runs something for longer than about half a second, for example `sh -c "npm install && exec node server.js"`. The start ends with `LAUNCH_SPAWN_FAILED` and the message `supervised launch failed before LaunchRecorded`, and what was started is stopped.
   - This works: `bdev run -- npm run dev` or any other command that is not a system program, and a short script that ends with `exec` in front of the server command. Run a slow step such as `npm install` yourself before you start the app.
@@ -131,9 +131,11 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 
 - `bdev daemon stop` ends apps one after another. The command waits 10 seconds plus 6 for each app, at most 60 in total, and then fails with `DAEMON_STOP_TIMEOUT`. The daemon may still finish after that.
 - `bdev stop` and `bdev remove` never signal an app that `bdev` cannot identify. They answer `503 SERVICE_STOP_UNCONFIRMED`, and the daemon goes on trying about every two seconds. Which end this has depends on the cause:
-  - The app's environment can be read but no longer holds the launch nonce, because the app replaced or cleared it. On macOS this is also what one of the system's own programs shows, such as `/bin/sh`. After at least eight such checks in a row over at least 10 seconds, a stop answers `409 SERVICE_ORPHANED` and `bdev remove` works. The app may still run, so its port stays reserved. End the process yourself. Without a stop nothing is given up, and the app is used again once it can be identified.
+  - The app's environment can be read but no longer holds the launch nonce, because the app replaced or cleared it. On macOS this is also what one of the system's own programs shows, such as `/bin/sh`. After at least eight such checks in a row over at least 10 seconds, a stop answers `409 SERVICE_ORPHANED` and `bdev remove` works. The app may still run, so its port stays reserved. End the process yourself, then start the app again. Without a stop nothing is given up, and the app is used again once it can be identified.
   - The app's environment cannot be read at all, for example on Linux when a process made itself non-dumpable. Then `bdev remove` works only after the process has ended.
-  - The app itself has exited, but a process that `bdev` never recorded is left in its process group and cannot be identified. The message names that process. After the same eight checks over 10 seconds, a stop answers `409 SERVICE_ORPHANED` and `bdev remove` works. The port stays reserved. End the process yourself.
+  - The app itself has exited, but a process that `bdev` never recorded is left in its process group and cannot be identified. The message names that process. After the same eight checks over 10 seconds, a stop answers `409 SERVICE_ORPHANED` and `bdev remove` works. The port stays reserved. End the process yourself, then start the app again.
+- After `SERVICE_ORPHANED` you can use the app again with the same link once nothing of it is left. `bdev start`, `bdev run` and `bdev stop` look for that each time. A daemon that starts does so only if it had recorded a process of the app. If something is left, nothing changes, and the message of the command says which process still runs, which one holds the port, or what could not be read. `bdev` never ends any of them. After a restart of the computer only the port still counts.
+  - On macOS a program of the system hides its environment, and any program can clear its own. If such a program left the app's process group and `bdev` never saw it as a part of the app, `bdev` notices it only while it holds the port or the app's log open. The same holds for a program that runs as another user. On macOS `bdev` also cannot see which program of another user holds a port.
 - `bdev daemon stop` never signals an app that it cannot identify. The daemon ends, the command fails with `DAEMON_STOP_INCOMPLETE` and names the process. End it yourself.
 - If `daemon.lock` is deleted from the state directory while the daemon runs, `bdev daemon stop` answers `DAEMON_NOT_RUNNING` although the daemon is still there. End the daemon process yourself.
 
@@ -145,6 +147,7 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 - Each request opens a new connection to the app, even when the browser reuses its own.
 - About 400 connections to previews can be open at a time. The daemon raises its limit on open files to 1024 and keeps some for its own work. When no place is left, connections that only wait for their next request are closed first. Then new ones are closed at once, and `bdev status` says why. With a lower hard limit there are fewer: 80 with 256 files. A daemon that may already open more than 1024 files keeps that limit and takes more connections.
 - Apps inherit that limit. On a Mac, where a shell usually has 256, an app sees a soft limit of 1024 open files.
+- `bdev list` and the events can be late about an app that stops working while nobody uses it: about a second with one or two apps, and up to about 4 seconds with eight. Requests, `bdev start` and `bdev run` check the app themselves, so they do not wait for that.
 - If a disk hangs without an error, `bdev list`, `status`, `inspect`, `logs` and the state and diagnostics requests can block all previews until it answers.
 - Control requests over HTTP and HTTPS cannot use chunked transfer encoding. Their body can be at most 1 MiB and must arrive within 10 seconds.
 - Over HTTP, `/v1/events` sends the saved events and then ends. Following new events works only on the control socket.
@@ -153,6 +156,7 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 
 **Logs and diagnostics**
 
+- `bdev logs <target>` shows the last 200 lines, or the last N with `--limit N`, up to 4,096 lines and 256 KiB.
 - `bdev logs` shows `?` for every byte that is not valid UTF-8. The original byte is only in the log files.
 - `bdev inspect` looks for hardcoded addresses only in the top folder of the checkout, and only in the first 128 KiB of a file.
 

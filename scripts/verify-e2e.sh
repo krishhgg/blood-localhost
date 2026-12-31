@@ -1406,6 +1406,10 @@ python3 "${REPO_ROOT}/scripts/verify-cli-worktrees.py" "${BDEV_BIN}" | tee "${EV
 record_scenario "drive-12-cli-worktrees" "Caller-relative run, guarded offline removal and read-only targeted queries" 0 "passed" \
   "49-cli-worktrees.txt"
 
+python3 "${REPO_ROOT}/scripts/verify-error-pages.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-error-pages.txt"
+record_scenario "drive-12-error-pages" "A readable page for a browser and unchanged JSON for programs when a preview cannot be shown" 0 "passed" \
+  "49-error-pages.txt"
+
 python3 "${REPO_ROOT}/scripts/verify-tree-metrics.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-tree-metrics.txt"
 record_scenario "drive-12-tree-metrics" "Memory and CPU use of an app's whole process tree, checked against the system's own counters" 0 "passed" \
   "49-tree-metrics.txt"
@@ -1422,6 +1426,10 @@ python3 "${REPO_ROOT}/scripts/verify-main-process-ended.py" "${BDEV_BIN}" | tee 
 record_scenario "drive-12-main-process-ended" "Apps whose main process ended while a process it started still ran, short ones, one that stays and one that cannot be verified" 0 "passed" \
   "49-main-process-ended.txt"
 
+python3 "${REPO_ROOT}/scripts/verify-idle-looks.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-idle-looks.txt"
+record_scenario "drive-12-idle-looks" "Eight idle apps that crash, are killed as a whole, leave a child behind, lose their port or are stopped between two looks of the daemon" 0 "passed" \
+  "49-idle-looks.txt"
+
 python3 "${REPO_ROOT}/scripts/verify-control-requests.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-control-requests.txt"
 record_scenario "drive-12-control-requests" "Control requests refused by their head, late and large bodies, HEAD and hosts that are no preview, over HTTP and HTTPS" 0 "passed" \
   "49-control-requests.txt"
@@ -1437,6 +1445,10 @@ record_scenario "drive-12-early-answer" "Answers that come before the upload has
 python3 "${REPO_ROOT}/scripts/verify-open-files.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-open-files.txt"
 record_scenario "drive-12-open-files" "The limit on open files: raised, reached with 80 and 416 connections, reused, refused with a reason, half of them kept from requests that wait for a start, failing accepts and recovery" 0 "passed" \
   "49-open-files.txt"
+
+python3 "${REPO_ROOT}/scripts/verify-way-out-of-orphaned.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-way-out-of-orphaned.txt"
+record_scenario "drive-12-way-out-of-orphaned" "An app that was given up is started again with the same link once nothing of it is left, and not before" 0 "passed" \
+  "49-way-out-of-orphaned.txt"
 
 python3 "${REPO_ROOT}/scripts/verify-checkout-offline.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-checkout-offline.txt"
 record_scenario "drive-12-checkout-offline" "Checkouts deleted, replaced, moved, unmounted, unreadable or renumbered while no daemon ran" 0 "passed" \
