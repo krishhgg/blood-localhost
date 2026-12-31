@@ -134,6 +134,21 @@ def main(bdev, home):
             assert answer["error"]["hint"].startswith(f"Run 'bdev start {target}' to try again"), answer
         print("ok: a program that cannot be started is named, also in the list and to a request")
 
+        closed = make("closed", {"app.sh": "#!/bin/sh\nexit 4\n"})
+        (closed / "app.sh").chmod(0o755)
+        assert "exited with code 4" in run(closed, "./app.sh").stdout
+        target = service(closed)["preview_id"]
+        closed.chmod(0)
+        try:
+            ran = cli("start", target)
+        finally:
+            closed.chmod(0o755)
+        # Nothing stops root here, so the start then ends with code 4 and this fails.
+        said = f"bdev may not enter the folder '{closed}' (permission denied)."
+        assert ran.returncode == 1 and ran.stderr.startswith(f"error [LAUNCH_SPAWN_FAILED]: {said}"), ran
+        assert service(closed)["failure"]["message"].startswith(said), service(closed)
+        print("ok: a folder that may not be entered is named, and not the program")
+
         odd = "./a <b>'folder'</b> & \"more\"/" + "long-name/" * 40 + "start.sh"
         run(repo, odd)
         reason = service(repo)["failure"]["message"]
