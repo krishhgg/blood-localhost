@@ -16,6 +16,8 @@ priv struct IdleClock {
 /// The one start that page requests to a sleeping app share. Those that arrive while the app is still being stopped wait for
 /// the end of the stop first.
 priv struct Wake {
+    /// Which wake it is. A request waits for one of them only.
+    id: u64,
     service_id: str,
     preview_id: str,
     /// A worker has it, or will get it.
@@ -31,6 +33,16 @@ priv fn sleep_after_ms(spec: bdev.identity.PersistedServiceSpec) -> Option<u64> 
             .Some(SLEEP_AFTER_MS)
         } else { .None },
     }
+}
+
+/// None, `0` for off, or whole seconds up to a year, as in the command line.
+priv fn is_sleep_time(ms: Option<u64>) -> bool {
+    match ms { .None => true, .Some(n) => n % 1_000u64 == 0u64 && n <= 31_536_000_000u64 }
+}
+
+/// Written so that nothing overflows, whatever is saved.
+priv fn idle_long_enough(since_ns: u64, now_ns: u64, ms: u64) -> bool {
+    now_ns >= since_ns && (now_ns - since_ns) / 1_000_000u64 >= ms
 }
 
 /// `90` seconds are `90 seconds`, and `1800` are `30 minutes`.
@@ -105,14 +117,16 @@ priv fn may_sleep(spec: bdev.identity.PersistedServiceSpec, open: OpenCounts, no
     }).is_empty()
 }
 
-/// Begins the stop of every app that has been idle for its time. The check and the claim are one step under the runtime mutex,
-/// so a request comes either before it and keeps the app awake, or after it and waits for the next start.
+/// Begins the stop of an app that has been idle for its time. The check and the claim are one step under the runtime mutex,
+/// so a request comes either before it and keeps the app awake, or after it and waits for the next start. One worker stops
+/// them, so there is one at a time, and the others stay ready until it is their turn.
 priv fn claim_idle_apps_with_store(mut rt: RuntimeState) needs { std.sys.Clock, bdev.identity.Store } {
     let now = std.sys.Clock.now()
     if now < rt.next_idle_check_ns || rt.shutdown_requested || rt.needs_store_recovery() { return }
     rt.next_idle_check_ns = now + IDLE_CHECK_NS
     let clocks: Vec<IdleClock> = []
-    let due: Vec<(bdev.identity.PersistedLaunchRecord, bdev.runtime.SupervisedLaunch)> = []
+    let due: Option<(bdev.identity.PersistedLaunchRecord, bdev.runtime.SupervisedLaunch)> = .None
+    let busy = rt.cleaning || !rt.queued_stops.is_empty() || !rt.retiring.is_empty()
     for i in 0u64..rt.store.state.launch_records.len() {
         let rec = rt.store.state.launch_records[i].clone()
         let .Some(handle) = published_handle(rt, rec) else { continue }
@@ -124,25 +138,23 @@ priv fn claim_idle_apps_with_store(mut rt: RuntimeState) needs { std.sys.Clock, 
         }
         if quiet is .Some(at) && at + LEFT_CLIENT_SLACK_NS > since { since = at + LEFT_CLIENT_SLACK_NS }
         clocks.push(IdleClock { process_run_id: run, since_ns: since })
+        if busy || due.is_some() { continue }
         let .Some(spec) = rt.store.find_service_spec(rec.service_id) else { continue }
         let .Some(ms) = sleep_after_ms(spec) else { continue }
-        if now < since + ms * 1_000_000u64 || !may_sleep(spec, open, now) { continue }
-        if running_stop(rt, rec.service_id).is_some() || !launch_at_registered_cwd(rt.store.state, rec) { continue }
+        if !idle_long_enough(since, now, ms) || !may_sleep(spec, open, now) || !launch_at_registered_cwd(rt.store.state, rec) { continue }
         // It is on its way to the app and will be open to it.
         let asked = for j in 0u64..rt.admissions.len() { if rt.admissions[j].entry.service_id == rec.service_id { break true } } else { false }
-        if !asked { due.push((rec, handle)) }
+        if !asked { due = .Some((rec, handle)) }
     }
     rt.idle_clocks = clocks
     rt.just_used = []
-    for i in 0u64..due.len() {
-        let (rec, handle) = due[i].clone()
-        // A failed write is noted there, and the app goes on running.
-        let claimed: Result<StopJob, Error> = try {
-            Result.Ok(claim_stop_with_store(mut rt, rec, handle, rt.store.generation_for(rec.service_id) + 1u64,
-                bdev.contract.LifecycleState.Sleeping, .None)?)
-        } catch { err => Result.Err(err) }
-        match claimed { Result.Ok(job) => rt.queued_stops.push(job.clone()), Result.Err(_) => return }
-    }
+    let .Some((rec, handle)) = due else { return }
+    // A failed write is noted there, and the app goes on running.
+    let claimed: Result<StopJob, Error> = try {
+        Result.Ok(claim_stop_with_store(mut rt, rec, handle, rt.store.generation_for(rec.service_id) + 1u64,
+            bdev.contract.LifecycleState.Sleeping, .None)?)
+    } catch { err => Result.Err(err) }
+    if claimed is Result.Ok(job) { rt.queued_stops.push(job.clone()) }
 }
 
 priv fn entry_of(rt: RuntimeState, service_id: str) -> Option<bdev.identity.WorktreeRecord> {
@@ -160,6 +172,9 @@ priv fn sleep_state(rt: RuntimeState, entry: bdev.identity.WorktreeRecord) -> Op
         .None => if entry.state == bdev.contract.LifecycleState.Sleeping { .Some(bdev.kernel.InternalState.Sleeping) } else { .None },
     }
 }
+
+/// Vite 5 asks with exactly this header whether its app is back, and takes every HTTP answer for a yes. Then the page reloads.
+priv fn is_vite_ping(req: bdev.transport.RouteRequest) -> bool { req.accept is .Some(kinds) && kinds.trim() == "text/x-vite-ping" }
 
 /// A page that lost its hot-reload socket asks again and again whether the app is back, without anybody looking at it.
 /// Vite marks these requests, and Next.js sends them to addresses of their own.
@@ -182,10 +197,12 @@ priv fn wait_for_wake(
     })
     if !(decision is bdev.kernel.AdmissionDecision.StartAndWait | bdev.kernel.AdmissionDecision.WaitForNextStart) { return .None }
     if no_place_to_wait(rt, entry.service_id) { return .Some(too_many_wait()) }
-    if !has_wake(rt, entry.service_id) {
-        rt.wakes.push(Wake { service_id: entry.service_id.clone(), preview_id: entry.preview_id.clone() })
+    let wake = for i in 0u64..rt.wakes.len() { if rt.wakes[i].service_id == entry.service_id { break rt.wakes[i].id } } else {
+        rt.last_wake += 1u64
+        rt.wakes.push(Wake { id: rt.last_wake, service_id: entry.service_id.clone(), preview_id: entry.preview_id.clone() })
+        rt.last_wake
     }
-    rt.start_waits.push(StartWait { id: req.request_id.clone(), service_id: entry.service_id.clone(), incarnation: 0u64, wakes: true })
+    rt.start_waits.push(StartWait { id: req.request_id.clone(), service_id: entry.service_id.clone(), wake: .Some(wake) })
     let stop_ms = if state is bdev.kernel.InternalState.Stopping { rt.sup_cfg.graceful_shutdown_ms + rt.sup_cfg.kill_reap_timeout_ms } else { 0u64 }
     .Some(bdev.transport.RouteDecision.WaitForStart {
         timeout_ms: start_wait_ms(spec.startup_timeout_ms + stop_ms),
@@ -194,15 +211,9 @@ priv fn wait_for_wake(
     })
 }
 
-priv fn has_wake(rt: RuntimeState, service_id: str) -> bool {
-    for i in 0u64..rt.wakes.len() { if rt.wakes[i].service_id == service_id { return true } }
+priv fn has_wake(rt: RuntimeState, id: u64) -> bool {
+    for i in 0u64..rt.wakes.len() { if rt.wakes[i].id == id { return true } }
     false
-}
-
-priv fn forget_wake(mut rt: RuntimeState, service_id: str) {
-    let left: Vec<Wake> = []
-    for i in 0u64..rt.wakes.len() { if rt.wakes[i].service_id != service_id { left.push(rt.wakes[i].clone()) } }
-    rt.wakes = left
 }
 
 /// The starts that can begin now. A wake is dropped if nobody waits for it any more, or if the service no longer sleeps: a
@@ -214,7 +225,7 @@ priv fn take_due_wakes(mut rt: RuntimeState) -> Vec<Wake> {
         let wake = rt.wakes[i].clone()
         if wake.offered { kept.push(wake); continue }
         let wanted = for j in 0u64..rt.start_waits.len() {
-            if rt.start_waits[j].wakes && rt.start_waits[j].service_id == wake.service_id { break true }
+            if rt.start_waits[j].wake == .Some(wake.id) { break true }
         } else { false }
         let state: Option<bdev.kernel.InternalState> = if entry_of(rt, wake.service_id) is .Some(entry) { sleep_state(rt, entry) } else { .None }
         if !wanted || state.is_none() { continue }
@@ -241,7 +252,7 @@ priv fn offer_wakes(shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>, qu
         })
         if sent { continue }
         std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
-            for i in 0u64..rt.wakes.len() { if rt.wakes[i].service_id == wake.service_id { rt.wakes[i].offered = false } }
+            for i in 0u64..rt.wakes.len() { if rt.wakes[i].id == wake.id { rt.wakes[i].offered = false } }
         })
     }
 }
@@ -252,20 +263,34 @@ priv fn run_wake(shared_rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>, previ
     bdev.runtime.OsProcSys,
 } {
     let ended = start_service_shared(shared_rt, StartServiceRequest { target: preview_id.clone() }, arrival, true)
-    std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| {
-        for i in 0u64..rt.wakes.len() {
-            if rt.wakes[i].preview_id != preview_id { continue }
-            let service_id = rt.wakes[i].service_id.clone()
-            if ended is Result.Err(err) && sleeps_now(rt, preview_id) {
-                let why = redact_text_for_public_error(err.message(), rt)
-                for j in 0u64..rt.start_waits.len() {
-                    if rt.start_waits[j].wakes && rt.start_waits[j].service_id == service_id { rt.start_waits[j].failed = .Some(why.clone()) }
-                }
-            }
-            forget_wake(mut rt, service_id)
-            break
-        }
-    })
+    std.sync.Shared.with_mutex<RuntimeState, ()>(shared_rt, |mut rt: RuntimeState| { end_wake(mut rt, preview_id, ended) })
+}
+
+/// Tells the requests of this wake, and no others, which launch it was or why there is none that they can go to.
+priv fn end_wake(mut rt: RuntimeState, preview_id: str, ended: Result<(bdev.contract.ServiceSnapshot, bool), Error>) {
+    let id = for i in 0u64..rt.wakes.len() { if rt.wakes[i].preview_id == preview_id { break rt.wakes[i].id } } else { return }
+    let run: Option<str> = if ended is Result.Ok((snap, true)) { snap.process_run_id.clone() } else { .None }
+    let failed: Option<FailedWake> = match ended {
+        Result.Ok((snap, false)) => if snap.failure is .Some(f) { .Some(FailedWake.Ended { failure: f.clone() }) } else { .None },
+        Result.Ok(_) => .None,
+        Result.Err(err) => if sleeps_now(rt, preview_id) {
+            .Some(FailedWake.NotStarted { code: err.code(), message: err.message(), hint: err.hint() })
+        } else {
+            let failure: Option<bdev.contract.FailureDetail> = for i in 0u64..rt.store.state.entries.len() {
+                let entry = rt.store.state.entries[i]
+                if entry.preview_id == preview_id && entry.state == bdev.contract.LifecycleState.Failed { break entry.failure.clone() }
+            } else { .None }
+            if failure is .Some(f) { .Some(FailedWake.Ended { failure: f }) } else { .None }
+        },
+    }
+    for i in 0u64..rt.start_waits.len() {
+        if rt.start_waits[i].wake != .Some(id) { continue }
+        rt.start_waits[i].run = run.clone()
+        rt.start_waits[i].failed = failed.clone()
+    }
+    let left: Vec<Wake> = []
+    for i in 0u64..rt.wakes.len() { if rt.wakes[i].id != id { left.push(rt.wakes[i].clone()) } }
+    rt.wakes = left
 }
 
 priv fn sleeps_now(rt: RuntimeState, preview_id: str) -> bool {
@@ -281,13 +306,23 @@ priv fn no_longer_asleep(preview_id: str) -> Error {
     Error.Conflict { code: "LAUNCH_CANCELLED", message: "Service '$preview_id' is no longer asleep, so nothing was started for a page request.", hint: .None }
 }
 
-/// The answer to a request that has waited for a wake that failed. `why` is known only if nothing was started.
-priv fn failed_wake_answer(rt: RuntimeState, entry: bdev.identity.WorktreeRecord, why: Option<str>) -> bdev.transport.RouteDecision {
-    let state = if why.is_some() { bdev.contract.LifecycleState.Sleeping } else { bdev.contract.LifecycleState.Failed }
-    let cause = why ?? (if entry.failure is .Some(f) { redact_text_for_public_error(f.message, rt) } else { "it did not become ready" })
-    respond_with(not_ready_answer(entry, state, "SERVICE_FAILED",
-        "Service '${entry.preview_id}' (${entry.host}) was asleep, and the app could not be started: $cause",
-        failed_hint(entry.preview_id), public_failure(rt, entry.failure)))
+/// Why a wake did not end with an app that is ready.
+priv enum FailedWake {
+    /// Nothing was started, and the app still sleeps.
+    NotStarted { code: str, message: str, hint: Option<str> },
+    Ended { failure: bdev.contract.FailureDetail },
+}
+
+/// The answer to a request that has waited for a wake that failed.
+priv fn failed_wake_answer(rt: RuntimeState, entry: bdev.identity.WorktreeRecord, failed: FailedWake) -> bdev.transport.RouteDecision {
+    let begin = "Service '${entry.preview_id}' (${entry.host}) was asleep, and the app could not be started: "
+    respond_with(match failed {
+        .NotStarted { code, message, hint } => not_ready_answer(entry, bdev.contract.LifecycleState.Sleeping, code,
+            "$begin${redact_text_for_public_error(message, rt)}",
+            if hint is .Some(h) { redact_text_for_public_error(h, rt) } else { "Load the page again once this is solved." }, .None),
+        .Ended { failure } => not_ready_answer(entry, bdev.contract.LifecycleState.Failed, "SERVICE_FAILED",
+            "$begin${redact_text_for_public_error(failure.message, rt)}", failed_hint(entry.preview_id), public_failure(rt, .Some(failure.clone()))),
+    })
 }
 
 /// A person wants an app stopped that is just going to sleep. The running stop goes on and then ends as `stopped`, which is
