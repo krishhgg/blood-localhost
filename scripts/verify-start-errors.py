@@ -4,6 +4,7 @@
 Usage: verify-start-errors.py <bdev>
 """
 
+import http.client
 import json
 import os
 import re
@@ -11,6 +12,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 ESC = "\x1b"
@@ -45,6 +48,44 @@ def main(bdev, home):
 
     def service(repo):
         return next(s for s in json.loads(cli("list", "--json").stdout)["services"] if s["worktree_path"] == str(repo))
+
+    def ask(repo):
+        """Sends one request to the link of the app and returns the status and the JSON of the answer."""
+        host = service(repo)["url"].split("//")[1]
+        link = http.client.HTTPConnection("127.0.0.1", int(host.rsplit(":", 1)[1]), timeout=60)
+        try:
+            link.request("GET", "/page", headers={"Host": host})
+            answer = link.getresponse()
+            return answer.status, json.loads(answer.read())
+        finally:
+            link.close()
+
+    def ask_while_starting(repo, go, *command, options=()):
+        """What a request gets that waits for a start that fails, and what the command says. `go` ends the wait."""
+        got = []
+        started = subprocess.Popen([bdev, "run", "--state-dir", state, "--json", *options, "--", *map(str, command)], cwd=repo,
+                                   env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            for _ in range(200):
+                now = [s for s in json.loads(cli("list", "--json").stdout)["services"] if s["worktree_path"] == str(repo)]
+                if now and now[0]["state"] == "starting" and now[0]["process"]:
+                    break
+                time.sleep(0.02)
+            else:
+                raise AssertionError(now)
+            asked = threading.Thread(target=lambda: got.append(ask(repo)), daemon=True)
+            asked.start()
+            time.sleep(0.5)
+            assert not got and started.poll() is None, (got, "the request did not wait")
+            go()
+            asked.join(30)
+            out, err = started.communicate(timeout=30)
+        finally:
+            started.kill()
+        assert got and got[0][0] == 503 and got[0][1]["error"]["code"] == "SERVICE_FAILED", got
+        failure = json.loads(out)["failure"]
+        assert got[0][1]["failure"]["code"] == failure["code"] and got[0][1]["failure"]["message"] == failure["message"], (got, out, err)
+        return failure["message"]
 
     repo = make("app", {"loud.py": LOUD, "quiet.py": "import sys; sys.exit(4)", "plain.txt": "x",
                         "deaf.py": "import time; print('on port 3456', flush=True); time.sleep(60)"})
@@ -83,7 +124,10 @@ def main(bdev, home):
             now = service(repo)
             assert now["state"] == "failed" and now["failure"]["message"].startswith(said), now
             assert cli("start", target).stderr == ran.stderr
-        print("ok: a program that cannot be started is named, also in the list")
+            status, answer = ask(repo)
+            assert status == 503 and answer["error"]["code"] == "SERVICE_FAILED" and said in answer["failure"]["message"], answer
+            assert answer["failure"]["message"] == now["failure"]["message"], answer
+        print("ok: a program that cannot be started is named, also in the list and to a request")
 
         ran = run(repo, sys.executable, "deaf.py", options=["--ready-timeout-ms", "1500"])
         assert re.search(r"does not listen on port \d+\. It must listen on the port in the environment variable PORT, on 127\.0\.0\.1\.", ran.stdout), ran
@@ -98,6 +142,13 @@ def main(bdev, home):
         (fresh / "node_modules").mkdir()
         assert "dependencies" not in run(fresh, "sh", "-c", "exit 127").stdout
         print("ok: missing dependencies are named, and only if node_modules is missing")
+
+        late = make("late", {**package, "late.py": "import os, sys, time\nwhile not os.path.exists('go'): time.sleep(0.02)\nsys.exit(127)"})
+        told = ask_while_starting(late, (late / "go").touch, sys.executable, "late.py")
+        assert told.endswith(f"The dependencies are not installed in this checkout. Run 'npm install' in '{late}'."), told
+        told = ask_while_starting(repo, lambda: None, sys.executable, "deaf.py", options=["--ready-timeout-ms", "3000"])
+        assert told.endswith("It must listen on the port in the environment variable PORT, on 127.0.0.1."), told
+        print("ok: a request that waited for the start gets the same reason")
     finally:
         cli("daemon", "stop")
 
