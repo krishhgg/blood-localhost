@@ -102,6 +102,8 @@ pub fn prepare_and_persist_launch_intent(
     std.sys.Random,
     std.sys.Clock,
     std.sys.Net,
+    std.sys.Process,
+    bdev.runtime.OsProcSys,
 } fails { Error } {
     provide { bdev.identity.Store.AlreadyLocked } {
         prepare_and_persist_launch_intent_with_store(mut store, mut alloc, service_id, generation, 1u64, spec,
@@ -126,6 +128,8 @@ priv fn prepare_and_persist_launch_intent_with_store(
     std.sys.Random,
     std.sys.Clock,
     std.sys.Net,
+    std.sys.Process,
+    bdev.runtime.OsProcSys,
     bdev.identity.Store,
 } fails { Error } {
     if fault is LaunchCrashFault.BeforeIntentPersist {
@@ -230,6 +234,7 @@ priv fn prepare_and_persist_launch_intent_with_store(
         port,
         app_nonce_hex: bdev.runtime.format_launch_nonce_value(app_nonce),
         writer_nonce_hex: bdev.runtime.format_launch_nonce_value(writer_nonce),
+        session_id: bdev.runtime.session_of(std.sys.Process.pid()),
         log_dir: log_dir.clone(),
         adapter: spec.adapter.wire_name(),
         program: spec.program.clone(),
@@ -622,6 +627,57 @@ pub fn recover_state(
     std.sys.ProcSys,
     bdev.runtime.OsProcSys,
 } fails { Error } {
+    provide { AfterScan.Nothing } { recover_state_watched(mut store, mut sup, mut alloc, sup_cfg)? }
+}
+
+/// Called between the search for an interrupted launch and its adoption. Only a test does something there.
+priv shareable service AfterScan {
+    fn scanned();
+}
+
+priv layer AfterScan.Nothing: AfterScan {
+    fn scanned() {}
+}
+
+/// What still runs of an interrupted launch after its app was found and has ended, or `.None`. `apart` was seen in other
+/// sessions before that. The app may have started more since then, so this looks again.
+priv fn left_after_exit(app_nonce: u64, session_id: Option<u32>, apart: Vec<u32>) -> Option<str> needs {
+    std.sys.Fs, std.sys.Process, std.os.Libc, bdev.runtime.OsProcSys,
+} {
+    let (again, found) = bdev.runtime.scan_launch_in_session(app_nonce, session_id)
+    for pid in apart {
+        // One that cannot be read at the moment still counts.
+        if !found.contains(pid) && !bdev.runtime.pid_confirmed_exited_or_zombie(pid) { found.push(pid) }
+    }
+    if !found.is_empty() { return .Some(detached_reason(found)) }
+    match again {
+        bdev.runtime.NonceProcessScan.Found { roots, descendants } => {
+            if roots.is_empty() && descendants.is_empty() { .None } else { .Some("the app ended, but another process of this launch still runs in its session") }
+        },
+        bdev.runtime.NonceProcessScan.ScanUnavailable => .Some("the app ended, but the processes could not be listed to look for others of this launch"),
+    }
+}
+
+priv fn detached_reason(found: Vec<u32>) -> str {
+    let pids: Vec<str> = []
+    for pid in found { pids.push("${pid}") }
+    "the app was not found in its session, but process ${std.text.join(pids, " ")} of this launch runs in another session"
+}
+
+priv fn recover_state_watched(
+    mut store: StateStore,
+    mut sup: bdev.runtime.ServiceSupervisor,
+    mut alloc: bdev.runtime.PortAllocator,
+    sup_cfg: bdev.runtime.SupervisorConfig,
+) -> RecoveryReport needs {
+    AfterScan,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.os.Libc,
+    std.sys.ProcSys,
+    bdev.runtime.OsProcSys,
+} fails { Error } {
     if store.needs_reconcile() { store.reconcile_from_disk()? }
     let actions: Vec<RecoveryAction> = []
     let adopted_service_ids: Vec<str> = []
@@ -852,15 +908,18 @@ pub fn recover_state(
             continue
         }
 
-        let app_scan = bdev.runtime.scan_processes_by_launch_nonce(app_nonce)
+        let (app_scan, apart) = bdev.runtime.scan_launch_in_session(app_nonce, intent.session_id)
         let writer_scan = bdev.runtime.scan_processes_by_launch_nonce(writer_nonce)
+        AfterScan.scanned()
 
         match (app_scan, writer_scan) {
             (
                 bdev.runtime.NonceProcessScan.Found { roots: app_roots, descendants: app_descs },
                 bdev.runtime.NonceProcessScan.Found { roots: writer_roots, descendants: writer_descs },
             ) => {
-                if app_roots.is_empty() && app_descs.is_empty() {
+                if app_roots.is_empty() && app_descs.is_empty() && !apart.is_empty() {
+                    quarantine_ambiguous_intent(mut store, mut alloc, mut quarantined_ports, mut actions, intent, detached_reason(apart))?
+                } else if app_roots.is_empty() && app_descs.is_empty() {
                     let writer_still_live = !writer_roots.is_empty() || !writer_descs.is_empty()
                     if writer_still_live {
                         std.sys.Clock.sleep(std.time.millis(150i64))
@@ -955,6 +1014,7 @@ pub fn recover_state(
                         root_pgid: root_ev.pgid,
                         root_start_unix: root_ev.start_unix,
                         root_start_usec: root_ev.start_usec,
+                        session_id: intent.session_id,
                         writer_pid: w_ev.pid,
                         writer_pgid: w_ev.pgid,
                         writer_start_unix: w_ev.start_unix,
@@ -985,6 +1045,10 @@ pub fn recover_state(
                                     bdev.runtime.ShutdownOutcome.AlreadyExited { .. }
                                     | bdev.runtime.ShutdownOutcome.GracefulExit { .. }
                                     | bdev.runtime.ShutdownOutcome.KilledAfterGrace { .. } => {
+                                        if left_after_exit(app_nonce, intent.session_id, apart) is .Some(left) {
+                                            quarantine_ambiguous_intent(mut store, mut alloc, mut quarantined_ports, mut actions, intent, left)?
+                                            continue
+                                        }
                                         let clear_res: Result<(), Error> = try {
                                             store.clear_launch_intent(intent.service_id, intent.incarnation, intent.attempt)?
                                             Result.Ok(())
@@ -1004,6 +1068,7 @@ pub fn recover_state(
                                         })
                                     },
                                     bdev.runtime.ShutdownOutcome.Unconfirmed { reason } => {
+                                        // From here on it is stopped like any saved launch: nobody looks for `apart` once it has ended.
                                         let held = launch_record_from_handle(
                                             intent.service_id, intent.generation, intent.cwd,
                                             intent_readiness_contract(intent), recovered_handle,
@@ -1081,6 +1146,10 @@ pub fn recover_state(
                             }
                         },
                         bdev.runtime.AdoptOutcome.AlreadyExited => {
+                            if left_after_exit(app_nonce, intent.session_id, apart) is .Some(left) {
+                                quarantine_ambiguous_intent(mut store, mut alloc, mut quarantined_ports, mut actions, intent, left)?
+                                continue
+                            }
                             store.clear_launch_intent(intent.service_id, intent.incarnation, intent.attempt)?
                             actions.push(RecoveryAction.IntentClearedNoProcess {
                                 service_id: intent.service_id.clone(),
@@ -1189,6 +1258,7 @@ priv fn record_of_intent(
         root_pgid: 0u32,
         root_start_unix: 0i64,
         root_start_usec: 0u32,
+        session_id: intent.session_id,
         writer_pid: 0u32,
         writer_pgid: 0u32,
         writer_start_unix: 0i64,
@@ -1248,6 +1318,7 @@ pub fn launch_record_from_handle(
         root_pgid: handle.root_process.pgid,
         root_start_unix: handle.root_process.start_unix,
         root_start_usec: handle.root_process.start_usec,
+        session_id: handle.session_id,
         writer_pid: handle.log_writer_process.pid,
         writer_pgid: handle.log_writer_process.pgid,
         writer_start_unix: handle.log_writer_process.start_unix,
@@ -1290,6 +1361,7 @@ priv fn to_runtime_persisted_handle(
         root_pgid: rec.root_pgid,
         root_start_unix: rec.root_start_unix,
         root_start_usec: rec.root_start_usec,
+        session_id: rec.session_id,
         launch_nonce_hex: rec.app_nonce_hex.clone(),
         known_descendants: descs,
         log_dir: rec.log_dir.clone(),
