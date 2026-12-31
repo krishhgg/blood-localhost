@@ -1426,6 +1426,10 @@ python3 "${REPO_ROOT}/scripts/verify-slow-launches.py" "${BDEV_BIN}" | tee "${EV
 record_scenario "drive-12-slow-launches" "Other previews, status, stop and daemon stop during six slow starts and six slow stops, and a client that leaves" 0 "passed" \
   "49-slow-launches.txt"
 
+python3 "${REPO_ROOT}/scripts/verify-early-answer.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-early-answer.txt"
+record_scenario "drive-12-early-answer" "Answers that come before the upload has ended reach Python, curl and Node.js, an app that stores the upload after its answer gets all of it, an error of the proxy itself arrives too, and a stop does not wait" 0 "passed" \
+  "49-early-answer.txt"
+
 python3 "${REPO_ROOT}/scripts/verify-open-files.py" "${BDEV_BIN}" | tee "${EVIDENCE_DIR}/49-open-files.txt"
 record_scenario "drive-12-open-files" "The limit on open files: raised, reached with 80 and 416 connections, reused, refused with a reason, failing accepts and recovery" 0 "passed" \
   "49-open-files.txt"
