@@ -63,6 +63,7 @@ Blood Localhost is being built in vertical milestones. Only the features listed 
 
 **Logs and diagnostics**
 
+- `bdev logs <target>` shows the last 200 lines, or the last N with `--limit N`, up to 4,096 lines and 256 KiB.
 - `bdev logs` shows `?` for every byte that is not valid UTF-8. The original byte is only in the log files.
 - `bdev inspect` looks for hardcoded addresses only in the top folder of the checkout, and only in the first 128 KiB of a file.
 
