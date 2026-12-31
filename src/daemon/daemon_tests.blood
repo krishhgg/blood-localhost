@@ -11634,6 +11634,8 @@ priv struct HeldDaemon {
     token: str,
     held: std.sync.Shared<std.sync.Atomic<u64>>,
     release: std.sync.Shared<std.sync.WaitFlag>,
+    /// Releases what comes with `hold=https`.
+    release_last: std.sync.Shared<std.sync.WaitFlag>,
 }
 
 /// A `POST` with a body over HTTP. Returns the whole answer.
@@ -11720,7 +11722,10 @@ priv fn shutdown_while_held(d: HeldDaemon, over_http: bool) -> str needs {
 /// Lets a registration and a shutdown wait until their time is over, and only then lets the daemon go on. Returns what the held
 /// ones and these two were told, and what the daemon says then. While it is held it owns the runtime state, as a slow `list`
 /// does, so the daemon's main loop has no turn either.
-priv fn expire_while_held(d: HeldDaemon, locked: bool) -> str needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.FsSys, bdev.runtime.OsProcSys, std.tasks.Tasks } {
+priv fn expire_while_held(d: HeldDaemon, locked: bool) -> str needs {
+    std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Process, bdev.runtime.OsProcSys, PeerAuth,
+    std.tasks.Tasks,
+} {
     let told = ""
     let workers = if locked { 1u64 } else { CONTROL_WORKERS_PER_KIND }
     scope {
@@ -11742,8 +11747,24 @@ priv fn expire_while_held(d: HeldDaemon, locked: bool) -> str needs { std.os.Lib
         }
         // Time for the main loop to take what waited for it.
         if locked { std.sys.Clock.sleep(std.time.millis(300i64)) }
-        // This one waits behind the late one, so the late one had its turn.
-        told = "${told}, ${ask_held(d, "/v1/worktrees/register", "{\"path\":\"${std.path.join(d.root, "app")}\"}")}"
+        // These wait behind the late one. When all workers are held again, none can still be busy with it. They come over the
+        // Unix socket, where the daemon sets no limit, because a busy machine can need longer than a request over HTTP may take here.
+        let last: std.Vec<std.tasks.Task<str, std.tasks.NoError>> = std.Vec.new()
+        for _ in 0u64..workers {
+            last.push(fork {
+                try {
+                    let socket = Client.discover_live(d.state_dir)?.control_socket
+                    let target = "/v1/worktrees/register${if locked { "" } else { "?hold=https" }}"
+                    let body = "{\"path\":\"${std.path.join(d.root, "app")}\"}"
+                    "${send_unix_http_request(socket, "POST", target, [], body, 60_000u64)?.status}"
+                } catch { err => err.message() }
+            })
+        }
+        if !locked && !d.wait_held(2u64 * workers) { told = "${told}, not held again" }
+        std.sync.Shared.with<std.sync.WaitFlag, ()>(d.release_last, |wf: std.sync.WaitFlag| { wf.notify_all() })
+        std.Vec.drain_with<std.tasks.Task<str, std.tasks.NoError>>(move last) { move t =>
+            if t.join() is Result.Ok(text) { told = "${told}, ${text}" }
+        }
     }
     told
 }
@@ -11761,10 +11782,12 @@ priv fn with_held_daemon(what: str, answer_within_ms: Option<u64>) -> str needs 
     for name in ["app", "held", "late"] { init_test_git_repo(std.path.join(root, name), name)? }
     let entered = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
     let release = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let release_last = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
     let held = std.sync.Shared.new_atomic<u64>(0u64)
     defer {
         release_shared_waitflag(move entered)
         release_shared_waitflag(move release)
+        release_shared_waitflag(move release_last)
         std.sync.Shared.release_atomic<u64>(move held)
     }
     let ctrl_ch = std.sync.Channel.new<ServerControl>(1u64)
@@ -11778,7 +11801,7 @@ priv fn with_held_daemon(what: str, answer_within_ms: Option<u64>) -> str needs 
             let barrier = ControlTestBarrier {
                 target_path: ANY_BARRIER_PATH,
                 http_entered: entered.share(), http_release: release.share(),
-                https_entered: entered.share(), https_release: release.share(),
+                https_entered: entered.share(), https_release: release_last.share(),
                 timeout_ns: 6_000_000_000u64, held: .Some(held.share()), answer_within_ms, locked: what == "expire locked",
             }
             send_server_ctrl(ctrl_ch, move ctrl)
@@ -11791,12 +11814,13 @@ priv fn with_held_daemon(what: str, answer_within_ms: Option<u64>) -> str needs 
                 defer stop_and_release_server_ctrl(move ctrl)
                 let daemon = HeldDaemon {
                     state_dir: state_dir.clone(), root: root.clone(), port: ctrl.http_port(), token: ctrl.control_token(),
-                    held: held.share(), release: release.share(),
+                    held: held.share(), release: release.share(), release_last: release_last.share(),
                 }
                 seen = if what.starts_with("expire") { expire_while_held(daemon, what == "expire locked") } else { shutdown_while_held(daemon, what == "end over http") }
-                let HeldDaemon { state_dir: _, root: _, port: _, token: _, held: count, release: flag } = move daemon
+                let HeldDaemon { state_dir: _, root: _, port: _, token: _, held: count, release: flag, release_last: last_flag } = move daemon
                 std.sync.Shared.release_atomic<u64>(move count)
                 release_shared_waitflag(move flag)
+                release_shared_waitflag(move last_flag)
             },
         }
         let srv_res = srv_task.join()
@@ -11822,9 +11846,9 @@ test "a request whose time ran out while it waited is not carried out later" {
         bdev.runtime.OsProcSys, PeerAuth.Live, bdev.identity.Store.Live,
     } {
         assert with_held_daemon("expire", .Some(700u64))?
-            == "goes on, goes on, goes on, goes on, too late, HTTP/1.1 200 OK, held stopped, app stopped"
+            == "goes on, goes on, goes on, goes on, too late, 200, 200, 200, 200, held stopped, app stopped"
         // A shutdown that was given up does not end the daemon either.
-        assert with_held_daemon("expire locked", .Some(700u64))? == "goes on, too late, HTTP/1.1 200 OK, held stopped, app stopped"
+        assert with_held_daemon("expire locked", .Some(700u64))? == "goes on, too late, 200, held stopped, app stopped"
     }
 }
 

@@ -1,0 +1,504 @@
+namespace bdev.daemon
+
+// A launch that was given up is looked at again. It is cleared once nothing of it is left, and not before.
+
+/// The launch of `app`, given up for the usual reason, with its port kept.
+priv fn give_up(mut rt: RuntimeState, sid: str, app: bdev.runtime.SupervisedLaunch, why: Option<bdev.contract.FailureDetail>) needs {
+    std.os.Libc, std.sys.Fs,
+} fails { Error } {
+    let .Some(rec) = rt.store.find_launch(sid, app.incarnation.value) else { return }
+    rt.store.persist_launch_phase_with_failure(sid, app.incarnation.value, bdev.identity.PersistedLaunchPhase.Orphaned,
+        rec.generation, .Some(app.port), rec.known_descendants, why)?
+    retain_orphan_quarantine(mut rt.supervisor, mut rt.ports, app.service_id, app.incarnation, app.launch_attempt, app.port)
+}
+
+/// What a new look says, "cleared" if nothing is left, and whether the port is still kept.
+priv fn look_at_given_up_again(mut rt: RuntimeState, sid: str, port: u16) -> str needs {
+    std.sys.Host, std.os.Libc, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store,
+} {
+    let said = try { clear_ended_orphans_with_store(mut rt, sid)?; "cleared" } catch {
+        Error.Conflict { code, message, .. } => "${code} ${message}",
+        err => err.message(),
+    }
+    "${said} kept=${rt.ports.is_reserved_or_quarantined(port)} records=${rt.store.snapshot().launch_records.len()}"
+}
+
+/// How long one test may wait in all for processes of other tests. It is well below the limit of a test, so
+/// that a failure still names the process.
+priv fn end_of_waits() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + 20_000_000_000u64 }
+
+priv fn who_is_left(rec: bdev.identity.PersistedLaunchRecord, until: u64) -> str needs {
+    std.sys.Host, std.os.Libc, bdev.runtime.OsProcSys,
+} {
+    // Another test may leave a process that cannot be read for a moment.
+    loop {
+        let seen = match bdev.runtime.look_at_given_up_launch(to_runtime_persisted_handle(rec), save_time_of(rec), rec.system_start_id) {
+            .Gone => "gone",
+            .Left { who } => who,
+            .PortHeld { who } => "port ${who}",
+            .Unread { what } => "unread ${what}",
+        }
+        if !seen.starts_with("unread process") || std.sys.Clock.now() > until { return seen }
+        wait_ms_helper(100i64)
+    }
+}
+
+priv fn with_save_time(
+    rec: bdev.identity.PersistedLaunchRecord, saved: Option<bdev.identity.PersistedSaveTime>,
+) -> bdev.identity.PersistedLaunchRecord { bdev.identity.PersistedLaunchRecord { intent_saved: saved, ..rec.clone() } }
+
+/// Whether one look says `left`, a process that cannot be read. One of another test may be named first.
+priv fn unread_by(rec: bdev.identity.PersistedLaunchRecord, left: str, until: u64) -> bool needs {
+    std.sys.Host, std.os.Libc, bdev.runtime.OsProcSys,
+} {
+    loop {
+        if who_is_left(rec, 0u64).starts_with(left) { return true }
+        if std.sys.Clock.now() >= until { return false }
+        wait_ms_helper(100i64)
+    }
+}
+
+/// Looks again until the answer begins with `want`. Another test may leave a process that cannot be read
+/// for a moment, and that one could be the app's.
+priv fn look_until(mut rt: RuntimeState, sid: str, port: u16, want: str, until: u64) -> str needs {
+    std.sys.Host, std.os.Libc, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store,
+} {
+    let seen = look_at_given_up_again(mut rt, sid, port)
+    while !seen.starts_with(want) && seen.contains("It could not read process") && std.sys.Clock.now() < until {
+        wait_ms_helper(100i64)
+        seen = look_at_given_up_again(mut rt, sid, port)
+    }
+    seen
+}
+
+/// Listens on a port of an app that has just ended.
+priv fn take_port(port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let options = std.sys.ListenOptions {}
+    for _ in 0u64..100u64 {
+        if (try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), options)).ok() is .Some(fd) { return fd }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(port), options)?
+}
+
+test "a launch that was given up blocks until its process has ended and its port is free" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-given-up-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let until = end_of_waits()
+        let pair = start_recorded_apps(tmp.path(), 1u64)?
+        defer end_apps(mut pair)
+        let sid = pair.reg.service_id.clone()
+        let app = pair.apps[0u64].clone()
+        give_up(mut pair.rt, sid, app, orphan_reason("no nonce"))?
+        // Its number and start time are on record, so it counts also when it hides that it is the app.
+        for mode in ["hide", "bare", "serve"] {
+            let steered = steer(pair.controls[0u64], mode)
+            let seen = look_at_given_up_again(mut pair.rt, sid, app.port)
+            assert steered && seen.starts_with("SERVICE_ORPHANED Something of this app still runs: process ${app.root_process.pid}")
+            assert seen.ends_with("kept=true records=1") && is_running(app)
+        }
+        // Without its number on record it is found by its group, by the launch's nonce and at last by its log.
+        let .Some(rec) = pair.rt.store.find_launch(sid, app.incarnation.value) else { fail TestFail { msg: "no record" } }
+        rec.root_pid = 0x7fff_fff0u32
+        rec.known_descendants = []
+        let by_group = rec.clone()
+        rec.root_pgid = 0x7fff_fff0u32
+        let named = "process ${app.root_process.pid}"
+        assert steer(pair.controls[0u64], "hide") && who_is_left(by_group, until).starts_with(named)
+        assert steer(pair.controls[0u64], "serve") && who_is_left(rec, until).starts_with(named)
+        rec.port = 0u16
+        assert steer(pair.controls[0u64], "bare")
+        assert who_is_left(rec, until) == "unread which process still has the app's log open"
+        assert steer(pair.controls[0u64], "serve")
+        kill_verified_handle_quiet(mut pair.apps[0u64])
+        let other = take_port(app.port)?
+        let held = look_until(mut pair.rt, sid, app.port, "SERVICE_ORPHANED Port", until)
+        assert held.starts_with("SERVICE_ORPHANED Port ${app.port} of this app, which bdev gave up, is held by process ${std.sys.Process.pid()}")
+        assert held.ends_with("kept=true records=1")
+        // Another app does not get the port, neither while it is kept nor by its number alone.
+        let another = bdev.kernel.ServiceId { value: 4242u64 }
+        let inc = bdev.kernel.Incarnation { value: 1u64 }
+        assert (try pair.rt.ports.reserve_specific_port(another, inc, app.port, 0u64)).is_err()
+        std.sys.Net.close_quiet(move other)
+        assert look_until(mut pair.rt, sid, app.port, "cleared", until) == "cleared kept=false records=0"
+        assert listed(pair.rt.store.state_dir())? == "stopped no failure"
+        // Somebody who takes the port after that look keeps it: each new app gets a port that is free.
+        let late = take_port(app.port)?
+        assert (try pair.rt.ports.reserve_specific_port(another, inc, app.port, 0u64)).is_err()
+        std.sys.Net.close_quiet(move late)
+        assert pair.rt.ports.reserve_specific_port(another, inc, app.port, 0u64)? == app.port
+    }
+}
+
+test "an earlier failure of a launch that was given up stays" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-given-up-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let until = end_of_waits()
+        let pair = start_recorded_apps(tmp.path(), 1u64)?
+        defer end_apps(mut pair)
+        let sid = pair.reg.service_id.clone()
+        give_up(mut pair.rt, sid, pair.apps[0u64], .Some(launch_failure("EARLIER", "launch", "The app failed.")))?
+        kill_verified_handle_quiet(mut pair.apps[0u64])
+        assert look_until(mut pair.rt, sid, pair.apps[0u64].port, "cleared", until) == "cleared kept=false records=0"
+        assert listed(pair.rt.store.state_dir())? == "failed The app failed."
+    }
+}
+
+test "a log writer that is known only by its nonce blocks a launch that was given up until it has ended" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-given-up-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let until = end_of_waits()
+        let pair = start_recorded_apps(tmp.path(), 1u64)?
+        defer end_apps(mut pair)
+        let sid = pair.reg.service_id.clone()
+        let app = pair.apps[0u64].clone()
+        // Only the intent was saved, for a port on which nothing listens, and the app tells its nonce to nobody.
+        let port = pick_free_test_port()?
+        let .Some(rec) = pair.rt.store.find_launch(sid, app.incarnation.value) else { fail TestFail { msg: "no record" } }
+        pair.rt.store.clear_launch_record(sid, app.incarnation.value, bdev.contract.LifecycleState.Stopped, rec.generation, .None)?
+        rec.port = port
+        pair.rt.store.persist_launch_started(rec)?
+        back_to_intent(mut pair.rt.store, app, sid, true)?
+        assert steer(pair.controls[0u64], "bare")
+        // The next daemon finds only the log writer.
+        let _ = recover_state(mut pair.rt.store, mut pair.rt.supervisor, mut pair.rt.ports, pair.rt.sup_cfg)?
+        let .Some(given_up) = pair.rt.store.find_launch(sid, app.incarnation.value) else { fail TestFail { msg: "no record" } }
+        assert given_up.phase is bdev.identity.PersistedLaunchPhase.Orphaned && given_up.writer_pid == 0u32
+        // The time when the intent was saved is not lost with it.
+        assert given_up.intent_saved is .Some(at) && at.unix == app.root_process.start_unix - 1i64
+        let still = "SERVICE_ORPHANED bdev gave this app up and cannot tell whether something of it still runs. It could not read which process still has the app's log open."
+        assert look_until(mut pair.rt, sid, port, still, until) == "${still} kept=true records=1"
+        assert is_running(app)
+        assert steer(pair.controls[0u64], "serve")
+        kill_verified_handle_quiet(mut pair.apps[0u64])
+        assert look_until(mut pair.rt, sid, port, "cleared", until) == "cleared kept=false records=0"
+    }
+}
+
+test "a process that cannot be read and may be the app's changes nothing" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-given-up-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let until = end_of_waits()
+        let pair = start_recorded_apps(tmp.path(), 1u64)?
+        defer end_apps(mut pair)
+        let sid = pair.reg.service_id.clone()
+        let app = pair.apps[0u64].clone()
+        // It leaves a process whose launch number is damaged and whose parent has ended.
+        assert steer(pair.controls[0u64], "leave")
+        let left = "${pair.controls[0u64]}.left"
+        while !(std.sys.Fs.exists(left) ?? false) && std.sys.Clock.now() < until { wait_ms_helper(10i64) }
+        let pid = std.sys.Fs.read_text(left)?
+        defer { std.sys.write_text("${pair.controls[0u64]}.free", "") ?? () }
+        // As if the app had started it in a group of its own, which bdev never saw.
+        let .Some(rec) = pair.rt.store.find_launch(sid, app.incarnation.value) else { fail TestFail { msg: "no record" } }
+        pair.rt.store.clear_launch_record(sid, app.incarnation.value, bdev.contract.LifecycleState.Stopped, rec.generation, .None)?
+        kill_verified_handle_quiet(mut pair.apps[0u64])
+        // In the app's group or on record it counts as the app's.
+        assert who_is_left(rec, until).starts_with("process ${pid}")
+        rec.root_pgid = 0x7fff_fff0u32
+        let recorded = rec.clone()
+        recorded.known_descendants = [bdev.identity.PersistedDescendant {
+            pid: (std.text.parse_u64(pid) ?? 0u64).to_u32(), ppid: 1u32, pgid: 0u32, start_unix: 0i64, start_usec: 0u32, nonce_verified: true,
+        }]
+        assert who_is_left(recorded, until).starts_with("process ${pid}")
+        pair.rt.store.persist_launch_started(rec)?
+        give_up(mut pair.rt, sid, app, orphan_reason("no nonce"))?
+        // One of another test may be named first.
+        let named = "SERVICE_ORPHANED bdev gave this app up and cannot tell whether something of it still runs. It could not read process ${pid}"
+        let seen = look_until(mut pair.rt, sid, app.port, named, until)
+        assert seen.starts_with(named)
+        assert seen.ends_with("kept=true records=1")
+        std.sys.write_text("${pair.controls[0u64]}.free", "")?
+        assert look_until(mut pair.rt, sid, app.port, "cleared", until) == "cleared kept=false records=0"
+    }
+}
+
+test "a process that cannot be read counts for a launch without recorded processes unless it surely began before it" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-given-up-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let until = end_of_waits()
+        let pair = start_recorded_apps(tmp.path(), 1u64)?
+        defer end_apps(mut pair)
+        let sid = pair.reg.service_id.clone()
+        let app = pair.apps[0u64].clone()
+        // Its launch number is damaged and its parent has ended. It comes from the first launch.
+        assert steer(pair.controls[0u64], "leave") && wait_file_present("${pair.controls[0u64]}.left", 5_000u64)
+        defer { std.sys.write_text("${pair.controls[0u64]}.free", "") ?? () }
+        let left = "unread process ${std.sys.Fs.read_text("${pair.controls[0u64]}.left")?}"
+        let .Some(first) = pair.rt.store.find_launch(sid, app.incarnation.value) else { fail TestFail { msg: "no record" } }
+        pair.rt.store.clear_launch_record(sid, app.incarnation.value, bdev.contract.LifecycleState.Stopped, first.generation, .None)?
+        kill_verified_handle_quiet(mut pair.apps[0u64])
+        // Of the second launch only the intent is saved, and no process of it runs.
+        let spec = make_steerable_http_spec(pair.reg.worktree_path, pick_free_test_port()?, "${tmp.path()}/none", 8_000u64)?
+        let prep = prepare_and_persist_launch_intent(mut pair.rt.store, mut pair.rt.ports, sid, pair.reg.generation + 2u64, spec,
+            "${tmp.path()}/logs", 1u64, LaunchCrashFault.None)?
+        let only_intent = record_of_intent(prep.intent, bdev.identity.PersistedLaunchPhase.Orphaned, .None)
+        assert only_intent.intent_saved.is_some()
+        let .Some(at) = only_intent.intent_saved else { return }
+        assert at.unix >= app.root_process.start_unix && at.unix <= std.sys.Clock.wall().ns / 1_000_000_000i64
+        // A log writer starts before its app. For a launch of which only the writer is unknown, the look at all
+        // processes goes by the start of the app, and only the search for the writer by the time of the intent.
+        let no_writer = bdev.identity.PersistedLaunchRecord {
+            root_pid: 0x7fff_fff0u32, root_pgid: 0x7fff_fff0u32, root_start_unix: at.unix + 1_000i64, ..only_intent.clone()
+        }
+        let writer = "unread which process still has the app's log open"
+        let before = bdev.identity.PersistedSaveTime { unix: app.root_process.start_unix - 1i64, ..at }
+        let long_after = bdev.identity.PersistedSaveTime { unix: at.unix + 60i64, ..at }
+        assert who_is_left(with_save_time(only_intent, .Some(long_after)), until) == "gone"
+        assert who_is_left(with_save_time(no_writer, .Some(long_after)), until) == "gone"
+        assert unread_by(with_save_time(only_intent, .Some(before)), left, until)
+        assert who_is_left(with_save_time(no_writer, .Some(before)), until) == writer
+        // In doubt it counts: if the launch was saved in the same moment, and if the clock was set since. Here that
+        // takes away what makes it older, and no more: a process that is much older must not be named instead.
+        let began = app.root_process.start_unix
+        let set_since = bdev.identity.PersistedSaveTime { booted_unix: at.booted_unix - (long_after.unix - began), ..long_after }
+        for saved in [bdev.identity.PersistedSaveTime { unix: began, ..at }, set_since] {
+            assert unread_by(with_save_time(only_intent, .Some(saved)), left, until)
+            assert who_is_left(with_save_time(no_writer, .Some(saved)), until) == writer
+        }
+        // If nobody saved when, every process that cannot be read counts, also one that is not of this test.
+        assert who_is_left(with_save_time(only_intent, .None), 0u64).starts_with("unread process")
+        assert who_is_left(with_save_time(no_writer, .None), until) == writer
+        // A start, a run and a stop go by the time in the saved launch.
+        pair.rt.store.persist_launch_started(with_save_time(only_intent, .Some(before)))?
+        let blocked = "SERVICE_ORPHANED bdev gave this app up and cannot tell whether something of it still runs. It could not read ${left.replace("unread ", "")}"
+        assert look_until(mut pair.rt, sid, only_intent.port, blocked, until).starts_with(blocked)
+        pair.rt.store.persist_launch_started(with_save_time(only_intent, .Some(long_after)))?
+        assert look_until(mut pair.rt, sid, only_intent.port, "cleared", until).starts_with("cleared")
+    }
+}
+
+test "a process that got a number of the launch before or after the look is left alone" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-given-up-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let until = end_of_waits()
+        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "other"))?
+        let pair = start_recorded_apps(tmp.path(), 1u64)?
+        defer end_apps(mut pair)
+        let sid = pair.reg.service_id.clone()
+        let app = pair.apps[0u64].clone()
+        let other = start_loose_app(std.path.join(tmp.path(), "other"))?
+        defer kill_verified_handle_quiet(mut other.spawned)
+        // Its nonce cannot be read, but it is a child of this process and so comes from no launch that was given up.
+        assert steer(other.control, "hide")
+        defer { let _ = steer(other.control, "serve") }
+        kill_verified_handle_quiet(mut pair.apps[0u64])
+        // The number of the main process, and the one of a helper, now belong to another program.
+        let now = other.spawned.root_process
+        let .Some(rec) = pair.rt.store.find_launch(sid, app.incarnation.value) else { fail TestFail { msg: "no record" } }
+        pair.rt.store.clear_launch_record(sid, app.incarnation.value, bdev.contract.LifecycleState.Stopped, rec.generation, .None)?
+        rec.root_pid = now.pid
+        rec.root_pgid = now.pgid
+        rec.known_descendants = [bdev.identity.PersistedDescendant {
+            pid: now.pid, ppid: 1u32, pgid: now.pgid, start_unix: now.start_unix - 1i64, start_usec: now.start_usec, nonce_verified: true,
+        }]
+        pair.rt.store.persist_launch_started(rec)?
+        give_up(mut pair.rt, sid, app, orphan_reason("no nonce"))?
+        let .Some(given_up) = pair.rt.store.find_launch(sid, app.incarnation.value) else { fail TestFail { msg: "no record" } }
+        assert who_is_left(given_up, until) == "gone"
+        // Also one that the supervisor still holds as its own child.
+        let held = app.clone()
+        held.root_process.pid = now.pid
+        held.root_process.pgid = now.pgid
+        held.log_writer_process.pid = other.spawned.log_writer_process.pid
+        pair.rt.supervisor.register_launch(held)?
+        retain_orphan_quarantine(mut pair.rt.supervisor, mut pair.rt.ports, app.service_id, app.incarnation, app.launch_attempt, app.port)
+        assert look_until(mut pair.rt, sid, app.port, "cleared", until) == "cleared kept=false records=0"
+        assert pair.rt.supervisor.launches_snapshot().is_empty()
+        assert is_running(other.spawned) && steer(other.control, "bare") && steer(other.control, "serve")
+    }
+}
+
+test "a crash between the record and the port of a launch that was given up loses neither" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-given-up-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let until = end_of_waits()
+        let pair = start_recorded_apps(tmp.path(), 1u64)?
+        defer end_apps(mut pair)
+        let sid = pair.reg.service_id.clone()
+        let app = pair.apps[0u64].clone()
+        give_up(mut pair.rt, sid, app, orphan_reason("no nonce"))?
+        kill_verified_handle_quiet(mut pair.apps[0u64])
+        // The record cannot be cleared: the port stays kept, also in the next daemon.
+        let journal = break_journal(mut pair.rt)?
+        let seen = look_at_given_up_again(mut pair.rt, sid, app.port)
+        mend_journal(journal)?
+        assert !seen.starts_with("cleared") && seen.ends_with("kept=true records=1")
+        let (before, _) = StateStore.open(pair.rt.store.state_dir())?
+        assert before.has_orphaned_launch(sid)
+        // The record is cleared and the daemon ends before it frees the port: the next one keeps nothing.
+        before.clear_given_up_launch_with_store(before.snapshot().launch_records[0u64], bdev.contract.LifecycleState.Stopped)?
+        let (store, _) = StateStore.open(pair.rt.store.state_dir())?
+        let sup = bdev.runtime.ServiceSupervisor.new(pair.rt.sup_cfg)
+        let ports = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let report = recover_state(mut store, mut sup, mut ports, pair.rt.sup_cfg)?
+        assert report.actions.is_empty() && !ports.is_reserved_or_quarantined(app.port)
+        assert listed(store.state_dir())? == "stopped no failure"
+        // The first daemon looks again once it can save, which also works when another one was faster.
+        assert try_recover_store_sync_with_store(mut pair.rt)
+        assert look_until(mut pair.rt, sid, app.port, "cleared", until).starts_with("cleared")
+    }
+}
+
+test "a starting daemon looks at each launch that was given up" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-given-up-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let pair = start_recorded_apps(tmp.path(), 3u64)?
+        defer end_apps(mut pair)
+        let dir = pair.rt.store.state_dir()
+        // One service for each app: the first has ended, the second runs, and the port of the third is taken.
+        let sids: Vec<str> = [pair.reg.service_id.clone()]
+        for i in 1u64..3u64 {
+            let repo = std.path.join(tmp.path(), "app${i}")
+            init_test_git_repo(repo, "main")?
+            sids.push(bdev.identity.register(dir, repo, "default")?.service_id.clone())
+        }
+        pair.rt.store.reconcile_from_disk()?
+        for i in 1u64..3u64 {
+            let .Some(rec) = pair.rt.store.find_launch(sids[0u64], pair.apps[i].incarnation.value) else { fail TestFail { msg: "no record" } }
+            pair.rt.store.clear_launch_record(sids[0u64], rec.incarnation, bdev.contract.LifecycleState.Stopped, rec.generation, .None)?
+            rec.service_id = sids[i].clone()
+            rec.numeric_service_id += 1_000u64 * i
+            pair.rt.store.persist_launch_started(rec)?
+        }
+        for i in 0u64..3u64 { give_up(mut pair.rt, sids[i], pair.apps[i], orphan_reason("no nonce"))? }
+        kill_verified_handle_quiet(mut pair.apps[0u64])
+        kill_verified_handle_quiet(mut pair.apps[2u64])
+        let other = take_port(pair.apps[2u64].port)?
+        defer std.sys.Net.close_quiet(move other)
+        let (store, _) = StateStore.open(dir)?
+        let sup = bdev.runtime.ServiceSupervisor.new(pair.rt.sup_cfg)
+        let ports = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+        let until = end_of_waits()
+        let _ = recover_state(mut store, mut sup, mut ports, pair.rt.sup_cfg)?
+        while store.has_orphaned_launch(sids[0u64]) && std.sys.Clock.now() < until {
+            wait_ms_helper(100i64)
+            let _ = recover_state(mut store, mut sup, mut ports, pair.rt.sup_cfg)?
+        }
+        let first = if store.find_launch(sids[0u64], pair.apps[0u64].incarnation.value) is .Some(rec) { who_is_left(rec, 0u64) } else { "cleared" }
+        assert first == "cleared"
+        let seen: Vec<str> = []
+        for i in 0u64..3u64 {
+            seen.push("${store.has_orphaned_launch(sids[i])} ${ports.is_reserved_or_quarantined(pair.apps[i].port)}")
+        }
+        assert std.text.join(seen, ", ") == "false false, true true, true true"
+        assert is_running(pair.apps[1u64])
+    }
+}
+
+/// As if the launch had been saved before the system started again.
+priv const OTHER_SYSTEM_START: str = "11111111-2222-4333-8444-555555555555"
+
+test "another start of the system ends a launch that was given up, whatever cannot be read" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bdev-given-up-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let until = end_of_waits()
+        let pair = start_recorded_apps(tmp.path(), 1u64)?
+        defer end_apps(mut pair)
+        let sid = pair.reg.service_id.clone()
+        let app = pair.apps[0u64].clone()
+        let .Some(whole) = pair.rt.store.find_launch(sid, app.incarnation.value) else { fail TestFail { msg: "no record" } }
+        // The record has the identifier, which only the intent was given.
+        assert whole.system_start_id.is_some() && whole.system_start_id == bdev.runtime.system_start_id()
+        // It is not lost when the same launch is saved again without it.
+        pair.rt.store.persist_launch_started(bdev.identity.PersistedLaunchRecord { system_start_id: .None, ..whole.clone() })?
+        assert pair.rt.store.find_launch(sid, app.incarnation.value) is .Some(again) && again.system_start_id == whole.system_start_id
+        // Something that cannot be read, began after the launch and has lost its parent.
+        assert steer(pair.controls[0u64], "leave") && wait_file_present("${pair.controls[0u64]}.left", 5_000u64)
+        defer { std.sys.write_text("${pair.controls[0u64]}.free", "") ?? () }
+        let left = "unread process ${std.sys.Fs.read_text("${pair.controls[0u64]}.left")?}"
+        pair.rt.store.clear_launch_record(sid, app.incarnation.value, bdev.contract.LifecycleState.Stopped, whole.generation, .None)?
+        kill_verified_handle_quiet(mut pair.apps[0u64])
+        whole.root_pgid = 0x7fff_fff0u32
+        let .Some(now) = persisted_save_time() else { fail TestFail { msg: "no time" } }
+        let only_intent = bdev.identity.PersistedLaunchRecord {
+            root_pid: 0u32, root_pgid: 0u32, root_start_unix: 0i64, root_start_usec: 0u32, writer_pid: 0u32, known_descendants: [],
+            intent_saved: .Some(bdev.identity.PersistedSaveTime { unix: app.root_process.start_unix - 1i64, ..now }), ..whole.clone()
+        }
+        let launches = [whole.clone(), only_intent]
+        for i in 0u64..2u64 {
+            let saved = launches[i].clone()
+            for unsure in [whole.system_start_id.clone(), .None, .Some("11111111-2222"), .Some("00000000-0000-0000-0000-000000000000")] {
+                saved.system_start_id = unsure.clone()
+                assert unread_by(saved, left, until)
+            }
+            saved.system_start_id = .Some(OTHER_SYSTEM_START)
+            assert who_is_left(saved, 0u64) == "gone"
+            // The port is looked at as before, also if a number of the launch now belongs to the one that holds it.
+            let me = std.sys.Process.pid()
+            let reused = bdev.identity.PersistedLaunchRecord { root_pid: me, root_pgid: me, ..saved.clone() }
+            let other = take_port(app.port)?
+            let held = [who_is_left(saved, 0u64), who_is_left(reused, 0u64)]
+            std.sys.Net.close_quiet(move other)
+            assert held[0u64].starts_with("port process ${me}") && held[1u64] == held[0u64]
+            // A start, a run and a stop go by the identifier in the saved launch.
+            pair.rt.store.persist_launch_started(saved)?
+            give_up(mut pair.rt, sid, app, orphan_reason("no nonce"))?
+            assert look_at_given_up_again(mut pair.rt, sid, app.port) == "cleared kept=false records=0"
+        }
+    }
+}
+
+test "a starting daemon gives up no launch from before another start of the system" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.FsSys, std.sys.ProcSys, bdev.runtime.OsProcSys, bdev.identity.Store.Live,
+    } {
+        for only_intent in [false, true] {
+            for restarted in [false, true] {
+                let tmp = std.r#test.TempDir.with_prefix("bdev-given-up-")?
+                defer std.r#test.TempDir.close_quiet(move tmp)
+                let pair = start_recorded_apps(tmp.path(), 1u64)?
+                defer end_apps(mut pair)
+                let sid = pair.reg.service_id.clone()
+                let app = pair.apps[0u64].clone()
+                let .Some(rec) = pair.rt.store.find_launch(sid, app.incarnation.value) else { fail TestFail { msg: "no record" } }
+                pair.rt.store.clear_launch_record(sid, rec.incarnation, bdev.contract.LifecycleState.Stopped, rec.generation, .None)?
+                if restarted { rec.system_start_id = .Some(OTHER_SYSTEM_START) }
+                // The PID of the app now belongs to another process, or a process that cannot be read may be the app.
+                if !only_intent { rec.root_start_unix -= 1i64 }
+                pair.rt.store.persist_launch_started(rec)?
+                if only_intent {
+                    back_to_intent(mut pair.rt.store, app, sid, true)?
+                    assert steer(pair.controls[0u64], "hide")
+                }
+                let (store, _) = StateStore.open(pair.rt.store.state_dir())?
+                let sup = bdev.runtime.ServiceSupervisor.new(pair.rt.sup_cfg)
+                let ports = bdev.runtime.PortAllocator.new(bdev.runtime.PortAllocatorConfig {})
+                let _ = recover_state(mut store, mut sup, mut ports, pair.rt.sup_cfg)?
+                let shown = if listed(store.state_dir())?.starts_with("orphaned ") { "orphaned" } else { listed(store.state_dir())? }
+                let state = "${shown}, given up=${store.has_orphaned_launch(sid)} kept=${ports.is_reserved_or_quarantined(app.port)} intents=${store.snapshot().launch_intents.len()}"
+                assert state == (if restarted { "stopped no failure, given up=false kept=false intents=0" } else { "orphaned, given up=true kept=true intents=0" })
+                assert is_running(app)
+                // A launch that is given up here keeps the identifier, also if it is made from its intent.
+                if store.find_launch(sid, app.incarnation.value) is .Some(kept) { assert kept.system_start_id == rec.system_start_id }
+            }
+        }
+    }
+}
