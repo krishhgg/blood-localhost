@@ -80,7 +80,7 @@ app.listen(process.env.PORT, '127.0.0.1')
 """
 # Answers without reading the body and keeps its connection open, so it takes what is left of the body for its next request.
 UNREAD = """
-import http.server, os
+import http.server, os, socketserver
 seen = []
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -97,6 +97,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     do_POST = do_GET
 
+# HTTPServer looks up its own name between bind and listen. That can outlast the readiness deadline.
+http.server.HTTPServer.server_bind = socketserver.TCPServer.server_bind
 http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
 """
 # Fails in the way that its folder is named after. hangup: resets the connection once it has the head. garbage: answers with
@@ -386,7 +388,8 @@ def main(bdev, home):
 
     def cli(*args, command=()):
         ran = subprocess.run([bdev, *args, "--state-dir", state, "--json", *command], text=True, capture_output=True, timeout=60)
-        assert ran.returncode == 0, ran.stderr
+        # With --json the error is on stdout.
+        assert ran.returncode == 0, ran.stdout + ran.stderr
         return json.loads(ran.stdout)
 
     def fixture(name, code, file="app.py"):
